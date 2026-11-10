@@ -116,7 +116,8 @@ reqwest = { version = "0.12", default-features = false, features = [
 ] }
 tokio = { version = "1", features = ["full", "process"] }
 # `noetl serve` / `noetl subscribe --serve`: playbooks as an MCP server and as
-# agents on the local runtime and the daemon.  HTTP/1 only, no default features.
+# agents on the local runtime and the daemon.  Also `noetl instance serve --push-listen`.
+# HTTP/1 only, no default features.
 axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "json"] }
 dirs = "5.0"
 serde = { version = "1.0", features = ["derive"] }
