@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [6.4.3](https://github.com/noetl/cli/compare/v6.4.2...v6.4.3) (2026-11-29)
+
+### Bug Fixes
+
+* **local:** take noetl-tools 4.7.2 so a rhai step stops costing ~250 ms ([d910a3e](https://github.com/noetl/cli/commit/d910a3ec06efa195f6e324fab38bb91f59374cea)), closes [noetl/tools#123](https://github.com/noetl/tools/issues/123) [noetl/ai-meta#594](https://github.com/noetl/ai-meta/issues/594)
+
 ## [6.4.2](https://github.com/noetl/cli/compare/v6.4.1...v6.4.2) (2026-11-27)
 
 ### Bug Fixes
