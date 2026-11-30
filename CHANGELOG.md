@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [6.4.5](https://github.com/noetl/cli/compare/v6.4.4...v6.4.5) (2026-11-30)
+
+### Bug Fixes
+
+* **when:** parse unary not and not in; split and/or outside quotes and brackets ([915907f](https://github.com/noetl/cli/commit/915907f28661d5eb3421941e8a2456767a906798)), closes [#119](https://github.com/noetl/cli/issues/119)
+
 ## [6.4.4](https://github.com/noetl/cli/compare/v6.4.3...v6.4.4) (2026-11-30)
 
 ### Bug Fixes
