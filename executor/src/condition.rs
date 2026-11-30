@@ -17,13 +17,17 @@ use std::collections::HashMap;
 /// - `{{ var == "value" }}`
 /// - `{{ var != "value" }}`
 /// - `{{ 'value' in var }}`
+/// - `{{ var not in [a, b] }}`
+/// - `{{ not expr }}` (unary; comparisons bind tighter, then `not`, then `and`, then `or`)
 /// - `{{ var }}` (truthy check)
 /// - compounds of those joined by `and` / `or`
 ///
-/// `and` binds tighter than `or`, and parentheses group, matching the
-/// Jinja expression the server renders for the same `when:`. Variable
-/// references are substituted from the supplied `variables` map before
-/// the comparison is run.
+/// `and` binds tighter than `or`, `not` binds tighter than `and`, and
+/// parentheses group, matching the Jinja expression the server renders for
+/// the same `when:`. `and` / `or` are split only outside quoted strings and
+/// brackets, so `name == "a and b"` and `x in ["a and b"]` stay one clause.
+/// Variable references are substituted from the supplied `variables` map
+/// before the comparison is run.
 pub fn evaluate_condition(condition: &str, variables: &HashMap<String, String>) -> Result<bool> {
     // Extract content from {{ ... }} if present.
     let expression = if condition.trim().starts_with("{{") && condition.trim().ends_with("}}") {
@@ -78,7 +82,7 @@ pub fn evaluate_condition(condition: &str, variables: &HashMap<String, String>) 
     Ok(eval_bool_expr(&rendered))
 }
 
-/// `or` (looser) then `and`, with parentheses, over the clause checks.
+/// `or` (looser) then `and`, then unary `not`, with parentheses, over the clause checks.
 fn eval_bool_expr(expr: &str) -> bool {
     let expr = expr.trim();
     if let Some(inner) = unwrap_parens(expr) {
@@ -92,33 +96,39 @@ fn eval_bool_expr(expr: &str) -> bool {
     if and_parts.len() > 1 {
         return and_parts.iter().all(|part| eval_bool_expr(part));
     }
+    if let Some(rest) = strip_unary_not(expr) {
+        return !eval_bool_expr(rest);
+    }
     eval_clause(expr)
+}
+
+/// Leading `not` as a word (`not x`, not `note` or `nothing`).
+fn strip_unary_not(expr: &str) -> Option<&str> {
+    let expr = expr.trim();
+    if !word_at(expr, 0, "not") {
+        return None;
+    }
+    Some(expr["not".len()..].trim_start())
 }
 
 /// One comparison or a truthy check. No `and` / `or` remains at this level.
 fn eval_clause(rendered: &str) -> bool {
-    if rendered.contains("==") {
-        let parts: Vec<&str> = rendered.split("==").map(|s| s.trim()).collect();
-        if parts.len() == 2 {
-            return strip_quotes(parts[0]) == strip_quotes(parts[1]);
-        }
+    if let Some((left, right)) = split_top_level_binop(rendered, "==") {
+        return strip_quotes(left) == strip_quotes(right);
     }
 
-    if rendered.contains("!=") {
-        let parts: Vec<&str> = rendered.split("!=").map(|s| s.trim()).collect();
-        if parts.len() == 2 {
-            return strip_quotes(parts[0]) != strip_quotes(parts[1]);
-        }
+    if let Some((left, right)) = split_top_level_binop(rendered, "!=") {
+        return strip_quotes(left) != strip_quotes(right);
     }
 
-    // 'in' operator (e.g., "'value' in var" or "var in list").
-    if rendered.contains(" in ") {
-        let parts: Vec<&str> = rendered.split(" in ").map(|s| s.trim()).collect();
-        if parts.len() == 2 {
-            let needle = strip_quotes(parts[0]);
-            let haystack = strip_quotes(parts[1]);
-            return haystack.contains(&needle);
-        }
+    // `not in` before `in`, or `x not in y` is read as the `in` of `x not`.
+    if let Some((left, right)) = split_top_level_binop(rendered, "not in") {
+        return !is_in(left, right);
+    }
+
+    // 'in' operator (e.g., "'value' in var", "var in list", or "var in [a, b]").
+    if let Some((left, right)) = split_top_level_binop(rendered, "in") {
+        return is_in(left, right);
     }
 
     // Truthy check.
@@ -163,9 +173,95 @@ fn strip_quotes(s: &str) -> String {
     }
 }
 
-/// Split on a top-level `and` / `or` word. Quoted text and parenthesised
-/// groups stay intact, so `msg == "land and sea"` is still one clause.
+/// Membership: a bracketed list is an exact element check; otherwise a substring.
+fn is_in(left: &str, right: &str) -> bool {
+    let needle = strip_quotes(left);
+    if let Some(items) = parse_bracket_list(right) {
+        return items.iter().any(|item| strip_quotes(item) == needle);
+    }
+    // Substituted lists are quoted (`"[a, b]"`), so try again after unquoting.
+    if let Some(items) = parse_bracket_list(&strip_quotes(right)) {
+        return items.iter().any(|item| strip_quotes(item) == needle);
+    }
+    strip_quotes(right).contains(&needle)
+}
+
+fn parse_bracket_list(s: &str) -> Option<Vec<String>> {
+    let s = s.trim();
+    if !is_wrapped_in(s, '[', ']') {
+        return None;
+    }
+    let inner = s[1..s.len() - 1].trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    Some(
+        split_top_level_kind(inner, ",", OpKind::Exact)
+            .into_iter()
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .collect(),
+    )
+}
+
+fn is_wrapped_in(expr: &str, open: char, close: char) -> bool {
+    let expr = expr.trim();
+    if expr.len() < 2 || !expr.starts_with(open) || !expr.ends_with(close) {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    for (i, c) in expr.char_indices() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            quote = Some(c);
+        } else if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return i + c.len_utf8() == expr.len();
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
+enum OpKind {
+    /// `and` / `or` / `in` / `not in` — word boundaries, so `land` is not `and`.
+    Word,
+    /// `==`, `!=`, or a list comma — exact match, no word boundaries.
+    Exact,
+}
+
+/// Split on a top-level `and` / `or` word. Quoted text and groups in `()`, `[]`,
+/// or `{}` stay intact, so `name == "a and b"` is still one clause.
 fn split_top_level<'a>(expr: &'a str, op: &str) -> Vec<&'a str> {
+    split_top_level_kind(expr, op, OpKind::Word)
+}
+
+/// Split on a comparison operator. Exactly one top-level occurrence becomes a pair.
+fn split_top_level_binop<'a>(expr: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
+    let kind = if op.chars().any(|c| c.is_ascii_alphabetic()) {
+        OpKind::Word
+    } else {
+        OpKind::Exact
+    };
+    let parts = split_top_level_kind(expr, op, kind);
+    if parts.len() == 2 {
+        Some((parts[0], parts[1]))
+    } else {
+        None
+    }
+}
+
+fn split_top_level_kind<'a>(expr: &'a str, op: &str, kind: OpKind) -> Vec<&'a str> {
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut depth = 0i32;
@@ -180,9 +276,9 @@ fn split_top_level<'a>(expr: &'a str, op: &str) -> Vec<&'a str> {
         }
         match c {
             '\'' | '"' => quote = Some(c),
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            _ if depth == 0 && word_at(expr, i, op) => {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && op_at(expr, i, op, kind) => {
                 parts.push(expr[start..i].trim());
                 let next = i + op.len();
                 while chars.peek().is_some_and(|&(j, _)| j < next) {
@@ -195,6 +291,13 @@ fn split_top_level<'a>(expr: &'a str, op: &str) -> Vec<&'a str> {
     }
     parts.push(expr[start..].trim());
     parts
+}
+
+fn op_at(expr: &str, i: usize, op: &str, kind: OpKind) -> bool {
+    match kind {
+        OpKind::Word => word_at(expr, i, op),
+        OpKind::Exact => expr[i..].starts_with(op),
+    }
 }
 
 fn word_at(expr: &str, i: usize, op: &str) -> bool {
@@ -811,6 +914,113 @@ mod tests {
     fn a_single_comparison_of_the_same_operands_stays_false() {
         let v = vars(&[("workload.a", "false"), ("workload.b", "false")]);
         assert!(!evaluate_condition(r#"{{ workload.a == "true" }}"#, &v).unwrap());
+    }
+
+    /// Follow-up to noetl/cli#119: unary `not` used to fall through to the
+    /// truthy check, so `not true` was the string "not true" and evaluated true.
+    #[test]
+    fn unary_not_negates_a_clause() {
+        let v = HashMap::new();
+        assert!(!evaluate_condition("not true", &v).unwrap());
+        assert!(evaluate_condition("not false", &v).unwrap());
+        assert!(evaluate_condition("not 0", &v).unwrap());
+        assert!(evaluate_condition("{{ not false }}", &v).unwrap());
+        assert!(!evaluate_condition("not not false", &v).unwrap());
+        assert!(evaluate_condition("not not true", &v).unwrap());
+
+        let v = vars(&[("workload.flag", "false")]);
+        assert!(evaluate_condition("{{ not workload.flag }}", &v).unwrap());
+        let v = vars(&[("workload.flag", "true")]);
+        assert!(!evaluate_condition("{{ not workload.flag }}", &v).unwrap());
+
+        // Comparisons bind tighter than `not`: `not a == b` is `not (a == b)`.
+        let v = vars(&[("workload.a", "true")]);
+        assert!(!evaluate_condition(r#"{{ not workload.a == "true" }}"#, &v).unwrap());
+        assert!(evaluate_condition(r#"{{ not workload.a == "false" }}"#, &v).unwrap());
+
+        // `not` binds tighter than `and` / `or`.
+        let v = vars(&[("workload.a", "true"), ("workload.b", "true")]);
+        assert!(
+            !evaluate_condition(r#"{{ not workload.a == "true" and workload.b == "true" }}"#, &v).unwrap(),
+            "(not true) and true is false"
+        );
+        let v = vars(&[("workload.a", "false"), ("workload.b", "false")]);
+        assert!(
+            evaluate_condition(r#"{{ not workload.a == "true" or workload.b == "true" }}"#, &v).unwrap(),
+            "(not false) or false is true"
+        );
+
+        // Parentheses let `not` wrap a compound.
+        let v = vars(&[("workload.a", "false"), ("workload.b", "false")]);
+        assert!(evaluate_condition(r#"{{ not (workload.a == "true" or workload.b == "true") }}"#, &v).unwrap());
+        let v = vars(&[("workload.a", "true"), ("workload.b", "false")]);
+        assert!(!evaluate_condition(r#"{{ not (workload.a == "true" or workload.b == "true") }}"#, &v).unwrap());
+    }
+
+    /// `note` / `nothing` must not be read as unary `not`.
+    #[test]
+    fn not_is_only_recognized_as_a_word() {
+        let v = vars(&[("note", "true")]);
+        assert!(evaluate_condition("{{ note }}", &v).unwrap());
+        let v = vars(&[("nothing", "false")]);
+        assert!(!evaluate_condition("{{ nothing }}", &v).unwrap());
+    }
+
+    /// Follow-up to noetl/cli#119: `x not in [...]` was parsed as `in` of `x not`.
+    #[test]
+    fn not_in_excludes_membership_in_a_list() {
+        let admin = vars(&[("workload.role", "admin")]);
+        let guest = vars(&[("workload.role", "guest")]);
+        assert!(!evaluate_condition(r#"{{ workload.role not in ["admin", "ops"] }}"#, &admin).unwrap());
+        assert!(evaluate_condition(r#"{{ workload.role not in ["admin", "ops"] }}"#, &guest).unwrap());
+        assert!(evaluate_condition(r#"{{ workload.role in ["admin", "ops"] }}"#, &admin).unwrap());
+        assert!(!evaluate_condition(r#"{{ workload.role in ["admin", "ops"] }}"#, &guest).unwrap());
+
+        // Unquoted list items, and a substituted list value.
+        assert!(evaluate_condition(r#"{{ workload.role not in [viewer, guest] }}"#, &admin).unwrap());
+        let listed = vars(&[("workload.role", "admin"), ("workload.roles", "[admin, ops]")]);
+        assert!(!evaluate_condition(r#"{{ workload.role not in workload.roles }}"#, &listed).unwrap());
+        let listed = vars(&[("workload.role", "guest"), ("workload.roles", "[admin, ops]")]);
+        assert!(evaluate_condition(r#"{{ workload.role not in workload.roles }}"#, &listed).unwrap());
+
+        // String haystack: `not in` is the negation of substring `in`.
+        let v = HashMap::new();
+        assert!(evaluate_condition("'z' not in 'abc'", &v).unwrap());
+        assert!(!evaluate_condition("'a' not in 'abc'", &v).unwrap());
+        assert!(evaluate_condition("'foo' in 'foobar'", &v).unwrap());
+    }
+
+    /// Follow-up to noetl/cli#119: a literal quoted `and` / `or` must not
+    /// split the clause, even when the words were not introduced by substitution.
+    #[test]
+    fn a_literal_quoted_and_is_not_an_operator() {
+        let v = vars(&[("name", "a and b")]);
+        assert!(evaluate_condition(r#"{{ name == "a and b" }}"#, &v).unwrap());
+        assert!(!evaluate_condition(r#"{{ name == "a or b" }}"#, &v).unwrap());
+        let v = vars(&[("name", "a")]);
+        assert!(!evaluate_condition(r#"{{ name == "a and b" }}"#, &v).unwrap());
+        let v = vars(&[("name", "a and b")]);
+        assert!(evaluate_condition(r#"{{ name == 'a and b' or name == 'c' }}"#, &v).unwrap());
+        assert!(!evaluate_condition(r#"{{ name == "a and b" and name == "c" }}"#, &v).unwrap());
+        // `==` itself must also be quote-aware, so a value containing `==` is data.
+        let v = vars(&[("name", "a==b")]);
+        assert!(evaluate_condition(r#"{{ name == "a==b" }}"#, &v).unwrap());
+    }
+
+    /// `and` / `or` inside a bracketed list are data, not clause separators.
+    #[test]
+    fn and_or_inside_brackets_are_not_operators() {
+        let sea = vars(&[("workload.msg", "land and sea")]);
+        let sky = vars(&[("workload.msg", "sky")]);
+        let other = vars(&[("workload.msg", "other")]);
+        assert!(evaluate_condition(r#"{{ workload.msg in ["land and sea", "sky"] }}"#, &sea).unwrap());
+        assert!(evaluate_condition(r#"{{ workload.msg in ["land and sea", "sky"] }}"#, &sky).unwrap());
+        assert!(!evaluate_condition(r#"{{ workload.msg in ["land and sea", "sky"] }}"#, &other).unwrap());
+        assert!(!evaluate_condition(r#"{{ workload.msg not in ["land and sea", "sky"] }}"#, &sea).unwrap());
+        assert!(evaluate_condition(r#"{{ workload.msg not in ["land and sea", "sky"] }}"#, &other).unwrap());
+        // A comma inside a quoted list item must not split the item.
+        let v = vars(&[("workload.msg", "a, b")]);
+        assert!(evaluate_condition(r#"{{ workload.msg in ["a, b", "c"] }}"#, &v).unwrap());
     }
 
     #[test]

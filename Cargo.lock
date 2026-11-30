@@ -3350,7 +3350,7 @@ dependencies = [
 
 [[package]]
 name = "noetl-executor"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "anyhow",
  "async-trait",
