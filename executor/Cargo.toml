@@ -80,7 +80,7 @@ name = "noetl-executor"
 # CLI and noetl-worker resolve to the same major version.
 version = "0.15.3"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
 homepage = "https://noetl.io"
 description = "NoETL shared execution core — utilities and types shared between the noetl CLI's local-mode runner and the noetl-worker NATS pull consumer."

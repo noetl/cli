@@ -2,7 +2,7 @@
 name = "noetl-arrow-cache"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
 homepage = "https://noetl.io"
 description = "NoETL Arrow IPC shared-memory cache — Rust mirror of Python's ArrowIpcSharedMemoryCache for zero-copy same-node data plane"
