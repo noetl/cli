@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [6.4.4](https://github.com/noetl/cli/compare/v6.4.3...v6.4.4) (2026-11-30)
+
+### Bug Fixes
+
+* **local:** compound when: and/or no longer fires when false ([#119](https://github.com/noetl/cli/issues/119)) ([0dec343](https://github.com/noetl/cli/commit/0dec343b68b33975b980a03fe6527478dd30a05a)), closes [#112](https://github.com/noetl/cli/issues/112)
+
 ## [6.4.3](https://github.com/noetl/cli/compare/v6.4.2...v6.4.3) (2026-11-29)
 
 ### Bug Fixes
