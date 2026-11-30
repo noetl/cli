@@ -1,5 +1,7 @@
 [package]
 name = "noetl-executor"
+# 0.15.2 — `evaluate_condition` evaluates compound `and` / `or` (noetl/cli#112).
+# Bug fix, no API change: a PATCH.
 # 0.15.1 — rustfmt only; no API or behaviour change. A PATCH.
 # 0.15.0 — `Tool::Mcp` (`kind: mcp` on the local runtime) and `Tool::Agent` gains
 # `mcp_servers`, `agents`, `remote`, `input`; adds `tools_bridge::mcp_tool_config`
@@ -73,7 +75,7 @@ name = "noetl-executor"
 # replaces _prev/_results injection with explicit set:/input: forward-
 # only data binding.  Bumped from noetl-tools "2.21" → "3" so both the
 # CLI and noetl-worker resolve to the same major version.
-version = "0.15.1"
+version = "0.15.2"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/noetl/cli"
