@@ -1,5 +1,6 @@
 [package]
 name = "noetl-executor"
+# 0.15.4 — license metadata only (Apache-2.0); no API or behaviour change. A PATCH.
 # 0.15.3 — `evaluate_condition` understands unary `not` and `not in`, and
 # splits `and` / `or` only outside quotes and brackets (follow-up to noetl/cli#119).
 # Behaviour change in the string evaluator, no API change: a PATCH.
@@ -78,9 +79,9 @@ name = "noetl-executor"
 # replaces _prev/_results injection with explicit set:/input: forward-
 # only data binding.  Bumped from noetl-tools "2.21" → "3" so both the
 # CLI and noetl-worker resolve to the same major version.
-version = "0.15.3"
+version = "0.15.4"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
 homepage = "https://noetl.io"
 description = "NoETL shared execution core — utilities and types shared between the noetl CLI's local-mode runner and the noetl-worker NATS pull consumer."

@@ -1,7 +1,7 @@
 # NoETL CLI
 
 [![Crates.io](https://img.shields.io/crates/v/noetl.svg)](https://crates.io/crates/noetl)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 
 NoETL workflow automation CLI - Execute playbooks locally or orchestrate distributed server-worker pipelines.
 

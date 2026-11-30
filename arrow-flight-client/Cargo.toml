@@ -2,7 +2,7 @@
 name = "noetl-arrow-flight-client"
 version = "0.5.0"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
 homepage = "https://noetl.io"
 description = "NoETL Arrow Flight client — Rust consumer for the noetl-server's /api/result Flight gRPC endpoint (R-2.3 Phase B + C1 + C2.2)"

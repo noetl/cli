@@ -487,7 +487,7 @@ jobs:
             homepage "https://noetl.io"
             url "${URL}"
             sha256 "${SHA}"
-            license "MIT"
+            license "Apache-2.0"
             head "https://github.com/noetl/cli.git", branch: "main"
             depends_on "rust" => :build
 
