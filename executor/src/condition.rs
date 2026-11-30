@@ -18,9 +18,12 @@ use std::collections::HashMap;
 /// - `{{ var != "value" }}`
 /// - `{{ 'value' in var }}`
 /// - `{{ var }}` (truthy check)
+/// - compounds of those joined by `and` / `or`
 ///
-/// Variable references are substituted from the supplied `variables`
-/// map before the comparison is run.
+/// `and` binds tighter than `or`, and parentheses group, matching the
+/// Jinja expression the server renders for the same `when:`. Variable
+/// references are substituted from the supplied `variables` map before
+/// the comparison is run.
 pub fn evaluate_condition(condition: &str, variables: &HashMap<String, String>) -> Result<bool> {
     // Extract content from {{ ... }} if present.
     let expression = if condition.trim().starts_with("{{") && condition.trim().ends_with("}}") {
@@ -59,29 +62,52 @@ pub fn evaluate_condition(condition: &str, variables: &HashMap<String, String>) 
     keys.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.as_str().cmp(b.as_str())));
     let mut rendered = expression.to_string();
     for key in keys {
-        rendered = rendered.replace(key, &variables[key]);
+        // The value is data, not syntax. Quote it so an `and` / `or` inside
+        // the value (for example `land and sea`) is not read as an operator.
+        // A value that already contains a quote is left bare: wrapping it
+        // would end the atom at that quote.
+        rendered = rendered.replace(key, &quote_substituted(&variables[key]));
     }
 
-    fn strip_quotes(s: &str) -> String {
-        let s = s.trim();
-        if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
-            s[1..s.len() - 1].to_string()
-        } else {
-            s.to_string()
-        }
-    }
+    // noetl/cli#112 — a compound `and` / `or` used to fall out of the single
+    // comparison arms below (splitting `a == "x" and b == "y"` on `==` yields
+    // three pieces, not two) and land in the truthy check. The leftover text
+    // is never the literal "false", so the whole expression was true and the
+    // arc fired. `and` / `or` are words here, same spelling the server's
+    // Jinja `when:` uses; `and` binds tighter, parentheses group.
+    Ok(eval_bool_expr(&rendered))
+}
 
+/// `or` (looser) then `and`, with parentheses, over the clause checks.
+fn eval_bool_expr(expr: &str) -> bool {
+    let expr = expr.trim();
+    if let Some(inner) = unwrap_parens(expr) {
+        return eval_bool_expr(inner);
+    }
+    let or_parts = split_top_level(expr, "or");
+    if or_parts.len() > 1 {
+        return or_parts.iter().any(|part| eval_bool_expr(part));
+    }
+    let and_parts = split_top_level(expr, "and");
+    if and_parts.len() > 1 {
+        return and_parts.iter().all(|part| eval_bool_expr(part));
+    }
+    eval_clause(expr)
+}
+
+/// One comparison or a truthy check. No `and` / `or` remains at this level.
+fn eval_clause(rendered: &str) -> bool {
     if rendered.contains("==") {
         let parts: Vec<&str> = rendered.split("==").map(|s| s.trim()).collect();
         if parts.len() == 2 {
-            return Ok(strip_quotes(parts[0]) == strip_quotes(parts[1]));
+            return strip_quotes(parts[0]) == strip_quotes(parts[1]);
         }
     }
 
     if rendered.contains("!=") {
         let parts: Vec<&str> = rendered.split("!=").map(|s| s.trim()).collect();
         if parts.len() == 2 {
-            return Ok(strip_quotes(parts[0]) != strip_quotes(parts[1]));
+            return strip_quotes(parts[0]) != strip_quotes(parts[1]);
         }
     }
 
@@ -91,7 +117,7 @@ pub fn evaluate_condition(condition: &str, variables: &HashMap<String, String>) 
         if parts.len() == 2 {
             let needle = strip_quotes(parts[0]);
             let haystack = strip_quotes(parts[1]);
-            return Ok(haystack.contains(&needle));
+            return haystack.contains(&needle);
         }
     }
 
@@ -113,11 +139,114 @@ pub fn evaluate_condition(condition: &str, variables: &HashMap<String, String>) 
     // same way as the server, so one playbook could take different branches in
     // `--runtime local` and on a cluster.  That divergence is a defect in its
     // own right.
-    let value = strip_quotes(&rendered).trim().to_lowercase();
-    Ok(!matches!(
+    let value = strip_quotes(rendered).trim().to_lowercase();
+    !matches!(
         value.as_str(),
         "" | "false" | "0" | "no" | "none" | "null" | "off" | "{}" | "[]"
-    ))
+    )
+}
+
+fn quote_substituted(value: &str) -> String {
+    if value.contains('"') || value.contains('\'') {
+        value.to_string()
+    } else {
+        format!("\"{value}\"")
+    }
+}
+
+fn strip_quotes(s: &str) -> String {
+    let s = s.trim();
+    if s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\''))) {
+        s[1..s.len() - 1].to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Split on a top-level `and` / `or` word. Quoted text and parenthesised
+/// groups stay intact, so `msg == "land and sea"` is still one clause.
+fn split_top_level<'a>(expr: &'a str, op: &str) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut chars = expr.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && word_at(expr, i, op) => {
+                parts.push(expr[start..i].trim());
+                let next = i + op.len();
+                while chars.peek().is_some_and(|&(j, _)| j < next) {
+                    chars.next();
+                }
+                start = next;
+            }
+            _ => {}
+        }
+    }
+    parts.push(expr[start..].trim());
+    parts
+}
+
+fn word_at(expr: &str, i: usize, op: &str) -> bool {
+    let rest = &expr[i..];
+    if !rest.starts_with(op) {
+        return false;
+    }
+    let before_ok = expr[..i]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+    let after = i + op.len();
+    let after_ok = expr[after..]
+        .chars()
+        .next()
+        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+    before_ok && after_ok
+}
+
+/// The inside of a pair of parentheses that wraps the whole expression,
+/// or `None` when the outer parentheses close earlier (`(a) or (b)`).
+fn unwrap_parens(expr: &str) -> Option<&str> {
+    let expr = expr.trim();
+    if expr.len() < 2 || !expr.starts_with('(') || !expr.ends_with(')') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    for (i, c) in expr.char_indices() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return if i + c.len_utf8() == expr.len() {
+                        Some(expr[1..expr.len() - 1].trim())
+                    } else {
+                        None
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Evaluate a Rhai expression that returns a boolean condition.
@@ -571,6 +700,117 @@ mod tests {
         let v = vars(&[("workload.action", "deploy")]);
         assert!(evaluate_condition("workload.action == 'deploy'", &v).unwrap());
         assert!(!evaluate_condition("workload.action == 'undeploy'", &v).unwrap());
+    }
+
+    /// noetl/cli#112 — a compound `when:` fired when it was false.
+    ///
+    /// `evaluate_condition` only understood a single `==` / `!=` / `in`.
+    /// `false == "true" and false == "true"` splits into three pieces on
+    /// `==`, misses every comparison arm, and falls through to the truthy
+    /// check. The leftover string is not the literal `"false"`, so the arc
+    /// fired. Same for `or` of two false operands. A single comparison of
+    /// the same operands was already correct.
+    #[test]
+    fn compound_and_of_two_false_operands_is_false() {
+        let v = vars(&[("workload.a", "false"), ("workload.b", "false")]);
+        assert!(
+            !evaluate_condition(r#"{{ workload.a == "true" and workload.b == "true" }}"#, &v).unwrap(),
+            "false and false must not fire the arc (noetl/cli#112)"
+        );
+    }
+
+    #[test]
+    fn compound_or_of_two_false_operands_is_false() {
+        let v = vars(&[("workload.a", "false"), ("workload.b", "false")]);
+        assert!(
+            !evaluate_condition(r#"{{ workload.a == "true" or workload.b == "true" }}"#, &v).unwrap(),
+            "false or false must not fire the arc (noetl/cli#112)"
+        );
+    }
+
+    #[test]
+    fn compound_and_is_true_only_when_both_operands_are() {
+        let both = vars(&[("workload.a", "true"), ("workload.b", "true")]);
+        assert!(evaluate_condition(r#"{{ workload.a == "true" and workload.b == "true" }}"#, &both).unwrap());
+        let left = vars(&[("workload.a", "true"), ("workload.b", "false")]);
+        assert!(!evaluate_condition(r#"{{ workload.a == "true" and workload.b == "true" }}"#, &left).unwrap());
+        let right = vars(&[("workload.a", "false"), ("workload.b", "true")]);
+        assert!(!evaluate_condition(r#"{{ workload.a == "true" and workload.b == "true" }}"#, &right).unwrap());
+    }
+
+    #[test]
+    fn compound_or_is_true_when_either_operand_is() {
+        let left = vars(&[("workload.a", "true"), ("workload.b", "false")]);
+        assert!(evaluate_condition(r#"{{ workload.a == "true" or workload.b == "true" }}"#, &left).unwrap());
+        let right = vars(&[("workload.a", "false"), ("workload.b", "true")]);
+        assert!(evaluate_condition(r#"{{ workload.a == "true" or workload.b == "true" }}"#, &right).unwrap());
+    }
+
+    /// `and` binds tighter than `or`, matching Jinja / Python. The
+    /// parenthesised form is the control that grouping actually overrides
+    /// that precedence — without it, `true or false and false` is true.
+    #[test]
+    fn and_binds_tighter_than_or_and_parens_group() {
+        let v = vars(&[("workload.a", "false"), ("workload.b", "true"), ("workload.c", "false")]);
+        assert!(
+            !evaluate_condition(
+                r#"{{ workload.a == "true" or workload.b == "true" and workload.c == "true" }}"#,
+                &v
+            )
+            .unwrap(),
+            "false or (true and false) is false"
+        );
+        let v = vars(&[("workload.a", "true"), ("workload.b", "false"), ("workload.c", "false")]);
+        assert!(
+            evaluate_condition(
+                r#"{{ workload.a == "true" or workload.b == "true" and workload.c == "true" }}"#,
+                &v
+            )
+            .unwrap(),
+            "true or (false and false) is true"
+        );
+        let v = vars(&[("workload.a", "true"), ("workload.b", "false"), ("workload.c", "false")]);
+        assert!(
+            !evaluate_condition(
+                r#"{{ (workload.a == "true" or workload.b == "true") and workload.c == "true" }}"#,
+                &v
+            )
+            .unwrap(),
+            "(true or false) and false is false"
+        );
+    }
+
+    #[test]
+    fn a_quoted_and_is_not_an_operator() {
+        let v = vars(&[("workload.msg", "land and sea")]);
+        assert!(evaluate_condition(r#"{{ workload.msg == "land and sea" }}"#, &v).unwrap());
+        assert!(!evaluate_condition(r#"{{ workload.msg == "land or sea" }}"#, &v).unwrap());
+        // The same value on one side of a real compound must stay data.
+        let v = vars(&[("workload.msg", "land and sea"), ("workload.a", "false")]);
+        assert!(!evaluate_condition(r#"{{ workload.msg == "land and sea" and workload.a == "true" }}"#, &v).unwrap());
+        let v = vars(&[("workload.msg", "land and sea"), ("workload.a", "true")]);
+        assert!(evaluate_condition(r#"{{ workload.msg == "land and sea" and workload.a == "true" }}"#, &v).unwrap());
+    }
+
+    #[test]
+    fn compound_inequality_and_in_follow_the_same_rule() {
+        let both_no = vars(&[("workload.a", "no"), ("workload.b", "no")]);
+        assert!(evaluate_condition(r#"{{ workload.a != "yes" and workload.b != "yes" }}"#, &both_no).unwrap());
+        let one_yes = vars(&[("workload.a", "yes"), ("workload.b", "no")]);
+        assert!(!evaluate_condition(r#"{{ workload.a != "yes" and workload.b != "yes" }}"#, &one_yes).unwrap());
+        let v = vars(&[("workload.a", "no"), ("workload.b", "no")]);
+        assert!(!evaluate_condition(r#"'yes' in workload.a and 'yes' in workload.b"#, &v).unwrap());
+        let v = vars(&[("workload.a", "yes please"), ("workload.b", "yes")]);
+        assert!(evaluate_condition(r#"'yes' in workload.a and 'yes' in workload.b"#, &v).unwrap());
+    }
+
+    /// The single-comparison control from noetl/cli#112: the same operands
+    /// without `and` already stayed dark. The compound fix must leave that
+    /// path alone.
+    #[test]
+    fn a_single_comparison_of_the_same_operands_stays_false() {
+        let v = vars(&[("workload.a", "false"), ("workload.b", "false")]);
+        assert!(!evaluate_condition(r#"{{ workload.a == "true" }}"#, &v).unwrap());
     }
 
     #[test]
