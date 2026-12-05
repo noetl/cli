@@ -885,6 +885,60 @@ fn metadata_names_bound_with_the_server_precedence_are_quiet() {
     }
 }
 
+/// noetl/cli#140 review r1 #1: target `args` bind a metadata name for the
+/// target's `when:` only when it is entered through that transition.  A
+/// normal run is quiet (run, `--strict`, `dsl validate`); `--target b`
+/// enters `b` directly, so its `when:` is one finding, refused by `--strict`
+/// before any step runs.
+#[test]
+fn a_target_entry_gets_no_transition_bound_names() {
+    let dir = scratch("guard-r1-target-entry");
+    let mut yaml = header("dialect_guard_r1_target_entry", &dir);
+    yaml.push_str("  - step: start\n    tool: {kind: noop}\n    next:\n      - step: b\n        args: {version: v}\n");
+    yaml.push_str("  - step: b\n    when: \"{{ version }}\"\n");
+    yaml.push_str(&touch("B"));
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+    assert_routes("transition-entry", &dir, &pb, &[("B", true)]);
+
+    let want = "step 'b': guard references `version`, which the server binds but the local runtime does not";
+    std::fs::remove_file(dir.join("B")).ok();
+    let out = noetl_run(&dir, &pb, &["--target", "b"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run failed:\n{stderr}");
+    let lines = dialect_lines(&stderr);
+    assert_eq!(lines.len(), 1, "{stderr}");
+    assert!(lines[0].contains(want), "{stderr}");
+
+    let out = noetl_run(&dir, &pb, &["--strict", "--target", "b"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
+    assert!(stderr.contains("refuses 1 construct(s)"), "{stderr}");
+    assert!(stderr.contains(want), "{stderr}");
+    assert!(!dir.join("B").exists(), "a step ran under --strict:\n{stderr}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// noetl/cli#140 review r1 #2: `when: null` is no guard (it parses to none),
+/// so the step always runs and its `set:` binds a metadata name on its arcs:
+/// quiet in run, `--strict` and `dsl validate`, and the arc is taken.
+#[test]
+fn a_null_when_step_set_binds_its_arcs() {
+    let dir = scratch("guard-r1-null-when");
+    let mut yaml = header("dialect_guard_r1_null_when", &dir);
+    yaml.push_str("  - step: start\n    tool: {kind: noop}\n    next: [s]\n");
+    yaml.push_str(
+        "  - step: s\n    when: null\n    tool: {kind: noop}\n    set: {execution_id: x}\n    next:\n      - step: \
+         done\n        when: \"{{ execution_id == 'x' }}\"\n",
+    );
+    yaml.push_str("  - step: done\n");
+    yaml.push_str(&touch("DONE"));
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+    assert_routes("null-when", &dir, &pb, &[("DONE", true)]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// noetl/cli#132 review r7: a skipped step applies no `set:` and has no
 /// result, yet its `next:` is followed, so on its arcs a run metadata name
 /// its `set:` writes (#2) and a field read through a namespace the step is

@@ -138,15 +138,28 @@ pub struct PreflightFailure {
 /// Findings are returned, not printed or refused: the caller applies
 /// [`surface_findings`] (strict mode) itself. `path` appears in messages only.
 pub fn preflight_local(path: &std::path::Path, content: &str) -> Result<LocalPreflight, PreflightFailure> {
+    preflight_local_at(path, content, None)
+}
+
+/// [`preflight_local`] for a run entered at `target` (`--target`): the
+/// findings are those of that entry ([`LocalPlaybook::enter_at`]).
+pub fn preflight_local_at(
+    path: &std::path::Path,
+    content: &str,
+    target: Option<&str>,
+) -> Result<LocalPreflight, PreflightFailure> {
     use noetl_executor::capabilities::{validate_capabilities, ValidationError};
 
-    let playbook = dsl::load_local(content).map_err(|rej| PreflightFailure {
+    let mut playbook = dsl::load_local(content).map_err(|rej| PreflightFailure {
         stage: PreflightStage::Load,
         message: format!("{}: the playbook does not load: {}", path.display(), rej),
         errors: rej.errors.clone(),
         warnings: rej.warnings.clone(),
         executor_warnings: Vec::new(),
     })?;
+    if let Some(target) = target {
+        playbook.enter_at(target);
+    }
 
     let then_errors = case_then_errors(&playbook);
     if !then_errors.is_empty() {
@@ -682,16 +695,17 @@ impl PlaybookRunner {
     /// ([`surface_findings`]), and `executor:` notes as `Warning:` lines, in
     /// that order, before an `executor:` requirement error.
     fn load(&self, content: &str) -> Result<LocalPlaybook> {
-        let (playbook, executor_warnings) = match preflight_local(&self.playbook_path, content) {
-            Ok(pre) => (pre.playbook, pre.executor_warnings),
-            Err(f) => {
-                if f.stage == PreflightStage::Executor {
-                    surface_findings(&self.playbook_path, &f.warnings, self.strict, self.quiet)?;
-                    self.print_executor_warnings(&f.executor_warnings);
+        let (playbook, executor_warnings) =
+            match preflight_local_at(&self.playbook_path, content, self.target.as_deref()) {
+                Ok(pre) => (pre.playbook, pre.executor_warnings),
+                Err(f) => {
+                    if f.stage == PreflightStage::Executor {
+                        surface_findings(&self.playbook_path, &f.warnings, self.strict, self.quiet)?;
+                        self.print_executor_warnings(&f.executor_warnings);
+                    }
+                    anyhow::bail!("{}", f.message);
                 }
-                anyhow::bail!("{}", f.message);
-            }
-        };
+            };
         surface_findings(&self.playbook_path, &playbook.warnings, self.strict, self.quiet)?;
         self.print_executor_warnings(&executor_warnings);
         Ok(playbook)

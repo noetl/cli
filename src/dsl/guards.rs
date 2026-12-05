@@ -98,6 +98,12 @@ const RUN_METADATA: &[&str] = &["execution_id", "catalog_id", "version"];
 /// Review r7 #1: a field read through `ctx` / `workload` is a finding even on
 /// the arcs of a step so named: a skipped step follows them without having
 /// completed, so its result may not have replaced the namespace.
+///
+/// The transition exemption holds only when the step is entered through a
+/// transition; `noetl run --target <step>` enters any step directly.  So for
+/// each step whose `when:` findings the exemption changed, the findings it
+/// has when entered directly are returned too ([`DirectEntry`]), for
+/// [`super::LocalPlaybook::enter_at`] (review r1 #1 on noetl/cli#140).
 pub(super) fn unbound_guard_findings(
     workload: Option<&Value>,
     workflow: &[Value],
@@ -105,7 +111,7 @@ pub(super) fn unbound_guard_findings(
     has_metadata_path: bool,
     entered_directly: &[&str],
     has_cases: bool,
-) -> Vec<Finding> {
+) -> (Vec<Finding>, HashMap<String, DirectEntry>) {
     let bound = locally_bound_names(workload, workflow);
     let workload_keys: BTreeSet<String> = match workload {
         Some(Value::Mapping(m)) => m.keys().filter_map(Value::as_str).map(str::to_string).collect(),
@@ -114,6 +120,7 @@ pub(super) fn unbound_guard_findings(
     let incoming = transition_bound(workflow, entered_directly, has_cases);
     let none = BTreeSet::new();
     let mut out = Vec::new();
+    let mut direct_entry = HashMap::new();
     for (i, step) in workflow.iter().enumerate() {
         let Some(map) = step.as_mapping() else { continue };
         let Some(label) = map.get(Value::from("step")).and_then(Value::as_str) else {
@@ -122,16 +129,18 @@ pub(super) fn unbound_guard_findings(
         let base = format!("workflow[{i}]");
         let is_loop = map.contains_key(Value::from("loop"));
         // The step's own `set:`, applied before its `next:` guards whenever
-        // it ran; a step with a `when:` may be skipped instead.
+        // it ran; a step with a `when:` may be skipped instead.  `when: null`
+        // is no guard (it parses to none): that step always runs.
         let own_set = match (map.get(Value::from("when")), map.get(Value::from("set"))) {
-            (None, Some(set)) => root_keys(set, true),
+            (None | Some(Value::Null), Some(set)) => root_keys(set, true),
             _ => BTreeSet::new(),
         };
         for (path, text) in guard_leaves(step, &base) {
             let on_next = path.starts_with(&format!("{base}.next"));
+            let on_when = path == format!("{base}.when");
             let immediate = if on_next {
                 &own_set
-            } else if path == format!("{base}.when") {
+            } else if on_when {
                 incoming.get(label).unwrap_or(&none)
             } else {
                 &none
@@ -141,59 +150,110 @@ pub(super) fn unbound_guard_findings(
                 path_bound: has_metadata_path || workload_keys.contains("path"),
                 immediate,
             };
-            let mut names: Vec<String> = Vec::new();
-            let mut fields: Vec<String> = Vec::new();
-            for expr in aliases::expressions(text) {
-                for reference in aliases::identifiers(expr) {
-                    if whole_namespace_field(&reference, &workload_keys) {
-                        if !fields.contains(&reference) {
-                            fields.push(reference);
-                        }
-                    } else if server_only(&reference, &bound, step_names, scope) && !names.contains(&reference) {
-                        names.push(reference);
-                    }
-                }
-            }
-            let list = |names: &[String]| names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
-            if !names.is_empty() {
-                let shadowed: Vec<String> = names
-                    .iter()
-                    .filter(|n| bound.contains(n.split('.').next().unwrap_or(n)))
-                    .cloned()
-                    .collect();
-                let mut message = format!(
-                    "guard references {}, which the server binds but the local runtime does not; it evaluates as \
-                     empty (false) locally",
-                    list(&names)
+            let ctx = LeafContext {
+                label,
+                bound: &bound,
+                step_names,
+                workload_keys: &workload_keys,
+            };
+            let found = leaf_findings(&ctx, &path, text, scope);
+            if on_when && !immediate.is_empty() {
+                let direct = leaf_findings(
+                    &ctx,
+                    &path,
+                    text,
+                    GuardScope {
+                        immediate: &none,
+                        ..scope
+                    },
                 );
-                if !shadowed.is_empty() {
-                    message.push_str(&format!(
-                        ", except {}: a workload / `set` key of that name binds it locally, but the server's run \
-                         metadata outranks that key",
-                        list(&shadowed)
-                    ));
+                if direct != found {
+                    direct_entry.insert(
+                        label.to_string(),
+                        DirectEntry {
+                            exempt: found.clone(),
+                            direct,
+                        },
+                    );
                 }
-                out.push(Finding {
-                    rule: RULE_LOCAL_RUNTIME,
-                    step: Some(label.to_string()),
-                    path: path.clone(),
-                    message,
-                });
             }
-            if !fields.is_empty() {
-                out.push(Finding {
-                    rule: RULE_LOCAL_RUNTIME,
-                    step: Some(label.to_string()),
-                    path,
-                    message: format!(
-                        "guard reads {} through the whole `ctx` / `workload` namespace; the server resolves it \
-                         from its whole execution context, which the local runtime does not build, so the value \
-                         may differ locally (only workload keys match)",
-                        list(&fields)
-                    ),
-                });
+            out.extend(found);
+        }
+    }
+    (out, direct_entry)
+}
+
+/// A step's `when:` findings with the transition exemption (`exempt`, among
+/// the loader findings) and without it (`direct`), for a run entering the
+/// step directly (`--target`).
+#[derive(Debug, Clone)]
+pub(crate) struct DirectEntry {
+    pub(crate) exempt: Vec<Finding>,
+    pub(crate) direct: Vec<Finding>,
+}
+
+/// What a guard's findings are checked against.
+struct LeafContext<'a> {
+    label: &'a str,
+    bound: &'a BTreeSet<String>,
+    step_names: &'a HashSet<String>,
+    workload_keys: &'a BTreeSet<String>,
+}
+
+/// The findings of one guard text at `path`.
+fn leaf_findings(ctx: &LeafContext, path: &str, text: &str, scope: GuardScope) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut fields: Vec<String> = Vec::new();
+    for expr in aliases::expressions(text) {
+        for reference in aliases::identifiers(expr) {
+            if whole_namespace_field(&reference, ctx.workload_keys) {
+                if !fields.contains(&reference) {
+                    fields.push(reference);
+                }
+            } else if server_only(&reference, ctx.bound, ctx.step_names, scope) && !names.contains(&reference) {
+                names.push(reference);
             }
         }
+    }
+    let list = |names: &[String]| names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+    if !names.is_empty() {
+        let shadowed: Vec<String> = names
+            .iter()
+            .filter(|n| ctx.bound.contains(n.split('.').next().unwrap_or(n)))
+            .cloned()
+            .collect();
+        let mut message = format!(
+            "guard references {}, which the server binds but the local runtime does not; it evaluates as empty \
+             (false) locally",
+            list(&names)
+        );
+        if !shadowed.is_empty() {
+            message.push_str(&format!(
+                ", except {}: a workload / `set` key of that name binds it locally, but the server's run metadata \
+                 outranks that key",
+                list(&shadowed)
+            ));
+        }
+        out.push(Finding {
+            rule: RULE_LOCAL_RUNTIME,
+            step: Some(ctx.label.to_string()),
+            path: path.to_string(),
+            message,
+        });
+    }
+    if !fields.is_empty() {
+        out.push(Finding {
+            rule: RULE_LOCAL_RUNTIME,
+            step: Some(ctx.label.to_string()),
+            path: path.to_string(),
+            message: format!(
+                "guard reads {} through the whole `ctx` / `workload` namespace; the server resolves it from its \
+                 whole execution context, which the local runtime does not build, so the value may differ locally \
+                 (only workload keys match)",
+                list(&fields)
+            ),
+        });
     }
     out
 }
@@ -405,6 +465,7 @@ mod tests {
             .filter_map(|s| s.get("step").and_then(Value::as_str).map(str::to_string))
             .collect();
         unbound_guard_findings(Some(&workload), &steps, &names, has_metadata_path, &["start"], false)
+            .0
             .into_iter()
             .map(|f| (f.step.unwrap(), f.path, f.message))
             .collect()
@@ -539,6 +600,12 @@ mod tests {
                 "- step: start\n  set: {ctx.execution_id: x, catalog_id: 1, step.version: 2}\n  next:\n    \
                  - {step: b, when: \"{{ execution_id and catalog_id and version }}\"}\n- step: b\n",
             ),
+            // `when: null` is no guard: the step always runs and applies its `set:`.
+            (
+                "{}",
+                "- step: start\n  next: [s]\n- step: s\n  when: null\n  set: {execution_id: x}\n  next: [{step: b, \
+                 when: \"{{ execution_id }}\"}]\n- step: b\n",
+            ),
             // Target `args` on every transition into `b`.
             (
                 "{}",
@@ -613,8 +680,22 @@ mod tests {
         )
         .unwrap();
         let names: HashSet<String> = ["start", "b"].iter().map(|s| s.to_string()).collect();
-        let got = unbound_guard_findings(None, &steps, &names, true, &["start"], true);
+        let (got, direct) = unbound_guard_findings(None, &steps, &names, true, &["start"], true);
+        assert!(direct.is_empty(), "{direct:#?}");
         assert_eq!(got.len(), 1, "{got:#?}");
+        // Without a `case:` the exemption holds for a transition entry only;
+        // entered directly (`--target b`), `b`'s `when:` has the finding.
+        let (got, direct) = unbound_guard_findings(None, &steps, &names, true, &["start"], false);
+        assert!(got.is_empty(), "{got:#?}");
+        let b = &direct["b"];
+        assert!(b.exempt.is_empty(), "{b:#?}");
+        assert_eq!(b.direct.len(), 1, "{b:#?}");
+        assert_eq!(b.direct[0].path, "workflow[1].when");
+        assert!(
+            b.direct[0].message.starts_with("guard references `version`, which"),
+            "{b:#?}"
+        );
+        assert_eq!(direct.len(), 1, "{direct:#?}");
     }
 
     /// Review r5 #2: a field read through the whole `ctx` / `workload` that is
