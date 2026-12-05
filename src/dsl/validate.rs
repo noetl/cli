@@ -16,6 +16,7 @@
 //! be read or is not well-formed YAML is reported as invalid, never skipped.
 //! Files named explicitly are always validated.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -146,7 +147,7 @@ pub fn expand_paths(paths: &[PathBuf]) -> Vec<Candidate> {
     let mut out = Vec::new();
     for p in paths {
         if p.is_dir() {
-            walk(p, &mut out);
+            walk(p, &mut HashSet::new(), &mut out);
         } else {
             out.push(Candidate::File(p.clone()));
         }
@@ -154,7 +155,26 @@ pub fn expand_paths(paths: &[PathBuf]) -> Vec<Candidate> {
     out
 }
 
-fn walk(dir: &Path, out: &mut Vec<Candidate>) {
+/// Walk `dir` recursively. Symlinked directories are followed, but each real
+/// directory is walked once: `visited` holds the canonical path of every
+/// directory entered, so a symlink to the directory itself or to an ancestor
+/// (a cycle) is not walked again instead of recursing until the stack or the
+/// path length gives out.
+fn walk(dir: &Path, visited: &mut HashSet<PathBuf>, out: &mut Vec<Candidate>) {
+    match std::fs::canonicalize(dir) {
+        Ok(real) => {
+            if !visited.insert(real) {
+                return;
+            }
+        }
+        Err(e) => {
+            out.push(Candidate::Broken(
+                dir.to_path_buf(),
+                format!("cannot resolve directory: {e}"),
+            ));
+            return;
+        }
+    }
     let read = match std::fs::read_dir(dir) {
         Ok(r) => r,
         Err(e) => {
@@ -182,7 +202,7 @@ fn walk(dir: &Path, out: &mut Vec<Candidate>) {
             continue;
         }
         if p.is_dir() {
-            walk(&p, out);
+            walk(&p, visited, out);
         } else if matches!(p.extension().and_then(|e| e.to_str()), Some("yaml" | "yml")) {
             match classify_yaml_file(&p) {
                 Ok(true) => out.push(Candidate::File(p)),
@@ -305,5 +325,30 @@ mod tests {
             de[0].contains("kind 'provider' runs only on the local CLI runtime; the server rejects it"),
             "{de:?}"
         );
+    }
+
+    /// Review r2: a symlink to the directory itself and one to an ancestor
+    /// do not make the walk recurse; every playbook is still found, once.
+    #[cfg(unix)]
+    #[test]
+    fn directory_walk_survives_symlink_cycles() {
+        let root = tempfile::tempdir().unwrap();
+        let sub = root.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let pb = format!("{HEAD}workflow:\n  - step: start\n    tool: {{kind: noop}}\n");
+        std::fs::write(root.path().join("a.yaml"), &pb).unwrap();
+        std::fs::write(sub.join("b.yaml"), &pb).unwrap();
+        std::os::unix::fs::symlink(&sub, sub.join("self")).unwrap();
+        std::os::unix::fs::symlink(root.path(), sub.join("up")).unwrap();
+
+        let found = expand_paths(&[root.path().to_path_buf()]);
+        let names: Vec<String> = found
+            .iter()
+            .map(|c| match c {
+                Candidate::File(p) => p.file_name().unwrap().to_string_lossy().into_owned(),
+                Candidate::Broken(p, why) => panic!("{}: {why}", p.display()),
+            })
+            .collect();
+        assert_eq!(names, vec!["a.yaml", "b.yaml"], "{found:?}");
     }
 }
