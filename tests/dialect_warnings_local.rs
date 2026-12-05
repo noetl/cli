@@ -393,6 +393,11 @@ fn server_valid_router_shapes_warn_by_default_and_fail_under_strict() {
             "    next:\n      arcs:\n        - step: done\n          condition: x\n",
             "unknown key `next.arcs[0].condition`",
         ),
+        (
+            "misspelled-target-when",
+            "    next:\n      - step: done\n        whem: \"{{ false }}\"\n",
+            "unknown key `next[0].whem`",
+        ),
     ] {
         let dir = scratch(case);
         let mut yaml = header("dialect_server_valid_router", &dir);
@@ -437,6 +442,11 @@ async fn malformed_next_is_a_load_time_error_naming_the_step() {
             "arc-without-step",
             "    next:\n      arcs:\n        - when: \"{{ true }}\"\n",
         ),
+        ("null-arcs", "    next:\n      arcs: ~\n"),
+        (
+            "scalar-arc-set",
+            "    next:\n      arcs:\n        - step: done\n          set: 1\n",
+        ),
     ] {
         let dir = scratch(case);
         let mut yaml = header("dialect_malformed_next", &dir);
@@ -458,6 +468,49 @@ async fn malformed_next_is_a_load_time_error_naming_the_step() {
         assert!(
             !dir.join("STARTED").exists(),
             "{case}: a step ran before the load-time error"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// A `next` naming a step that does not exist is refused before any step
+/// runs, in every form (server: parse-time `validate_next_refs`).  Before,
+/// the first step ran its tool and only then failed to find the target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_next_target_is_refused_before_any_step_runs() {
+    for (case, next, where_) in [
+        ("bare", "    next: typo\n", "in next"),
+        ("bare-list", "    next: [done, typo]\n", "in next"),
+        ("target-list", "    next:\n      - step: typo\n", "in next"),
+        (
+            "router-arc",
+            "    next:\n      arcs:\n        - step: done\n        - step: typo\n",
+            "in next.arcs",
+        ),
+    ] {
+        let dir = scratch(case);
+        let mut yaml = header("dialect_unknown_target", &dir);
+        yaml.push_str("  - step: start\n");
+        yaml.push_str(&touch("STARTED"));
+        yaml.push_str("    next: middle\n  - step: middle\n");
+        yaml.push_str(next);
+        yaml.push_str("  - step: done\n");
+        yaml.push_str(&touch("DONE"));
+        let pb = dir.join("playbook.yaml");
+        std::fs::write(&pb, yaml).unwrap();
+
+        let err = PlaybookRunner::new(pb)
+            .with_quiet(true)
+            .run()
+            .expect_err("unknown next target must not load");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(&format!("Step 'middle' references unknown step 'typo' {where_}")),
+            "{case}: {msg}"
+        );
+        assert!(
+            !dir.join("STARTED").exists(),
+            "{case}: the first step ran before the load-time error"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

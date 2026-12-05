@@ -318,8 +318,9 @@ impl NextFormat {
     /// without `step`, a non-string `when`, ...), rather than silently
     /// dropping the transition.  Shapes the server accepts are accepted here
     /// with the server's meaning, even when they do nothing: a router map
-    /// without `arcs` routes nowhere, and router-arc `args` that is not a map
-    /// is ignored.  The CLI's dialect check warns about those.
+    /// without an `arcs` key routes nowhere, and router-arc `args` that is not
+    /// a map is ignored.  The CLI's dialect check warns about those.  As on the
+    /// server, `arcs: null` and an arc `set` that is not a map are errors.
     /// `null` (`next:` with no value) is accepted as "no transitions".
     pub fn parse(value: &serde_yaml::Value) -> Result<NextFormat, String> {
         use serde_yaml::Value;
@@ -372,10 +373,11 @@ impl NextFormat {
 
                 // A map without `arcs` is a router with no arcs, as on the
                 // server (`NextRouter.arcs` defaults to empty): it routes
-                // nowhere.  The dialect check warns about it.
+                // nowhere.  The dialect check warns about it.  `arcs: null` is
+                // not "absent": the server's `Vec<NextArc>` rejects it.
                 let arcs_arr: &[Value] = match map.get("arcs") {
                     Some(Value::Sequence(a)) => a,
-                    None | Some(Value::Null) => &[],
+                    None => &[],
                     Some(other) => return Err(format!("`arcs` must be a list, got {}", describe_yaml(other))),
                 };
 
@@ -407,6 +409,18 @@ impl NextFormat {
                             ))
                         }
                     };
+                    // The local runtime does not apply arc `set` yet (the
+                    // dialect check warns), but the server requires a map, so
+                    // a value of another shape is refused here too.
+                    match arc_map.get("set") {
+                        None | Some(Value::Null) | Some(Value::Mapping(_)) => {}
+                        Some(other) => {
+                            return Err(format!(
+                                "arcs[{i}].set must be a map of variables, got {}",
+                                describe_yaml(other)
+                            ))
+                        }
+                    }
                     // The server ignores router-arc `args` whatever its shape.
                     // A map still applies locally; anything else is ignored
                     // here too (the dialect check warns about both).
@@ -428,6 +442,28 @@ impl NextFormat {
                 describe_yaml(other)
             )),
         }
+    }
+
+    /// Every step this `next` can transition to, with where it was written
+    /// (`next` or `next.arcs`, the server's wording), including the targets
+    /// nested in legacy `{when, then}` / `{next}` entries.
+    pub fn targets(&self) -> Vec<(&str, &'static str)> {
+        fn walk<'a>(steps: &'a [NextStep], out: &mut Vec<(&'a str, &'static str)>) {
+            for s in steps {
+                match s {
+                    NextStep::Canonical { step, .. } => out.push((step.as_str(), "next")),
+                    NextStep::Conditional { then, .. } => walk(then, out),
+                    NextStep::NextAction { next } => walk(next, out),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        match self {
+            NextFormat::Steps(names) => out.extend(names.iter().map(|n| (n.as_str(), "next"))),
+            NextFormat::Array(steps) => walk(steps, &mut out),
+            NextFormat::Router { arcs, .. } => out.extend(arcs.iter().map(|a| (a.step.as_str(), "next.arcs"))),
+        }
+        out
     }
 }
 
@@ -1442,6 +1478,9 @@ mod next_format_tests {
             ("{arcs: [{when: x}]}", "arcs[0] has no `step`"),
             ("{arcs: [{step: a, when: 1}]}", "arcs[0].when"),
             ("{spec: x, arcs: []}", "`spec` must be a map"),
+            ("{arcs: ~}", "`arcs` must be a list, got null"),
+            ("{arcs: [{step: a, set: 1}]}", "arcs[0].set must be a map"),
+            ("{arcs: [{step: a, set: [x]}]}", "arcs[0].set must be a map"),
         ] {
             let err = parse(yaml).err().unwrap_or_else(|| panic!("{yaml} should not parse"));
             assert!(err.contains(needle), "{yaml}: {err}");
@@ -1452,7 +1491,7 @@ mod next_format_tests {
     /// not errors here either.
     #[test]
     fn server_valid_router_shapes_parse() {
-        for yaml in ["{step: a}", "{spec: {mode: inclusive}}", "{arcs: ~}"] {
+        for yaml in ["{step: a}", "{spec: {mode: inclusive}}", "{spec: ~}"] {
             match parse(yaml).unwrap_or_else(|e| panic!("{yaml}: {e}")) {
                 NextFormat::Router { arcs, .. } => assert!(arcs.is_empty(), "{yaml}"),
                 other => panic!("{yaml}: {other:?}"),
@@ -1463,6 +1502,7 @@ mod next_format_tests {
             "{arcs: [{step: a, args: x}]}",
             "{arcs: [{step: a, args: ~}]}",
             "{arcs: [{step: a, condition: x, set: {k: 1}}]}",
+            "{arcs: [{step: a, set: ~}]}",
         ] {
             match parse(yaml).unwrap_or_else(|e| panic!("{yaml}: {e}")) {
                 NextFormat::Router { arcs, .. } => {
@@ -1473,6 +1513,26 @@ mod next_format_tests {
                 other => panic!("{yaml}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn targets_cover_every_form() {
+        let t = |yaml: &str| -> Vec<(String, &'static str)> {
+            parse(yaml)
+                .unwrap()
+                .targets()
+                .into_iter()
+                .map(|(n, w)| (n.to_string(), w))
+                .collect()
+        };
+        assert_eq!(t("a"), vec![("a".into(), "next")]);
+        assert_eq!(t("[a, b]"), vec![("a".into(), "next"), ("b".into(), "next")]);
+        assert_eq!(
+            t("[{step: a}, {when: x, then: [{step: b}]}, {next: [{step: c}]}]"),
+            vec![("a".into(), "next"), ("b".into(), "next"), ("c".into(), "next")]
+        );
+        assert_eq!(t("{arcs: [{step: r}]}"), vec![("r".into(), "next.arcs")]);
+        assert!(t("~").is_empty());
     }
 
     #[test]

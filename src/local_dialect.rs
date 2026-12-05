@@ -9,8 +9,9 @@
 //! [`check`] walks the raw YAML (not the typed model, which drops arc `set`
 //! and cannot tell a router arc from a list target) and returns one
 //! [`DialectWarning`] per occurrence, naming the step.  It also reports
-//! router `next` shapes the server accepts but that do nothing (a router with
-//! no `arcs`, unknown router/arc keys, router-arc `args` that is not a map);
+//! `next` shapes the server accepts but that do nothing (a router with no
+//! `arcs`, unknown router/arc/list-target keys, router-arc `args` that is not
+//! a map);
 //! shapes the server rejects are load-time errors in the runner instead.
 //! The runner prints each
 //! with the [`WARNING_PREFIX`] prefix on stderr unless `quiet` is set, and in
@@ -154,7 +155,7 @@ pub fn check(raw: &Value) -> Vec<DialectWarning> {
             push(DialectIssue::StepSet);
         }
         match step.get("next") {
-            Some(Value::Sequence(targets)) => scan_targets(targets, &mut push),
+            Some(Value::Sequence(targets)) => scan_targets(targets, "next", &mut push),
             Some(router @ Value::Mapping(map)) => {
                 unknown_keys(map, ROUTER_KEYS, "next", &mut push);
                 if let Some(Value::Mapping(spec)) = router.get("spec") {
@@ -176,8 +177,9 @@ pub fn check(raw: &Value) -> Vec<DialectWarning> {
                             }
                         }
                     }
-                    None | Some(Value::Null) => push(DialectIssue::RouterWithoutArcs),
-                    // Not a list: the runner refuses it at load time.
+                    None => push(DialectIssue::RouterWithoutArcs),
+                    // Not a list (null included): the runner refuses it at
+                    // load time, as the server does.
                     Some(_) => {}
                 }
             }
@@ -189,17 +191,30 @@ pub fn check(raw: &Value) -> Vec<DialectWarning> {
 
 /// List-form `next` targets, including the legacy `{when, then: [...]}` and
 /// `{next: [...]}` entries, which nest further targets.
-fn scan_targets(targets: &[Value], push: &mut impl FnMut(DialectIssue)) {
-    for t in targets {
-        if !matches!(t, Value::Mapping(_)) {
-            continue;
-        }
+///
+/// A key outside the target grammar is reported: a misspelled `when` (say
+/// `whem`) would otherwise turn a guarded transition into an unconditional
+/// one without a word.
+fn scan_targets(targets: &[Value], path: &str, push: &mut impl FnMut(DialectIssue)) {
+    for (j, t) in targets.iter().enumerate() {
+        let Value::Mapping(map) = t else { continue };
+        let tpath = format!("{path}[{j}]");
+        // `{step, ...}` is the server's CanonicalNextTarget; entries without
+        // `step` are the local-only legacy forms.
+        let known: &[&str] = if present(t, "step") {
+            TARGET_KEYS
+        } else if present(t, "then") {
+            LEGACY_THEN_KEYS
+        } else {
+            LEGACY_NEXT_KEYS
+        };
+        unknown_keys(map, known, &tpath, push);
         if present(t, "set") {
             push(DialectIssue::ListTargetSet { target: target_name(t) });
         }
         for nested in ["then", "next"] {
             if let Some(Value::Sequence(inner)) = t.get(nested) {
-                scan_targets(inner, push);
+                scan_targets(inner, &format!("{tpath}.{nested}"), push);
             }
         }
     }
@@ -218,6 +233,12 @@ fn target_name(v: &Value) -> String {
 const ROUTER_KEYS: &[&str] = &["spec", "arcs"];
 const ROUTER_SPEC_KEYS: &[&str] = &["mode"];
 const ARC_KEYS: &[&str] = &["step", "when", "set", "args"];
+/// A list-form target (orchestrate-core `TARGET_KEYS`, `CanonicalNextTarget`).
+/// `set` is reported on its own.
+const TARGET_KEYS: &[&str] = &["step", "when", "args", "set"];
+/// Local-only legacy list entries `{when, then: [...]}` and `{next: [...]}`.
+const LEGACY_THEN_KEYS: &[&str] = &["when", "then"];
+const LEGACY_NEXT_KEYS: &[&str] = &["next"];
 
 fn unknown_keys(map: &serde_yaml::Mapping, known: &[&str], path: &str, push: &mut impl FnMut(DialectIssue)) {
     for key in map.keys() {
@@ -379,10 +400,9 @@ workflow:
   - step: no_arcs
     next:
       step: b
-  - step: null_arcs
+  - step: spec_only
     next:
       spec: {mode: inclusive, order: 1}
-      arcs: ~
   - step: odd_arc
     next:
       arcs:
@@ -399,10 +419,45 @@ workflow:
             vec![
                 ("no_arcs", unknown("next.step")),
                 ("no_arcs", DialectIssue::RouterWithoutArcs),
-                ("null_arcs", unknown("next.spec.order")),
-                ("null_arcs", DialectIssue::RouterWithoutArcs),
+                ("spec_only", unknown("next.spec.order")),
+                ("spec_only", DialectIssue::RouterWithoutArcs),
                 ("odd_arc", unknown("next.arcs[0].condition")),
                 ("odd_arc", DialectIssue::RouterArcArgsNotMap { target: "b".into() }),
+            ]
+        );
+    }
+
+    /// A misspelled key on a list target (`whem`) would make the transition
+    /// unconditional; it is reported with its path, nested entries included.
+    #[test]
+    fn unknown_list_target_keys_are_warnings() {
+        let w = check_str(
+            r#"
+workflow:
+  - step: a
+    next:
+      - step: b
+        whem: "{{ false }}"
+      - step: b
+        when: "{{ true }}"
+        args: {x: 1}
+      - when: "{{ true }}"
+        then:
+          - step: b
+            condtion: x
+      - whne: "{{ true }}"
+        then: [{step: b}]
+  - step: b
+"#,
+        );
+        let got: Vec<DialectIssue> = w.into_iter().map(|w| w.issue).collect();
+        let unknown = |p: &str| DialectIssue::UnknownNextKey { path: p.into() };
+        assert_eq!(
+            got,
+            vec![
+                unknown("next[0].whem"),
+                unknown("next[2].then[0].condtion"),
+                unknown("next[3].whne"),
             ]
         );
     }

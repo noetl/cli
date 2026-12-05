@@ -148,7 +148,7 @@ warning[dialect]: ./flow.yaml: step 'fetch': `loop` is not executed by the local
 | `args:` map on a router arc | `args` on the router arc '…' works locally, but the server ignores args on router arcs; use set or canonical next targets | Applied |
 | `args:` on a router arc that is not a map | `args` on the router arc '…' is not a map, so it is ignored by the local runtime and by the server | Ignored |
 | router `next:` map with no `arcs` | `next` is a router map with no `arcs`, so the step routes nowhere | Routes nowhere (same on the server) |
-| unknown key in a router `next:` (e.g. `next.arcs[0].condition`) | unknown key `…` is ignored by the local runtime and by the server | Ignored |
+| unknown key in a `next:` router or list target (e.g. `next.arcs[0].condition`, `next[0].whem`) | unknown key `…` is ignored by the local runtime and by the server | Ignored (a misspelled `when` makes the transition unconditional) |
 | `case:` | `case:` is rejected by the server and is deprecated in the local runtime; it will be removed no earlier than 6.7.0. Use step `when:` and `next[].when:` | Still runs (deprecated) |
 | step `vars:` | step `vars` is ignored by the server; use `set` | Still applied during the deprecation window |
 
@@ -162,8 +162,10 @@ still reported, because the server rejects it).
   `error[dialect]:` that refuses the playbook before its first step runs.
   Strict mode applies to sub-playbooks too.
 - A `next:` value the server rejects too (a number, an arc without `step`, a
-  non-string `when`, a list mixing names and `{step:}` targets, ...) is
-  always a load-time error naming the step.
+  non-string `when`, `arcs: ~`, an arc `set` that is not a map, a list mixing
+  names and `{step:}` targets, ...) is always a load-time error naming the
+  step. So is a `next` target that names no step in the playbook; it is
+  caught before any step runs.
 - A bare `next: step_name` routes to that step, and `next: [a, b]` goes to
   both, as on the server. Locally, though, fan-out (a list of names, or an
   inclusive list of targets or arcs) runs the targets one after another in

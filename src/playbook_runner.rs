@@ -155,20 +155,33 @@ impl PlaybookRunner {
     /// any step runs:
     ///
     /// 1. every step's `next:` must be a form the runner can route (a value it
-    ///    cannot interpret used to be dropped, ending the branch silently);
+    ///    cannot interpret used to be dropped, ending the branch silently),
+    ///    and every target it names must be a step of this playbook;
     /// 2. dialect findings ([`crate::local_dialect::check`]) are printed as
     ///    `warning[dialect]:` lines (unless `quiet`), or refused in strict mode.
     fn check_dialect(&self, playbook: &Playbook, content: &str) -> Result<()> {
         use crate::local_dialect;
 
+        let step_names: std::collections::HashSet<&str> = playbook.workflow.iter().map(|s| s.step.as_str()).collect();
         for step in &playbook.workflow {
             if let Some(next) = &step.next {
-                if let Err(why) = NextFormat::parse(next) {
-                    anyhow::bail!(
+                let next = NextFormat::parse(next).map_err(|why| {
+                    anyhow::anyhow!(
                         "{}: step '{}' has a `next:` the local runtime cannot route: {}",
                         self.playbook_path.display(),
                         step.step,
                         why
+                    )
+                })?;
+                // Every target must name a step, checked before any step runs
+                // (the server's parse-time `validate_next_refs`, same wording).
+                if let Some((target, where_)) = next.targets().into_iter().find(|(t, _)| !step_names.contains(t)) {
+                    anyhow::bail!(
+                        "{}: Step '{}' references unknown step '{}' in {}",
+                        self.playbook_path.display(),
+                        step.step,
+                        target,
+                        where_
                     );
                 }
             }
