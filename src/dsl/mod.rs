@@ -706,6 +706,8 @@ fn decode_step_tool(
             let kind = kind_of(tool_val);
             if local_only.contains(&kind) {
                 unknown_local_tool_keys(label, &format!("{path}.tool"), tool_val, &kind, &[], warnings);
+            } else {
+                discarded_shared_tool_keys(label, &format!("{path}.tool"), tool_val, &kind, &[], warnings);
             }
             let tool = decode_tool(label, &format!("{path}.tool"), tool_val, &mut errors);
             let retry = decode_retry(
@@ -752,8 +754,9 @@ fn decode_step_tool(
             for (j, item) in items.iter_mut().enumerate() {
                 let ipath = format!("{path}.tool[{j}]");
                 // Flat shape: `{name: label, kind: ..., ...}`; nested shape:
-                // `{label: {kind: ..., ...}}` (a single key).
-                let (task_label, spec): (String, &mut Value) = if has_key(item, "kind") {
+                // `{label: {kind: ..., ...}}` (a single key).  Which one is
+                // the core parser's call, see `pipeline_item_is_flat`.
+                let (task_label, spec): (String, &mut Value) = if pipeline_item_is_flat(item) {
                     let l = item.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
                     (l, item)
                 } else {
@@ -793,6 +796,8 @@ fn decode_step_tool(
                 let kind = kind_of(spec);
                 if local_only.contains(&kind) {
                     unknown_local_tool_keys(label, &ipath, spec, &kind, &["name", "set"], warnings);
+                } else {
+                    discarded_shared_tool_keys(label, &ipath, spec, &kind, &["name", "set"], warnings);
                 }
                 let tool = decode_tool(label, &ipath, spec, &mut errors);
                 let retry = decode_retry(label, &ipath, spec, &kind, local_only, &mut errors, warnings);
@@ -861,6 +866,104 @@ const PROVIDER_TOOL_KEYS: &[&str] = &[
 ];
 const AUTH_TOOL_KEYS: &[&str] = &["kind", "provider", "scopes", "project"];
 const SINK_TOOL_KEYS: &[&str] = &["kind", "target", "format"];
+
+/// Top-level keys every local tool spec reads besides its kind's own fields:
+/// `retry` (`decode_retry`), `eval` and `spec` (`refuse_flow_control`).
+const TOOL_COMMON_KEYS: &[&str] = &["kind", "retry", "eval", "spec"];
+
+/// Top-level keys the local runtime reads for a tool kind it shares with the
+/// server: the fields of that `noetl_executor::playbook::Tool` variant,
+/// serde aliases included.  The server keeps every key of a tool (its
+/// `ToolSpec` flattens the rest into `extra` for the worker), but the local
+/// decode drops what its variant has no field for, so any other key is
+/// reported (`tests/local_tool_keys.rs` keeps these lists equal to the
+/// executor's `Tool` schema).  `None` for kinds without a local model.
+pub fn local_tool_keys(kind: &str) -> Option<&'static [&'static str]> {
+    Some(match kind {
+        "shell" => &["command", "cmds"],
+        "http" => &["method", "url", "headers", "params", "body", "auth"],
+        "playbook" => &["path", "args", "input", "return_result", "result_step"],
+        "duckdb" => &["db", "query", "params"],
+        "rhai" => &["code", "args"],
+        "agent" => &[
+            "framework",
+            "model",
+            "prompt",
+            "system",
+            "max_turns",
+            "max_tokens",
+            "temperature",
+            "endpoint",
+            "tools",
+            "auth",
+            "claude_bin",
+            "allowed_tools",
+            "mcp_config",
+            "workdir",
+            "thinking",
+            "effort",
+            "prompt_cache",
+            "mcp_servers",
+            "agents",
+            "remote",
+            "input",
+        ],
+        "mcp" => &[
+            "endpoint",
+            "url",
+            "server",
+            "name",
+            "method",
+            "action",
+            "tool",
+            "tool_name",
+            "arguments",
+            "args",
+            "params",
+            "timeout",
+            "headers",
+            "auth",
+            "on_provider_error",
+            "protocol_version",
+        ],
+        _ => return None,
+    })
+}
+
+/// Keys of a shared-kind tool spec the local decode discards: one
+/// `local_runtime` finding each (an error under `--strict`).  A misspelt
+/// field (`commmand:`) would otherwise leave an empty tool that "succeeds"
+/// without doing anything.  `also` holds the pipeline task keys.
+fn discarded_shared_tool_keys(
+    label: &str,
+    path: &str,
+    spec: &Value,
+    kind: &str,
+    also: &[&str],
+    out: &mut Vec<Finding>,
+) {
+    let (Some(m), Some(fields)) = (spec.as_mapping(), local_tool_keys(kind)) else {
+        return;
+    };
+    for k in m.keys() {
+        let name = k.as_str().map_or_else(|| describe_yaml(k), str::to_string);
+        if fields.contains(&name.as_str()) || TOOL_COMMON_KEYS.contains(&name.as_str()) || also.contains(&name.as_str())
+        {
+            continue;
+        }
+        let full = format!("{path}.{name}");
+        out.push(Finding {
+            rule: RULE_LOCAL_RUNTIME,
+            step: Some(label.to_string()),
+            path: full.clone(),
+            message: format!(
+                "'{full}' is not read by the local `kind: {kind}` tool and is ignored locally (a misspelling, or a \
+                 field only the distributed worker reads). Keys the local tool reads: {}",
+                fields.join(", ")
+            ),
+        });
+    }
+}
 
 /// Push one `unknown_key` finding per key of `map` outside `known` (and
 /// `also`), worded like the core's.
@@ -1031,6 +1134,23 @@ fn bind_step_args(label: &str, path: &str, args: &Value, tool_val: &mut Value, c
     tool.insert(key(field), value);
     *changed = true;
     None
+}
+
+/// Which shape the core parser gives a pipeline item: asks serde for the
+/// core's own untagged `PipelineItem` (it tries `Flat(ToolSpec)` first), the
+/// same test orchestrate-core's `parse::pipeline_item_is_flat` makes, so the
+/// shim cannot disagree with the parser: `{kind: {kind: noop}}` is a nested
+/// task labelled `kind`, not a malformed flat one.  When neither variant
+/// decodes (a CLI-only kind such as `provider`, which the core enum does not
+/// know, or a gated kind), the core's fallback applies: flat exactly when
+/// `kind` is a string.
+fn pipeline_item_is_flat(item: &Value) -> bool {
+    use noetl_orchestrate_core::playbook::PipelineItem;
+    match serde_yaml::from_value::<PipelineItem>(item.clone()) {
+        Ok(PipelineItem::Flat(_)) => true,
+        Ok(PipelineItem::Nested(_)) => false,
+        Err(_) => item.get("kind").is_some_and(Value::is_string),
+    }
 }
 
 fn kind_of(spec: &Value) -> String {

@@ -652,6 +652,31 @@ async fn pipeline_runs_in_order_with_forward_data_by_label() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Review r2: the pipeline item shape is the core parser's call (serde's
+/// `PipelineItem`, flat tried first), so `{kind: {kind: shell, ...}}` is a
+/// nested task labelled `kind`, as on the server, not a malformed flat task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipeline_task_labelled_kind_is_nested_like_the_server() {
+    let dir = scratch("pipeline-kind-label");
+    let pb = write(
+        &dir,
+        r#"workflow:
+  - step: start
+    tool:
+      - kind:
+          kind: shell
+          cmds: [echo k]
+      - name: after
+        kind: shell
+        cmds: ["echo got {{ kind }}"]
+"#,
+    );
+    let o = run_ok(pb);
+    let r: serde_json::Value = serde_json::from_str(result(&o, "start")).unwrap();
+    assert_eq!(r, serde_json::json!({"kind": "k", "after": "got k"}));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tool_eval_is_refused_not_skipped() {
     let dir = scratch("eval");
@@ -1030,6 +1055,70 @@ workflow:
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Review r2: a key of a shared tool kind that the local decode would drop
+/// (`commmand:` on a shell tool, which otherwise runs an empty tool that
+/// "succeeds") is a `local_runtime` finding with its path, single tool and
+/// pipeline task alike; `--strict` refuses it before any step runs.
+#[test]
+fn locally_discarded_keys_of_shared_tool_kinds_are_findings() {
+    let dir = scratch("shared-discarded");
+    let pb = write(
+        &dir,
+        &format!(
+            r#"workflow:
+  - step: start
+    tool: {{ kind: shell, commmand: echo unsafe }}
+    next: piped
+  - step: piped
+    tool:
+      - name: p
+        kind: http
+        url: http://127.0.0.1:9/x
+        set: {{ ok: yes }}
+        bodyy: x
+      - q:
+          kind: shell
+          cmds: ['touch "{d}/RAN"']
+          input: {{ a: 1 }}
+"#,
+            d = dir.display()
+        ),
+    );
+    let out = noetl(&dir, &["dsl", "validate", "--json", pb.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ws = v[0]["warnings"].as_array().unwrap();
+    let paths: Vec<&str> = ws
+        .iter()
+        .filter(|w| w["rule"] == "local_runtime")
+        .map(|w| w["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "workflow[0].tool.commmand",
+            "workflow[1].tool[0].bodyy",
+            "workflow[1].tool[1].input",
+        ],
+        "{v:#}"
+    );
+    let msgs = v[0]["warnings"].to_string();
+    assert!(
+        msgs.contains("'workflow[0].tool.commmand' is not read by the local `kind: shell` tool"),
+        "{msgs}"
+    );
+
+    let out = noetl(&dir, &["run", "-r", "local", "--strict", pb.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("error[dialect]:") && stderr.contains("commmand"),
+        "{stderr}"
+    );
+    assert!(!dir.join("RAN").exists(), "a step ran under --strict");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn dsl_validate_walks_directories_for_playbooks_only() {
     let dir = scratch("validate-dir");
@@ -1118,6 +1207,24 @@ fn json_with_verbose_keeps_stderr_free_of_progress() {
     assert!(stderr.contains("Loop over 2 item(s)"), "{stderr}");
     assert!(stderr.contains("skipped (when guard"), "{stderr}");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Review r2: the README states the quiet-mode contract the test above
+/// enforces: warnings are suppressed, the one `runtime:` provenance line is
+/// not.
+#[test]
+fn readme_documents_the_quiet_mode_provenance_exception() {
+    let readme = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md")).unwrap();
+    let flat = readme.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("Warnings are suppressed in quiet mode")
+            && flat.contains("still prints its one `runtime: …` provenance line to stderr"),
+        "README must document that quiet mode keeps the runtime provenance line"
+    );
+    assert!(
+        !flat.contains("keeps stderr free of human output"),
+        "README must not claim quiet stderr is empty"
+    );
 }
 
 /// Review r1: a directory with one valid playbook and one broken file must

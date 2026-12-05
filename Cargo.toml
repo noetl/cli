@@ -179,3 +179,7 @@ tempfile = "3"
 # Mock Anthropic Messages API for the `kind: agent` end-to-end test
 # (tests/agent_local.rs).  Same major as noetl-tools uses for its tool tests.
 wiremock = "0.6"
+# tests/local_tool_keys.rs: the shared-tool key lists in `dsl` are checked
+# against the executor `Tool` model's schema (test builds only).
+noetl-executor = { path = "executor", version = "0.18", features = ["json-schema"] }
+schemars = "1"

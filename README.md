@@ -148,6 +148,7 @@ step runs. The local runtime then executes it with the server's semantics:
 | `kind: shell` `cmds:` (CLI spelling) | A string is one process, like `command:`. A list runs one process per entry, in order, and stops at the first failure. Setting both `command` and `cmds` is a load-time error |
 | tool `retry:` (on a tool or a pipeline task) | Parsed when the playbook loads, and a malformed block is a load-time error. It is handed to noetl-tools as `ToolConfig.retry` and applied by the noetl-tools retry engine ([noetl/tools#127](https://github.com/noetl/tools/pull/127)), the same one the worker uses. The CLI has no retry loop of its own. Ignored with a warning on `kind: playbook` and `kind: agent`, because a retry would start a second child execution |
 | unknown keys | A warning naming the key path |
+| a tool key the local tool does not read (`kind: shell` with `commmand:`, a worker-only field) | A `local_runtime` warning naming the key path and the keys the local tool reads. The server passes every tool key through to the worker, so only the local runtime can tell |
 
 **Retry note.** The retry is applied only by a noetl-tools release that
 includes noetl/tools#127. Until the CLI depends on that release, a valid
@@ -186,7 +187,8 @@ warning, through CLI 6.5.x and 6.6.x. They will be removed in
 the 7.0.0 major release, in a separate, owner-approved change.
 
 - Warnings are suppressed in quiet mode (`--json`, and `noetl.run()` from the
-  Python wheel), which keeps stderr free of human output.
+  Python wheel). `noetl run` still prints its one `runtime: …` provenance
+  line to stderr, so a stale context can never silently send a run elsewhere.
 - `--strict`, or `NOETL_LOCAL_STRICT=1`, turns every warning into an
   `error[dialect]:` that refuses the playbook before its first step runs,
   sub-playbooks included.
