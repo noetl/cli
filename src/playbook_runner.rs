@@ -1070,12 +1070,13 @@ impl PlaybookRunner {
 
     fn execute_tool(&self, tool: &Tool, context: &mut ExecutionContext) -> Result<Option<String>> {
         match tool {
-            Tool::Shell { cmds } => {
+            Tool::Shell { command, cmds } => {
                 // R-1.1 PR-2c-4: dispatch through the noetl-tools
                 // bridge instead of CLI's inline execute_shell_command.
-                // Per-command bash invocations preserved; bridge
-                // returns the LAST command's stdout for the step
-                // result (matches existing CLI contract).
+                // `command:` (or a `cmds:` string) is one process, a
+                // `cmds:` list one process per entry (noetl/tools#126);
+                // the bridge returns the LAST process's stdout for the
+                // step result (matches existing CLI contract).
                 //
                 // Semantic note: noetl-tools' ShellTool collects
                 // stdout + stderr and returns them at completion.
@@ -1099,7 +1100,14 @@ impl PlaybookRunner {
                     }
                 };
 
-                let rendered_tool = Tool::Shell { cmds: rendered_cmds };
+                let rendered_command = match command {
+                    Some(c) => Some(self.render_template(c, context)?),
+                    None => None,
+                };
+                let rendered_tool = Tool::Shell {
+                    command: rendered_command,
+                    cmds: rendered_cmds,
+                };
                 let bridge_ctx = noetl_executor::tools_bridge::BridgeContext {
                     execution_id: 0,
                     step: "<cli-local>",

@@ -448,9 +448,15 @@ pub enum WhenCondition {
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Tool {
     Shell {
-        /// `cmds:` (CLI spelling) or `command:` (the server's `ToolSpec`
-        /// field): one command or a list.
-        #[serde(default, alias = "command")]
+        /// `command:` (the server's `ToolSpec` field, the canonical form):
+        /// ONE process. A multi-line value is one script, so a variable set
+        /// on line 1 is visible on line 2 (noetl/tools#126).
+        #[serde(default)]
+        command: Option<String>,
+        /// `cmds:` (CLI spelling). A string is one process, like `command:`;
+        /// a list runs each entry as its own process, in order, stopping at
+        /// the first failure. Setting both `command` and `cmds` is an error.
+        #[serde(default)]
         cmds: CmdsList,
     },
     Http {

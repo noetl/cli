@@ -991,8 +991,24 @@ fn kind_of(spec: &Value) -> String {
 }
 
 fn decode_tool(label: &str, path: &str, spec: &Value, errors: &mut Vec<String>) -> Option<Tool> {
+    // The tagged `Tool` enum loses the field path, so name it here.
+    if kind_of(spec) == "shell" && matches!(spec.get("command"), Some(Value::Sequence(_))) {
+        errors.push(format!(
+            "step '{label}': {path}.command: a shell `command` is one script, run as one process (noetl/tools#126); \
+             for a list of commands, one process each, use `cmds: [...]`"
+        ));
+        return None;
+    }
     match serde_path_to_error::deserialize::<_, Tool>(spec.clone()) {
-        Ok(t) => Some(t),
+        Ok(t) => {
+            if let Tool::Shell { command, cmds } = &t {
+                if let Err(e) = noetl_executor::tools_bridge::shell_processes(command.as_deref(), cmds) {
+                    errors.push(format!("step '{label}': {path}: {e}"));
+                    return None;
+                }
+            }
+            Some(t)
+        }
         Err(e) => {
             let at = e.path().to_string();
             let at = if at == "." { String::new() } else { format!(".{at}") };
@@ -1258,6 +1274,34 @@ mod tests {
         assert!(pb.warnings.is_empty(), "{:?}", pb.warnings);
         assert_eq!(pb.entry_step(None).as_deref(), Some("start"));
         assert!(matches!(pb.tools["start"], LocalStepTool::Single(Tool::Shell { .. })));
+    }
+
+    /// noetl/tools#126: `command` is its own field (one process), not an
+    /// alias of `cmds`.
+    #[test]
+    fn shell_command_is_one_process_and_not_an_alias_of_cmds() {
+        let pb = load("workflow:\n  - step: start\n    tool:\n      kind: shell\n      command: |\n        X=1\n        echo \"$X\"\n")
+            .unwrap();
+        match &pb.tools["start"] {
+            LocalStepTool::Single(Tool::Shell { command, cmds }) => {
+                assert_eq!(command.as_deref(), Some("X=1\necho \"$X\"\n"));
+                assert!(matches!(cmds, noetl_executor::playbook::CmdsList::Multiple(v) if v.is_empty()));
+            }
+            other => panic!("expected a shell tool, got {other:?}"),
+        }
+
+        let err = load("workflow:\n  - step: start\n    tool: {kind: shell, command: 'echo a', cmds: [echo b]}\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not both"), "{err}");
+        assert!(err.contains("workflow[0].tool"), "{err}");
+
+        // A list is the `cmds` form; `command` takes one script.
+        let err = load("workflow:\n  - step: start\n    tool: {kind: shell, command: [echo a, echo b]}\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("workflow[0].tool.command"), "{err}");
+        assert!(err.contains("cmds: [...]"), "{err}");
     }
 
     #[test]

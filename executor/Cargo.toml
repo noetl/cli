@@ -1,5 +1,14 @@
 [package]
 name = "noetl-executor"
+# 0.18.0 — `kind: shell` follows the noetl/tools#126 contract: `command` is ONE
+# process (a multi-line value is one script) and `Tool::Shell` gains a separate
+# `command: Option<String>` field instead of aliasing `command` onto `cmds`.
+# Nothing is split on newlines any more: a `cmds` string is one process too, a
+# `cmds` list one process per entry, and both together are an error
+# (`tools_bridge::shell_processes`, new).  `to_tools_config` emits `cmds` lists
+# as lists instead of joining them.  A new field on a public enum variant breaks
+# construction and exhaustive patterns downstream, and the shell behaviour
+# changes, so a 0.x MINOR.  (0.17.0 is taken by noetl/cli#126.)
 # 0.17.0 — plan issue #6 ("one playbook language"): the CLI parses and validates
 # playbooks with the server's `noetl-orchestrate-core` crate, so this crate's own
 # playbook document model is removed: `Playbook`, `Step`, `StepSpec`, `NextMode`,
@@ -9,7 +18,8 @@ name = "noetl-executor"
 # `SinkTarget`, `SinkFormat`), the legacy `case:` types (deprecated, transition
 # window), the CLI-only `executor:` block (`Executor`, `ExecutorSpec`,
 # `ExecutorRequires`) and `RuntimeCapabilities`, which gains the per-runtime tool
-# kind lists.  `Tool::Shell` accepts the server's `command` as an alias of `cmds`.
+# kind lists.  `Tool::Shell` accepts the server's `command` as an alias of `cmds` (replaced
+# by a separate field in 0.18.0).
 # `capabilities::validate_capabilities` takes the playbook name and its
 # `executor:` block instead of the removed `Playbook`.  Removing public types is
 # breaking, so a 0.x MINOR.
@@ -100,7 +110,7 @@ name = "noetl-executor"
 # replaces _prev/_results injection with explicit set:/input: forward-
 # only data binding.  Bumped from noetl-tools "2.21" → "3" so both the
 # CLI and noetl-worker resolve to the same major version.
-version = "0.17.0"
+version = "0.18.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"

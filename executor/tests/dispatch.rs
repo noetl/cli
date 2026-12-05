@@ -75,6 +75,7 @@ async fn shell_single_command_returns_trimmed_stdout() {
     let vars = empty_vars();
     let bridge = ctx(&vars);
     let tool = Tool::Shell {
+        command: None,
         cmds: CmdsList::Single("echo hello-bridge".into()),
     };
     let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
@@ -88,6 +89,7 @@ async fn shell_multiple_returns_last_command_stdout() {
     let vars = empty_vars();
     let bridge = ctx(&vars);
     let tool = Tool::Shell {
+        command: None,
         cmds: CmdsList::Multiple(vec!["echo first".into(), "echo second".into(), "echo last".into()]),
     };
     let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
@@ -99,6 +101,7 @@ async fn shell_nonzero_exit_propagates_error() {
     let vars = empty_vars();
     let bridge = ctx(&vars);
     let tool = Tool::Shell {
+        command: None,
         cmds: CmdsList::Single("exit 42".into()),
     };
     let err = dispatch_via_registry(&tool, &bridge).await.unwrap_err();
@@ -285,6 +288,7 @@ async fn shell_does_not_rerender_prerendered_markers() {
     let vars = secret_vars();
     let bridge = ctx(&vars);
     let tool = Tool::Shell {
+        command: None,
         cmds: CmdsList::Single(r#"echo "x {{ workload.secret }} {% if 1 %}y{% endif %}""#.into()),
     };
     let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();

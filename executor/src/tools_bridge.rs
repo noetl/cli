@@ -233,29 +233,28 @@ pub fn to_tools_context_for_rhai(bridge: &BridgeContext) -> ToolsExecutionContex
 /// current behaviour of emitting an error.
 pub fn to_tools_config(tool: &Tool) -> ToolConfig {
     let (kind, config) = match tool {
-        Tool::Shell { cmds } => {
-            // noetl-tools::ShellConfig expects a single `command`
-            // string.  CLI's CmdsList::Multiple becomes a newline-
-            // joined block (one bash invocation with a multi-line
-            // script); CmdsList::Single becomes the string verbatim.
+        Tool::Shell { command, cmds } => {
+            // The noetl/tools#126 shape, never joined and never split:
+            // `command` (or a `cmds` string) is ONE process; a `cmds` list
+            // stays a list, each entry its own process. With both set, both
+            // keys are emitted so ShellConfig refuses the config instead of
+            // picking one.
             //
-            // Important: this is the per-call ToolConfig shape.  The
-            // Tool::Shell arm of `dispatch_via_registry` does NOT use
-            // this helper because the CLI's runtime semantics require
-            // one bash invocation PER command (independent process,
-            // no shared cwd/env state) — the dispatch arm loops and
-            // builds per-command ToolConfigs via [`shell_command_config`].
-            (
-                "shell",
-                serde_json::json!({
-                    "command": match cmds {
-                        CmdsList::Single(s) => s.clone(),
-                        CmdsList::Multiple(v) => v.join("\n"),
-                    },
-                    "shell": "bash",
-                    "capture": true,
-                }),
-            )
+            // The Tool::Shell arm of `dispatch_via_registry` does not use
+            // this helper: it resolves the processes with
+            // [`shell_processes`] and runs each through
+            // [`shell_command_config`].
+            let mut cfg = serde_json::json!({ "shell": "bash", "capture": true });
+            match (command, cmds) {
+                (Some(c), CmdsList::Multiple(v)) if v.is_empty() => cfg["command"] = serde_json::json!(c),
+                (Some(c), other) => {
+                    cfg["command"] = serde_json::json!(c);
+                    cfg["cmds"] = cmds_json(other);
+                }
+                (None, CmdsList::Single(s)) => cfg["command"] = serde_json::json!(s),
+                (None, CmdsList::Multiple(v)) => cfg["cmds"] = serde_json::json!(v),
+            }
+            ("shell", cfg)
         }
         Tool::Http {
             method,
@@ -541,10 +540,43 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
     }
 }
 
-/// Build a single-command ToolConfig for the shell tool.  Used by
-/// the `Tool::Shell` dispatch arm to preserve the CLI's per-command
-/// bash-invocation semantics (independent process, no shared
-/// cwd/env state across commands).
+fn cmds_json(cmds: &CmdsList) -> serde_json::Value {
+    match cmds {
+        CmdsList::Single(s) => serde_json::json!(s),
+        CmdsList::Multiple(v) => serde_json::json!(v),
+    }
+}
+
+/// The processes a `kind: shell` tool runs, in order (the noetl/tools#126
+/// contract):
+///
+/// - `command: <string>`: one process. A multi-line value is one script.
+/// - `cmds: <string>`: one process, like `command:`.
+/// - `cmds: [a, b, ...]`: one process per entry.
+/// - both `command` and a non-empty `cmds`: an error.
+///
+/// Nothing is split on newlines. Blank entries are skipped, and an empty tool
+/// runs nothing.
+pub fn shell_processes(command: Option<&str>, cmds: &CmdsList) -> Result<Vec<String>> {
+    let cmds_set = match cmds {
+        CmdsList::Single(_) => true,
+        CmdsList::Multiple(v) => !v.is_empty(),
+    };
+    let all: Vec<String> = match (command, cmds_set) {
+        (Some(_), true) => anyhow::bail!(
+            "shell tool: set either `command` (one process) or `cmds` (a list, one process per entry), not both"
+        ),
+        (Some(c), false) => vec![c.to_string()],
+        (None, _) => match cmds {
+            CmdsList::Single(s) => vec![s.clone()],
+            CmdsList::Multiple(v) => v.clone(),
+        },
+    };
+    Ok(all.into_iter().filter(|c| !c.trim().is_empty()).collect())
+}
+
+/// Build a single-process ToolConfig for the shell tool. The `Tool::Shell`
+/// dispatch arm runs one of these per entry of [`shell_processes`].
 fn shell_command_config(command: &str) -> ToolConfig {
     ToolConfig {
         kind: "shell".to_string(),
@@ -1237,17 +1269,18 @@ pub async fn dispatch_via_registry(tool: &Tool, bridge: &BridgeContext<'_>) -> R
                 .map_err(|e| anyhow::anyhow!("rhai dispatch failed: {}", e))?;
             from_tools_result(result)
         }
-        Tool::Shell { cmds } => {
+        Tool::Shell { command, cmds } => {
             // PR-2c-4: dispatch through noetl_tools::ShellTool.
             //
-            // CLI semantics preserved:
-            // - CmdsList::Single splits on newlines into individual
-            //   commands; each runs in its own bash invocation.
-            // - CmdsList::Multiple runs each element in its own
-            //   bash invocation in order.
+            // Processes per the noetl/tools#126 contract (see
+            // [`shell_processes`]):
+            // - `command:` or a `cmds:` string is ONE bash invocation;
+            //   a multi-line value runs as one script.
+            // - A `cmds:` list runs each element in its own bash
+            //   invocation, in order.
             // - Bails on first non-zero exit (CLI's existing
             //   `anyhow::bail!("Command failed ...")`).
-            // - Returns the last command's stdout as the step result.
+            // - Returns the last process's stdout as the step result.
             //
             // Note vs CLI: noetl-tools' ShellTool collects stdout +
             // stderr and returns them in the ToolResult at the end
@@ -1257,15 +1290,7 @@ pub async fn dispatch_via_registry(tool: &Tool, bridge: &BridgeContext<'_>) -> R
             // longer see real-time output.  Documented in the PR
             // body and on the executor-crate-architecture wiki
             // page's semantic-divergence table.
-            let commands: Vec<String> = match cmds {
-                CmdsList::Single(cmd) => cmd
-                    .lines()
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-                    .collect(),
-                CmdsList::Multiple(c) => c.clone(),
-            };
+            let commands = shell_processes(command.as_deref(), cmds)?;
 
             let shell_tool = ShellTool::new();
             let ctx = to_tools_context(bridge);
@@ -1699,11 +1724,13 @@ mod tests {
     #[test]
     fn to_tools_config_shell_single_cmd() {
         let tool = Tool::Shell {
+            command: None,
             cmds: CmdsList::Single("ls -la".into()),
         };
         let cfg = to_tools_config(&tool);
         assert_eq!(cfg.kind, "shell");
         assert_eq!(cfg.config["command"], "ls -la");
+        assert!(cfg.config.get("cmds").is_none());
         assert_eq!(cfg.config["shell"], "bash");
         assert_eq!(cfg.config["capture"], true);
         assert!(cfg.timeout.is_none());
@@ -2029,16 +2056,66 @@ mod tests {
     }
 
     #[test]
-    fn to_tools_config_shell_multiple_cmds_joins_with_newlines() {
-        // The to_tools_config helper produces a SINGLE-command shape
-        // by joining; the dispatch arm instead loops per command to
-        // preserve the CLI's "fresh bash per command" semantics.
+    fn to_tools_config_shell_cmds_list_stays_a_list() {
+        // noetl/tools#126: a `cmds` list is one process per entry, so it is
+        // never joined into one multi-line `command`.
         let tool = Tool::Shell {
+            command: None,
             cmds: CmdsList::Multiple(vec!["echo one".into(), "echo two".into()]),
         };
         let cfg = to_tools_config(&tool);
         assert_eq!(cfg.kind, "shell");
-        assert_eq!(cfg.config["command"], "echo one\necho two");
+        assert_eq!(cfg.config["cmds"], serde_json::json!(["echo one", "echo two"]));
+        assert!(cfg.config.get("command").is_none());
+    }
+
+    #[test]
+    fn to_tools_config_shell_multiline_command_is_verbatim() {
+        let tool = Tool::Shell {
+            command: Some("X=1\necho \"$X\"".into()),
+            cmds: CmdsList::default(),
+        };
+        let cfg = to_tools_config(&tool);
+        assert_eq!(cfg.config["command"], "X=1\necho \"$X\"");
+        assert!(cfg.config.get("cmds").is_none());
+    }
+
+    #[test]
+    fn to_tools_config_shell_both_keys_are_kept_for_the_tool_to_refuse() {
+        let tool = Tool::Shell {
+            command: Some("echo a".into()),
+            cmds: CmdsList::Multiple(vec!["echo b".into()]),
+        };
+        let cfg = to_tools_config(&tool);
+        assert_eq!(cfg.config["command"], "echo a");
+        assert_eq!(cfg.config["cmds"], serde_json::json!(["echo b"]));
+    }
+
+    #[test]
+    fn shell_processes_follows_the_tools_126_contract() {
+        let multi = "X=1\necho \"$X\"";
+        // `command`: one process, never split.
+        assert_eq!(
+            shell_processes(Some(multi), &CmdsList::default()).unwrap(),
+            vec![multi.to_string()]
+        );
+        // `cmds` string: one process too.
+        assert_eq!(
+            shell_processes(None, &CmdsList::Single(multi.into())).unwrap(),
+            vec![multi.to_string()]
+        );
+        // `cmds` list: one process per entry; blank entries skipped.
+        assert_eq!(
+            shell_processes(None, &CmdsList::Multiple(vec!["a".into(), " ".into(), "b".into()])).unwrap(),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        // Empty tool: nothing to run.
+        assert!(shell_processes(None, &CmdsList::default()).unwrap().is_empty());
+        // Both: refused.
+        let err = shell_processes(Some("a"), &CmdsList::Single("b".into())).unwrap_err();
+        assert!(err.to_string().contains("not both"), "{err}");
+        let err = shell_processes(Some("a"), &CmdsList::Multiple(vec!["b".into()])).unwrap_err();
+        assert!(err.to_string().contains("not both"), "{err}");
     }
 
     #[test]
@@ -2779,6 +2856,7 @@ mod tests {
         let vars = empty_vars();
         let bridge = bridge_ctx(&vars);
         let tool = Tool::Shell {
+            command: None,
             cmds: CmdsList::Single("echo bridged".into()),
         };
         let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
@@ -2796,6 +2874,7 @@ mod tests {
         let vars = empty_vars();
         let bridge = bridge_ctx(&vars);
         let tool = Tool::Shell {
+            command: None,
             cmds: CmdsList::Multiple(vec!["echo first".into(), "echo second".into(), "echo third".into()]),
         };
         let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
@@ -2807,6 +2886,7 @@ mod tests {
         let vars = empty_vars();
         let bridge = bridge_ctx(&vars);
         let tool = Tool::Shell {
+            command: None,
             cmds: CmdsList::Single("exit 7".into()),
         };
         let err = dispatch_via_registry(&tool, &bridge).await.unwrap_err();
@@ -2822,17 +2902,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_shell_single_with_newlines_runs_each_line_independently() {
-        // CLI semantic: CmdsList::Single splits on newlines into
-        // separate bash invocations.  This means `cd /tmp` on one
-        // line doesn't change the cwd of the next line.
+    async fn dispatch_shell_multiline_command_is_one_process() {
+        // noetl/tools#126: `command` is ONE process. A variable set on
+        // line 1 is visible on line 2, and the step result is the whole
+        // script's stdout. (Before, the CLI split on newlines and ran each
+        // line in its own bash, so `$X` was empty on line 2.)
         let vars = empty_vars();
         let bridge = bridge_ctx(&vars);
         let tool = Tool::Shell {
-            cmds: CmdsList::Single("echo first_line\necho second_line".into()),
+            command: Some("X=from_line_one\necho \"x=$X\"".into()),
+            cmds: CmdsList::default(),
         };
         let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
-        assert_eq!(outcome.result, Some("second_line".into()));
+        assert_eq!(outcome.result, Some("x=from_line_one".into()));
+    }
+
+    #[tokio::test]
+    async fn dispatch_shell_multiline_command_shares_cwd_and_pid() {
+        // One process: `cd` on line 1 holds on line 2, and `$$` is the same
+        // shell on every line.
+        let vars = empty_vars();
+        let bridge = bridge_ctx(&vars);
+        let tool = Tool::Shell {
+            command: Some("cd /\nA=$$\npwd\n[ \"$A\" = \"$$\" ] && echo same_shell".into()),
+            cmds: CmdsList::default(),
+        };
+        let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
+        assert_eq!(outcome.result, Some("/\nsame_shell".into()));
+    }
+
+    #[tokio::test]
+    async fn dispatch_shell_multiline_cmds_string_is_one_process() {
+        // A `cmds:` string follows the same contract as `command:`.
+        let vars = empty_vars();
+        let bridge = bridge_ctx(&vars);
+        let tool = Tool::Shell {
+            command: None,
+            cmds: CmdsList::Single("X=from_line_one\necho \"x=$X\"".into()),
+        };
+        let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
+        assert_eq!(outcome.result, Some("x=from_line_one".into()));
+    }
+
+    #[tokio::test]
+    async fn dispatch_shell_cmds_list_runs_separate_processes() {
+        // A `cmds:` list stays one process per entry: state does not carry.
+        let vars = empty_vars();
+        let bridge = bridge_ctx(&vars);
+        let tool = Tool::Shell {
+            command: None,
+            cmds: CmdsList::Multiple(vec!["X=from_entry_one".into(), "echo \"x=[$X]\"".into()]),
+        };
+        let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
+        assert_eq!(outcome.result, Some("x=[]".into()));
+    }
+
+    #[tokio::test]
+    async fn dispatch_shell_command_and_cmds_together_errors() {
+        let vars = empty_vars();
+        let bridge = bridge_ctx(&vars);
+        let tool = Tool::Shell {
+            command: Some("echo a".into()),
+            cmds: CmdsList::Multiple(vec!["echo b".into()]),
+        };
+        let err = dispatch_via_registry(&tool, &bridge).await.unwrap_err();
+        assert!(err.to_string().contains("not both"), "{err}");
     }
 
     #[tokio::test]

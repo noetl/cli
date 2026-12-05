@@ -81,8 +81,7 @@ workflow:
   - step: start
     tool:
       kind: shell
-      cmds:
-        - "echo 'Hello from NoETL!'"
+      command: "echo 'Hello from NoETL!'"
     next:
       - step: end
   - step: end
@@ -145,7 +144,21 @@ step runs. The local runtime then executes it with the server's semantics:
 | `loop.spec.mode: cursor` | Refused at load time (needs the distributed runtime) |
 | a tool pipeline (`tool: [ {name, kind, ...}, ... ]`) | Tasks run in order. Each label's result is visible to later tasks, and the step result is `{label: result}`. Task `set` is scoped to the step |
 | tool `eval:`, tool `spec.policy` | Refused at load time (worker flow control) |
+| `kind: shell` `command:` | One process, as on the worker ([noetl/tools#126](https://github.com/noetl/tools/pull/126)). A multi-line `command` runs as one script, so a variable, `cd` or function from one line is visible on the next |
+| `kind: shell` `cmds:` (CLI spelling) | A string is one process, like `command:`. A list runs one process per entry, in order, and stops at the first failure. Setting both `command` and `cmds` is a load-time error |
 | unknown keys | A warning naming the key path |
+
+**Shell migration note.** Up to CLI 6.4.x, the CLI split a multi-line `command:`
+or `cmds:` string on newlines and ran each line as its own process, stopping
+at the first failing line. That string now runs as one `bash` script, which is
+what the worker does. Two things change:
+
+- State carries over between lines (variables, `cd`, functions).
+- A failing line no longer stops the step by itself. The step fails only if
+  the script's last command fails.
+
+To stop at the first failure, put `set -e` at the top of the script, or use a
+`cmds:` list, where each entry is its own process.
 
 What the server rejects but the local runtime still runs prints a
 `warning[dialect]:` line to stderr, naming the file and the step:
