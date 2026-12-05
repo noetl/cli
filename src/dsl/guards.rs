@@ -61,20 +61,28 @@ pub(super) fn mixed_guard_findings(workflow: &[Value]) -> Vec<Finding> {
 }
 
 /// Run metadata the server's context carries (`state::build_context`) and
-/// the local runtime does not bind.
-const RUN_METADATA: &[&str] = &["execution_id", "catalog_id", "path", "version"];
+/// the local runtime has no value for: a local run has no snowflake
+/// execution id, no catalog entry and no catalog version.  (`path` is the
+/// playbook's `metadata.path`, bound in a guard when the playbook has one.)
+const RUN_METADATA: &[&str] = &["execution_id", "catalog_id", "version"];
 
 /// Owner decision (P12c, issues/10 item 1): a guard that references a name
 /// the server binds but the local runtime does not still evaluates as
 /// undefined (empty, false) locally, but is one `local_runtime` finding per
-/// guard, refused by `--strict`.  Classes: a bare `{{ <step> }}`, `event.*`,
-/// run metadata, the whole `ctx` / `workload` object, and a path deeper than
-/// the local context binds (`BIND_DEPTH` in the runner).  `steps.*`,
-/// `<step>.data` and `keychain.*` are already findings elsewhere.
+/// guard, refused by `--strict`.
+///
+/// noetl/cli#132: a guard now sees what the server's guard context binds
+/// (the runner's `ExecutionContext::guard_variables`): a bare `{{ <step> }}`,
+/// `event` on a loop step's `next:` arcs, `path` (`metadata.path`), the whole
+/// `ctx` / `workload`, and a path at any depth.  What is left: `execution_id`,
+/// `catalog_id`, `version`, `path` without `metadata.path`, and `event`
+/// anywhere but a loop step's `next:`.  `steps.*`, `<step>.data` and
+/// `keychain.*` are findings elsewhere.
 pub(super) fn unbound_guard_findings(
     workload: Option<&Value>,
     workflow: &[Value],
     step_names: &HashSet<String>,
+    has_metadata_path: bool,
 ) -> Vec<Finding> {
     let bound = locally_bound_names(workload, workflow);
     let mut out = Vec::new();
@@ -83,11 +91,17 @@ pub(super) fn unbound_guard_findings(
         let Some(label) = map.get(Value::from("step")).and_then(Value::as_str) else {
             continue;
         };
-        for (path, text) in guard_leaves(step, &format!("workflow[{i}]")) {
+        let base = format!("workflow[{i}]");
+        let is_loop = map.contains_key(Value::from("loop"));
+        for (path, text) in guard_leaves(step, &base) {
+            let scope = GuardScope {
+                loop_arc: is_loop && path.starts_with(&format!("{base}.next")),
+                has_metadata_path,
+            };
             let mut names: Vec<String> = Vec::new();
             for expr in aliases::expressions(text) {
                 for reference in aliases::identifiers(expr) {
-                    if server_only(&reference, &bound, step_names) && !names.contains(&reference) {
+                    if server_only(&reference, &bound, step_names, scope) && !names.contains(&reference) {
                         names.push(reference);
                     }
                 }
@@ -110,31 +124,30 @@ pub(super) fn unbound_guard_findings(
     out
 }
 
+/// Where a guard sits, for the names the server binds only there.
+#[derive(Clone, Copy)]
+struct GuardScope {
+    /// Under a loop step's `next:` (`event.name == "loop.done"`).
+    loop_arc: bool,
+    /// The playbook has `metadata.path` (the server's `path`).
+    has_metadata_path: bool,
+}
+
 /// Whether `reference` (a dotted path) is bound on the server but not by the
 /// local runtime.
-fn server_only(reference: &str, bound: &BTreeSet<String>, step_names: &HashSet<String>) -> bool {
-    let segs: Vec<&str> = reference.split('.').collect();
-    let head = segs[0];
+fn server_only(reference: &str, bound: &BTreeSet<String>, step_names: &HashSet<String>, scope: GuardScope) -> bool {
+    let head = reference.split('.').next().unwrap_or(reference);
     if head == "keychain" || aliases::unbound_alias(reference, step_names).is_some() {
         return false; // reported by the keychain / alias findings
     }
-    let locally_bound = bound.contains(head);
-    if !locally_bound {
-        if segs.len() == 1 && (step_names.contains(head) || head == "ctx" || head == "workload") {
-            return true;
-        }
-        if head == "event" || RUN_METADATA.contains(&head) {
-            return true;
-        }
+    if bound.contains(head) {
+        return false;
     }
-    // The runner binds a value's fields down to `BIND_DEPTH` (4) levels below
-    // the key that holds it: `<key>` and `<step>.<field>` hold a value, and
-    // `workload.<key>`, `ctx.<key>`, `iter.<key>`, `output.data` are keys too.
-    let rooted_deeper =
-        matches!(head, "workload" | "ctx" | "iter") || (head == "output" && segs.get(1) == Some(&"data"));
-    let known = locally_bound || step_names.contains(head) || rooted_deeper || head == "output";
-    let max = if rooted_deeper { 6 } else { 5 };
-    known && segs.len() > max
+    match head {
+        "event" => !scope.loop_arc,
+        "path" => !scope.has_metadata_path,
+        _ => RUN_METADATA.contains(&head),
+    }
 }
 
 /// Top-level names the local runtime binds from the document: workload keys,
@@ -201,26 +214,31 @@ fn locally_bound_names(workload: Option<&Value>, workflow: &[Value]) -> BTreeSet
 mod tests {
     use super::*;
 
-    fn unbound(workload: &str, yaml: &str) -> Vec<(String, String, String)> {
+    fn unbound_with(workload: &str, yaml: &str, has_metadata_path: bool) -> Vec<(String, String, String)> {
         let workload: Value = serde_yaml::from_str(workload).unwrap();
         let steps: Vec<Value> = serde_yaml::from_str(yaml).unwrap();
         let names: HashSet<String> = steps
             .iter()
             .filter_map(|s| s.get("step").and_then(Value::as_str).map(str::to_string))
             .collect();
-        unbound_guard_findings(Some(&workload), &steps, &names)
+        unbound_guard_findings(Some(&workload), &steps, &names, has_metadata_path)
             .into_iter()
             .map(|f| (f.step.unwrap(), f.path, f.message))
             .collect()
     }
 
+    fn unbound(workload: &str, yaml: &str) -> Vec<(String, String, String)> {
+        unbound_with(workload, yaml, true)
+    }
+
+    /// noetl/cli#132: what is still unbound locally: run metadata with no
+    /// local value, `path` without `metadata.path`, and `event` outside a
+    /// loop step's `next:`.
     #[test]
     fn server_only_names_in_guards_are_findings() {
-        let got = unbound(
-            "{flag: true, cfg: {a: {b: {c: {d: {e: 1}}}}}, path: p}",
-            r#"
+        let yaml = r#"
 - step: start
-  when: "{{ fetch }}"
+  when: "{{ event.name == 'loop.done' }}"
   next:
     - step: fetch
       when: "{{ event.name == 'loop.done' }}"
@@ -229,26 +247,23 @@ mod tests {
     - step: fetch
       when: "{{ not version }}"
     - step: fetch
-      when: "{{ ctx }}"
-    - step: fetch
-      when: "{{ workload or flag }}"
-    - step: fetch
-      when: "{{ cfg.a.b.c.d.e }}"
+      when: "{{ path }}"
 - step: fetch
+  loop: {in: "{{ workload.items }}", iterator: row}
+  when: "{{ event }}"
   case:
-    - when: "{{ fetch.x.a.b.c.d }}"
+    - when: "{{ event.name }}"
       then: [{step: start}]
-"#,
-        );
+"#;
+        let got = unbound_with("{flag: true}", yaml, false);
         let want = [
-            ("start", "workflow[0].when", "`fetch`"),
+            ("start", "workflow[0].when", "`event.name`"),
             ("start", "workflow[0].next[0].when", "`event.name`"),
             ("start", "workflow[0].next[1].when", "`execution_id`, `catalog_id`"),
             ("start", "workflow[0].next[2].when", "`version`"),
-            ("start", "workflow[0].next[3].when", "`ctx`"),
-            ("start", "workflow[0].next[4].when", "`workload`"),
-            ("start", "workflow[0].next[5].when", "`cfg.a.b.c.d.e`"),
-            ("fetch", "workflow[1].case[0].when", "`fetch.x.a.b.c.d`"),
+            ("start", "workflow[0].next[3].when", "`path`"),
+            ("fetch", "workflow[1].when", "`event`"),
+            ("fetch", "workflow[1].case[0].when", "`event.name`"),
         ];
         assert_eq!(got.len(), want.len(), "{got:#?}");
         for ((step, path, msg), (ws, wp, wn)) in got.iter().zip(want) {
@@ -261,6 +276,36 @@ mod tests {
                 )
             );
         }
+        // With `metadata.path`, `path` is bound.
+        let got = unbound_with("{flag: true}", yaml, true);
+        assert_eq!(got.len(), want.len() - 1, "{got:#?}");
+        assert!(!got.iter().any(|(_, p, _)| p == "workflow[0].next[3].when"), "{got:#?}");
+    }
+
+    /// noetl/cli#132: names a guard now resolves like the server are quiet.
+    #[test]
+    fn names_bound_at_guard_time_are_quiet() {
+        let got = unbound(
+            "{cfg: {a: {b: {c: {d: {e: 1}}}}}}",
+            r#"
+- step: start
+  when: "{{ fetch and path }}"
+  next:
+    - step: fetch
+      when: "{{ ctx }}"
+    - step: fetch
+      when: "{{ workload or not workload }}"
+    - step: fetch
+      when: "{{ cfg.a.b.c.d.e and workload.cfg.a.b.c.d.e and ctx.cfg.a.b.c.d.e }}"
+- step: fetch
+  loop: {in: "{{ workload.items }}", iterator: row}
+  next:
+    arcs:
+      - {step: start, when: "{{ event.name == 'loop.done' and fetch.x.a.b.c.d.e }}"}
+      - {step: start, when: "{{ event }}"}
+"#,
+        );
+        assert!(got.is_empty(), "{got:#?}");
     }
 
     #[test]

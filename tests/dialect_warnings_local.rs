@@ -409,50 +409,108 @@ fn aliases_in_mapping_keys_and_bracket_form_are_findings() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Owner decision P12c: a guard naming what the server binds but the local
-/// runtime does not still evaluates as empty (false) locally, but is one
-/// `local_runtime` finding, and `--strict` refuses it before any step runs.
-/// A locally bound name is quiet.
+/// `noetl dsl validate --runtime local --json` on one playbook: its warnings.
+fn validate_warnings(dir: &Path, playbook: &Path) -> Vec<String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_noetl"))
+        .args(["dsl", "validate", "--runtime", "local", "--json"])
+        .arg(playbook)
+        .env("HOME", dir)
+        .env("NOETL_LOCAL_DIR", dir.join("local"))
+        .env_remove("NOETL_LOCAL_STRICT")
+        .output()
+        .expect("noetl binary runs");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "validate failed:\n{stdout}");
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("validate --json");
+    assert_eq!(v[0]["valid"], true, "{v:#}");
+    v[0]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().map(str::to_string).unwrap_or_else(|| w.to_string()))
+        .collect()
+}
+
+/// noetl/cli#132 (after owner decision P12c): a guard sees the names the
+/// server's guard context binds, with the server's values: a bare
+/// `{{ <step> }}`, `event.name` on a loop step's `next:`, `path`
+/// (`metadata.path`), the whole `ctx` / `workload`, and a path at any depth.
+/// Those guards evaluate as on the server and are quiet in `run` and in `dsl
+/// validate --runtime local`; `--strict` runs them.  A name with no local
+/// value (`execution_id`, `catalog_id`, `version`) or bound only elsewhere
+/// (`event` outside a loop step's `next:`) is still false locally and one
+/// `local_runtime` finding, refused by `--strict` before any step runs.
 #[test]
-fn guards_naming_server_only_names_are_findings() {
+fn guards_on_server_bound_names_follow_the_server() {
+    // (name, start is a loop step, guard, finding, the guard is true)
     let cases = [
-        ("bare-step", "{{ start }}", Some("`start`")),
-        ("event", "{{ event.name == 'loop.done' }}", Some("`event.name`")),
-        ("metadata", "{{ execution_id }}", Some("`execution_id`")),
-        ("whole-ctx", "{{ ctx }}", Some("`ctx`")),
-        ("whole-workload", "{{ not workload }}", Some("`workload`")),
-        ("deep-path", "{{ start.a.b.c.d.e }}", Some("`start.a.b.c.d.e`")),
-        ("bound", "{{ workload.items and out }}", None),
+        ("bare-step", false, "{{ start }}", None, true),
+        ("event", true, "{{ event.name == 'loop.done' }}", None, true),
+        ("path", false, "{{ path == 'tests/dialect_guard_path' }}", None, true),
+        ("whole-ctx", false, "{{ ctx }}", None, true),
+        ("whole-workload", false, "{{ workload }}", None, true),
+        ("not-whole-workload", false, "{{ not workload }}", None, false),
+        (
+            "deep-path",
+            false,
+            "{{ cfg.a.b.c.d.e == 'deep' and workload.cfg.a.b.c.d.e == 'deep' }}",
+            None,
+            true,
+        ),
+        ("deep-path-missing", false, "{{ cfg.a.b.c.d.x }}", None, false),
+        ("bound", false, "{{ workload.items and out }}", None, true),
+        ("metadata", false, "{{ execution_id }}", Some("`execution_id`"), false),
+        (
+            "event-not-loop",
+            false,
+            "{{ event.name == 'loop.done' }}",
+            Some("`event.name`"),
+            false,
+        ),
     ];
-    for (name, guard, want) in cases {
+    for (name, is_loop, guard, want, fires) in cases {
         let dir = scratch(&format!("guard-{name}"));
-        let mut yaml = header(&format!("dialect_guard_{}", name.replace('-', "_")), &dir);
+        let mut yaml = header(&format!("dialect_guard_{}", name.replace('-', "_")), &dir)
+            .replace("workload:\n", "workload:\n  cfg: {a: {b: {c: {d: {e: deep}}}}}\n");
         yaml.push_str("  - step: start\n");
+        if is_loop {
+            yaml.push_str("    loop: {in: \"{{ workload.items }}\", iterator: it}\n");
+        }
         yaml.push_str(&touch("STARTED"));
         yaml.push_str(&format!(
-            "    next:\n      - step: done\n        when: \"{guard}\"\n  - step: done\n    tool: {{kind: noop}}\n"
+            "    next:\n      - step: done\n        when: \"{guard}\"\n  - step: done\n"
         ));
+        yaml.push_str(&touch("DONE"));
         let pb = dir.join("playbook.yaml");
         std::fs::write(&pb, yaml).unwrap();
 
         let out = noetl_run(&dir, &pb, &[], &[]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{name}: run failed:\n{stderr}");
+        assert!(dir.join("STARTED").exists(), "{name}: {stderr}");
+        assert_eq!(dir.join("DONE").exists(), fires, "{name}: guard `{guard}`:\n{stderr}");
         let lines = dialect_lines(&stderr);
+        let warnings = validate_warnings(&dir, &pb);
         let Some(want) = want else {
             assert!(lines.is_empty(), "{name}: {stderr}");
+            assert!(warnings.is_empty(), "{name}: validate: {warnings:#?}");
+            std::fs::remove_file(dir.join("DONE")).ok();
             let out = noetl_run(&dir, &pb, &["--strict"], &[]);
             assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(dir.join("DONE").exists(), fires, "{name}: --strict");
             std::fs::remove_dir_all(&dir).ok();
             continue;
         };
+        let message = format!(
+            "step 'start': guard references {want}, which the server binds but the local runtime does not; it \
+             evaluates as empty (false) locally"
+        );
         assert_eq!(lines.len(), 1, "{name}: {stderr}");
+        assert!(lines[0].contains(&message), "{name}: {stderr}");
+        assert_eq!(warnings.len(), 1, "{name}: validate: {warnings:#?}");
         assert!(
-            lines[0].contains(&format!(
-                "step 'start': guard references {want}, which the server binds but the local runtime does not; \
-                 it evaluates as empty (false) locally"
-            )),
-            "{name}: {stderr}"
+            warnings[0].contains(&message["step 'start': ".len()..]),
+            "{name}: validate: {warnings:#?}"
         );
 
         std::fs::remove_file(dir.join("STARTED")).ok();

@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 #[cfg(feature = "duckdb-integration")]
 use duckdb::{params, Connection};
 use serde_yaml;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 #[cfg(not(feature = "duckdb-integration"))]
@@ -747,6 +748,12 @@ impl PlaybookRunner {
             context.set_variable(k.clone(), v.clone());
         }
         let workload = effective_workload(playbook.core.workload.as_ref(), &self.workload_overrides);
+        // What a guard's `{{ path }}` / `{{ workload }}` resolve to when nothing
+        // else binds them (noetl/cli#132, [`ExecutionContext::guard_variables`]).
+        context.metadata_path = playbook.core.metadata.path.clone();
+        if matches!(playbook.core.workload, Some(serde_json::Value::Object(_))) || !self.workload_overrides.is_empty() {
+            context.workload_text = Some(serde_json::Value::Object(workload.clone()).to_string());
+        }
         for (key, value) in &workload {
             // Scalars as plain strings; nested values keep their historical
             // YAML text form, and their fields are also reachable as
@@ -997,7 +1004,7 @@ impl PlaybookRunner {
                 // there without dispatching a defined `end` step (the
                 // skip-chain's `target_name == "end"` arm).
                 if let Some(t) = self
-                    .evaluate_next(step, context)?
+                    .evaluate_next(step, context, false)?
                     .into_iter()
                     .next()
                     .filter(|t| t.step != "end")
@@ -1072,7 +1079,7 @@ impl PlaybookRunner {
         // Execute next steps only if no case routed (matched or took its
         // `else`) or no case defined
         if !case_matched {
-            let transitions = self.evaluate_next(step, context)?;
+            let transitions = self.evaluate_next(step, context, true)?;
             if transitions.len() > 1 && self.chatty() {
                 let names: Vec<&str> = transitions.iter().map(|t| t.step.as_str()).collect();
                 eprintln!("   ⚡ Fan-out to {} steps: {:?}", names.len(), names);
@@ -1501,7 +1508,13 @@ impl PlaybookRunner {
     /// matching transitions to the same step (`next: [end, end]`, duplicate
     /// inclusive arcs), the first one runs it with its `args` / `set`; the
     /// later ones are dropped, their `set` never rendered (review r7 #3).
-    fn evaluate_next(&self, step: &Step, context: &mut ExecutionContext) -> Result<Vec<Transition>> {
+    ///
+    /// `completed`: the step ran (not skipped by its `when:`).  The guards of
+    /// a completed loop step's transitions see `event.name == "loop.done"`,
+    /// as on the server (orchestrate-core `orchestrator.rs`, noetl/ai-meta#84);
+    /// the skip chain's do not.
+    fn evaluate_next(&self, step: &Step, context: &mut ExecutionContext, completed: bool) -> Result<Vec<Transition>> {
+        let loop_done = completed && step.r#loop.is_some();
         let step_mode = step
             .spec
             .as_ref()
@@ -1539,7 +1552,7 @@ impl PlaybookRunner {
             }
             Some(NextSpec::Targets(targets)) => {
                 for t in targets {
-                    if self.transition_fires(&t.step, t.when.as_deref(), context)? {
+                    if self.transition_fires(&t.step, t.when.as_deref(), context, loop_done)? {
                         if !first(&t.step) {
                             continue;
                         }
@@ -1562,7 +1575,7 @@ impl PlaybookRunner {
                     .map(NextMode::parse)
                     .unwrap_or(step_mode);
                 for arc in &router.arcs {
-                    if self.transition_fires(&arc.step, arc.when.as_deref(), context)? {
+                    if self.transition_fires(&arc.step, arc.when.as_deref(), context, loop_done)? {
                         if !first(&arc.step) {
                             continue;
                         }
@@ -1588,9 +1601,15 @@ impl PlaybookRunner {
         Ok(out)
     }
 
-    fn transition_fires(&self, target: &str, when: Option<&str>, context: &ExecutionContext) -> Result<bool> {
+    fn transition_fires(
+        &self,
+        target: &str,
+        when: Option<&str>,
+        context: &ExecutionContext,
+        loop_done: bool,
+    ) -> Result<bool> {
         let fires = match when {
-            Some(condition) => self.evaluate_guard(condition, context)?,
+            Some(condition) => self.evaluate_guard_at(condition, context, loop_done)?,
             None => true,
         };
         if self.chatty() {
@@ -1694,7 +1713,7 @@ impl PlaybookRunner {
                     when_condition,
                     args,
                 } => {
-                    if self.transition_fires(step, when_condition.as_deref(), context)? {
+                    if self.transition_fires(step, when_condition.as_deref(), context, false)? {
                         matched.push((step.clone(), args.clone()));
                         if next_mode == NextMode::Exclusive {
                             break;
@@ -1738,7 +1757,15 @@ impl PlaybookRunner {
     /// A step `when:` or transition guard as written: rendered exactly once
     /// (review r9 #1).
     fn evaluate_guard(&self, guard: &str, context: &ExecutionContext) -> Result<bool> {
-        noetl_executor::condition::evaluate_guard(guard, &context.variables, &context.step_results)
+        self.evaluate_guard_at(guard, context, false)
+    }
+
+    /// [`Self::evaluate_guard`] with the names the server's guard context
+    /// adds (noetl/cli#132, [`ExecutionContext::guard_variables`]);
+    /// `loop_done` for the `next:` arcs of a loop step that completed.
+    fn evaluate_guard_at(&self, guard: &str, context: &ExecutionContext, loop_done: bool) -> Result<bool> {
+        let variables = context.guard_variables(guard, loop_done);
+        noetl_executor::condition::evaluate_guard(guard, &variables, &context.step_results)
     }
 
     #[cfg(test)]
@@ -3062,7 +3089,72 @@ fn child_result(outcome: &RunOutcome, result_step: Option<&str>) -> Result<Optio
 struct Saved(Vec<(String, Option<String>)>);
 
 /// How deep [`ExecutionContext::bind_children`] descends into a JSON object.
+/// A guard reaches deeper through [`ExecutionContext::guard_variables`].
 const BIND_DEPTH: usize = 4;
+
+/// The dotted names a guard references: identifiers (`a`, `a.b.c`) outside
+/// quoted literals in each `{{ ... }}` body (the whole text when it has no
+/// `{{`, which the server wraps in one).  A name right after `.` or `|` (an
+/// attribute of a literal, a filter) and the expression keywords are skipped.
+fn guard_references(guard: &str) -> Vec<String> {
+    let mut bodies: Vec<&str> = Vec::new();
+    if guard.contains("{{") {
+        let mut rest = guard;
+        while let Some(start) = rest.find("{{") {
+            let Some(len) = rest[start + 2..].find("}}") else {
+                break;
+            };
+            bodies.push(&rest[start + 2..start + 2 + len]);
+            rest = &rest[start + 2 + len + 2..];
+        }
+    } else {
+        bodies.push(guard);
+    }
+    let mut out: Vec<String> = Vec::new();
+    for body in bodies {
+        let mut quote: Option<char> = None;
+        let mut prev: Option<char> = None;
+        let mut chars = body.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                }
+                prev = Some(c);
+                continue;
+            }
+            if c == '\'' || c == '"' {
+                quote = Some(c);
+            } else if (c.is_ascii_alphabetic() || c == '_')
+                && !prev.is_some_and(|p| p.is_ascii_alphanumeric() || matches!(p, '_' | '.' | '|'))
+            {
+                let mut end = i + 1;
+                while let Some(&(j, d)) = chars.peek() {
+                    if !(d.is_ascii_alphanumeric() || d == '_' || d == '.') {
+                        break;
+                    }
+                    end = j + 1;
+                    chars.next();
+                }
+                let name = body[i..end].trim_end_matches('.');
+                let keyword = matches!(
+                    name,
+                    "and" | "or" | "not" | "in" | "is" | "true" | "True" | "false" | "False" | "none" | "None"
+                );
+                if !keyword && !out.iter().any(|n| n == name) {
+                    out.push(name.to_string());
+                }
+                prev = body[..end].chars().next_back();
+                continue;
+            }
+            // Whitespace ends a word but not a pending `.` / `|`.
+            if !c.is_whitespace() || !matches!(prev, Some('.' | '|')) {
+                prev = Some(c);
+            }
+        }
+    }
+    out
+}
 
 /// The keys [`ExecutionContext::bind_children`] writes for `value`.
 fn child_keys(key: &str, value: &serde_json::Value, depth: usize, out: &mut Vec<String>) {
@@ -3098,6 +3190,12 @@ struct ExecutionContext {
     /// a loop `in: "{{ key }}"` reads the value itself, like the server,
     /// where the variable is the container (review r8 #2).
     collections: HashMap<String, (String, serde_json::Value)>,
+    /// The playbook's `metadata.path`: the server's `path` in a guard.
+    metadata_path: Option<String>,
+    /// The effective workload as JSON text: the server's `workload` in a
+    /// guard.  `None` when the playbook has no workload at all, where the
+    /// server's `workload` shim is the whole context.
+    workload_text: Option<String>,
 }
 
 impl ExecutionContext {
@@ -3109,6 +3207,8 @@ impl ExecutionContext {
             last_result_step: None,
             completions: 0,
             collections: HashMap::new(),
+            metadata_path: None,
+            workload_text: None,
         }
     }
 
@@ -3122,6 +3222,8 @@ impl ExecutionContext {
             last_result_step: self.last_result_step.clone(),
             completions: self.completions,
             collections: self.collections.clone(),
+            metadata_path: self.metadata_path.clone(),
+            workload_text: self.workload_text.clone(),
         }
     }
 
@@ -3299,6 +3401,118 @@ impl ExecutionContext {
         self.variables.insert(format!("{step_name}.result"), result.to_string());
     }
 
+    /// The variables a `when:` guard is evaluated against (noetl/cli#132):
+    /// this context, plus each name the guard references that the local
+    /// context does not bind but the server's guard context does
+    /// (orchestrate-core `WorkflowState::build_context`, `with_ctx_shims`,
+    /// and the `event` injection on a loop step's arcs):
+    ///
+    /// - a bare `<step>`: the step's result, an object with a `data` key
+    ///   added (a copy of itself) unless it has one;
+    /// - `event` / `event.name` (`loop.done`), only when `loop_done`; then
+    ///   it replaces any other `event` binding, as on the server;
+    /// - `path`: the playbook's `metadata.path`;
+    /// - the whole `workload` (the effective workload object) and the whole
+    ///   `ctx` (the server's shim is the whole context, which always holds
+    ///   `execution_id` and `steps`, so it is never empty; locally it is the
+    ///   bare names and `steps`, which is equally truthy but not the same text);
+    /// - a path deeper than [`BIND_DEPTH`] reaches: read from the JSON of its
+    ///   deepest bound ancestor that is an object (one whose fields are bound).
+    ///
+    /// Anything else stays unbound (undefined, false), as before.  Borrowed
+    /// when the guard needs nothing extra.
+    fn guard_variables(&self, guard: &str, loop_done: bool) -> Cow<'_, HashMap<String, String>> {
+        let mut extra: Vec<(String, String)> = Vec::new();
+        if loop_done {
+            extra.push(("event".to_string(), r#"{"name":"loop.done"}"#.to_string()));
+            extra.push(("event.name".to_string(), "loop.done".to_string()));
+        }
+        for name in guard_references(guard) {
+            if self.variables.contains_key(&name) || extra.iter().any(|(k, _)| *k == name) {
+                continue;
+            }
+            if let Some(value) = self.server_guard_value(&name) {
+                extra.push((name, value));
+            }
+        }
+        if extra.is_empty() {
+            return Cow::Borrowed(&self.variables);
+        }
+        let mut variables = self.variables.clone();
+        if loop_done {
+            variables.retain(|k, _| k != "event" && !k.starts_with("event."));
+        }
+        variables.extend(extra);
+        Cow::Owned(variables)
+    }
+
+    /// The server's value for a guard name the local context leaves unbound
+    /// (see [`Self::guard_variables`]), as context text.
+    fn server_guard_value(&self, name: &str) -> Option<String> {
+        match name {
+            "ctx" => return Some(self.whole_context_text()),
+            "workload" => return Some(self.workload_text.clone().unwrap_or_else(|| self.whole_context_text())),
+            "path" => return self.metadata_path.clone(),
+            _ => {}
+        }
+        if let Some(result) = self.step_results.get(name) {
+            let value = serde_json::from_str(result).unwrap_or_else(|_| serde_json::Value::String(result.clone()));
+            let value = match value {
+                serde_json::Value::Object(mut map) if !map.contains_key("data") => {
+                    map.insert("data".to_string(), serde_json::Value::Object(map.clone()));
+                    serde_json::Value::Object(map)
+                }
+                other => other,
+            };
+            return Some(json_to_text(&value));
+        }
+        self.deep_value(name)
+    }
+
+    /// A dotted path below the bind depth: navigate the JSON text of the
+    /// deepest bound ancestor whose own fields are bound (so it holds an
+    /// object, serialised as JSON).  `None` when a key on the way is missing.
+    fn deep_value(&self, path: &str) -> Option<String> {
+        let segs: Vec<&str> = path.split('.').collect();
+        for i in (1..segs.len()).rev() {
+            let prefix = segs[..i].join(".");
+            let Some(text) = self.variables.get(&prefix) else {
+                continue;
+            };
+            let child = format!("{prefix}.");
+            if !self.variables.keys().any(|k| k.starts_with(&child)) {
+                continue;
+            }
+            let root: serde_json::Value = serde_json::from_str(text).ok()?;
+            let mut value = &root;
+            for seg in &segs[i..] {
+                value = value.as_object()?.get(*seg)?;
+            }
+            return Some(json_to_text(value));
+        }
+        None
+    }
+
+    /// The whole context for `{{ ctx }}`: the bare names and `steps`.
+    fn whole_context_text(&self) -> String {
+        let mut map: serde_json::Map<String, serde_json::Value> = self
+            .variables
+            .iter()
+            .filter(|(k, _)| !k.contains('.'))
+            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+            .collect();
+        let steps = self
+            .step_results
+            .iter()
+            .map(|(k, v)| {
+                let value = serde_json::from_str(v).unwrap_or_else(|_| serde_json::Value::String(v.clone()));
+                (k.clone(), value)
+            })
+            .collect();
+        map.insert("steps".to_string(), serde_json::Value::Object(steps));
+        serde_json::Value::Object(map).to_string()
+    }
+
     /// Prepare a join's context: keep this (the arriving branch's) variables,
     /// add every result the run recorded since (sibling branches included,
     /// as the server's join sees all its upstreams' results) and take the
@@ -3431,6 +3645,76 @@ workflow:
         // A re-run (back-edge) of an earlier step becomes the latest.
         ctx.set_step_result("step_3".into(), "again".into());
         assert_eq!(ctx.last_result(), Some("again".into()));
+    }
+
+    #[test]
+    fn guard_references_are_the_names_outside_literals_and_filters() {
+        assert_eq!(
+            guard_references("{{ fetch and not cfg.a.b }} {{ x | lower }} {{ 'ctx' == y.z. }}"),
+            vec!["fetch", "cfg.a.b", "x", "y.z"]
+        );
+        assert_eq!(
+            guard_references("fetch == 'a' or event.name"),
+            vec!["fetch", "event.name"]
+        );
+    }
+
+    /// noetl/cli#132: what a guard sees beyond the local context, with the
+    /// server's values (orchestrate-core `build_context`, `with_ctx_shims`).
+    #[test]
+    fn guards_see_the_names_the_server_binds() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let guard = |ctx: &ExecutionContext, g: &str| runner.evaluate_guard(g, ctx).unwrap();
+        let mut ctx = ExecutionContext::new();
+
+        // Bare step: the result object with a `data` copy; unbound before it ran.
+        assert!(!guard(&ctx, "{{ fetch }}"));
+        ctx.set_step_result("fetch".into(), r#"{"x":{"a":{"b":{"c":{"d":{"e":"deep"}}}}}}"#.into());
+        ctx.set_step_result("empty".into(), "{}".into());
+        ctx.set_step_result("flag".into(), "false".into());
+        assert!(guard(&ctx, "{{ fetch }}"));
+        assert!(
+            guard(&ctx, "{{ empty }}"),
+            "the server's `{{}}` gains `data`, so it is truthy"
+        );
+        assert!(!guard(&ctx, "{{ flag }}"));
+        let vars = ctx.guard_variables("{{ empty }}", false);
+        assert_eq!(vars["empty"], r#"{"data":{}}"#);
+
+        // Deep paths, below the bind depth, from the step result and the workload.
+        assert!(!ctx.variables.contains_key("fetch.x.a.b.c.d.e"));
+        assert!(guard(&ctx, "{{ fetch.x.a.b.c.d.e == 'deep' }}"));
+        assert!(!guard(&ctx, "{{ fetch.x.a.b.c.d.missing }}"));
+        let cfg = serde_json::json!({"a": {"b": {"c": {"d": {"e": {"f": 1}}}}}});
+        ctx.bind("cfg", &cfg);
+        assert!(guard(&ctx, "{{ cfg.a.b.c.d.e.f }}"));
+        assert_eq!(
+            ctx.guard_variables("{{ cfg.a.b.c.d.e }}", false)["cfg.a.b.c.d.e"],
+            r#"{"f":1}"#
+        );
+
+        // `path`, `workload` and `ctx`.
+        assert!(!guard(&ctx, "{{ path }}"));
+        ctx.metadata_path = Some("tests/p".into());
+        assert!(guard(&ctx, "{{ path == 'tests/p' }}"));
+        assert!(guard(&ctx, "{{ workload }}"), "no workload: the whole context");
+        ctx.workload_text = Some("{}".into());
+        assert!(!guard(&ctx, "{{ workload }}"), "an empty workload renders `{{}}`");
+        assert!(guard(&ctx, "{{ ctx }}"));
+
+        // A bound name keeps its binding; nothing extra means no copy.
+        ctx.set_variable("path".into(), "mine".into());
+        assert!(guard(&ctx, "{{ path == 'mine' }}"));
+        assert!(matches!(ctx.guard_variables("{{ path }}", false), Cow::Borrowed(_)));
+
+        // `event` only on a completed loop step's arcs, replacing any binding.
+        ctx.set_variable("event".into(), "other".into());
+        ctx.set_variable("event.kind".into(), "x".into());
+        assert!(!runner.evaluate_guard("{{ event.name == 'loop.done' }}", &ctx).unwrap());
+        assert!(runner
+            .evaluate_guard_at("{{ event.name == 'loop.done' }}", &ctx, true)
+            .unwrap());
+        assert!(!runner.evaluate_guard_at("{{ event.kind }}", &ctx, true).unwrap());
     }
 
     #[test]

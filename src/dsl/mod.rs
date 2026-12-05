@@ -1049,8 +1049,13 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
         // Guards mixing `{{ }}` with text are truthy text on the server (r10 #2).
         warnings.extend(guards::mixed_guard_findings(steps));
         // Guards naming what the server binds and the local runtime does not
-        // (owner decision P12c).
-        warnings.extend(guards::unbound_guard_findings(doc.get("workload"), steps, &names));
+        // (owner decision P12c; what is left after noetl/cli#132).
+        warnings.extend(guards::unbound_guard_findings(
+            doc.get("workload"),
+            steps,
+            &names,
+            core.metadata.path.is_some(),
+        ));
     }
 
     // Root `keychain:` (review r5 #1): canonical, but the local runtime has no
