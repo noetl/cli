@@ -329,14 +329,36 @@ async fn a_list_of_bare_names_runs_every_one() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Pins today's local fan-out semantics for a diamond
-/// (`start -> [left, right]`, `left -> right`): targets run one after another
-/// in the same context, and `right`, reached twice, runs twice.  The server
-/// runs the branches in parallel and runs `right` once.  Matching that is
-/// runtime parity, plan issue #6 PR 4 (shared core); when it lands, this test
-/// changes to expect `right` once.
+/// A shell step that appends to `<out>/<name>_HITS`, after checking that
+/// each of `after`'s markers exists (so it fails if it runs too early).
+fn join_body(name: &str, after: &[&str]) -> String {
+    let checks: String = after
+        .iter()
+        .map(|m| format!("test -f \"{{{{ workload.out }}}}/{m}\"\n          "))
+        .collect();
+    format!(
+        r#"    tool:
+      kind: shell
+      cmds:
+        - |
+          set -eu
+          {checks}echo hit >> "{{{{ workload.out }}}}/{name}_HITS"
+"#
+    )
+}
+
+fn hits(dir: &Path, name: &str) -> usize {
+    std::fs::read_to_string(dir.join(format!("{name}_HITS")))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+/// A diamond (`start -> [left, right]`, `left -> right`): `right` has two
+/// forward upstreams, so it is a join.  The server's reduce barrier runs it
+/// once, after both upstreams; so does the local runtime (Codex r4 finding 6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_fan_out_runs_a_diamond_join_twice() {
+async fn local_fan_out_runs_a_diamond_join_once_after_its_upstreams() {
     let dir = scratch("diamond");
     let mut yaml = header("dialect_diamond", &dir);
     yaml.push_str("  - step: start\n");
@@ -344,23 +366,102 @@ async fn local_fan_out_runs_a_diamond_join_twice() {
     yaml.push_str("    next: [left, right]\n  - step: left\n");
     yaml.push_str(&touch("LEFT"));
     yaml.push_str("    next: right\n  - step: right\n");
-    yaml.push_str(
-        r#"    tool:
-      kind: shell
-      cmds:
-        - echo hit >> "{{ workload.out }}/RIGHT_HITS"
-"#,
-    );
+    yaml.push_str(&join_body("RIGHT", &["STARTED", "LEFT"]));
     let pb = dir.join("playbook.yaml");
     std::fs::write(&pb, yaml).unwrap();
 
     let outcome = run_ok(pb);
     let steps: Vec<&str> = outcome.executed_steps.iter().map(String::as_str).collect();
-    // `executed_steps` records each step's first run only, so the repeat
-    // shows in the marker file, not here.
     assert_eq!(steps, vec!["start", "left", "right"]);
-    let hits = std::fs::read_to_string(dir.join("RIGHT_HITS")).unwrap();
-    assert_eq!(hits.lines().count(), 2, "right ran {hits:?}");
+    assert_eq!(hits(&dir, "RIGHT"), 1, "right must run exactly once");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A loop back-edge into a join (`check -> right`) re-runs it, like the
+/// server's loop re-entry; the fan-in arrivals still run it only once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loop_back_edge_re_arms_the_join_for_the_next_pass() {
+    let dir = scratch("join-loop");
+    let mut yaml = header("dialect_join_loop", &dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str("    next: [left, right]\n  - step: left\n");
+    yaml.push_str(&touch("LEFT"));
+    yaml.push_str("    next: right\n  - step: right\n");
+    yaml.push_str(&join_body("RIGHT", &["LEFT"]));
+    yaml.push_str(
+        r#"    next: check
+  - step: check
+    tool:
+      kind: shell
+      cmds:
+        - wc -l < "{{ workload.out }}/RIGHT_HITS" | tr -d ' '
+    next:
+      spec: {mode: exclusive}
+      arcs:
+        - step: right
+          when: "{{ check.result == '1' }}"
+        - step: done
+  - step: done
+"#,
+    );
+    yaml.push_str(&touch("DONE"));
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+
+    let outcome = run_ok(pb);
+    assert_eq!(hits(&dir, "RIGHT"), 2, "one fan-in run plus one loop pass");
+    let steps: Vec<&str> = outcome.executed_steps.iter().map(String::as_str).collect();
+    assert_eq!(steps, vec!["start", "left", "right", "check", "done"]);
+    assert!(dir.join("DONE").exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Fan-in across nested fan-outs (`start -> [a, b]`, `a -> [c, d]`,
+/// `c, d, b -> join`, `join -> tail`): `join` runs once, after all three
+/// upstreams, sees every upstream's result, and its successor runs once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nested_fan_in_runs_the_join_once_with_every_upstream_result() {
+    let dir = scratch("fan-in");
+    let mut yaml = header("dialect_fan_in", &dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str("    next: [a, b]\n  - step: a\n");
+    yaml.push_str(&touch("A"));
+    yaml.push_str("    next: [c, d]\n  - step: c\n");
+    yaml.push_str(&touch("C"));
+    yaml.push_str("    next: join\n  - step: d\n");
+    yaml.push_str(&touch("D"));
+    yaml.push_str("    next: join\n  - step: b\n");
+    yaml.push_str(&touch("B"));
+    yaml.push_str("    next: join\n  - step: join\n");
+    yaml.push_str(
+        r#"    tool:
+      kind: shell
+      cmds:
+        - |
+          set -eu
+          test -f "{{ workload.out }}/B"
+          test -f "{{ workload.out }}/C"
+          test -f "{{ workload.out }}/D"
+          echo "{{ b.result }}/{{ c.result }}/{{ d.result }}" > "{{ workload.out }}/SEEN"
+          echo hit >> "{{ workload.out }}/JOIN_HITS"
+"#,
+    );
+    yaml.push_str("    next: tail\n  - step: tail\n");
+    yaml.push_str(&join_body("TAIL", &["SEEN"]));
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+
+    let outcome = run_ok(pb);
+    let steps: Vec<&str> = outcome.executed_steps.iter().map(String::as_str).collect();
+    assert_eq!(steps, vec!["start", "a", "c", "d", "b", "join", "tail"]);
+    assert_eq!(hits(&dir, "JOIN"), 1, "join must run exactly once");
+    assert_eq!(hits(&dir, "TAIL"), 1, "the join's successor must run once");
+    let seen = std::fs::read_to_string(dir.join("SEEN")).unwrap();
+    for marker in ["B", "C", "D"] {
+        assert!(seen.contains(marker), "join saw {seen:?}, missing {marker}");
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 

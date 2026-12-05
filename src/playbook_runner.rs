@@ -2,11 +2,12 @@ use anyhow::{Context, Result};
 #[cfg(feature = "duckdb-integration")]
 use duckdb::{params, Connection};
 use serde_yaml;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 #[cfg(not(feature = "duckdb-integration"))]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use crate::dsl::{self, LocalPlaybook, LocalStepTool};
 use noetl_orchestrate_core::playbook::{NextSpec, Step};
@@ -273,6 +274,94 @@ impl NextMode {
     }
 }
 
+/// The workflow's fan-in steps, computed like the server's reduce barrier
+/// (orchestrate-core `orchestrator.rs`, `build_incoming_arcs`): a step with
+/// more than one *forward* upstream `next` arc is a join; an arc `u -> t`
+/// where `t` reaches `u` again is a loop back-edge and does not count.
+#[derive(Debug, Default)]
+struct JoinPlan {
+    joins: HashSet<String>,
+    /// Forward-reachable steps from each step (one or more hops).
+    reach: HashMap<String, HashSet<String>>,
+}
+
+impl JoinPlan {
+    fn new(workflow: &[Step]) -> Self {
+        let names: HashSet<&str> = workflow.iter().map(|s| s.step.as_str()).collect();
+        let targets: HashMap<&str, Vec<String>> = workflow
+            .iter()
+            .map(|s| {
+                let t: Vec<String> = match &s.next {
+                    None => Vec::new(),
+                    Some(NextSpec::Single(n)) => vec![n.clone()],
+                    Some(NextSpec::List(ns)) => ns.clone(),
+                    Some(NextSpec::Router(r)) => r.arcs.iter().map(|a| a.step.clone()).collect(),
+                    Some(NextSpec::Targets(ts)) => ts.iter().map(|t| t.step.clone()).collect(),
+                };
+                (
+                    s.step.as_str(),
+                    t.into_iter().filter(|t| names.contains(t.as_str())).collect(),
+                )
+            })
+            .collect();
+        let mut reach: HashMap<String, HashSet<String>> = HashMap::new();
+        for s in &names {
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut stack: Vec<&str> = targets[s].iter().map(String::as_str).collect();
+            while let Some(n) = stack.pop() {
+                if seen.insert(n.to_string()) {
+                    stack.extend(targets[n].iter().map(String::as_str));
+                }
+            }
+            reach.insert(s.to_string(), seen);
+        }
+        let mut incoming: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for (u, ts) in &targets {
+            for t in ts {
+                if !reach[t.as_str()].contains(*u) {
+                    incoming.entry(t.as_str()).or_default().insert(u);
+                }
+            }
+        }
+        let joins = incoming
+            .into_iter()
+            .filter(|(_, ups)| ups.len() > 1)
+            .map(|(t, _)| t.to_string())
+            .collect();
+        JoinPlan { joins, reach }
+    }
+
+    /// `producer -> step` is a join arrival (not a loop back-edge).
+    fn is_join_arrival(&self, producer: &str, step: &str) -> bool {
+        self.joins.contains(step) && !self.reach.get(step).is_some_and(|r| r.contains(producer))
+    }
+}
+
+/// A join reached by a fan-out branch, waiting for the other branches.
+struct PendingJoin {
+    step: String,
+    /// Completion tick of the upstream that delivered this arrival; the
+    /// latest one wins, as the server dispatches the join from the pass of
+    /// its last upstream to complete.
+    tick: u64,
+    /// That branch's context, with the arrival's transition applied.
+    context: ExecutionContext,
+}
+
+/// Per-run fan-in bookkeeping (see [`PlaybookRunner::enter_step`]).
+#[derive(Default)]
+struct JoinState {
+    plan: JoinPlan,
+    /// `Some` while a fan-out is in progress: arrivals at joins queue here
+    /// and run once, after every branch of the outermost fan-out.
+    queue: Option<Vec<PendingJoin>>,
+    /// Joins already dispatched: never dispatched again (server: "already
+    /// done, skipping"), except through a loop back-edge.
+    done: HashSet<String>,
+    tick: u64,
+    completed_at: HashMap<String, u64>,
+}
+
 /// One transition that fired, ready to run.
 struct Transition {
     step: String,
@@ -315,6 +404,8 @@ pub struct PlaybookRunner {
     /// successful provider-step apply, the emitted `provider_fact` is appended
     /// as JSONL (sensitive identifiers masked).  `None` disables persistence.
     facts_out: Option<PathBuf>,
+    /// Fan-in state of the current `run()` (reset at its start).
+    joins: Mutex<JoinState>,
 }
 
 impl PlaybookRunner {
@@ -330,6 +421,7 @@ impl PlaybookRunner {
             strict: false,
             emit_json: false,
             facts_out: None,
+            joins: Mutex::new(JoinState::default()),
         }
     }
 
@@ -456,6 +548,10 @@ impl PlaybookRunner {
         // Includes the `executor:` requirements against the local runtime's
         // capabilities (`preflight_local`).
         let playbook = self.load(&content)?;
+        *self.join_state() = JoinState {
+            plan: JoinPlan::new(&playbook.core.workflow),
+            ..Default::default()
+        };
 
         let name = playbook.core.name().to_string();
         if !self.quiet {
@@ -583,6 +679,109 @@ impl PlaybookRunner {
         Ok(outcome)
     }
 
+    fn join_state(&self) -> std::sync::MutexGuard<'_, JoinState> {
+        self.joins.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Follow the arc `producer -> step`.  A fan-in step (a join, see
+    /// [`JoinPlan`]) runs once per run, like on the server, whose reduce
+    /// barrier defers a join until every live upstream is terminal and then
+    /// dispatches it once ("already done, skipping" for later arrivals):
+    ///
+    /// - while a fan-out is in progress, an arrival is recorded instead of
+    ///   run; the outermost fan-out runs each recorded join after all its
+    ///   branches ([`Self::drain_joins`]), with the context of the arrival
+    ///   whose upstream completed last;
+    /// - outside a fan-out the first arrival runs it at once;
+    /// - a join already dispatched is not run again, except through a loop
+    ///   back-edge, which re-arms the joins of the loop body.
+    fn enter_step(
+        &self,
+        playbook: &LocalPlaybook,
+        producer: &str,
+        step: &str,
+        context: &mut ExecutionContext,
+    ) -> Result<()> {
+        let run_now = {
+            let mut guard = self.join_state();
+            let st = &mut *guard;
+            if st.plan.reach.get(step).is_some_and(|r| r.contains(producer)) {
+                // Loop back-edge: the loop body runs again, joins included.
+                let body = &st.plan.reach[step];
+                st.done.retain(|j| j != step && !body.contains(j));
+            }
+            if !st.plan.is_join_arrival(producer, step) {
+                true
+            } else if st.done.contains(step) {
+                if self.verbose && !self.quiet {
+                    eprintln!("  join '{step}' already ran, skipping the arrival from '{producer}'");
+                }
+                false
+            } else if let Some(queue) = st.queue.as_mut() {
+                let tick = st.completed_at.get(producer).copied().unwrap_or(st.tick);
+                match queue.iter_mut().find(|p| p.step == step) {
+                    Some(p) if tick >= p.tick => {
+                        p.tick = tick;
+                        p.context = context.fork();
+                    }
+                    Some(_) => {}
+                    None => queue.push(PendingJoin {
+                        step: step.to_string(),
+                        tick,
+                        context: context.fork(),
+                    }),
+                }
+                false
+            } else {
+                st.done.insert(step.to_string());
+                true
+            }
+        };
+        if run_now {
+            self.execute_step(playbook, step, context)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Run the joins recorded during the outermost fan-out, each once, in
+    /// dependency order (a join is not run while another pending join can
+    /// still reach it).  Each runs on its arriving branch's variables plus
+    /// every result recorded so far; what it records merges back into
+    /// `context`.  Arrivals at further joins made meanwhile are queued and
+    /// drained here too.
+    fn drain_joins(&self, playbook: &LocalPlaybook, context: &mut ExecutionContext) -> Result<()> {
+        loop {
+            let pending = {
+                let mut guard = self.join_state();
+                let st = &mut *guard;
+                let Some(queue) = st.queue.as_mut() else {
+                    return Ok(());
+                };
+                if queue.is_empty() {
+                    return Ok(());
+                }
+                let reach = &st.plan.reach;
+                let idx = (0..queue.len())
+                    .find(|&i| {
+                        !queue
+                            .iter()
+                            .enumerate()
+                            .any(|(j, p)| j != i && reach.get(&p.step).is_some_and(|r| r.contains(&queue[i].step)))
+                    })
+                    .unwrap_or(0);
+                let pending = queue.remove(idx);
+                st.done.insert(pending.step.clone());
+                pending
+            };
+            let mut join_ctx = pending.context;
+            join_ctx.adopt_results(context);
+            let base = join_ctx.fork();
+            self.execute_step(playbook, &pending.step, &mut join_ctx)?;
+            context.absorb_outcome(&base, join_ctx);
+        }
+    }
+
     fn execute_step(&self, playbook: &LocalPlaybook, step_name: &str, context: &mut ExecutionContext) -> Result<()> {
         // A defined `end` step (aggregator / cleanup) runs like any other
         // step, as on the server (orchestrate-core `orchestrator.rs`: "If
@@ -624,7 +823,7 @@ impl PlaybookRunner {
                     .filter(|t| t.step != "end")
                 {
                     self.apply_transition(&t, context);
-                    self.execute_step(playbook, &t.step, context)?;
+                    self.enter_step(playbook, step_name, &t.step, context)?;
                 }
                 return Ok(());
             }
@@ -648,6 +847,12 @@ impl PlaybookRunner {
         };
         if let Some(result_json) = &step_result {
             context.set_step_result(step_name.to_string(), result_json.clone());
+        }
+        {
+            let mut st = self.join_state();
+            st.tick += 1;
+            let tick = st.tick;
+            st.completed_at.insert(step_name.to_string(), tick);
         }
 
         // Step `vars` (deprecated; the server ignores it, the local runtime
@@ -701,7 +906,7 @@ impl PlaybookRunner {
                 1 => {
                     let t = &transitions[0];
                     self.apply_transition(t, context);
-                    self.execute_step(playbook, &t.step, context)?;
+                    self.enter_step(playbook, step_name, &t.step, context)?;
                 }
                 // Fan-out: the server clones the producing step's context per
                 // transition (orchestrate-core `orchestrator.rs`,
@@ -712,15 +917,35 @@ impl PlaybookRunner {
                 // (step results, executed order, last result) is merged back.
                 // Every branch forks from ONE snapshot of the producer taken
                 // before the first branch runs, so a later branch never sees
-                // an earlier sibling's results (review r2).
+                // an earlier sibling's results (review r2).  A join reached by
+                // the branches waits and runs once, afterwards
+                // ([`Self::enter_step`], [`Self::drain_joins`]).
                 _ => {
-                    let snapshot = context.fork();
-                    for t in &transitions {
-                        let mut branch = snapshot.fork();
-                        self.apply_transition(t, &mut branch);
-                        self.execute_step(playbook, &t.step, &mut branch)?;
-                        context.absorb_outcome(&snapshot, branch);
+                    let owner = {
+                        let mut st = self.join_state();
+                        let owner = st.queue.is_none();
+                        if owner {
+                            st.queue = Some(Vec::new());
+                        }
+                        owner
+                    };
+                    let res = (|| -> Result<()> {
+                        let snapshot = context.fork();
+                        for t in &transitions {
+                            let mut branch = snapshot.fork();
+                            self.apply_transition(t, &mut branch);
+                            self.enter_step(playbook, step_name, &t.step, &mut branch)?;
+                            context.absorb_outcome(&snapshot, branch);
+                        }
+                        if owner {
+                            self.drain_joins(playbook, context)?;
+                        }
+                        Ok(())
+                    })();
+                    if owner {
+                        self.join_state().queue = None;
                     }
+                    res?;
                 }
             }
         }
@@ -2643,16 +2868,23 @@ impl ExecutionContext {
     fn set_step_result(&mut self, step_name: String, result: String) {
         // Track the first-time execution of this step. set_step_result
         // is called per-step at most once in normal flow; if it gets
-        // re-called (re-entry, fan-in fan-out edge case) we keep the
-        // first occurrence for the outcome's executed_steps order.
+        // re-called (loop re-entry) we keep the first occurrence for the
+        // outcome's executed_steps order.
         if !self.executed_steps.iter().any(|s| s == &step_name) {
             self.executed_steps.push(step_name.clone());
         }
-        // A JSON object result's fields are reachable as `<step>.<field>`
-        // (the server's `{{ step_name.field }}`); `<step>.result` stays the
-        // whole result.
+        self.bind_result(&step_name, &result);
+        self.step_results.insert(step_name.clone(), result);
+        self.last_result_step = Some(step_name);
+        self.completions += 1;
+    }
+
+    /// Bind a step result's variables: `<step>.result` is the whole result,
+    /// and a JSON object result's fields are reachable as `<step>.<field>`
+    /// (the server's `{{ step_name.field }}`).
+    fn bind_result(&mut self, step_name: &str, result: &str) {
         if result.trim_start().starts_with('{') {
-            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&result) {
+            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(result) {
                 for (k, v) in &map {
                     if k == "result" {
                         continue;
@@ -2663,17 +2895,68 @@ impl ExecutionContext {
                 }
             }
         }
-        self.step_results.insert(step_name.clone(), result.clone());
-        self.last_result_step = Some(step_name.clone());
-        self.completions += 1;
-        // Also set as variable for easy access
-        self.variables.insert(format!("{}.result", step_name), result);
+        self.variables.insert(format!("{step_name}.result"), result.to_string());
+    }
+
+    /// Prepare a join's context: keep this (the arriving branch's) variables,
+    /// add every result the run recorded since (sibling branches included,
+    /// as the server's join sees all its upstreams' results) and take the
+    /// run bookkeeping from `run`, so [`Self::absorb_outcome`] afterwards
+    /// merges back only what the join and its successors did.
+    fn adopt_results(&mut self, run: &Self) {
+        for (name, value) in &run.step_results {
+            if self.step_results.get(name) != Some(value) {
+                self.bind_result(name, value);
+                self.step_results.insert(name.clone(), value.clone());
+            }
+        }
+        self.executed_steps = run.executed_steps.clone();
+        self.last_result_step = run.last_result_step.clone();
+        self.completions = run.completions;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_plan_counts_forward_upstreams_only() {
+        let yaml = r#"apiVersion: noetl.io/v2
+kind: Playbook
+metadata: {name: joins, path: tests/joins}
+workflow:
+  - step: start
+    tool: {kind: shell, cmds: ["echo s"]}
+    next: [left, right]
+  - step: left
+    tool: {kind: shell, cmds: ["echo l"]}
+    next: right
+  - step: right
+    tool: {kind: shell, cmds: ["echo r"]}
+    next: check
+  - step: check
+    tool: {kind: shell, cmds: ["echo c"]}
+    next:
+      spec: {mode: exclusive}
+      arcs:
+        - step: right
+          when: "{{ false }}"
+        - step: done
+  - step: done
+    tool: {kind: shell, cmds: ["echo d"]}
+"#;
+        let pb = crate::dsl::load_local(yaml).expect("loads");
+        let plan = JoinPlan::new(&pb.core.workflow);
+        // `right` has two forward upstreams (`start`, `left`); its third,
+        // `check`, is a loop back-edge (right reaches check), as on the
+        // server's `build_incoming_arcs`.
+        assert_eq!(plan.joins, HashSet::from(["right".to_string()]));
+        assert!(plan.is_join_arrival("left", "right"));
+        assert!(plan.is_join_arrival("start", "right"));
+        assert!(!plan.is_join_arrival("check", "right"));
+        assert!(!plan.is_join_arrival("right", "check"));
+    }
 
     #[test]
     fn last_result_is_the_most_recent_completion() {

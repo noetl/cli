@@ -259,10 +259,17 @@ key of the shared grammar and is accepted without a warning.
   `<=`, `>=`) is not evaluated locally: the run stops with an error naming
   the condition, rather than taking the branch silently. Write the condition
   with `==` / `!=` / `in`, or run the playbook with `--runtime distributed`.
-- Fan-out branches run one after another, not in parallel, and a step
-  reached by two branches (a diamond) runs twice; the server runs it once.
-  Each branch gets its own copy of the context, as on the server, so target
-  `args`, arc `set` and a branch's step `set` never reach a sibling.
+- Fan-out branches run one after another, not in parallel. Each branch gets
+  its own copy of the context, as on the server, so target `args`, arc `set`
+  and a branch's step `set` never reach a sibling.
+- A join (a step with more than one forward upstream `next` arc, as in a
+  diamond `start -> [left, right]`, `left -> right`) runs once, after all the
+  fan-out's branches, like the server's reduce barrier. It sees every
+  upstream's result and runs on the variables of the branch whose upstream
+  finished last. A loop back-edge into a step does not make it a join and
+  re-runs it, as on the server. A diamond that lies on a loop cycle is not a
+  join (the server's barrier ignores it too) and runs once per arrival.
+  Deprecated `case:` routes are not joined.
 
 When a step's `when:` is false, the step is skipped (no tool, no `set`) and
 its own `next` is followed, taking the first matching transition only, as on
