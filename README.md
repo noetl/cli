@@ -101,7 +101,6 @@ noetl run hello.yaml
 - **Conditional Flow** - Dynamic routing with case/when/then/else
 - **Playbook Composition** - Call sub-playbooks for modularity
 - **Legacy Server/Worker Cleanup** - Stop processes left by the old Python server/worker (the server and worker themselves are `noetl-control-plane` / `noetl-worker`)
-- **Kubernetes Operations** - Deploy to K8s clusters
 - **Database Management** - Initialize and validate schemas
 
 ## Usage
@@ -144,8 +143,12 @@ Ways to get them running:
   # from a noetl/ops checkout
   scripts/local-build/noetl-local-build.sh --repos server,worker
   ```
-- **Deploy to Kubernetes (kind or GKE)** with noetl/ops
-  `automation/development/noetl.yaml`.
+- **Deploy to a local kind cluster** with the noetl/ops playbook
+  `automation/development/noetl.yaml` (kind only; it refuses GKE and other
+  managed-Kubernetes contexts).
+- **Deploy to GKE** with the noetl/ops Rust-stack manifests in
+  `ci/manifests/noetl/` (the `*-prod.yaml` files), described in
+  `automation/gcp_gke/README.md`.
 
 Both binaries need `NOETL_COMMAND_BUS`, `NOETL_EVENT_BUS` and the EHDB addresses
 in their environment. There are no defaults; see the noetl/ops deployment for a
@@ -201,35 +204,14 @@ The build command:
 - Saves the tag to `.noetl_last_build_tag.txt` for deployment use
 - Streams build output to console
 
-### Kubernetes Management
+### Kubernetes Deployment
 
-Deploy NoETL to kind cluster:
-```bash
-noetl k8s deploy
-```
+The CLI no longer deploys NoETL to Kubernetes. The old `noetl k8s` commands are
+deprecated and hidden from `--help`. They built a CLI-only image and expected
+manifests that are not in this repository. Use noetl/ops instead:
 
-Remove NoETL from cluster:
-```bash
-noetl k8s remove
-```
-
-Rebuild and redeploy:
-```bash
-noetl k8s redeploy
-noetl k8s redeploy --no-cache  # Rebuild without cache
-```
-
-Full reset (schema reset + redeploy + test setup):
-```bash
-noetl k8s reset
-noetl k8s reset --no-cache  # Reset with clean build
-```
-
-The k8s commands:
-- `deploy`: Applies Kubernetes manifests to kind cluster
-- `remove`: Deletes NoETL resources from cluster
-- `redeploy`: Builds image, loads to kind, and deploys
-- `reset`: Full workflow - resets database schema, redeploys, runs test setup
+- kind: `automation/development/noetl.yaml`
+- GKE: `ci/manifests/noetl/*-prod.yaml` (see `automation/gcp_gke/README.md`)
 
 ### Configuration and Contexts
 
@@ -573,8 +555,9 @@ COPY --from=rust-builder /build/target/release/noetl /usr/local/bin/noetl
 The `noetl` CLI is not the server or worker entrypoint in Kubernetes. The server
 and worker deployments run the Rust binaries `noetl-control-plane` and
 `noetl-worker` directly. Their manifests and environment (`NOETL_COMMAND_BUS`,
-`NOETL_EVENT_BUS`, EHDB addresses) live in noetl/ops; deploy with
-`automation/development/noetl.yaml`. On kind (`ci/manifests/kind/noetl`), that
+`NOETL_EVENT_BUS`, EHDB addresses) live in noetl/ops. On GKE they are the
+Rust-stack manifests `ci/manifests/noetl/*-prod.yaml`. On kind
+(`ci/manifests/kind/noetl`), deploy with `automation/development/noetl.yaml`. That
 playbook builds the server and worker images natively on the host, loads them
 into the cluster as `localhost/...` images and points the deployments at those
 tags; it does not pull them from a registry.
@@ -586,11 +569,10 @@ Common operations with the `noetl` CLI:
 | Operation | Command |
 |-----------|---------|
 | Build Docker image | `noetl build` |
-| Deploy to K8s | `noetl k8s deploy` |
-| Redeploy to K8s | `noetl k8s redeploy` |
-| Reset K8s deployment | `noetl k8s reset` |
-| Start server | `noetl-control-plane` (or deploy with noetl/ops `automation/development/noetl.yaml`) |
-| Start worker | `noetl-worker` (or deploy with noetl/ops `automation/development/noetl.yaml`) |
+| Deploy to kind | noetl/ops `automation/development/noetl.yaml` |
+| Deploy to GKE | noetl/ops `ci/manifests/noetl/*-prod.yaml` (see `automation/gcp_gke/README.md`) |
+| Start server | `noetl-control-plane` (or deploy with noetl/ops, as above) |
+| Start worker | `noetl-worker` (or deploy with noetl/ops, as above) |
 | Initialize DB schema | `noetl db init` (against a running server) |
 | Execution status | `noetl status <execution_id>` |
 

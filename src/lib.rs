@@ -518,7 +518,8 @@ enum Commands {
     /// directly (it ships next to `noetl` in CLI release archives when
     /// available, or build it with noetl/ops
     /// `scripts/local-build/noetl-local-build.sh --repos server,worker`), or
-    /// deploy with noetl/ops `automation/development/noetl.yaml`.
+    /// deploy with noetl/ops: `automation/development/noetl.yaml` (kind only)
+    /// or `ci/manifests/noetl/*-prod.yaml` (GKE).
     /// `noetl server start` was removed together with the Python server.
     ///
     /// Examples:
@@ -535,7 +536,8 @@ enum Commands {
     /// (it ships next to `noetl` in CLI release archives when available, or
     /// build it with noetl/ops
     /// `scripts/local-build/noetl-local-build.sh --repos server,worker`), or
-    /// deploy with noetl/ops `automation/development/noetl.yaml`.
+    /// deploy with noetl/ops: `automation/development/noetl.yaml` (kind only)
+    /// or `ci/manifests/noetl/*-prod.yaml` (GKE).
     /// `noetl worker start` was removed together with the Python worker.
     ///
     /// Examples:
@@ -570,13 +572,12 @@ enum Commands {
         #[arg(long)]
         platform: Option<String>,
     },
-    /// Kubernetes deployment management
-    /// Examples:
-    ///     noetl k8s deploy
-    ///     noetl k8s redeploy
-    ///     noetl k8s reset
-    ///     noetl k8s remove
-    #[command(verbatim_doc_comment)]
+    /// Deprecated Kubernetes deployment management (hidden from help)
+    ///
+    /// These commands build a CLI-only image and expect manifests that are not
+    /// in this repository. Deploy the Rust server and worker with noetl/ops
+    /// instead (see K8S_DEPRECATION_WARNING).
+    #[command(verbatim_doc_comment, hide = true)]
     K8s {
         #[command(subcommand)]
         command: K8sCommand,
@@ -3344,20 +3345,23 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Some(Commands::Build { no_cache, platform }) => {
             build_docker_image(no_cache, platform).await?;
         }
-        Some(Commands::K8s { command }) => match command {
-            K8sCommand::Deploy => {
-                k8s_deploy().await?;
+        Some(Commands::K8s { command }) => {
+            eprintln!("{K8S_DEPRECATION_WARNING}");
+            match command {
+                K8sCommand::Deploy => {
+                    k8s_deploy().await?;
+                }
+                K8sCommand::Remove => {
+                    k8s_remove().await?;
+                }
+                K8sCommand::Redeploy { no_cache, platform } => {
+                    k8s_redeploy(no_cache, platform).await?;
+                }
+                K8sCommand::Reset { no_cache, platform } => {
+                    k8s_reset(no_cache, platform).await?;
+                }
             }
-            K8sCommand::Remove => {
-                k8s_remove().await?;
-            }
-            K8sCommand::Redeploy { no_cache, platform } => {
-                k8s_redeploy(no_cache, platform).await?;
-            }
-            K8sCommand::Reset { no_cache, platform } => {
-                k8s_reset(no_cache, platform).await?;
-            }
-        },
+        }
         Some(Commands::Cleanup {
             older_than_minutes,
             dry_run,
@@ -6998,7 +7002,8 @@ fn retired_start_error(component: LegacyComponent, init_db: bool) -> anyhow::Err
          Run the Rust binary `{bin}` instead:\n\
          \x20 - it ships next to `noetl` in the CLI release archives and the .deb when available for your platform;\n\
          \x20 - or build it with noetl/ops: scripts/local-build/noetl-local-build.sh --repos server,worker\n\
-         \x20 - or deploy server and worker together with noetl/ops: automation/development/noetl.yaml\n\
+         \x20 - or deploy server and worker together with noetl/ops: automation/development/noetl.yaml (kind only),\n\
+         \x20   or ci/manifests/noetl/*-prod.yaml on GKE (see automation/gcp_gke/README.md)\n\
          \n\
          `noetl-control-plane` and `noetl-worker` need NOETL_COMMAND_BUS, NOETL_EVENT_BUS and the EHDB \
          addresses in their environment; there are no defaults.",
@@ -7605,8 +7610,20 @@ async fn build_docker_image(no_cache: bool, platform: Option<String>) -> Result<
 }
 
 // ============================================================================
-// Kubernetes Commands
+// Kubernetes Commands (deprecated, hidden from help)
 // ============================================================================
+
+/// Printed before any `noetl k8s ...` subcommand runs. The commands are kept
+/// for existing callers, but they build a CLI-only image and expect
+/// `ci/manifests/noetl` in the current directory, so they do not deploy the
+/// Rust server and worker.
+const K8S_DEPRECATION_WARNING: &str = "\
+WARNING: `noetl k8s` is deprecated and will be removed. It builds a CLI-only image \
+and applies ci/manifests/noetl from the current directory; it does not deploy the \
+Rust server (`noetl-control-plane`) and worker (`noetl-worker`).
+Deploy with noetl/ops instead:
+  - kind: automation/development/noetl.yaml (kind only)
+  - GKE:  ci/manifests/noetl/*-prod.yaml (see automation/gcp_gke/README.md)";
 
 async fn k8s_deploy() -> Result<()> {
     println!("Deploying NoETL to Kubernetes...");
@@ -9749,6 +9766,39 @@ mod tests {
                 .collect();
             assert_eq!(visible, vec!["stop".to_string()], "{group} must only list stop");
         }
+    }
+
+    #[test]
+    fn help_does_not_list_k8s_but_it_still_parses() {
+        use clap::CommandFactory;
+        let mut cmd = crate::Cli::command();
+        for help in [cmd.render_help().to_string(), cmd.render_long_help().to_string()] {
+            assert!(
+                !help.lines().any(|l| l.trim_start().starts_with("k8s")),
+                "k8s must not be listed in root help:\n{help}"
+            );
+            assert!(!help.contains("noetl k8s"), "{help}");
+        }
+        assert!(cmd.find_subcommand("k8s").expect("k8s kept").is_hide_set());
+        // Existing callers keep working (behaviour unchanged, only hidden).
+        for args in [
+            &["noetl", "k8s", "deploy"][..],
+            &["noetl", "k8s", "redeploy", "--no-cache"][..],
+            &["noetl", "k8s", "reset"][..],
+        ] {
+            let cli = parse_cli(args);
+            assert!(matches!(cli.command, Some(crate::Commands::K8s { .. })));
+        }
+    }
+
+    #[test]
+    fn k8s_deprecation_warning_points_at_ops_paths() {
+        let w = crate::K8S_DEPRECATION_WARNING;
+        assert!(w.contains("deprecated"), "{w}");
+        assert!(w.contains("automation/development/noetl.yaml"), "{w}");
+        assert!(w.contains("kind only"), "{w}");
+        assert!(w.contains("ci/manifests/noetl/*-prod.yaml"), "{w}");
+        assert!(w.contains("automation/gcp_gke/README.md"), "{w}");
     }
 
     #[test]
