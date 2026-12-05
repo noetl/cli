@@ -1744,11 +1744,8 @@ fn locally_discarded_keys_of_shared_tool_kinds_are_findings() {
         .collect();
     assert_eq!(
         paths,
-        vec![
-            "workflow[0].tool.commmand",
-            "workflow[1].tool[0].bodyy",
-            "workflow[1].tool[1].input",
-        ],
+        // A task's `input:` is read (bound for the task, review r13).
+        vec!["workflow[0].tool.commmand", "workflow[1].tool[0].bodyy"],
         "{v:#}"
     );
     let msgs = v[0]["warnings"].to_string();
