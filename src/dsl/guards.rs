@@ -9,7 +9,7 @@
 //! what the author meant, and the branch taken changed, each such guard is a
 //! `local_runtime` finding, refused by `--strict`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_yaml::Value;
 
@@ -85,17 +85,34 @@ const RUN_METADATA: &[&str] = &["execution_id", "catalog_id", "version"];
 /// are findings even when a workload / `set` key has the same name, because
 /// the server's metadata wins; and a field read through the whole `ctx` /
 /// `workload` namespace that is not a workload key is a second finding.
+///
+/// Review r7 #2: except where the name is bound locally with the server's
+/// own precedence: `path` from a workload key when the playbook has no
+/// `metadata.path`, and any of these names written right before the guard,
+/// which wins over the run metadata in both runtimes (the runner's
+/// `ExecutionContext::immediate`): the step's own `set:` on its `next:` arcs
+/// when it has no `when:` (a skipped step applies no `set:`), and the target
+/// `args` / arc `set:` on a step's `when:` when every transition into it
+/// writes the name ([`transition_bound`]).
+///
+/// Review r7 #1: a field read through `ctx` / `workload` is a finding even on
+/// the arcs of a step so named: a skipped step follows them without having
+/// completed, so its result may not have replaced the namespace.
 pub(super) fn unbound_guard_findings(
     workload: Option<&Value>,
     workflow: &[Value],
     step_names: &HashSet<String>,
     has_metadata_path: bool,
+    entered_directly: &[&str],
+    has_cases: bool,
 ) -> Vec<Finding> {
     let bound = locally_bound_names(workload, workflow);
     let workload_keys: BTreeSet<String> = match workload {
         Some(Value::Mapping(m)) => m.keys().filter_map(Value::as_str).map(str::to_string).collect(),
         _ => BTreeSet::new(),
     };
+    let incoming = transition_bound(workflow, entered_directly, has_cases);
+    let none = BTreeSet::new();
     let mut out = Vec::new();
     for (i, step) in workflow.iter().enumerate() {
         let Some(map) = step.as_mapping() else { continue };
@@ -104,21 +121,31 @@ pub(super) fn unbound_guard_findings(
         };
         let base = format!("workflow[{i}]");
         let is_loop = map.contains_key(Value::from("loop"));
+        // The step's own `set:`, applied before its `next:` guards whenever
+        // it ran; a step with a `when:` may be skipped instead.
+        let own_set = match (map.get(Value::from("when")), map.get(Value::from("set"))) {
+            (None, Some(set)) => root_keys(set, true),
+            _ => BTreeSet::new(),
+        };
         for (path, text) in guard_leaves(step, &base) {
-            let scope = GuardScope {
-                loop_arc: is_loop && path.starts_with(&format!("{base}.next")),
-                has_metadata_path,
+            let on_next = path.starts_with(&format!("{base}.next"));
+            let immediate = if on_next {
+                &own_set
+            } else if path == format!("{base}.when") {
+                incoming.get(label).unwrap_or(&none)
+            } else {
+                &none
             };
-            // Review r6 #1: a step named `ctx` / `workload` owns that
-            // namespace only once it has completed.  The one place that is
-            // provable without dataflow analysis is the step's own `next:` /
-            // `case:` arcs; anywhere else the field read is still a finding.
-            let completed_step = (path != format!("{base}.when")).then_some(label);
+            let scope = GuardScope {
+                loop_arc: is_loop && on_next,
+                path_bound: has_metadata_path || workload_keys.contains("path"),
+                immediate,
+            };
             let mut names: Vec<String> = Vec::new();
             let mut fields: Vec<String> = Vec::new();
             for expr in aliases::expressions(text) {
                 for reference in aliases::identifiers(expr) {
-                    if whole_namespace_field(&reference, &workload_keys, completed_step) {
+                    if whole_namespace_field(&reference, &workload_keys) {
                         if !fields.contains(&reference) {
                             fields.push(reference);
                         }
@@ -173,11 +200,16 @@ pub(super) fn unbound_guard_findings(
 
 /// Where a guard sits, for the names the server binds only there.
 #[derive(Clone, Copy)]
-struct GuardScope {
+struct GuardScope<'a> {
     /// Under a loop step's `next:` (`event.name == "loop.done"`).
     loop_arc: bool,
-    /// The playbook has `metadata.path` (the server's `path`).
-    has_metadata_path: bool,
+    /// `path` is bound with the server's value: the playbook has
+    /// `metadata.path`, or, without it, a workload key `path`.
+    path_bound: bool,
+    /// The names written right before this guard (the step's own `set:` on
+    /// its `next:`, the target `args` / arc `set:` on its `when:`): they win
+    /// over the run metadata in both runtimes.
+    immediate: &'a BTreeSet<String>,
 }
 
 /// Whether `reference` (a dotted path) is bound on the server but not by the
@@ -191,9 +223,12 @@ fn server_only(reference: &str, bound: &BTreeSet<String>, step_names: &HashSet<S
     if !step_names.contains("steps") && aliases::is_namespace(reference) {
         return false;
     }
+    if scope.immediate.contains(head) {
+        return false; // written right before the guard: it wins on both sides
+    }
     // The server's run metadata outranks a workload / `set` key of the same
     // name, so a local binding of that name would diverge (review r5 #1).
-    if RUN_METADATA.contains(&head) || (head == "path" && !scope.has_metadata_path) {
+    if RUN_METADATA.contains(&head) || (head == "path" && !scope.path_bound) {
         return true;
     }
     if bound.contains(head) {
@@ -206,15 +241,96 @@ fn server_only(reference: &str, bound: &BTreeSet<String>, step_names: &HashSet<S
 /// namespace (`ctx.execution_id`, `ctx.steps`, `workload.<set var>`) that is
 /// not a workload key: the server resolves it from its whole execution
 /// context, which the local runtime does not build (review r5 #2).  A bare
-/// `{{ ctx }}` / `{{ workload }}` is not, nor is a read on the `next:` /
-/// `case:` arcs of a step named `ctx` / `workload` (`completed_step`), whose
-/// result has then replaced the namespace (review r6 #1).
-fn whole_namespace_field(reference: &str, workload_keys: &BTreeSet<String>, completed_step: Option<&str>) -> bool {
+/// `{{ ctx }}` / `{{ workload }}` is not.  A step named `ctx` / `workload`
+/// does not change that, even on its own arcs (review r7 #1).
+fn whole_namespace_field(reference: &str, workload_keys: &BTreeSet<String>) -> bool {
     let mut parts = reference.split('.');
     let (Some(head), Some(field)) = (parts.next(), parts.next()) else {
         return false;
     };
-    matches!(head, "ctx" | "workload") && completed_step != Some(head) && !workload_keys.contains(field)
+    matches!(head, "ctx" | "workload") && !workload_keys.contains(field)
+}
+
+/// The top-level names a `set:` (`strip`: scope prefix `ctx.` / `iter.` /
+/// `step.` removed, as the runner's `apply_set` does) or `args:` mapping
+/// writes whole.  A dotted key writes a path below its root, not the root.
+fn root_keys(map: &Value, strip: bool) -> BTreeSet<String> {
+    let Some(map) = map.as_mapping() else {
+        return BTreeSet::new();
+    };
+    map.keys()
+        .filter_map(Value::as_str)
+        .map(|key| match key.split_once('.') {
+            Some(("ctx" | "iter" | "step", rest)) if strip => rest,
+            _ => key,
+        })
+        .filter(|key| !key.contains('.'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// One transition of a `next:`: its target and the names it writes before
+/// the target's `when:` (target `args` keys, arc `set:` keys), as the
+/// runner's `apply_transition` does.  `None` for a shape not read here.
+fn arcs_of(next: &Value) -> Option<Vec<(String, BTreeSet<String>)>> {
+    let named = |item: &Value, key: &str, strip: bool| -> Option<(String, BTreeSet<String>)> {
+        let target = item.get("step")?.as_str()?.to_string();
+        let names = item.get(key).map(|v| root_keys(v, strip)).unwrap_or_default();
+        Some((target, names))
+    };
+    match next {
+        Value::String(s) => Some(vec![(s.clone(), BTreeSet::new())]),
+        // `next: [a, {step, when, args}]`.
+        Value::Sequence(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::String(s) => Some((s.clone(), BTreeSet::new())),
+                Value::Mapping(_) => named(item, "args", false),
+                _ => None,
+            })
+            .collect(),
+        // `next: {spec, arcs: [{step, when, set}]}`.
+        Value::Mapping(m) => m
+            .get(Value::from("arcs"))?
+            .as_sequence()?
+            .iter()
+            .map(|arc| named(arc, "set", true))
+            .collect(),
+        _ => None,
+    }
+}
+
+/// For each step, the names EVERY transition into it writes before its
+/// `when:` is evaluated, intersected over its incoming arcs ([`arcs_of`]).
+/// A step entered without a transition (`entered_directly`: the entry step,
+/// `final_step`) gets none.  Nothing at all when the workflow has a `case:`
+/// (its routes are not in `workflow`) or a `next:` of a shape not read here.
+fn transition_bound(
+    workflow: &[Value],
+    entered_directly: &[&str],
+    has_cases: bool,
+) -> HashMap<String, BTreeSet<String>> {
+    let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
+    if has_cases {
+        return out;
+    }
+    let mut arcs: Vec<(String, BTreeSet<String>)> = Vec::new();
+    for step in workflow {
+        let Some(next) = step.get("next") else { continue };
+        match arcs_of(next) {
+            Some(found) => arcs.extend(found),
+            None => return out,
+        }
+    }
+    for (target, names) in arcs {
+        out.entry(target)
+            .and_modify(|all| all.retain(|n| names.contains(n)))
+            .or_insert(names);
+    }
+    for name in entered_directly {
+        out.remove(*name);
+    }
+    out
 }
 
 /// Top-level names the local runtime binds from the document: workload keys,
@@ -288,7 +404,7 @@ mod tests {
             .iter()
             .filter_map(|s| s.get("step").and_then(Value::as_str).map(str::to_string))
             .collect();
-        unbound_guard_findings(Some(&workload), &steps, &names, has_metadata_path)
+        unbound_guard_findings(Some(&workload), &steps, &names, has_metadata_path, &["start"], false)
             .into_iter()
             .map(|f| (f.step.unwrap(), f.path, f.message))
             .collect()
@@ -377,35 +493,134 @@ mod tests {
         assert!(got.is_empty(), "{got:#?}");
     }
 
-    /// Review r5 #1: a workload / `set` key named like run metadata does not
-    /// silence the finding (the server's metadata wins); `path` likewise
-    /// without `metadata.path`.
+    /// Review r5 #1: a workload / durable `set` key named like run metadata
+    /// does not silence the finding (the server's metadata wins); `path`
+    /// likewise without `metadata.path` and without a workload key `path`.
     #[test]
     fn run_metadata_warns_despite_a_same_named_key() {
         let yaml = r#"
 - step: start
-  set: {catalog_id: 1, ctx.version: 2}
+  set: {catalog_id: 1, ctx.version: 2, path: s}
+  next: [b]
+- step: b
   next:
-    - step: start
+    - step: b
       when: "{{ execution_id and catalog_id and version and path }}"
 "#;
-        let got = unbound_with("{execution_id: 1, path: p}", yaml, false);
+        for has_metadata_path in [false, true] {
+            let got = unbound_with("{execution_id: 1}", yaml, has_metadata_path);
+            assert_eq!(got.len(), 1, "{got:#?}");
+            let want = if has_metadata_path {
+                "`execution_id`, `catalog_id`, `version`, which"
+            } else {
+                "`execution_id`, `catalog_id`, `version`, `path`, which"
+            };
+            assert!(got[0].2.contains(want), "{got:#?}");
+        }
+    }
+
+    /// Review r7 #2: no finding where the name is bound locally with the
+    /// server's precedence: `path` from a workload key without
+    /// `metadata.path`; a name the step's own `set:` writes, on its `next:`
+    /// (when it has no `when:`, so it cannot be skipped); a name every
+    /// transition into a step writes (target `args`, arc `set:`), on its
+    /// `when:`.  Anywhere else the finding stays.
+    #[test]
+    fn metadata_names_written_right_before_the_guard_are_quiet() {
+        let quiet = [
+            // `path` from a workload key, without `metadata.path`.
+            (
+                "{path: p}",
+                "- step: start\n  next: [{step: b, when: \"{{ path }}\"}]\n- step: b\n",
+            ),
+            // The step's own `set:` (scope prefix stripped) on its `next:`.
+            (
+                "{}",
+                "- step: start\n  set: {ctx.execution_id: x, catalog_id: 1, step.version: 2}\n  next:\n    \
+                 - {step: b, when: \"{{ execution_id and catalog_id and version }}\"}\n- step: b\n",
+            ),
+            // Target `args` on every transition into `b`.
+            (
+                "{}",
+                "- step: start\n  next: [{step: a, args: {catalog_id: 1}}, {step: b, args: {catalog_id: 2, \
+                 version: 1}}]\n- step: a\n  next: [{step: b, args: {catalog_id: 3}}]\n- step: b\n  when: \"{{ \
+                 catalog_id }}\"\n",
+            ),
+            // Arc `set:` on every transition into `b`.
+            (
+                "{}",
+                "- step: start\n  next:\n    arcs:\n      - {step: b, set: {ctx.version: 1}}\n- step: b\n  when: \
+                 \"{{ version }}\"\n",
+            ),
+        ];
+        for (workload, yaml) in quiet {
+            let got = unbound_with(workload, yaml, false);
+            assert!(got.is_empty(), "{yaml}: {got:#?}");
+        }
+        let flagged = [
+            // `path` with neither `metadata.path` nor a workload key.
+            (
+                "{}",
+                "- step: start\n  next: [{step: b, when: \"{{ path }}\"}]\n- step: b\n",
+                "`path`",
+            ),
+            // A step with a `when:` may be skipped: its `set:` is not applied.
+            (
+                "{}",
+                "- step: start\n  next: [s]\n- step: s\n  when: \"{{ true }}\"\n  set: {execution_id: x}\n  next: \
+                 [{step: b, when: \"{{ execution_id }}\"}]\n- step: b\n",
+                "`execution_id`",
+            ),
+            // A dotted `set:` key writes below the root, not the root.
+            (
+                "{}",
+                "- step: start\n  set: {version.k: 1}\n  next: [{step: b, when: \"{{ version }}\"}]\n- step: b\n",
+                "`version`",
+            ),
+            // One transition into `b` (from `a`) does not write it.
+            (
+                "{}",
+                "- step: start\n  next: [{step: a}, {step: b, args: {catalog_id: 2}}]\n- step: a\n  next: [b]\n\
+                 - step: b\n  when: \"{{ catalog_id }}\"\n",
+                "`catalog_id`",
+            ),
+            // `start` is entered without a transition.
+            (
+                "{}",
+                "- step: start\n  when: \"{{ version }}\"\n  next: [b]\n- step: b\n  next: [{step: start, args: \
+                 {version: 1}}]\n",
+                "`version`",
+            ),
+            // Target `args` hold only for the target's `when:`, not its arcs.
+            (
+                "{}",
+                "- step: start\n  next: [{step: b, args: {version: 1}}]\n- step: b\n  next: [{step: c, when: \"{{ \
+                 version }}\"}]\n- step: c\n",
+                "`version`",
+            ),
+        ];
+        for (workload, yaml, want) in flagged {
+            let got = unbound_with(workload, yaml, false);
+            assert_eq!(got.len(), 1, "{yaml}: {got:#?}");
+            assert!(
+                got[0].2.starts_with(&format!("guard references {want}, which")),
+                "{yaml}: {got:#?}"
+            );
+        }
+        // A `case:` routes outside `next:`: no transition exemption at all.
+        let steps: Vec<Value> = serde_yaml::from_str(
+            "- step: start\n  next: [{step: b, args: {version: 1}}]\n- step: b\n  when: \"{{ version }}\"\n",
+        )
+        .unwrap();
+        let names: HashSet<String> = ["start", "b"].iter().map(|s| s.to_string()).collect();
+        let got = unbound_guard_findings(None, &steps, &names, true, &["start"], true);
         assert_eq!(got.len(), 1, "{got:#?}");
-        assert!(
-            got[0].2.contains("`execution_id`, `catalog_id`, `version`, `path`"),
-            "{got:#?}"
-        );
-        let got = unbound_with("{execution_id: 1, path: p}", yaml, true);
-        assert_eq!(got.len(), 1, "{got:#?}");
-        assert!(
-            got[0].2.contains("`execution_id`, `catalog_id`, `version`, which"),
-            "{got:#?}"
-        );
     }
 
     /// Review r5 #2: a field read through the whole `ctx` / `workload` that is
-    /// not a workload key is a finding; a workload key, a bare namespace and a
-    /// step named `ctx` are not.
+    /// not a workload key is a finding; a workload key and a bare namespace
+    /// are not.  Review r7 #1: on the arcs of a step named `ctx` it still is:
+    /// a skipped step follows them without a result.
     #[test]
     fn whole_namespace_field_access_is_a_finding() {
         let yaml = r#"
@@ -433,13 +648,19 @@ mod tests {
             got[1].2.starts_with("guard reads `workload.execution_id` through"),
             "{got:#?}"
         );
-        // A step named `ctx` owns `ctx.<field>` on its own arcs, after it
-        // has completed.
-        let got = unbound(
-            "{flag: true}",
-            "- step: ctx\n  next:\n    - {step: b, when: \"{{ ctx.status }}\"}\n- step: b\n",
-        );
-        assert!(got.is_empty(), "{got:#?}");
+        for name in ["ctx", "workload"] {
+            for when in ["", "  when: \"{{ flag }}\"\n"] {
+                let got = unbound(
+                    "{flag: true}",
+                    &format!("- step: {name}\n{when}  next:\n    - {{step: b, when: \"{{{{ {name}.status }}}}\"}}\n- step: b\n"),
+                );
+                assert_eq!(got.len(), 1, "{name} {when}: {got:#?}");
+                assert!(
+                    got[0].2.starts_with(&format!("guard reads `{name}.status` through")),
+                    "{got:#?}"
+                );
+            }
+        }
     }
 
     /// Review r6 #1: before a step named `ctx` / `workload` has completed

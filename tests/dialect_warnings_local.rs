@@ -831,6 +831,119 @@ fn metadata_and_whole_namespace_fields_in_guards_are_findings() {
     }
 }
 
+/// noetl/cli#132 review r7 #2: run metadata names bound locally with the
+/// server's own precedence are quiet and evaluate like the server, in `run`,
+/// `--strict` and `dsl validate --runtime local`: `path` from a workload key
+/// when the playbook has no `metadata.path`; `execution_id` / `catalog_id` /
+/// `version` written right before the guard by the step's own `set:` (on its
+/// `next:`), the target `args` or the arc `set:` (on the target's `when:`).
+#[test]
+fn metadata_names_bound_with_the_server_precedence_are_quiet() {
+    // (name, steps before `done`, `done`'s own `when:` line or "")
+    let cases: [(&str, &str, &str); 4] = [
+        (
+            "workload-path",
+            "  - step: start\n    tool: {kind: noop}\n    next:\n      - step: done\n        when: \"{{ path == 'wl' }}\"\n",
+            "",
+        ),
+        (
+            "step-set-metadata",
+            "  - step: start\n    tool: {kind: noop}\n    set: {ctx.execution_id: x, catalog_id: c, step.version: v}\n    \
+             next:\n      - step: done\n        when: \"{{ execution_id == 'x' and catalog_id == 'c' and version == 'v' }}\"\n",
+            "",
+        ),
+        (
+            "target-args-metadata",
+            "  - step: start\n    tool: {kind: noop}\n    next:\n      - step: done\n        args: {execution_id: x, \
+             catalog_id: c, version: v}\n",
+            "    when: \"{{ execution_id == 'x' and catalog_id == 'c' and version == 'v' }}\"\n",
+        ),
+        (
+            "arc-set-metadata",
+            "  - step: start\n    tool: {kind: noop}\n    next:\n      arcs:\n        - step: done\n          set: \
+             {ctx.version: v}\n",
+            "    when: \"{{ version == 'v' }}\"\n",
+        ),
+    ];
+    for (name, steps, when) in cases {
+        let dir = scratch(&format!("guard-r7-{name}"));
+        let pb_name = format!("dialect_guard_r7_{}", name.replace('-', "_"));
+        let mut yaml = header(&pb_name, &dir);
+        if name == "workload-path" {
+            yaml = yaml
+                .replace(&format!("  path: tests/{pb_name}\n"), "")
+                .replace("workload:\n", "workload:\n  path: wl\n");
+        }
+        yaml.push_str(steps);
+        yaml.push_str("  - step: done\n");
+        yaml.push_str(when);
+        yaml.push_str(&touch("DONE"));
+        let pb = dir.join("playbook.yaml");
+        std::fs::write(&pb, yaml).unwrap();
+        assert_routes(name, &dir, &pb, &[("DONE", true)]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// noetl/cli#132 review r7: a skipped step applies no `set:` and has no
+/// result, yet its `next:` is followed, so on its arcs a run metadata name
+/// its `set:` writes (#2) and a field read through a namespace the step is
+/// named after (#1) are still unbound locally while the server binds them:
+/// one finding each in `run` and `dsl validate --runtime local`, refused by
+/// `--strict` before any step runs.
+#[test]
+fn a_skipped_steps_set_and_name_do_not_bind_its_arcs() {
+    // (name, the skipped step, its `set:` line, its arc's guard, finding)
+    let cases = [
+        (
+            "skipped-set",
+            "s",
+            "    set: {execution_id: x}\n",
+            "{{ execution_id }}",
+            "guard references `execution_id`, which the server binds but the local runtime does not",
+        ),
+        (
+            "skipped-ctx-step",
+            "ctx",
+            "",
+            "{{ ctx.execution_id }}",
+            "guard reads `ctx.execution_id` through the whole `ctx` / `workload` namespace",
+        ),
+    ];
+    for (name, step, set, guard, want) in cases {
+        let dir = scratch(&format!("guard-r7-{name}"));
+        let mut yaml = header(&format!("dialect_guard_r7_{}", name.replace('-', "_")), &dir);
+        yaml.push_str(&format!(
+            "  - step: start\n    tool: {{kind: noop}}\n    next: [{step}]\n"
+        ));
+        yaml.push_str(&format!(
+            "  - step: {step}\n    when: \"{{{{ not out }}}}\"\n    tool: {{kind: noop}}\n{set}    next:\n      - step: \
+             done\n        when: \"{guard}\"\n"
+        ));
+        yaml.push_str("  - step: done\n");
+        yaml.push_str(&touch("DONE"));
+        let pb = dir.join("playbook.yaml");
+        std::fs::write(&pb, yaml).unwrap();
+
+        let out = noetl_run(&dir, &pb, &[], &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{name}: run failed:\n{stderr}");
+        assert!(!dir.join("DONE").exists(), "{name}: unbound locally:\n{stderr}");
+        let lines = dialect_lines(&stderr);
+        assert_eq!(lines.len(), 1, "{name}: {stderr}");
+        assert!(lines[0].contains(&format!("step '{step}': {want}")), "{name}: {stderr}");
+        let warnings = validate_warnings(&dir, &pb);
+        assert_eq!(warnings.len(), 1, "{name}: validate: {warnings:#?}");
+        assert!(warnings[0].contains(want), "{name}: validate: {warnings:#?}");
+
+        let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{name}: strict run succeeded:\n{stderr}");
+        assert!(stderr.contains("refuses 1 construct(s)"), "{name}: {stderr}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 /// noetl/cli#132 review r2 #1: a step named like a namespace the guard
 /// context binds (`workload`, `ctx`) replaces that namespace with its result,
 /// as on the server: a result `false` makes `{{ <name> }}` false and leaves

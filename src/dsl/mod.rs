@@ -1054,12 +1054,21 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
         // Guards mixing `{{ }}` with text are truthy text on the server (r10 #2).
         warnings.extend(guards::mixed_guard_findings(steps));
         // Guards naming what the server binds and the local runtime does not
-        // (owner decision P12c; what is left after noetl/cli#132).
+        // (owner decision P12c; what is left after noetl/cli#132).  `start`
+        // (the synthetic one routes to the entry step) and `final_step` are
+        // entered without a transition.
+        let final_step = executor
+            .as_ref()
+            .and_then(|e| e.spec.as_ref())
+            .and_then(|s| s.final_step.as_deref());
+        let entered_directly: Vec<&str> = std::iter::once("start").chain(final_step).collect();
         warnings.extend(guards::unbound_guard_findings(
             doc.get("workload"),
             steps,
             &names,
             core.metadata.path.is_some(),
+            &entered_directly,
+            !cases.is_empty(),
         ));
     }
 
