@@ -318,6 +318,88 @@ fn located_case_error(content: &str, expected_path: &str) -> Option<String> {
     (err.path().to_string() == expected_path).then(|| err.into_inner().to_string())
 }
 
+/// Rewrite the custom-tagged scalar keys of one map (`!custom step: x`) to
+/// their plain string names, mirroring the core's `outer_key` rule
+/// (`Value::as_str`, which strips tags): outside `next`, the core's derived
+/// decoders read a custom-tagged key as the canonical field. The shim's own
+/// lookups compare keys exactly, so without this `!custom step` was a step
+/// the core parsed but the local tool table did not know (review r6 #1).
+/// Key order is kept. A key whose plain name is already present is left as
+/// is, so a duplicate field still reaches the core, which rejects it.
+/// A tagged container map (`!custom {..}`) is looked into, as `as_mapping`
+/// does in the core. Returns whether anything changed.
+fn normalize_outer_keys(v: &mut Value) -> bool {
+    let map = match v {
+        Value::Mapping(m) => m,
+        Value::Tagged(t) => match &mut t.value {
+            Value::Mapping(m) => m,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let plain: HashSet<String> = map
+        .keys()
+        .filter_map(|k| match k {
+            Value::String(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    let rekey = |k: &Value| match k {
+        Value::Tagged(t) => matches!(&t.value, Value::String(s) if !plain.contains(s)),
+        _ => false,
+    };
+    if !map.keys().any(rekey) {
+        return false;
+    }
+    let old = std::mem::take(map);
+    for (k, val) in old {
+        let k = match k {
+            Value::Tagged(t) => {
+                let serde_yaml::value::TaggedValue { tag, value } = *t;
+                match value {
+                    // A second tagged key with the same name stays tagged:
+                    // the core reads both as the field and rejects the
+                    // duplicate.
+                    Value::String(s) if !plain.contains(&s) && !map.contains_key(s.as_str()) => Value::String(s),
+                    value => Value::Tagged(Box::new(serde_yaml::value::TaggedValue { tag, value })),
+                }
+            }
+            k => k,
+        };
+        map.insert(k, val);
+    }
+    true
+}
+
+/// [`normalize_outer_keys`] on every map outside `next` the shim reads with
+/// exact lookups: the root, `executor` (and its `spec`/`requires`), each
+/// workflow step and its `spec`.
+fn normalize_doc_keys(doc: &mut Value) -> bool {
+    let mut changed = normalize_outer_keys(doc);
+    let Some(root) = doc.as_mapping_mut() else {
+        return changed;
+    };
+    if let Some(ex) = root.get_mut("executor") {
+        changed |= normalize_outer_keys(ex);
+        if let Some(m) = ex.as_mapping_mut() {
+            for k in ["spec", "requires"] {
+                if let Some(v) = m.get_mut(k) {
+                    changed |= normalize_outer_keys(v);
+                }
+            }
+        }
+    }
+    if let Some(Value::Sequence(steps)) = root.get_mut("workflow") {
+        for step in steps {
+            changed |= normalize_outer_keys(step);
+            if let Some(spec) = step.as_mapping_mut().and_then(|m| m.get_mut("spec")) {
+                changed |= normalize_outer_keys(spec);
+            }
+        }
+    }
+    changed
+}
+
 /// The key exists (any value, including `null`).
 fn has_key(v: &Value, k: &str) -> bool {
     v.as_mapping().is_some_and(|m| m.contains_key(k))
@@ -332,7 +414,7 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
     })?;
 
     let mut doc = raw.clone();
-    let mut changed = false;
+    let mut changed = normalize_doc_keys(&mut doc);
     let mut warnings: Vec<Finding> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut cases = HashMap::new();
@@ -668,6 +750,19 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
 
     // ---- local runtime limits ------------------------------------------------
     let mut errors = Vec::new();
+    // Every step the core parsed has a tool (a missing one became `noop`
+    // above), so a step without a local tool entry means the shim and the
+    // core disagree on the step's name. Refuse it instead of running the step
+    // as a silent no-op (review r6 #1).
+    for step in &core.workflow {
+        if !tools.contains_key(&step.step) {
+            errors.push(format!(
+                "internal: step '{}' was parsed by the playbook grammar but the local runtime has no tool for \
+                 it; refusing to run it as a no-op",
+                step.step
+            ));
+        }
+    }
     for (i, step) in core.workflow.iter().enumerate() {
         let path = format!("workflow[{i}]");
         if let Some(lp) = &step.r#loop {

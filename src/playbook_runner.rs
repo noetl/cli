@@ -1172,7 +1172,11 @@ impl PlaybookRunner {
         }
 
         match playbook.tools.get(&step.step) {
-            None => Ok(None),
+            // `load_local` refuses this; never run a parsed step as a no-op.
+            None => anyhow::bail!(
+                "internal: step '{}' has no local tool; refusing to run it as a no-op",
+                step.step
+            ),
             Some(LocalStepTool::Single { tool, retry }) => self.execute_tool(tool, retry.as_ref(), context),
             Some(LocalStepTool::Pipeline(tasks)) => self.run_pipeline(&step.step, tasks, context),
         }
