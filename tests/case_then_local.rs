@@ -140,6 +140,23 @@ async fn a_then_list_routes_to_its_target() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The shell `command` alias (noetl/cli#122) is a YAML rewrite before the
+/// typed parse; a case then-list in the same playbook still routes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_then_list_routes_in_a_playbook_using_the_shell_command_alias() {
+    let dir = scratch("list-command-alias");
+    let pb = playbook_with_then(&dir, "case_then_alias", "          - step: done\n");
+    let yaml = std::fs::read_to_string(&pb).unwrap();
+    let aliased = yaml.replacen("      cmds:\n", "      command:\n", 1);
+    assert_ne!(yaml, aliased);
+    std::fs::write(&pb, aliased).unwrap();
+    let outcome = run_ok(pb);
+    assert_eq!(outcome.executed_steps, steps(&["start", "done"]));
+    assert!(dir.join("STARTED").exists(), "the aliased `command` did not run");
+    assert!(dir.join("DONE").exists(), "the then-list was dropped");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_then_list_takes_the_first_matching_route() {
     let dir = scratch("list-when");
@@ -464,6 +481,12 @@ async fn a_then_route_without_when_is_refused_before_any_side_effect() {
     assert!(msg.contains("Failed to parse playbook YAML"), "{msg}");
     assert!(msg.contains("workflow[1].case[1] (step 'route')"), "{msg}");
     assert!(msg.contains("then[0]: missing field `when`"), "{msg}");
+    // Read from the text (no compatibility rewrite applied), so serde_yaml's
+    // position survives the merge with the shell `command` alias shim.
+    assert!(
+        msg.contains(" line ") && msg.contains(" column "),
+        "no line/column in: {msg}"
+    );
     assert!(!dir.join("STARTED").exists(), "a step ran before the error");
     std::fs::remove_dir_all(&dir).ok();
 }

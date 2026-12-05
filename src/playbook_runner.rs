@@ -1949,14 +1949,22 @@ const LOCAL_KINDS_FOR_MESSAGE: &str = "shell, http, playbook, duckdb, auth, sink
 /// `serde_path_to_error` adds the document path (`workflow[3].case[0]`) and,
 /// when the path is inside a step, that step's name read back from the raw
 /// document (the typed step never got built).
-/// Parse a playbook: YAML-level compatibility shims first (the shell `command`
-/// alias, see [`crate::playbook_compat`]), then the typed model, with the error
-/// path (and step name) attached to type errors.
+///
+/// The YAML-level compatibility shims run first (the shell `command` alias, see
+/// [`crate::playbook_compat`]). Only when a shim rewrote something is the typed
+/// model read from the rewritten value; otherwise it is read from the text, so
+/// the error keeps serde_yaml's line and column.
 fn parse_playbook(content: &str, path: &Path) -> Result<Playbook> {
-    let mut raw: serde_yaml::Value =
+    let original: serde_yaml::Value =
         serde_yaml::from_str(content).with_context(|| format!("Failed to parse playbook YAML {}", path.display()))?;
+    let mut raw = original.clone();
     crate::playbook_compat::normalize_shell_command_alias(&mut raw)?;
-    serde_path_to_error::deserialize(raw).map_err(|err| {
+    let parsed = if raw == original {
+        serde_path_to_error::deserialize(serde_yaml::Deserializer::from_str(content))
+    } else {
+        serde_path_to_error::deserialize(raw)
+    };
+    parsed.map_err(|err| {
         let at = err.path().to_string();
         let step = step_name_at(content, err.path());
         let inner = err.into_inner();
