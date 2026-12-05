@@ -989,6 +989,60 @@ fn target_args_and_arc_set_do_not_replace_a_durable_set() {
     }
 }
 
+/// noetl/cli#132 review r6 #2: every target `args` / arc `set:` value ends
+/// when the target completes, not only one over a durable `set:`: `args:
+/// {ctx: false}` makes `{{ ctx }}` false for the target only, a workload key
+/// it overlaid holds the workload value again, and a name it added is
+/// unbound, in `run`, `--strict` and `dsl validate --runtime local`.
+#[test]
+fn target_args_and_arc_set_end_when_the_target_completes() {
+    // (name, start's arc, the target's guard, after the target: the first
+    // arc's guard (to `stale`, must not fire), the second's (to `after`))
+    let cases: [(&str, &str, &str, &str, &str); 3] = [
+        (
+            "args-ctx-false",
+            "      - step: done\n        args: {ctx: false}\n",
+            "{{ not ctx }}",
+            "{{ not ctx }}",
+            "{{ ctx }}",
+        ),
+        (
+            "args-over-workload-key",
+            "      - step: done\n        args: {flag: false, added: yes}\n",
+            "{{ not flag and added }}",
+            "{{ added }}",
+            "{{ flag }}",
+        ),
+        (
+            "arc-set-over-workload-key",
+            "      arcs:\n        - step: done\n          set: {ctx.flag: false, ctx.added: yes}\n",
+            "{{ not flag and added }}",
+            "{{ added }}",
+            "{{ flag }}",
+        ),
+    ];
+    for (name, arc, during, stale, after) in cases {
+        let dir = scratch(&format!("guard-{name}"));
+        let mut yaml = header(&format!("dialect_guard_{}", name.replace('-', "_")), &dir)
+            .replace("workload:\n", "workload:\n  flag: true\n");
+        yaml.push_str("  - step: start\n    tool: {kind: shell, cmds: [\"echo started\"]}\n    next:\n");
+        yaml.push_str(arc);
+        yaml.push_str(&format!(
+            "  - step: done\n    when: \"{during}\"\n    next:\n      - step: stale\n        when: \"{stale}\"\n      \
+             - step: after\n        when: \"{after}\"\n"
+        ));
+        yaml.push_str(&touch("DONE"));
+        yaml.push_str("  - step: stale\n");
+        yaml.push_str(&touch("STALE"));
+        yaml.push_str("  - step: after\n");
+        yaml.push_str(&touch("AFTER"));
+        let pb = dir.join("playbook.yaml");
+        std::fs::write(&pb, yaml).unwrap();
+        assert_routes(name, &dir, &pb, &[("DONE", true), ("STALE", false), ("AFTER", true)]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 /// noetl/cli#132 review r3 #2: a loop step's result is a top-level array;
 /// `{{ loop_step.0.ok }}` indexes it as on the server, in `run` and
 /// `--strict`, and `dsl validate --runtime local` is quiet.

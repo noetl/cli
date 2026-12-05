@@ -109,11 +109,16 @@ pub(super) fn unbound_guard_findings(
                 loop_arc: is_loop && path.starts_with(&format!("{base}.next")),
                 has_metadata_path,
             };
+            // Review r6 #1: a step named `ctx` / `workload` owns that
+            // namespace only once it has completed.  The one place that is
+            // provable without dataflow analysis is the step's own `next:` /
+            // `case:` arcs; anywhere else the field read is still a finding.
+            let completed_step = (path != format!("{base}.when")).then_some(label);
             let mut names: Vec<String> = Vec::new();
             let mut fields: Vec<String> = Vec::new();
             for expr in aliases::expressions(text) {
                 for reference in aliases::identifiers(expr) {
-                    if whole_namespace_field(&reference, &workload_keys, step_names) {
+                    if whole_namespace_field(&reference, &workload_keys, completed_step) {
                         if !fields.contains(&reference) {
                             fields.push(reference);
                         }
@@ -201,13 +206,15 @@ fn server_only(reference: &str, bound: &BTreeSet<String>, step_names: &HashSet<S
 /// namespace (`ctx.execution_id`, `ctx.steps`, `workload.<set var>`) that is
 /// not a workload key: the server resolves it from its whole execution
 /// context, which the local runtime does not build (review r5 #2).  A bare
-/// `{{ ctx }}` / `{{ workload }}` and a step named `ctx` / `workload` are not.
-fn whole_namespace_field(reference: &str, workload_keys: &BTreeSet<String>, step_names: &HashSet<String>) -> bool {
+/// `{{ ctx }}` / `{{ workload }}` is not, nor is a read on the `next:` /
+/// `case:` arcs of a step named `ctx` / `workload` (`completed_step`), whose
+/// result has then replaced the namespace (review r6 #1).
+fn whole_namespace_field(reference: &str, workload_keys: &BTreeSet<String>, completed_step: Option<&str>) -> bool {
     let mut parts = reference.split('.');
     let (Some(head), Some(field)) = (parts.next(), parts.next()) else {
         return false;
     };
-    matches!(head, "ctx" | "workload") && !step_names.contains(head) && !workload_keys.contains(field)
+    matches!(head, "ctx" | "workload") && completed_step != Some(head) && !workload_keys.contains(field)
 }
 
 /// Top-level names the local runtime binds from the document: workload keys,
@@ -426,9 +433,40 @@ mod tests {
             got[1].2.starts_with("guard reads `workload.execution_id` through"),
             "{got:#?}"
         );
-        // A step named `ctx` owns `ctx.<field>`.
-        let got = unbound("{flag: true}", "- step: ctx\n  when: \"{{ ctx.status }}\"\n");
+        // A step named `ctx` owns `ctx.<field>` on its own arcs, after it
+        // has completed.
+        let got = unbound(
+            "{flag: true}",
+            "- step: ctx\n  next:\n    - {step: b, when: \"{{ ctx.status }}\"}\n- step: b\n",
+        );
         assert!(got.is_empty(), "{got:#?}");
+    }
+
+    /// Review r6 #1: before a step named `ctx` / `workload` has completed
+    /// (a guard on an arc into it, or its own `when:`) a field read through
+    /// the namespace is still a finding.
+    #[test]
+    fn namespace_named_step_does_not_hide_reads_before_it_completes() {
+        for name in ["ctx", "workload"] {
+            let yaml = format!(
+                "- step: start\n  next:\n    - {{step: {name}, when: \"{{{{ {name}.execution_id }}}}\"}}\n\
+                 - step: {name}\n  when: \"{{{{ {name}.status }}}}\"\n"
+            );
+            let got = unbound("{flag: true}", &yaml);
+            assert_eq!(got.len(), 2, "{name}: {got:#?}");
+            assert_eq!(got[0].1, "workflow[0].next[0].when");
+            assert!(
+                got[0]
+                    .2
+                    .starts_with(&format!("guard reads `{name}.execution_id` through")),
+                "{got:#?}"
+            );
+            assert_eq!(got[1].1, "workflow[1].when");
+            assert!(
+                got[1].2.starts_with(&format!("guard reads `{name}.status` through")),
+                "{got:#?}"
+            );
+        }
     }
 
     #[test]
