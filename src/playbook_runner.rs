@@ -544,7 +544,8 @@ impl PlaybookRunner {
             case_matched = self.route_cases(playbook, step_name, cases, context)?;
         }
 
-        // Execute next steps only if no case matched or no case defined
+        // Execute next steps only if no case routed (matched or took its
+        // `else`) or no case defined
         if !case_matched {
             let transitions = self.evaluate_next(step, context)?;
             if transitions.len() > 1 && self.chatty() {
@@ -954,8 +955,9 @@ impl PlaybookRunner {
         Ok(fires)
     }
 
-    /// Deprecated `case:` blocks.  Returns whether a case matched (a matched
-    /// case suppresses the step's own `next:`).
+    /// Deprecated `case:` blocks.  Returns whether a case routed the step (a
+    /// matched `then:` or a taken `else:`), which suppresses the step's own
+    /// `next:`.
     fn route_cases(
         &self,
         playbook: &LocalPlaybook,
@@ -1011,6 +1013,10 @@ impl PlaybookRunner {
                 self.execute_case_routes(playbook, routes, context, NextMode::Exclusive)?;
                 break;
             } else if let Some(else_steps) = &case.else_steps {
+                // Taking `else` routes the step, like a match: the step's own
+                // `next:` must not run as well (noetl/cli#126, issues/01).  As
+                // before, later cases are not evaluated.
+                case_matched = true;
                 if self.chatty() {
                     eprintln!("   ✗ Condition not matched, executing else branch");
                 }
