@@ -71,19 +71,28 @@ async fn a_miscased_kind_is_unsupported_not_skipped() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn noop_is_still_a_no_op() {
+async fn noop_runs_with_the_worker_semantics() {
+    // Review r12 #2: like noetl-tools `NoopTool`, the result is the rendered
+    // `result`, else `{status: "ok", message: <rendered message or "noop">}`.
     let (dir, path) = write(
         "noop",
         r#"
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata: { name: with_noop }
+workload: { who: world, n: "3" }
 workflow:
   - step: start
     tool: { kind: noop }
+    next: [ { step: greet } ]
+  - step: greet
+    tool: { kind: noop, message: "hello {{ workload.who }}" }
+    next: [ { step: explicit } ]
+  - step: explicit
+    tool: { kind: noop, message: ignored, result: { ready: true, n: "{{ workload.n }}" } }
     next: [ { step: say } ]
   - step: say
-    tool: { kind: shell, cmds: [ "echo hi" ] }
+    tool: { kind: shell, cmds: [ "echo {{ greet.message }} {{ explicit.ready }} {{ start.status }}" ] }
     next: [ { step: end } ]
   - step: end
     tool: { kind: noop }
@@ -94,7 +103,15 @@ workflow:
         .run()
         .expect("noop steps run");
     assert_eq!(outcome.status, "ok");
-    assert_eq!(outcome.step_results["say"], "hi");
+    let json = |s: &str| serde_json::from_str::<serde_json::Value>(&outcome.step_results[s]).unwrap();
+    assert_eq!(json("start"), serde_json::json!({"status": "ok", "message": "noop"}));
+    assert_eq!(
+        json("greet"),
+        serde_json::json!({"status": "ok", "message": "hello world"})
+    );
+    assert_eq!(json("explicit"), serde_json::json!({"ready": true, "n": 3}));
+    assert_eq!(outcome.step_results["say"], "hello world true ok");
+    assert_eq!(outcome.executed_steps, ["start", "greet", "explicit", "say", "end"]);
     std::fs::remove_dir_all(&dir).ok();
 }
 

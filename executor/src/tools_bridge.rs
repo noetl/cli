@@ -524,6 +524,10 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
             put("client_name", Some(serde_json::json!("noetl-cli")));
             ("mcp", serde_json::Value::Object(cfg))
         }
+        Tool::Noop { message, result } => (
+            "noop",
+            serde_json::json!({"message": message, "result": result.as_ref().map(yaml_to_json)}),
+        ),
         Tool::Unsupported => ("unsupported", serde_json::json!({})),
     };
 
@@ -1587,9 +1591,23 @@ pub async fn dispatch_with_retry(
             // would answer its tool calls with nothing; fail loudly instead.
             anyhow::bail!("agent steps are driven by the runner via start_agent_session")
         }
+        Tool::Noop { message, result } => from_tools_result(ToolResult::success(noop_result(
+            message.as_deref(),
+            result.as_ref().map(yaml_to_json),
+        ))),
         Tool::Unsupported => {
             anyhow::bail!("unsupported tool kind");
         }
+    }
+}
+
+/// The result of a `kind: noop` step from its rendered `message` / `result`,
+/// as the worker's `NoopTool` builds it: the explicit `result` (a `null` one
+/// counts as unset), else `{status: "ok", message: <message or "noop">}`.
+pub fn noop_result(message: Option<&str>, result: Option<serde_json::Value>) -> serde_json::Value {
+    match result {
+        Some(v) if !v.is_null() => v,
+        _ => serde_json::json!({"status": "ok", "message": message.unwrap_or("noop")}),
     }
 }
 

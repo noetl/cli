@@ -36,7 +36,7 @@ impl RuntimeCapabilities {
     /// Local runtime capabilities.
     ///
     /// `tools` is the exact list of tool kinds the local runtime executes (one
-    /// per [`Tool`] arm, plus `noop`).  The CLI compares it with the server's
+    /// per [`Tool`] arm).  The CLI compares it with the server's
     /// vocabulary to tell local-only kinds (`auth`, `sink`, `provider`) from
     /// shared ones.
     pub fn local() -> Self {
@@ -932,6 +932,16 @@ pub enum Tool {
         on_provider_error: Option<String>,
         #[serde(default)]
         protocol_version: Option<String>,
+    },
+    /// `kind: noop`, with the worker's semantics (noetl-tools `NoopTool`):
+    /// the step's result is the rendered `result`, else
+    /// `{status: "ok", message: <rendered message or "noop">}`.
+    Noop {
+        #[serde(default)]
+        message: Option<String>,
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        result: Option<serde_yaml::Value>,
     },
     #[serde(other)]
     Unsupported,

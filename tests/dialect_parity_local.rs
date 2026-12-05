@@ -314,9 +314,12 @@ async fn bare_next_and_a_list_of_names_route_like_the_server() {
         ),
     );
     let o = run_ok(pb);
-    // noop steps produce no result, so they are not in executed_steps; the
-    // routing is checked through a shell marker below instead.
+    // noop steps have a result (`{status: ok, message: noop}`), like on the
+    // worker, so they are in executed_steps.
     assert!(o.status == "ok");
+    for s in ["start", "hub", "left", "right"] {
+        assert!(o.executed_steps.iter().any(|e| e == s), "{s}: {:?}", o.executed_steps);
+    }
     std::fs::remove_dir_all(&dir).ok();
 
     let dir = scratch("names-shell");

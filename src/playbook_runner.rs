@@ -2455,10 +2455,24 @@ impl PlaybookRunner {
                 })?;
                 Ok(outcome.result)
             }
+            Tool::Noop { message, result } => {
+                // The worker's NoopTool: render `message` / `result`, return
+                // the explicit result or `{status: "ok", message}`.
+                let message = message.as_ref().map(|m| self.render_template(m, context)).transpose()?;
+                let result = match result {
+                    Some(r) => Some(serde_json::to_value(self.render_yaml_typed(r, context)?)?),
+                    None => None,
+                };
+                Ok(
+                    match noetl_executor::tools_bridge::noop_result(message.as_deref(), result) {
+                        serde_json::Value::String(s) => Some(s),
+                        other => Some(other.to_string()),
+                    },
+                )
+            }
             Tool::Unsupported => {
                 // `reject_unsupported_kinds` refuses every unknown kind before
-                // the run starts, except `noop`, which is a deliberate no-op.
-                // So `noop` is the only kind that reaches here.
+                // the run starts, so nothing reaches here.
                 Ok(None)
             }
         }

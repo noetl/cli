@@ -1130,9 +1130,7 @@ fn decode_step_tool(
                 warnings,
             );
             if let Some(Tool::Unsupported) = &tool {
-                if kind != "noop" {
-                    unsupported.push((label.to_string(), kind.clone()));
-                }
+                unsupported.push((label.to_string(), kind.clone()));
             }
             if let Some(Tool::Mcp {
                 endpoint: None,
@@ -1214,9 +1212,7 @@ fn decode_step_tool(
                 let tool = decode_tool(label, &ipath, spec, &mut errors);
                 let retry = decode_retry(label, &ipath, spec, &kind, local_only, &mut errors, warnings);
                 if let Some(Tool::Unsupported) = &tool {
-                    if kind != "noop" {
-                        unsupported.push((format!("{label}.{task_label}"), kind.clone()));
-                    }
+                    unsupported.push((format!("{label}.{task_label}"), kind.clone()));
                 }
                 if local_only.contains(&kind) {
                     let mut placeholder = Mapping::new();
@@ -1297,6 +1293,7 @@ pub fn local_tool_keys(kind: &str) -> Option<&'static [&'static str]> {
         "playbook" => &["path", "args", "input", "return_result", "result_step"],
         "duckdb" => &["db", "db_path", "command", "query", "params"],
         "rhai" => &["code", "args"],
+        "noop" => &["message", "result"],
         "agent" => &[
             "framework",
             "model",
@@ -2333,7 +2330,7 @@ mod tests {
         assert!(matches!(
             pb.tools["start"],
             LocalStepTool::Single {
-                tool: Tool::Unsupported,
+                tool: Tool::Noop { .. },
                 ..
             }
         ));
