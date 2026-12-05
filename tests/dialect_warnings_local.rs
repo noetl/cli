@@ -143,7 +143,7 @@ fn each_warning_fires_once_with_its_step_name() {
         (
             "looped",
             "`case:` is rejected by the server and is deprecated in the local runtime; it will be removed \
-             in 7.0.0",
+             in a future major release",
         ),
     ];
     assert_eq!(lines.len(), expected.len(), "dialect lines:\n{}", lines.join("\n"));

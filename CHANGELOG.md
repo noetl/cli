@@ -2,6 +2,35 @@
 
 All notable changes to this project will be documented in this file.
 
+## [8.0.0](https://github.com/noetl/cli/compare/v7.0.0...v8.0.0) (2026-12-05)
+
+### ⚠ BREAKING CHANGES
+
+* **deps:** build noetl-executor and the noetl bin against noetl-tools 6
+
+### Bug Fixes
+
+* **deps:** build noetl-executor and the noetl bin against noetl-tools 6 ([42e6f7a](https://github.com/noetl/cli/commit/42e6f7a43c640e861c7b3b9f90f9c68ba1365558))
+
+## [7.0.0](https://github.com/noetl/cli/compare/v6.4.7...v7.0.0) (2026-12-05)
+
+### ⚠ BREAKING CHANGES
+
+* **cli:** retire Python server/worker start; safe stop; bundle Rust server/worker binaries in releases
+
+### Bug Fixes
+
+* **cli:** exact per-component PID identity, rechecked before each signal; retirement message before config load; docs ([7098337](https://github.com/noetl/cli/commit/70983379a5bc214562c227db43815d3d6361caec))
+* **cli:** hide deprecated noetl k8s and point deploy docs at kind/GKE manifests ([ffbb573](https://github.com/noetl/cli/commit/ffbb573f71fc155345f3acd8d9209ed48ce15a93)), closes [#4](https://github.com/noetl/cli/issues/4)
+* **cli:** retire Python server/worker start; safe stop; bundle Rust server/worker binaries in releases ([28c5684](https://github.com/noetl/cli/commit/28c5684a7504949e42c670413a9ab4969285d4e2))
+
+## [6.4.7](https://github.com/noetl/cli/compare/v6.4.6...v6.4.7) (2026-12-05)
+
+### Bug Fixes
+
+* **local:** accept command as an alias for cmds in shell steps; refuse --runtime distributed for executor.profile: local ([87fa3bf](https://github.com/noetl/cli/commit/87fa3bf34ad07b8985c5f80c7d7bd75c4f590824))
+* **run:** fail closed when a distributed playbook file can't be read or parsed ([47ced8d](https://github.com/noetl/cli/commit/47ced8deb44ccbd7b4f9a26225ea53d511ebcdcd))
+
 ## [6.4.6](https://github.com/noetl/cli/compare/v6.4.5...v6.4.6) (2026-12-05)
 
 ### Bug Fixes

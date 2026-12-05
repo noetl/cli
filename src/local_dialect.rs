@@ -104,9 +104,11 @@ impl DialectWarning {
                 "unknown key `{path}` is ignored by the local runtime (a misspelt `when` makes the route \
                  unconditional, a misspelt `else` never runs)"
             ),
-            DialectIssue::Case => "`case:` is rejected by the server and is deprecated in the local runtime; it will \
-                                   be removed in 7.0.0. Use step `when:` and `next[].when:`"
-                .to_string(),
+            DialectIssue::Case => format!(
+                "`case:` is rejected by the server and is deprecated in the local runtime; it will be removed in \
+                 {}. Use step `when:` and `next[].when:`",
+                crate::dsl::REMOVAL_RELEASE
+            ),
             DialectIssue::Vars => "step `vars` is ignored by the server; use `set` (the local runtime still applies \
                                    `vars` during the deprecation window)"
                 .to_string(),
@@ -558,7 +560,7 @@ workflow:
         );
     }
 
-    /// Owner decision (unknown keys warn until 7.0.0): every key a case
+    /// Owner decision (unknown keys warn for now): every key a case
     /// entry or route does not define is a finding with its full path, at
     /// every depth, and nothing else is.
     #[test]

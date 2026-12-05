@@ -3082,9 +3082,9 @@ mod tests {
 
     #[tokio::test]
     async fn retryable_failure_is_never_retried_by_the_bridge_itself() {
-        // The retry engine is noetl-tools' (tools#127, in ToolRegistry::execute).
-        // Whatever that engine does, the bridge adds no loop of its own: a
-        // failing tool runs at most `max_retries + 1` times (a second loop
+        // The retry engine is noetl-tools' (tools#127, in ToolRegistry::execute,
+        // shipped in noetl-tools 5+). The bridge adds no loop of its own: a
+        // retryable failure runs exactly `max_retries + 1` times (a second loop
         // would make it `(max_retries + 1)^2`), and exactly once without a
         // retry block.
         let ctx = ToolsExecutionContext::default();
@@ -3100,7 +3100,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ToolError::Http(_)), "{err}");
         let runs = seen.lock().unwrap().len();
-        assert!((1..=3).contains(&runs), "ran {runs} times for max_retries 2");
+        assert_eq!(runs, 3, "ran {runs} times for max_retries 2");
 
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let failing = RecordingTool {
