@@ -132,12 +132,15 @@ mod tests {
     #[test]
     fn distributed_profile_fails_against_local_runtime() {
         let runtime = RuntimeCapabilities::local();
-        let report = check(Some(Executor {
-            profile: "distributed".to_string(),
-            version: "".to_string(),
-            requires: None,
-            spec: None,
-        }), &runtime);
+        let report = check(
+            Some(Executor {
+                profile: "distributed".to_string(),
+                version: "".to_string(),
+                requires: None,
+                spec: None,
+            }),
+            &runtime,
+        );
         assert!(!report.is_ok());
         assert!(matches!(report.errors[0], ValidationError::IncompatibleProfile { .. }));
     }
@@ -145,15 +148,18 @@ mod tests {
     #[test]
     fn missing_tool_is_an_error() {
         let runtime = RuntimeCapabilities::local();
-        let report = check(Some(Executor {
-            profile: "local".to_string(),
-            version: "noetl-runtime/1".to_string(),
-            requires: Some(ExecutorRequires {
-                tools: vec!["nonexistent".to_string()],
-                features: Vec::new(),
+        let report = check(
+            Some(Executor {
+                profile: "local".to_string(),
+                version: "noetl-runtime/1".to_string(),
+                requires: Some(ExecutorRequires {
+                    tools: vec!["nonexistent".to_string()],
+                    features: Vec::new(),
+                }),
+                spec: None,
             }),
-            spec: None,
-        }), &runtime);
+            &runtime,
+        );
         assert!(!report.is_ok());
         assert!(matches!(report.errors[0], ValidationError::MissingTool { .. }));
     }
@@ -161,12 +167,15 @@ mod tests {
     #[test]
     fn auto_profile_is_compatible_with_local() {
         let runtime = RuntimeCapabilities::local();
-        let report = check(Some(Executor {
-            profile: "auto".to_string(),
-            version: "".to_string(),
-            requires: None,
-            spec: None,
-        }), &runtime);
+        let report = check(
+            Some(Executor {
+                profile: "auto".to_string(),
+                version: "".to_string(),
+                requires: None,
+                spec: None,
+            }),
+            &runtime,
+        );
         assert!(report.is_ok());
     }
 }

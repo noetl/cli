@@ -126,10 +126,9 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
 
-# JSON Schema generation for the playbook document model (noetl/ai-meta#201).
-# Optional: only the CLI's `noetl schema` needs it, so the crate stays lean for
-# the worker, which depends on this crate but never generates a schema.
-# schemars 1.x emits draft 2020-12, matching the reference schema this replaces.
+# JsonSchema derives on the tool types.  Optional and unused by the CLI since
+# 0.17.0 (`noetl schema` prints the core crate's schema); kept so downstream
+# users of the feature do not break.
 schemars = { version = "1", optional = true }
 
 # Error handling.
@@ -184,7 +183,7 @@ bytes = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 [features]
-# Derive JsonSchema on the playbook document model.
+# Derive JsonSchema on the tool types.
 json-schema = ["dep:schemars"]
 # DuckDB integration — passthrough to `noetl-tools/duckdb-integration`.
 # noetl-tools >= 3.20.0 gates the DuckDB C++ engine (libduckdb-sys) behind a
