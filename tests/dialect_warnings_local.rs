@@ -409,6 +409,65 @@ fn aliases_in_mapping_keys_and_bracket_form_are_findings() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Owner decision P12c: a guard naming what the server binds but the local
+/// runtime does not still evaluates as empty (false) locally, but is one
+/// `local_runtime` finding, and `--strict` refuses it before any step runs.
+/// A locally bound name is quiet.
+#[test]
+fn guards_naming_server_only_names_are_findings() {
+    let cases = [
+        ("bare-step", "{{ start }}", Some("`start`")),
+        ("event", "{{ event.name == 'loop.done' }}", Some("`event.name`")),
+        ("metadata", "{{ execution_id }}", Some("`execution_id`")),
+        ("whole-ctx", "{{ ctx }}", Some("`ctx`")),
+        ("whole-workload", "{{ not workload }}", Some("`workload`")),
+        ("deep-path", "{{ start.a.b.c.d.e }}", Some("`start.a.b.c.d.e`")),
+        ("bound", "{{ workload.items and out }}", None),
+    ];
+    for (name, guard, want) in cases {
+        let dir = scratch(&format!("guard-{name}"));
+        let mut yaml = header(&format!("dialect_guard_{}", name.replace('-', "_")), &dir);
+        yaml.push_str("  - step: start\n");
+        yaml.push_str(&touch("STARTED"));
+        yaml.push_str(&format!(
+            "    next:\n      - step: done\n        when: \"{guard}\"\n  - step: done\n    tool: {{kind: noop}}\n"
+        ));
+        let pb = dir.join("playbook.yaml");
+        std::fs::write(&pb, yaml).unwrap();
+
+        let out = noetl_run(&dir, &pb, &[], &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{name}: run failed:\n{stderr}");
+        let lines = dialect_lines(&stderr);
+        let Some(want) = want else {
+            assert!(lines.is_empty(), "{name}: {stderr}");
+            let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+            assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+            std::fs::remove_dir_all(&dir).ok();
+            continue;
+        };
+        assert_eq!(lines.len(), 1, "{name}: {stderr}");
+        assert!(
+            lines[0].contains(&format!(
+                "step 'start': guard references {want}, which the server binds but the local runtime does not; \
+                 it evaluates as empty (false) locally"
+            )),
+            "{name}: {stderr}"
+        );
+
+        std::fs::remove_file(dir.join("STARTED")).ok();
+        let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{name}: strict run succeeded:\n{stderr}");
+        assert!(stderr.contains("refuses 1 construct(s)"), "{name}: {stderr}");
+        assert!(
+            !dir.join("STARTED").exists(),
+            "{name}: a step ran before the strict check"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 /// Review r10 #2: a guard mixing `{{ }}` with text is rendered and checked
 /// for truthiness as on the server (`{{ workload.flag }} == 'off'` renders
 /// `on == 'off'`, true), and is one `local_runtime` finding, refused by

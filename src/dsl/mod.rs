@@ -1044,6 +1044,9 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
         warnings.extend(aliases::alias_findings(steps, &names));
         // Guards mixing `{{ }}` with text are truthy text on the server (r10 #2).
         warnings.extend(guards::mixed_guard_findings(steps));
+        // Guards naming what the server binds and the local runtime does not
+        // (owner decision P12c).
+        warnings.extend(guards::unbound_guard_findings(doc.get("workload"), steps, &names));
     }
 
     // Root `keychain:` (review r5 #1): canonical, but the local runtime has no

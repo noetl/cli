@@ -54,7 +54,7 @@ pub(super) fn alias_findings(workflow: &[Value], step_names: &HashSet<String>) -
 }
 
 /// Which alias a dotted reference uses, if the local runtime lacks it.
-fn unbound_alias(reference: &str, step_names: &HashSet<String>) -> Option<&'static str> {
+pub(super) fn unbound_alias(reference: &str, step_names: &HashSet<String>) -> Option<&'static str> {
     let mut parts = reference.split('.');
     let head = parts.next()?;
     let second = parts.next()?;
@@ -114,7 +114,7 @@ pub(super) fn strings<'a>(value: &'a Value, path: &str, out: &mut Vec<(String, &
 }
 
 /// The bodies of the `{{ ... }}` expressions in `text`.
-fn expressions(text: &str) -> Vec<&str> {
+pub(super) fn expressions(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find("{{") {
