@@ -758,12 +758,7 @@ impl PlaybookRunner {
             // Scalars as plain strings; nested values keep their historical
             // YAML text form, and their fields are also reachable as
             // `<name>.<field>`.
-            let value_str = match value {
-                serde_json::Value::String(s) => s.clone(),
-                serde_json::Value::Number(n) => n.to_string(),
-                serde_json::Value::Bool(b) => b.to_string(),
-                other => serde_yaml::to_string(other)?.trim().to_string(),
-            };
+            let value_str = workload_value_text(value)?;
             for k in [key.clone(), format!("workload.{key}"), format!("ctx.{key}")] {
                 context.bind_children(&k, value, 0);
                 if value.is_array() || value.is_object() {
@@ -3010,6 +3005,9 @@ fn apply_set(context: &mut ExecutionContext, rendered: &[(String, String)]) {
             Some(("ctx" | "iter" | "step", bare)) => bare.to_string(),
             _ => key.clone(),
         };
+        // The value replaces the old one, descendants included.
+        clear_root(&mut context.variables, &format!("ctx.{bare}"));
+        clear_root(&mut context.variables, &bare);
         context.bind_str(&format!("ctx.{bare}"), value);
         context.bind_str(&bare, value);
         context.persisted.insert(bare);
@@ -3128,6 +3126,42 @@ fn bind_result_into(vars: &mut HashMap<String, String>, step_name: &str, result:
 fn clear_root(vars: &mut HashMap<String, String>, root: &str) {
     let child = format!("{root}.");
     vars.retain(|k, _| k != root && !k.starts_with(&child));
+}
+
+/// Whether `key` is `root` or one of its descendants.
+fn under_root(key: &str, root: &str) -> bool {
+    key.strip_prefix(root)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+/// Replace `root` and all its descendants with exactly `fresh` (noetl/cli#132
+/// review r2 #2: a replacing layer leaves no stale descendant), copying
+/// `base` into `owned` only when they differ.
+fn replace_root(
+    base: &HashMap<String, String>,
+    owned: &mut Option<HashMap<String, String>>,
+    root: &str,
+    fresh: HashMap<String, String>,
+) {
+    let vars = owned.as_ref().unwrap_or(base);
+    let same = vars.keys().filter(|k| under_root(k, root)).count() == fresh.len()
+        && fresh.iter().all(|(k, v)| vars.get(k) == Some(v));
+    if !same {
+        let vars = owned.get_or_insert_with(|| base.clone());
+        clear_root(vars, root);
+        vars.extend(fresh);
+    }
+}
+
+/// A workload value as the context holds it: scalars as plain strings,
+/// nested values as their YAML text.
+fn workload_value_text(value: &serde_json::Value) -> Result<String, serde_yaml::Error> {
+    Ok(match value {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        other => serde_yaml::to_string(other)?.trim().to_string(),
+    })
 }
 
 /// A step result as the server's guard context holds it under the step's
@@ -3455,11 +3489,17 @@ impl ExecutionContext {
     /// - a name a `set:` wrote keeps that binding;
     /// - otherwise `<step>`: the step's result, an object with a `data` key
     ///   added (a copy of itself) unless it has one, over a workload (or
-    ///   inherited) binding of the name, whose fields it replaces;
+    ///   inherited) binding of the name and over the `ctx` / `workload`
+    ///   namespace for a step so named;
     /// - `workload`: the effective workload object, over a workload key of
     ///   that name;
     /// - `event` / `event.name` (`loop.done`), only when `loop_done`,
     ///   replacing any other `event` binding.
+    ///
+    /// Each of these replaces the root and all its descendants (review r2
+    /// #2): no field of an earlier binding survives under the new value,
+    /// except a dotted `set:` key under the root (`ctx.fetch.ok`), which the
+    /// local runtime binds as that path.
     ///
     /// Then a referenced name still unbound gets the server's value when it
     /// has one: a bare `<step>` as above, the whole `workload` (the whole
@@ -3482,28 +3522,53 @@ impl ExecutionContext {
             }
         }
         for root in roots {
+            // The winning layer's bindings of `root` and its descendants; a
+            // bare `<step>` / `workload` is left to the fill below.
+            let mut fresh: HashMap<String, String> = HashMap::new();
             if root == "path" {
-                if let Some(path) = self
-                    .metadata_path
-                    .as_ref()
-                    .filter(|p| self.variables.get("path") != Some(*p))
-                {
-                    let vars = owned.get_or_insert_with(|| self.variables.clone());
-                    clear_root(vars, "path");
-                    vars.insert("path".to_string(), path.clone());
+                let Some(path) = &self.metadata_path else {
+                    continue;
+                };
+                fresh.insert("path".to_string(), path.clone());
+                replace_root(&self.variables, &mut owned, root, fresh);
+                continue;
+            } else if self.persisted.contains(root) {
+                let Some(text) = self.variables.get(root) else {
+                    continue;
+                };
+                fresh.insert(root.to_string(), text.clone());
+                if let Ok(v @ serde_json::Value::Object(_)) = serde_json::from_str::<serde_json::Value>(text) {
+                    bind_children_into(&mut fresh, root, &v, 0);
                 }
-            } else if self.persisted.contains(root) || !self.variables.contains_key(root) {
-                // The persisted context wins; an unbound name is filled below.
             } else if let Some(result) = self.step_results.get(root) {
-                let vars = owned.get_or_insert_with(|| self.variables.clone());
-                clear_root(vars, root);
-                vars.insert(root.to_string(), step_guard_text(result));
-                bind_result_into(vars, root, result);
-            } else if let Some(text) = self.workload_text.as_ref().filter(|_| root == "workload") {
-                owned
-                    .get_or_insert_with(|| self.variables.clone())
-                    .insert("workload".to_string(), text.clone());
+                // Any step name, `ctx` and `workload` included (review r2 #1).
+                bind_result_into(&mut fresh, root, result);
+            } else if let Some(serde_json::Value::Object(map)) = self
+                .workload_text
+                .as_ref()
+                .filter(|_| root == "workload")
+                .and_then(|t| serde_json::from_str(t).ok())
+            {
+                for (k, v) in &map {
+                    let key = format!("workload.{k}");
+                    bind_children_into(&mut fresh, &key, v, 0);
+                    fresh.insert(key, workload_value_text(v).unwrap_or_else(|_| json_to_text(v)));
+                }
+            } else {
+                continue;
             }
+            // A dotted `set:` key under `root` (`ctx.fetch.ok`) stays bound.
+            for key in &self.persisted {
+                if key.len() > root.len() && under_root(key, root) {
+                    fresh.extend(
+                        self.variables
+                            .iter()
+                            .filter(|(k, _)| under_root(k, key))
+                            .map(|(k, v)| (k.clone(), v.clone())),
+                    );
+                }
+            }
+            replace_root(&self.variables, &mut owned, root, fresh);
         }
         if loop_done {
             let vars = owned.get_or_insert_with(|| self.variables.clone());
@@ -3532,14 +3597,16 @@ impl ExecutionContext {
     /// The server's value for a guard name `vars` leaves unbound (see
     /// [`Self::guard_variables`]), as context text.
     fn server_guard_value(&self, vars: &HashMap<String, String>, name: &str) -> Option<String> {
+        // A step result first: it replaces the `ctx` / `workload` namespace of
+        // the same name (review r2 #1); `path` was settled by the overlay.
+        if let Some(result) = self.step_results.get(name) {
+            return Some(step_guard_text(result));
+        }
         match name {
             "ctx" => return Some(self.whole_context_text()),
             "workload" => return Some(self.workload_text.clone().unwrap_or_else(|| self.whole_context_text())),
             "path" => return self.metadata_path.clone(),
             _ => {}
-        }
-        if let Some(result) = self.step_results.get(name) {
-            return Some(step_guard_text(result));
         }
         self.deep_value(vars, name)
     }
@@ -3855,6 +3922,116 @@ workflow:
         ctx.metadata_path = None;
         assert!(guard(&ctx, "{{ path == 'set' }}"));
         assert!(matches!(ctx.guard_variables("{{ path }}", false), Cow::Borrowed(_)));
+    }
+
+    /// A workload bound as the run binds it: `<key>`, `workload.<key>` and
+    /// `ctx.<key>`, fields included.
+    fn bind_workload_like_run(ctx: &mut ExecutionContext, workload: serde_json::Value) {
+        let map = workload.as_object().unwrap().clone();
+        ctx.workload_text = Some(workload.to_string());
+        for (key, value) in &map {
+            let text = workload_value_text(value).unwrap();
+            for k in [key.clone(), format!("workload.{key}"), format!("ctx.{key}")] {
+                ctx.bind_children(&k, value, 0);
+                ctx.set_variable(k, text.clone());
+            }
+        }
+    }
+
+    /// noetl/cli#132 review r2 #1: a step named like a namespace (`workload`,
+    /// `ctx`) replaces that namespace in a guard, as on the server.
+    #[test]
+    fn guard_step_named_like_a_namespace_wins() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let guard = |ctx: &ExecutionContext, g: &str| runner.evaluate_guard(g, ctx).unwrap();
+        let mut ctx = ExecutionContext::new();
+        bind_workload_like_run(&mut ctx, serde_json::json!({"a": 1, "flag": true}));
+        assert!(guard(&ctx, "{{ workload }}"));
+        assert!(guard(&ctx, "{{ workload.a == 1 }}"));
+
+        ctx.set_step_result("workload".into(), "false".into());
+        assert!(!guard(&ctx, "{{ workload }}"));
+        assert!(!guard(&ctx, "{{ workload.a }}"), "the workload's fields are gone");
+        assert!(!guard(&ctx, "{{ workload.flag }}"));
+
+        ctx.set_step_result("workload".into(), r#"{"ok":false}"#.into());
+        assert!(guard(&ctx, "{{ workload and not workload.ok }}"));
+        assert!(!guard(&ctx, "{{ workload.a }}"));
+
+        apply_set(&mut ctx, &[("ctx.x".into(), "1".into())]);
+        assert!(guard(&ctx, "{{ ctx.a == 1 and ctx.x == 1 }}"));
+        ctx.set_step_result("ctx".into(), r#"{"y":2}"#.into());
+        assert!(guard(&ctx, "{{ ctx.y == 2 }}"));
+        // One name per guard: inside a compound expression an unbound name
+        // is its literal text locally (the evaluator's, not this overlay's).
+        assert!(!guard(&ctx, "{{ ctx.a }}"), "the namespace's fields are gone");
+        assert!(!guard(&ctx, "{{ ctx.x }}"));
+        ctx.set_step_result("ctx".into(), "false".into());
+        assert!(!guard(&ctx, "{{ ctx }}"));
+    }
+
+    /// noetl/cli#132 review r2 #2: each replacing layer (a `set:`, a step
+    /// result, the workload object) leaves none of the old value's
+    /// descendants, scalar over object and object over object.
+    #[test]
+    fn guard_layers_replace_descendants() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let guard = |ctx: &ExecutionContext, g: &str| runner.evaluate_guard(g, ctx).unwrap();
+        let mut ctx = ExecutionContext::new();
+
+        // `set:` scalar over a result object.
+        ctx.set_step_result("fetch".into(), r#"{"ok":true,"n":{"m":1}}"#.into());
+        assert!(guard(&ctx, "{{ fetch.ok and fetch.n.m == 1 }}"));
+        apply_set(&mut ctx, &[("ctx.fetch".into(), "false".into())]);
+        assert!(!guard(&ctx, "{{ fetch }}"));
+        assert!(!guard(&ctx, "{{ fetch.ok }}"));
+        assert!(!guard(&ctx, "{{ fetch.n.m }}"));
+        // ... and it stays the winner when the step runs again.
+        ctx.set_step_result("fetch".into(), r#"{"ok":true}"#.into());
+        assert!(!guard(&ctx, "{{ fetch.ok }}"));
+        assert!(!guard(&ctx, "{{ fetch }}"));
+
+        // `set:` object over object, `ctx.<name>` too.
+        apply_set(&mut ctx, &[("ctx.cfg".into(), r#"{"a":{"b":1}}"#.into())]);
+        assert!(guard(&ctx, "{{ cfg.a.b == 1 and ctx.cfg.a.b == 1 }}"));
+        apply_set(&mut ctx, &[("ctx.cfg".into(), r#"{"c":2}"#.into())]);
+        assert!(guard(&ctx, "{{ cfg.c == 2 and ctx.cfg.c == 2 }}"));
+        for name in ["cfg.a", "cfg.a.b", "ctx.cfg.a", "ctx.cfg.a.b"] {
+            assert!(!guard(&ctx, &format!("{{{{ {name} }}}}")), "{name}");
+        }
+        // `set:` scalar over object under `ctx.`.
+        apply_set(&mut ctx, &[("ctx.cfg".into(), "0".into())]);
+        assert!(!guard(&ctx, "{{ cfg.c }}"));
+        assert!(!guard(&ctx, "{{ ctx.cfg.c }}"));
+
+        // Result object over a workload object, and over an earlier result.
+        let mut ctx = ExecutionContext::new();
+        bind_workload_like_run(&mut ctx, serde_json::json!({"probe": {"a": {"b": 1}}}));
+        assert!(guard(&ctx, "{{ probe.a.b == 1 }}"));
+        ctx.set_step_result("probe".into(), r#"{"a":5}"#.into());
+        assert!(guard(&ctx, "{{ probe.a == 5 }}"));
+        assert!(!guard(&ctx, "{{ probe.a.b }}"));
+        ctx.set_step_result("probe".into(), r#"{"c":{"d":1}}"#.into());
+        assert!(guard(&ctx, "{{ probe.c.d == 1 }}"));
+        assert!(!guard(&ctx, "{{ probe.a }}"));
+        // Result scalar over a workload object.
+        bind_workload_like_run(&mut ctx, serde_json::json!({"other": {"a": 1}}));
+        ctx.set_step_result("other".into(), "0".into());
+        assert!(!guard(&ctx, "{{ other }}"));
+        assert!(!guard(&ctx, "{{ other.a }}"));
+
+        // The workload object over a workload key named `workload`: no field
+        // of the key's value is left under `workload.`.
+        let mut ctx = ExecutionContext::new();
+        bind_workload_like_run(&mut ctx, serde_json::json!({"workload": {"a": {"b": 1}}, "c": 2}));
+        assert!(guard(&ctx, "{{ workload.c == 2 and workload.workload.a.b == 1 }}"));
+        assert!(!guard(&ctx, "{{ workload.a }}"));
+        assert!(!guard(&ctx, "{{ workload.a.b }}"));
+        let vars = ctx.guard_variables("{{ workload.a.b }}", false);
+        assert!(
+            !vars.keys().any(|k| k == "workload.a" || k.starts_with("workload.a.")),
+            "{vars:?}"
+        );
     }
 
     #[test]

@@ -551,6 +551,58 @@ fn guards_on_server_bound_names_follow_the_server() {
     }
 }
 
+/// noetl/cli#132 review r2 #1: a step named like a namespace the guard
+/// context binds (`workload`, `ctx`) replaces that namespace with its result,
+/// as on the server: a result `false` makes `{{ <name> }}` false and leaves
+/// none of the namespace's fields.  Quiet in `run`, `--strict` and `dsl
+/// validate --runtime local`.
+#[test]
+fn a_step_named_like_a_namespace_replaces_it_in_guards() {
+    for name in ["workload", "ctx"] {
+        let dir = scratch(&format!("guard-step-named-{name}"));
+        let mut yaml = header(&format!("dialect_guard_step_named_{name}"), &dir)
+            .replace("workload:\n", "workload:\n  flag: true\n");
+        yaml.push_str("  - step: start\n");
+        yaml.push_str(&touch("STARTED"));
+        // `{{ <name> }}`, `{{ <name>.flag }}` (the namespace's field) and
+        // `{{ not <name> }}`, one arc each.
+        yaml.push_str(&format!(
+            "    next:\n      - step: {name}\n  - step: {name}\n    tool: {{kind: shell, cmds: [\"echo false\"]}}\n    \
+             next:\n      - step: truthy\n        when: \"{{{{ {name} }}}}\"\n      - step: field\n        \
+             when: \"{{{{ {name}.flag }}}}\"\n      - step: falsy\n        when: \"{{{{ not {name} }}}}\"\n  - step: \
+             truthy\n"
+        ));
+        yaml.push_str(&touch("TRUTHY"));
+        yaml.push_str("  - step: field\n");
+        yaml.push_str(&touch("FIELD"));
+        yaml.push_str("  - step: falsy\n");
+        yaml.push_str(&touch("FALSY"));
+        let pb = dir.join("playbook.yaml");
+        std::fs::write(&pb, yaml).unwrap();
+
+        for extra in [&[][..], &["--strict"][..]] {
+            for marker in ["STARTED", "TRUTHY", "FIELD", "FALSY"] {
+                std::fs::remove_file(dir.join(marker)).ok();
+            }
+            let out = noetl_run(&dir, &pb, extra, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{name} {extra:?}: run failed:\n{stderr}");
+            assert!(dialect_lines(&stderr).is_empty(), "{name} {extra:?}: {stderr}");
+            assert!(dir.join("STARTED").exists(), "{name} {extra:?}: {stderr}");
+            for marker in ["TRUTHY", "FIELD"] {
+                assert!(
+                    !dir.join(marker).exists(),
+                    "{name} {extra:?}: {marker}: the namespace won:\n{stderr}"
+                );
+            }
+            assert!(dir.join("FALSY").exists(), "{name} {extra:?}: {stderr}");
+        }
+        let warnings = validate_warnings(&dir, &pb);
+        assert!(warnings.is_empty(), "{name}: validate: {warnings:#?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 /// Review r10 #2: a guard mixing `{{ }}` with text is rendered and checked
 /// for truthiness as on the server (`{{ workload.flag }} == 'off'` renders
 /// `on == 'off'`, true), and is one `local_runtime` finding, refused by
