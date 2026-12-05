@@ -3234,7 +3234,7 @@ dependencies = [
 
 [[package]]
 name = "noetl"
-version = "7.0.0"
+version = "8.0.0"
 dependencies = [
  "anyhow",
  "arrow-array 53.4.1",

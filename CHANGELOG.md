@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [8.0.0](https://github.com/noetl/cli/compare/v7.0.0...v8.0.0) (2026-12-05)
+
+### ⚠ BREAKING CHANGES
+
+* **deps:** build noetl-executor and the noetl bin against noetl-tools 6
+
+### Bug Fixes
+
+* **deps:** build noetl-executor and the noetl bin against noetl-tools 6 ([42e6f7a](https://github.com/noetl/cli/commit/42e6f7a43c640e861c7b3b9f90f9c68ba1365558))
+
 ## [7.0.0](https://github.com/noetl/cli/compare/v6.4.7...v7.0.0) (2026-12-05)
 
 ### ⚠ BREAKING CHANGES
