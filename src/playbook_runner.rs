@@ -325,22 +325,27 @@ impl PlaybookRunner {
             }
         }
 
-        // Initialize execution context with workload variables
+        // Initialize execution context with workload variables.  Same shape
+        // as the server's `state::build_context`: every workload key is
+        // visible bare (`{{ k }}`) AND as `{{ workload.k }}`, and, through the
+        // server's render-time `ctx` shim (the whole context), as
+        // `{{ ctx.k }}`.
         let mut context = ExecutionContext::new();
         if let Some(serde_json::Value::Object(workload)) = &playbook.core.workload {
             for (key, value) in workload {
                 // Scalars as plain strings; nested values keep their
-                // historical YAML text form under `workload.<key>`, and their
-                // fields are also reachable as `workload.<key>.<field>`.
+                // historical YAML text form, and their fields are also
+                // reachable as `<name>.<field>`.
                 let value_str = match value {
                     serde_json::Value::String(s) => s.clone(),
                     serde_json::Value::Number(n) => n.to_string(),
                     serde_json::Value::Bool(b) => b.to_string(),
                     other => serde_yaml::to_string(other)?.trim().to_string(),
                 };
-                let k = format!("workload.{}", key);
-                context.bind_children(&k, value, 0);
-                context.set_variable(k, value_str);
+                for k in [key.clone(), format!("workload.{key}"), format!("ctx.{key}")] {
+                    context.bind_children(&k, value, 0);
+                    context.set_variable(k, value_str.clone());
+                }
             }
         }
 
@@ -589,15 +594,18 @@ impl PlaybookRunner {
     }
 
     /// Apply a fired transition to the context its target runs in: target
-    /// `args` as plain keys (and `args.<key>`), then the arc's rendered `set`.
+    /// `args` as plain keys, then the arc's rendered `set`.  The server merges
+    /// `with_params` into the step context as top-level keys only
+    /// (`orchestrator.rs`, "Legacy `with_params`"); there is no `args.<key>`
+    /// namespace.  `ctx.<key>` is bound too, because the server's templates
+    /// see the whole context as `ctx`.
     fn apply_transition(&self, t: &Transition, context: &mut ExecutionContext) {
         if let Some(args) = &t.args {
             let mut keys: Vec<&String> = args.keys().collect();
             keys.sort();
             for key in keys {
-                let value = json_to_text(&args[key]);
-                context.set_variable(format!("args.{}", key), value.clone());
-                context.set_variable(key.clone(), value);
+                context.bind(key, &args[key]);
+                context.bind(&format!("ctx.{key}"), &args[key]);
             }
         }
         apply_set(context, &t.set);

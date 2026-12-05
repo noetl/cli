@@ -298,14 +298,16 @@ async fn target_list_follows_step_next_mode_and_merges_args() {
         args: { greeting: hi }
       - step: b
   - step: a
-    tool: { kind: shell, cmds: ["echo {{ greeting }}-{{ args.greeting }}"] }
+    tool: { kind: shell, cmds: ["echo {{ greeting }}-{{ ctx.greeting }}-[{{ args.greeting }}]"] }
   - step: b
     tool: { kind: shell, cmds: [echo b] }
 "#,
     );
     let o = run_ok(pb);
     assert_eq!(o.executed_steps, vec!["start", "a", "b"]);
-    assert_eq!(result(&o, "a"), "hi-hi");
+    // Codex r3: the server merges target `args` as top-level keys only
+    // (`ctx.k` through its render-time `ctx` shim); there is no `args.k`.
+    assert_eq!(result(&o, "a"), "hi-hi-[{{ args.greeting }}]");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -351,12 +353,12 @@ async fn fan_out_branches_do_not_see_each_others_bindings() {
   - step: a
     tool: { kind: shell, cmds: ["echo a {{ k }}"] }
   - step: b
-    tool: { kind: shell, cmds: ["echo b [{{ k }}] [{{ args.k }}]"] }
+    tool: { kind: shell, cmds: ["echo b [{{ k }}] [{{ ctx.k }}]"] }
 "#,
     );
     let o = run_ok(targets);
     assert_eq!(result(&o, "a"), "a one");
-    assert_eq!(result(&o, "b"), "b [{{ k }}] [{{ args.k }}]");
+    assert_eq!(result(&o, "b"), "b [{{ k }}] [{{ ctx.k }}]");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1356,5 +1358,28 @@ fn malformed_tool_retry_refuses_the_playbook_before_any_step() {
     let err = run_err(pb);
     assert!(err.contains("workflow[0].tool.retry"), "{err}");
     assert!(!ran.exists(), "a step ran");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Codex r3: workload keys have the server's shape (`state::build_context`):
+/// visible bare, as `workload.k`, and as `ctx.k` (the server's `ctx` shim),
+/// nested fields included, and in a step `when:`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workload_keys_are_visible_bare_and_namespaced_like_the_server() {
+    let dir = scratch("workload-shape");
+    let pb = write(
+        &dir,
+        r#"workload:
+  who: world
+  db: { host: h1 }
+workflow:
+  - step: start
+    when: "{{ who == 'world' }}"
+    tool: { kind: shell, cmds: ["echo {{ who }}/{{ workload.who }}/{{ ctx.who }}/{{ db.host }}/{{ workload.db.host }}"] }
+"#,
+    );
+    let o = run_ok(pb);
+    assert_eq!(o.executed_steps, vec!["start"]);
+    assert_eq!(result(&o, "start"), "world/world/world/h1/h1");
     std::fs::remove_dir_all(&dir).ok();
 }
