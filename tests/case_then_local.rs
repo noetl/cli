@@ -931,6 +931,38 @@ async fn else_on_a_later_entry_routes_once_and_an_earlier_else_ends_evaluation()
     }
 }
 
+/// noetl/cli#129: an unmatched entry without `else` does not end evaluation.
+/// The next entry that matches routes the step (first match wins), and the
+/// step's own `next:` does not run as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unmatched_entry_without_else_falls_through_to_a_later_match() {
+    let dir = scratch("no-else-then-match");
+    let mut yaml = header("case_then_no_else_then_match", &dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str(
+        "    case:\n      - when: \"{{ false }}\"\n        then:\n          - step: fallback\n      - when: \"{{ true }}\"\n        then:\n          - step: done\n    next: other\n",
+    );
+    yaml.push_str("  - step: done\n");
+    yaml.push_str(&touch("DONE"));
+    yaml.push_str("  - step: fallback\n");
+    yaml.push_str(&touch("FALLBACK"));
+    yaml.push_str("  - step: other\n");
+    yaml.push_str(&touch("OTHER"));
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+
+    let outcome = run_ok(pb);
+    assert_eq!(outcome.executed_steps, steps(&["start", "done"]));
+    assert!(dir.join("DONE").exists(), "the matching entry did not route");
+    assert!(!dir.join("FALLBACK").exists(), "the unmatched entry routed");
+    assert!(
+        !dir.join("OTHER").exists(),
+        "a matched case double-routed into the step's own next"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Review r7 (noetl/cli#126): a malformed case in a playbook whose shell tool
 /// uses `command:` still reports its line and column (and path and step), and
 /// nothing runs.  The loader works on a `serde_yaml::Value`, which has no
