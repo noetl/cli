@@ -291,24 +291,28 @@ binds in guards ([#132](https://github.com/noetl/cli/issues/132)), tool result s
   step's result over a workload key, a `set:` value over a step's result).
   The just-completed step's `set:`, a transition's target `args` and the arc
   `set:` are applied after that, so the guards right after them (the
-  completed step's arcs, the target's `when:`) see them over everything. A guard naming what the server binds and the local
-  runtime has no value for (`execution_id`, `catalog_id`, `version`, `path`
-  without `metadata.path`; `event` outside a loop step's `next:`) is false
-  locally, and is a `local_runtime` warning (`--strict` refuses it). This
-  holds even when a workload or `set:` key has the same name: the local run
-  then uses that key, but the server's run metadata outranks it, so the
-  guard can differ. Not when both runtimes bind the name the same way:
-  `path` from a workload key when the playbook has no `metadata.path`, and a
-  name written right before the guard, by the step's own `set:` (on its
-  `next:`, when the step has no `when:`: a skipped step applies no `set:`)
-  or by the target `args` / arc `set:` of every transition into a step (on
-  its `when:`). The whole `ctx` / `workload` is truthy in a bare guard
+  completed step's arcs, the target's `when:`) see them over everything.
+  A guard naming what the server binds and the local runtime has no value
+  for (`execution_id`, `catalog_id`, `version`, `path` without
+  `metadata.path`; `event` outside a loop step's `next:`) is false locally,
+  and is a `local_runtime` warning (`--strict` refuses it). The check is
+  deliberately conservative: a guard using `execution_id`, `catalog_id`,
+  `version` or `path` always warns, even when a workload key, a `set:`, a
+  target's `args`, an arc `set:` or `--set` binds the name locally, with
+  only two exemptions: `path` when the playbook's workload has a `path` key
+  and there is no `metadata.path`; and, on a step's own `next:`, a name that
+  step's `set:` writes with a constant value (no `{{ }}`) when the step
+  cannot be skipped (no `when:`, or `when: null`). A `--target` entry gets
+  no other exemption. Some of these warnings are for guards that would in
+  fact behave the same on the server; refusing them under `--strict` is
+  accepted by design. The whole `ctx` / `workload` is truthy in a bare guard
   (`{{ ctx }}`, `{{ not workload }}`), but a field read through it
   (`ctx.execution_id`, `ctx.steps`, `ctx.<step>.status`, `ctx.<set var>`,
   `workload.<x>` without a workload key `x`) is resolved by the server from
   its whole execution context, which the local runtime does not build: only
   `ctx.<workload key>` / `workload.<workload key>` match, and every other
-  field read is a `local_runtime` warning (`--strict` refuses it).
+  field read is always a `local_runtime` warning (`--strict` refuses it),
+  also on the arcs of a step named `ctx` / `workload`.
 - `when:` conditions understand `==`, `!=`, `in`, `not in`, `not`, `and`,
   `or`, parentheses and a truthy check. A relational operator (`<`, `>`,
   `<=`, `>=`) is not evaluated locally: the run stops with an error naming

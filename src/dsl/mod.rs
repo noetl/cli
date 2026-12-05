@@ -218,31 +218,9 @@ pub struct LocalPlaybook {
     pub executor: Option<Executor>,
     /// Every finding, in document order (shim first, then core, then runtime).
     pub warnings: Vec<Finding>,
-    /// Per step, its `when:` findings with and without the transition
-    /// exemption, for a run that enters it directly ([`Self::enter_at`]).
-    direct_entry: HashMap<String, guards::DirectEntry>,
 }
 
 impl LocalPlaybook {
-    /// Make [`Self::warnings`] those of a run entered at `target`
-    /// (`--target`): a step entered directly gets no names from the
-    /// transitions into it, so its `when:` findings are the ones without
-    /// that exemption (review r1 #1 on noetl/cli#140).
-    pub fn enter_at(&mut self, target: &str) {
-        let Some(entry) = self.direct_entry.remove(target) else {
-            return;
-        };
-        let mut at = None;
-        for f in &entry.exempt {
-            if let Some(i) = self.warnings.iter().position(|w| w == f) {
-                self.warnings.remove(i);
-                at.get_or_insert(i);
-            }
-        }
-        let at = at.unwrap_or(self.warnings.len());
-        self.warnings.splice(at..at, entry.direct);
-    }
-
     /// The step to start at: `--target` > a step named `start` >
     /// `executor.spec.entry_step` > `workflow[0]`.
     pub fn entry_step(&self, target: Option<&str>) -> Option<String> {
@@ -1064,7 +1042,6 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
             }
         }
     }
-    let mut direct_entry = HashMap::new();
     if let Some(Value::Sequence(steps)) = doc.get("workflow") {
         let names: HashSet<String> = core.workflow.iter().map(|s| s.step.clone()).collect();
         // `steps.<x>` (the server's result envelope) is not bound locally, and
@@ -1077,25 +1054,13 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
         // Guards mixing `{{ }}` with text are truthy text on the server (r10 #2).
         warnings.extend(guards::mixed_guard_findings(steps));
         // Guards naming what the server binds and the local runtime does not
-        // (owner decision P12c; what is left after noetl/cli#132).  `start`
-        // (the synthetic one routes to the entry step) and `final_step` are
-        // entered without a transition; a `--target` step is too
-        // (`direct_entry`, applied by `LocalPlaybook::enter_at`).
-        let final_step = executor
-            .as_ref()
-            .and_then(|e| e.spec.as_ref())
-            .and_then(|s| s.final_step.as_deref());
-        let entered_directly: Vec<&str> = std::iter::once("start").chain(final_step).collect();
-        let (found, entry) = guards::unbound_guard_findings(
+        // (owner decision P12c; what is left after noetl/cli#132).
+        warnings.extend(guards::unbound_guard_findings(
             doc.get("workload"),
             steps,
             &names,
             core.metadata.path.is_some(),
-            &entered_directly,
-            !cases.is_empty(),
-        );
-        warnings.extend(found);
-        direct_entry = entry;
+        ));
     }
 
     // Root `keychain:` (review r5 #1): canonical, but the local runtime has no
@@ -1127,7 +1092,6 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
         step_input,
         executor,
         warnings,
-        direct_entry,
     })
 }
 
