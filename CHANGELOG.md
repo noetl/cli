@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [6.4.6](https://github.com/noetl/cli/compare/v6.4.5...v6.4.6) (2026-12-05)
+
+### Bug Fixes
+
+* **local:** address review: warn instead of refusing server-valid next shapes; split set diagnostics ([08da00f](https://github.com/noetl/cli/commit/08da00f702c1aecbc6c05395d8d121564b38f7b8)), closes [#6](https://github.com/noetl/cli/issues/6)
+* **local:** review r2: server-shaped router errors, unknown target keys, validate next targets up front ([d9cdf51](https://github.com/noetl/cli/commit/d9cdf516cb03b60ab02fc1868a9012889328c999))
+* **local:** warn about loop, set, case and vars the local runtime ignores; route a bare next ([4bfa0b2](https://github.com/noetl/cli/commit/4bfa0b2ef47a6778999be5697a11b70c96c24929))
+
 ## [6.4.5](https://github.com/noetl/cli/compare/v6.4.4...v6.4.5) (2026-11-30)
 
 ### Bug Fixes

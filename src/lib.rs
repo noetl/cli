@@ -22,6 +22,7 @@ mod credential_cli;
 mod instance;
 pub mod local_buffer;
 pub mod playbook_compat;
+pub mod local_dialect;
 pub mod playbook_runner;
 mod provider_cli;
 pub mod serve;
@@ -173,6 +174,14 @@ struct RunArgs {
     /// Ship it later with `noetl push`.
     #[arg(long)]
     event_buffer: bool,
+
+    /// Local runtime: refuse the playbook, before any step runs, if it uses a
+    /// construct the local runtime ignores or the server does not accept
+    /// (`loop`, step or arc `set`, router-arc `args`, `case`, step `vars`).
+    /// Without it those are `warning[dialect]:` lines on stderr.
+    /// Same as NOETL_LOCAL_STRICT=1.
+    #[arg(long)]
+    strict: bool,
 
     /// Emit only JSON response (distributed runtime)
     #[arg(short, long)]
@@ -1916,6 +1925,7 @@ async fn run_playbook(
         dry_run,
         facts_out,
         event_buffer,
+        strict,
         json,
     } = args;
 
@@ -2019,6 +2029,7 @@ async fn run_playbook(
                 // so stdout = ONLY the JSON envelope. The user
                 // still sees errors via stderr.
                 .with_quiet(json)
+                .with_strict(strict)
                 .with_emit_json(json);
 
             if event_buffer {
