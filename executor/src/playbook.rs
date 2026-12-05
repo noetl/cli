@@ -279,7 +279,8 @@ pub struct NextArc {
 }
 
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
-/// Next format — supports both v10 router and legacy array formats.
+/// Next format — supports the v10 router, the legacy array, and bare step
+/// names.
 #[derive(Debug)]
 pub enum NextFormat {
     /// V10 router format: `{ spec: { mode: ... }, arcs: [...] }`.
@@ -289,65 +290,194 @@ pub enum NextFormat {
     },
     /// Legacy array format: `[{ step: ... }, ...]`.
     Array(Vec<NextStep>),
+    /// Bare step names: `next: name` or `next: [a, b]`.  Every name is an
+    /// unconditional transition, so a list fans out to all of them.  Same
+    /// meaning as the server's `NextSpec::Single` / `NextSpec::List`.
+    Steps(Vec<String>),
 }
 
 impl NextFormat {
     /// Parse next field from `serde_yaml::Value`.
+    ///
+    /// Lenient: returns `None` for a value it cannot interpret.  Prefer
+    /// [`NextFormat::parse`], which says what is wrong.
     pub fn from_yaml_value(value: &serde_yaml::Value) -> Option<NextFormat> {
+        Self::parse(value).ok()
+    }
+
+    /// Parse the `next:` field, or explain why it cannot be interpreted.
+    ///
+    /// Accepted forms:
+    /// - a bare step name: `next: done`;
+    /// - a list of step names: `next: [a, b]` (all of them run);
+    /// - a list of targets: `next: [{step: a, when: ...}, ...]`, including the
+    ///   legacy `{when, then}` and `{next}` entries;
+    /// - the router map: `next: {spec: {mode: ...}, arcs: [{step, when?, args?}]}`.
+    ///
+    /// It errors only on shapes the server rejects too (a number, an arc
+    /// without `step`, a non-string `when`, ...), rather than silently
+    /// dropping the transition.  Shapes the server accepts are accepted here
+    /// with the server's meaning, even when they do nothing: a router map
+    /// without an `arcs` key routes nowhere, and router-arc `args` that is not
+    /// a map is ignored.  The CLI's dialect check warns about those.  As on the
+    /// server, `arcs: null` and an arc `set` that is not a map are errors.
+    /// `null` (`next:` with no value) is accepted as "no transitions".
+    pub fn parse(value: &serde_yaml::Value) -> Result<NextFormat, String> {
+        use serde_yaml::Value;
         match value {
-            serde_yaml::Value::Sequence(_arr) => {
-                // Legacy array format.
-                let steps: Vec<NextStep> = serde_yaml::from_value(value.clone()).ok()?;
-                Some(NextFormat::Array(steps))
+            Value::Null => Ok(NextFormat::Steps(Vec::new())),
+            Value::String(s) if s.trim().is_empty() => Err("a step name cannot be empty".to_string()),
+            Value::String(s) => Ok(NextFormat::Steps(vec![s.clone()])),
+            Value::Sequence(items) => {
+                if !items.is_empty() && items.iter().all(|i| matches!(i, Value::String(_))) {
+                    let names: Vec<String> = items.iter().filter_map(|i| i.as_str().map(str::to_string)).collect();
+                    if names.iter().any(|n| n.trim().is_empty()) {
+                        return Err("a step name cannot be empty".to_string());
+                    }
+                    return Ok(NextFormat::Steps(names));
+                }
+                if items.iter().any(|i| matches!(i, Value::String(_))) {
+                    return Err("a list may hold step names or `{step: ...}` targets, not both".to_string());
+                }
+                // Legacy array format.  Parse each entry on its own so the
+                // error can say which one is wrong.
+                let mut steps = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    let step: NextStep = serde_yaml::from_value(item.clone()).map_err(|_| {
+                        format!(
+                            "entry {i} is not a next target; expected `{{step: <name>, when: ..., args: ...}}`, \
+                             got {}",
+                            describe_yaml(item)
+                        )
+                    })?;
+                    steps.push(step);
+                }
+                Ok(NextFormat::Array(steps))
             }
-            serde_yaml::Value::Mapping(map) => {
+            Value::Mapping(map) => {
                 // V10 router format: { spec: { mode: ... }, arcs: [...] }
-                let spec = map.get(serde_yaml::Value::String("spec".to_string())).and_then(|v| {
-                    if let serde_yaml::Value::Mapping(spec_map) = v {
-                        let mode = spec_map
-                            .get(serde_yaml::Value::String("mode".to_string()))
-                            .and_then(|m| m.as_str().map(|s| s.to_string()));
+                let spec = match map.get("spec") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Mapping(spec_map)) => {
+                        let mode = match spec_map.get("mode") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::String(m)) => Some(m.clone()),
+                            Some(other) => {
+                                return Err(format!("`spec.mode` must be a string, got {}", describe_yaml(other)))
+                            }
+                        };
                         Some(NextRouterSpec { mode })
-                    } else {
-                        None
                     }
-                });
+                    Some(other) => return Err(format!("`spec` must be a map, got {}", describe_yaml(other))),
+                };
 
-                let arcs = map.get(serde_yaml::Value::String("arcs".to_string())).and_then(|v| {
-                    if let serde_yaml::Value::Sequence(arcs_arr) = v {
-                        let arcs: Vec<NextArc> = arcs_arr
-                            .iter()
-                            .filter_map(|arc_val| {
-                                if let serde_yaml::Value::Mapping(arc_map) = arc_val {
-                                    let step = arc_map
-                                        .get(serde_yaml::Value::String("step".to_string()))
-                                        .and_then(|s| s.as_str().map(|s| s.to_string()))?;
-                                    let when_condition = arc_map
-                                        .get(serde_yaml::Value::String("when".to_string()))
-                                        .and_then(|w| w.as_str().map(|s| s.to_string()));
-                                    let args = arc_map
-                                        .get(serde_yaml::Value::String("args".to_string()))
-                                        .and_then(|a| serde_yaml::from_value(a.clone()).ok());
-                                    Some(NextArc {
-                                        step,
-                                        when_condition,
-                                        args,
-                                    })
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        Some(arcs)
-                    } else {
-                        None
+                // A map without `arcs` is a router with no arcs, as on the
+                // server (`NextRouter.arcs` defaults to empty): it routes
+                // nowhere.  The dialect check warns about it.  `arcs: null` is
+                // not "absent": the server's `Vec<NextArc>` rejects it.
+                let arcs_arr: &[Value] = match map.get("arcs") {
+                    Some(Value::Sequence(a)) => a,
+                    None => &[],
+                    Some(other) => return Err(format!("`arcs` must be a list, got {}", describe_yaml(other))),
+                };
+
+                let mut arcs = Vec::with_capacity(arcs_arr.len());
+                for (i, arc_val) in arcs_arr.iter().enumerate() {
+                    let Value::Mapping(arc_map) = arc_val else {
+                        return Err(format!(
+                            "arcs[{i}] must be a map `{{step: <name>, when: ...}}`, got {}",
+                            describe_yaml(arc_val)
+                        ));
+                    };
+                    let step = match arc_map.get("step") {
+                        Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+                        Some(other) => {
+                            return Err(format!(
+                                "arcs[{i}].step must be a step name, got {}",
+                                describe_yaml(other)
+                            ))
+                        }
+                        None => return Err(format!("arcs[{i}] has no `step`")),
+                    };
+                    let when_condition = match arc_map.get("when") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(w)) => Some(w.clone()),
+                        Some(other) => {
+                            return Err(format!(
+                                "arcs[{i}].when must be a string expression, got {}",
+                                describe_yaml(other)
+                            ))
+                        }
+                    };
+                    // The local runtime does not apply arc `set` yet (the
+                    // dialect check warns), but the server requires a map, so
+                    // a value of another shape is refused here too.
+                    match arc_map.get("set") {
+                        None | Some(Value::Null) | Some(Value::Mapping(_)) => {}
+                        Some(other) => {
+                            return Err(format!(
+                                "arcs[{i}].set must be a map of variables, got {}",
+                                describe_yaml(other)
+                            ))
+                        }
                     }
-                })?;
+                    // The server ignores router-arc `args` whatever its shape.
+                    // A map still applies locally; anything else is ignored
+                    // here too (the dialect check warns about both).
+                    let args = match arc_map.get("args") {
+                        Some(a @ Value::Mapping(_)) => serde_yaml::from_value(a.clone()).ok(),
+                        _ => None,
+                    };
+                    arcs.push(NextArc {
+                        step,
+                        when_condition,
+                        args,
+                    });
+                }
 
-                Some(NextFormat::Router { spec, arcs })
+                Ok(NextFormat::Router { spec, arcs })
             }
-            _ => None,
+            other => Err(format!(
+                "expected a step name, a list, or a `{{spec, arcs}}` router map, got {}",
+                describe_yaml(other)
+            )),
         }
+    }
+
+    /// Every step this `next` can transition to, with where it was written
+    /// (`next` or `next.arcs`, the server's wording), including the targets
+    /// nested in legacy `{when, then}` / `{next}` entries.
+    pub fn targets(&self) -> Vec<(&str, &'static str)> {
+        fn walk<'a>(steps: &'a [NextStep], out: &mut Vec<(&'a str, &'static str)>) {
+            for s in steps {
+                match s {
+                    NextStep::Canonical { step, .. } => out.push((step.as_str(), "next")),
+                    NextStep::Conditional { then, .. } => walk(then, out),
+                    NextStep::NextAction { next } => walk(next, out),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        match self {
+            NextFormat::Steps(names) => out.extend(names.iter().map(|n| (n.as_str(), "next"))),
+            NextFormat::Array(steps) => walk(steps, &mut out),
+            NextFormat::Router { arcs, .. } => out.extend(arcs.iter().map(|a| (a.step.as_str(), "next.arcs"))),
+        }
+        out
+    }
+}
+
+/// A short description of a YAML value for error messages.
+fn describe_yaml(value: &serde_yaml::Value) -> String {
+    use serde_yaml::Value;
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => format!("the boolean {b}"),
+        Value::Number(n) => format!("the number {n}"),
+        Value::String(s) => format!("the string {s:?}"),
+        Value::Sequence(_) => "a list".to_string(),
+        Value::Mapping(_) => "a map".to_string(),
+        Value::Tagged(t) => format!("a value tagged {}", t.tag),
     }
 }
 
@@ -1287,4 +1417,127 @@ pub enum ToolSpecDoc {
     One(ToolSpec),
     /// A sequence of tools run in order.
     Many(Vec<ToolSpec>),
+}
+
+#[cfg(test)]
+mod next_format_tests {
+    use super::*;
+
+    fn parse(yaml: &str) -> Result<NextFormat, String> {
+        NextFormat::parse(&serde_yaml::from_str(yaml).unwrap())
+    }
+
+    #[test]
+    fn bare_name_is_one_unconditional_step() {
+        match parse("done").unwrap() {
+            NextFormat::Steps(names) => assert_eq!(names, vec!["done".to_string()]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn list_of_names_fans_out() {
+        match parse("[a, b]").unwrap() {
+            NextFormat::Steps(names) => assert_eq!(names, vec!["a".to_string(), "b".to_string()]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn null_means_no_transitions() {
+        assert!(matches!(parse("~").unwrap(), NextFormat::Steps(n) if n.is_empty()));
+    }
+
+    #[test]
+    fn target_list_and_router_still_parse() {
+        assert!(matches!(
+            parse("[{step: a, when: '{{ x }}'}]").unwrap(),
+            NextFormat::Array(v) if v.len() == 1
+        ));
+        match parse("{spec: {mode: inclusive}, arcs: [{step: a}, {step: b, when: x, args: {k: 1}}]}").unwrap() {
+            NextFormat::Router { spec, arcs } => {
+                assert_eq!(spec.unwrap().mode.as_deref(), Some("inclusive"));
+                assert_eq!(arcs.len(), 2);
+                assert_eq!(arcs[1].when_condition.as_deref(), Some("x"));
+                assert!(arcs[1].args.is_some());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn malformed_values_are_errors_not_drops() {
+        for (yaml, needle) in [
+            ("42", "the number 42"),
+            ("true", "the boolean true"),
+            ("''", "empty"),
+            ("[a, {step: b}]", "not both"),
+            ("[{when: x}]", "entry 0"),
+            ("{arcs: a}", "`arcs` must be a list"),
+            ("{arcs: [a]}", "arcs[0] must be a map"),
+            ("{arcs: [{when: x}]}", "arcs[0] has no `step`"),
+            ("{arcs: [{step: a, when: 1}]}", "arcs[0].when"),
+            ("{spec: x, arcs: []}", "`spec` must be a map"),
+            ("{arcs: ~}", "`arcs` must be a list, got null"),
+            ("{arcs: [{step: a, set: 1}]}", "arcs[0].set must be a map"),
+            ("{arcs: [{step: a, set: [x]}]}", "arcs[0].set must be a map"),
+        ] {
+            let err = parse(yaml).err().unwrap_or_else(|| panic!("{yaml} should not parse"));
+            assert!(err.contains(needle), "{yaml}: {err}");
+        }
+    }
+
+    /// Router shapes the server accepts (with a warning, or as a no-op) are
+    /// not errors here either.
+    #[test]
+    fn server_valid_router_shapes_parse() {
+        for yaml in ["{step: a}", "{spec: {mode: inclusive}}", "{spec: ~}"] {
+            match parse(yaml).unwrap_or_else(|e| panic!("{yaml}: {e}")) {
+                NextFormat::Router { arcs, .. } => assert!(arcs.is_empty(), "{yaml}"),
+                other => panic!("{yaml}: {other:?}"),
+            }
+        }
+        for yaml in [
+            "{arcs: [{step: a, args: [1]}]}",
+            "{arcs: [{step: a, args: x}]}",
+            "{arcs: [{step: a, args: ~}]}",
+            "{arcs: [{step: a, condition: x, set: {k: 1}}]}",
+            "{arcs: [{step: a, set: ~}]}",
+        ] {
+            match parse(yaml).unwrap_or_else(|e| panic!("{yaml}: {e}")) {
+                NextFormat::Router { arcs, .. } => {
+                    assert_eq!(arcs.len(), 1, "{yaml}");
+                    assert!(arcs[0].args.is_none(), "{yaml}");
+                    assert!(arcs[0].when_condition.is_none(), "{yaml}");
+                }
+                other => panic!("{yaml}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn targets_cover_every_form() {
+        let t = |yaml: &str| -> Vec<(String, &'static str)> {
+            parse(yaml)
+                .unwrap()
+                .targets()
+                .into_iter()
+                .map(|(n, w)| (n.to_string(), w))
+                .collect()
+        };
+        assert_eq!(t("a"), vec![("a".into(), "next")]);
+        assert_eq!(t("[a, b]"), vec![("a".into(), "next"), ("b".into(), "next")]);
+        assert_eq!(
+            t("[{step: a}, {when: x, then: [{step: b}]}, {next: [{step: c}]}]"),
+            vec![("a".into(), "next"), ("b".into(), "next"), ("c".into(), "next")]
+        );
+        assert_eq!(t("{arcs: [{step: r}]}"), vec![("r".into(), "next.arcs")]);
+        assert!(t("~").is_empty());
+    }
+
+    #[test]
+    fn from_yaml_value_routes_bare_names() {
+        let v: serde_yaml::Value = serde_yaml::from_str("done").unwrap();
+        assert!(matches!(NextFormat::from_yaml_value(&v), Some(NextFormat::Steps(_))));
+    }
 }

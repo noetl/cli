@@ -121,7 +121,56 @@ noetl run playbook.yaml --set env=prod --set version=v2.5.5
 
 # Verbose output
 noetl run playbook.yaml --verbose
+
+# Refuse playbooks that use constructs the local runtime ignores (see below)
+noetl run playbook.yaml --strict
 ```
+
+#### Dialect warnings (local runtime)
+
+The local runtime and the server do not yet accept exactly the same playbook
+dialect. Rather than drop a field without a word, the local runtime checks
+each playbook (and every sub-playbook it loads) after parsing it and before
+any step runs. It prints one line per occurrence to stderr, naming the file
+and the step:
+
+```
+warning[dialect]: ./flow.yaml: step 'fetch': `loop` is not executed by the local runtime yet; the step runs once
+```
+
+| Construct | Message | What happens locally |
+|---|---|---|
+| `loop:` on a step | `loop` is not executed by the local runtime yet; the step runs once | Step runs once |
+| step `set:` | step `set` is ignored by the local runtime | Ignored (the server applies it) |
+| `set:` on a router arc (`next: {arcs: [{step, set}]}`) | `set` on the router arc '…' is ignored by the local runtime (the server applies it) | Ignored (the server applies it) |
+| `set:` on a list entry (`next: [{step, set}]`) | `set` on the next list entry '…' is ignored by the local runtime and by the server; … use the router form | Ignored, and the server ignores it too: move it to a router arc |
+| `args:` map on a router arc | `args` on the router arc '…' works locally, but the server ignores args on router arcs; use set or canonical next targets | Applied |
+| `args:` on a router arc that is not a map | `args` on the router arc '…' is not a map, so it is ignored by the local runtime and by the server | Ignored |
+| router `next:` map with no `arcs` | `next` is a router map with no `arcs`, so the step routes nowhere | Routes nowhere (same on the server) |
+| unknown key in a `next:` router or list target (e.g. `next.arcs[0].condition`, `next[0].whem`) | unknown key `…` is ignored by the local runtime and by the server | Ignored (a misspelled `when` makes the transition unconditional) |
+| `case:` | `case:` is rejected by the server and is deprecated in the local runtime; it will be removed no earlier than 6.7.0. Use step `when:` and `next[].when:` | Still runs (deprecated) |
+| step `vars:` | step `vars` is ignored by the server; use `set` | Still applied during the deprecation window |
+
+A key counts when it is present, even with an empty value (`case: ~` is
+still reported, because the server rejects it).
+
+- The dialect warnings are suppressed in quiet mode (`--json`, and
+  `noetl.run()` from the Python wheel). `noetl run` still prints its one
+  `runtime: …` provenance line to stderr.
+- `--strict`, or `NOETL_LOCAL_STRICT=1`, turns every one of these into an
+  `error[dialect]:` that refuses the playbook before its first step runs.
+  Strict mode applies to sub-playbooks too.
+- A `next:` value the server rejects too (a number, an arc without `step`, a
+  non-string `when`, `arcs: ~`, an arc `set` that is not a map, a list mixing
+  names and `{step:}` targets, ...) is always a load-time error naming the
+  step. So is a `next` target that names no step in the playbook; it is
+  caught before any step runs.
+- A bare `next: step_name` routes to that step, and `next: [a, b]` goes to
+  both, as on the server. Locally, though, fan-out (a list of names, or an
+  inclusive list of targets or arcs) runs the targets one after another in
+  the same context, and it does not de-duplicate: a step reached twice, as in
+  a diamond (`start -> [left, right]`, `left -> right`), runs twice. The
+  server runs the branches in parallel and runs such a step once.
 
 ### Running the NoETL Server and Worker
 
