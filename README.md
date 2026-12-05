@@ -165,7 +165,7 @@ What the server rejects but the local runtime still runs prints a
 `warning[dialect]:` line to stderr, naming the file and the step:
 
 ```
-warning[dialect]: ./flow.yaml: step 'route': `case:` is rejected by the server and is deprecated in the local runtime; it will be removed in a future major release. Use step `when:` and `next[].when:`
+warning[dialect]: ./flow.yaml: step 'route': `case:` is rejected by the server and is deprecated in the local runtime; it will be removed in 9.0.0 (the next major release, after at least two 8.x minor releases of warnings). Use step `when:` and `next[].when:`
 ```
 
 | Construct | Status | Locally | Write instead |
@@ -178,8 +178,9 @@ warning[dialect]: ./flow.yaml: step 'route': `case:` is rejected by the server a
 | `provider`, `auth`, `sink` tool kinds, step `input:`, root `executor:` | CLI-only, not deprecated | supported | — (`noetl dsl validate --runtime distributed` reports them as errors) |
 
 **Deprecation timeline.** The deprecated constructs keep working, with the
-warning, for now. They will be removed in a future major release, in a
-separate, owner-approved change; no removal version is set yet.
+warning, through 8.x. They will be removed in 9.0.0 (the next major release,
+after at least two 8.x minor releases of warnings), in a separate,
+owner-approved change. Unknown keys stay warnings until then.
 
 - Warnings are suppressed in quiet mode (`--json`, and `noetl.run()` from the
   Python wheel). `noetl run` still prints its one `runtime: …` provenance

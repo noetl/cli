@@ -867,6 +867,11 @@ fn missing_start_and_missing_tool_warn() {
         lines.iter().any(|l| l.contains("step 'bare': a step without `tool:`")),
         "{stderr}"
     );
+    // Owner decision (Dec 4 2026): one removal promise for every deprecated
+    // form, the same text as the `case:` warning.
+    for l in &lines {
+        assert!(l.contains(noetl::local_dialect::CASE_REMOVAL), "{l}");
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 

@@ -16,7 +16,7 @@
 //!   `provider`, `auth` and `sink`.
 //! - [`CaseCondition`], [`ThenBlock`], [`SingleThen`], [`OneOrMany`],
 //!   [`CaseStepRoute`], [`WhenCondition`], [`NextStep`] — legacy `case:`
-//!   routing, kept for the deprecation window (removal in a future major CLI release).  Shapes
+//!   routing, kept for the deprecation window (removed in CLI 9.0.0).  Shapes
 //!   are read strictly; unknown keys are ignored here and reported by the CLI
 //!   (keys in [`CASE_ENTRY_KEYS`] and friends).
 
