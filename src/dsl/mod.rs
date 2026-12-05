@@ -400,6 +400,34 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                 });
             }
 
+            // next: legacy `{when, then}` entries -> router (deprecated).
+            let inclusive = map
+                .get("spec")
+                .and_then(|s| s.get("next_mode"))
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.eq_ignore_ascii_case("inclusive"));
+            match map.get("next").and_then(|n| legacy_next_to_router(n, inclusive)) {
+                Some(Ok(router)) => {
+                    changed = true;
+                    map.insert(key("next"), router);
+                    warnings.push(Finding {
+                        rule: RULE_DEPRECATED,
+                        step: Some(label.clone()),
+                        path: format!("{path}.next"),
+                        message: format!(
+                            "legacy `next: [{{when, then}}]` entries are rejected by the server; the local runtime \
+                             runs them as `next: {{spec: {{mode: {}}}, arcs: [{{step, when}}]}}`, write that \
+                             instead. Deprecated: refused no earlier than {REMOVAL_NOT_BEFORE}",
+                            if inclusive { "inclusive" } else { "exclusive" }
+                        ),
+                    });
+                }
+                Some(Err(why)) => errors.push(format!(
+                    "step '{label}': `next:` is not a form the playbook grammar accepts: {why}"
+                )),
+                None => {}
+            }
+
             // next: shape check with a precise message (the core's untagged
             // enum would only say "did not match any variant").
             if let Some(next) = map.get("next") {
@@ -776,6 +804,97 @@ fn mcp_endpoint_env_set(server: &str) -> bool {
         .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
 }
 
+/// The router equivalent of a legacy `next:` list holding `{when, then}`
+/// entries, or `None` when the list has none (it is then checked as is).
+///
+/// The pre-0.17 runner walked such a list in order: a `{when, then: [...]}`
+/// entry whose condition held routed to its `then` targets, and a plain
+/// `{step, when?}` entry routed to that step; exclusive mode stopped at the
+/// first match.  A router with one arc per `then` target (carrying the entry's
+/// `when`) and one per plain entry, in the same order and mode, routes the
+/// same way.  Shapes that do not translate exactly (`then` targets with their
+/// own `when` or `args`, `{next: ...}` entries, `args` on a plain entry) are an
+/// error rather than a guess.
+fn legacy_next_to_router(next: &Value, inclusive: bool) -> Option<Result<Value, String>> {
+    let Value::Sequence(items) = next else {
+        return None;
+    };
+    if !items.iter().any(|i| has_key(i, "then") && i.get("step").is_none()) {
+        return None;
+    }
+    let arc = |step: &Value, when: Option<&Value>| {
+        let mut m = Mapping::new();
+        m.insert(key("step"), step.clone());
+        if let Some(w) = when.filter(|w| !w.is_null()) {
+            m.insert(key("when"), w.clone());
+        }
+        Value::Mapping(m)
+    };
+    let mut arcs = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let at = format!("next[{i}]");
+        let Value::Mapping(entry) = item else {
+            return Some(Err(format!(
+                "{at}: a legacy `{{when, then}}` list may hold only maps, got {}",
+                describe_yaml(item)
+            )));
+        };
+        if let Some(step) = entry.get("step") {
+            if entry.get("args").is_some_and(|a| !a.is_null()) {
+                return Some(Err(format!(
+                    "{at}.args: `args` on a target cannot be kept when the legacy `{{when, then}}` list is run \
+                     as a router; write `next: {{arcs: [...]}}` and pass values with arc `set:`"
+                )));
+            }
+            arcs.push(arc(step, entry.get("when")));
+            continue;
+        }
+        if entry.get("next").is_some() {
+            return Some(Err(format!(
+                "{at} is a legacy `{{next}}` entry, which the playbook grammar does not have; write \
+                 `next: {{arcs: [{{step: <name>, when: ...}}]}}`"
+            )));
+        }
+        let when = match entry.get("when") {
+            Some(w @ Value::String(_)) => w,
+            _ => {
+                return Some(Err(format!(
+                    "{at} is a legacy `{{when, then}}` entry without a `when` string; write \
+                     `next: {{arcs: [{{step: <name>, when: ...}}]}}`"
+                )))
+            }
+        };
+        let targets: Vec<&Value> = match entry.get("then") {
+            Some(Value::Sequence(t)) if !t.is_empty() => t.iter().collect(),
+            Some(t @ Value::Mapping(_)) => vec![t],
+            _ => {
+                return Some(Err(format!(
+                    "{at}.then must list at least one `{{step: <name>}}` target"
+                )))
+            }
+        };
+        for (j, t) in targets.into_iter().enumerate() {
+            let step = match t {
+                Value::String(_) => t,
+                Value::Mapping(m) if m.len() == 1 && m.get("step").is_some_and(Value::is_string) => &m["step"],
+                _ => {
+                    return Some(Err(format!(
+                        "{at}.then[{j}]: only plain `{{step: <name>}}` targets can be run as router arcs; write \
+                         `next: {{arcs: [{{step: <name>, when: ...}}]}}`"
+                    )))
+                }
+            };
+            arcs.push(arc(step, Some(when)));
+        }
+    }
+    let mut spec = Mapping::new();
+    spec.insert(key("mode"), key(if inclusive { "inclusive" } else { "exclusive" }));
+    let mut router = Mapping::new();
+    router.insert(key("spec"), Value::Mapping(spec));
+    router.insert(key("arcs"), Value::Sequence(arcs));
+    Some(Ok(Value::Mapping(router)))
+}
+
 /// Check the shape of a `next:` value against the forms the core accepts,
 /// with a message that says what is wrong:
 /// - a step name;
@@ -990,11 +1109,36 @@ mod tests {
     }
 
     #[test]
+    fn legacy_when_then_becomes_an_ordered_router() {
+        let pb = load(
+            "workflow:\n  - step: start\n    tool: {kind: noop}\n    next:\n      - when: x\n        then: [{step: a}, b]\n      - step: c\n  - step: a\n    tool: {kind: noop}\n  - step: b\n    tool: {kind: noop}\n  - step: c\n    tool: {kind: noop}\n",
+        )
+        .unwrap();
+        let Some(noetl_orchestrate_core::playbook::NextSpec::Router(router)) = &pb.core.workflow[0].next else {
+            panic!("{:?}", pb.core.workflow[0].next);
+        };
+        let arcs: Vec<(&str, Option<&str>)> = router
+            .arcs
+            .iter()
+            .map(|a| (a.step.as_str(), a.when.as_deref()))
+            .collect();
+        assert_eq!(arcs, vec![("a", Some("x")), ("b", Some("x")), ("c", None)]);
+        assert_eq!(router.spec.as_ref().and_then(|s| s.mode.as_deref()), Some("exclusive"));
+        assert_eq!(pb.warnings.len(), 1, "{:?}", pb.warnings);
+        assert_eq!(pb.warnings[0].rule, RULE_DEPRECATED);
+    }
+
+    #[test]
     fn next_shapes_get_precise_errors() {
         for (next, needle) in [
             ("42", "the number 42"),
             ("[a, {step: b}]", "not both"),
-            ("[{when: x, then: [{step: a}]}]", "legacy"),
+            ("[{next: [{step: a}]}]", "`{next}` entry"),
+            (
+                "[{when: x, then: [{step: a, args: {k: 1}}]}]",
+                "only plain `{step: <name>}` targets",
+            ),
+            ("[{then: [{step: a}]}]", "without a `when` string"),
             ("{step: a}", "no `arcs`"),
             ("{arcs: [{step: a, when: 1}]}", "arcs[0].when"),
         ] {

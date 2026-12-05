@@ -436,6 +436,87 @@ fn case_still_routes_with_a_deprecation_warning() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+fn legacy_next(dir: &Path, action: &str) -> PathBuf {
+    let echo = |n: &str| format!("  - step: {n}\n    tool: {{ kind: shell, cmds: [echo {n}] }}\n");
+    write(
+        dir,
+        &format!(
+            r#"workload:
+  action: {action}
+workflow:
+  - step: start
+    tool: {{ kind: shell, cmds: [echo s] }}
+    next:
+      - when: "{{{{ workload.action == 'a' }}}}"
+        then:
+          - step: a
+      - when: "{{{{ workload.action == 'b' }}}}"
+        then:
+          - step: b
+      - step: fallback
+{}{}{}"#,
+            echo("a"),
+            echo("b"),
+            echo("fallback")
+        ),
+    )
+}
+
+#[test]
+fn legacy_when_then_next_routes_as_before_with_a_warning() {
+    let dir = scratch("legacy-next");
+    for (action, expect) in [("a", "a"), ("b", "b"), ("z", "fallback")] {
+        let pb = legacy_next(&dir, action);
+        let out = noetl(&dir, &["run", "-r", "local", "--json", pb.to_str().unwrap()]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        let outcome: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            outcome["executed_steps"],
+            serde_json::json!(["start", expect]),
+            "{action}"
+        );
+    }
+    let out = noetl(&dir, &["run", "-r", "local", legacy_next(&dir, "a").to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let lines = dialect_lines(&stderr);
+    assert_eq!(lines.len(), 1, "{stderr}");
+    assert!(
+        lines[0].contains("step 'start': legacy `next: [{when, then}]`"),
+        "{}",
+        lines[0]
+    );
+
+    // The server's verdict: invalid.
+    let out = noetl(
+        &dir,
+        &[
+            "dsl",
+            "validate",
+            "--runtime",
+            "distributed",
+            legacy_next(&dir, "a").to_str().unwrap(),
+        ],
+    );
+    assert!(!out.status.success());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_next_that_does_not_translate_exactly_is_refused() {
+    let dir = scratch("legacy-next-bad");
+    let pb = write(
+        &dir,
+        "workflow:\n  - step: start\n    tool: { kind: noop }\n    next:\n      - when: '{{ true }}'\n        then:\n          - step: a\n            when: '{{ false }}'\n  - step: a\n    tool: { kind: noop }\n",
+    );
+    let msg = run_err(pb);
+    assert!(
+        msg.contains("next[0].then[0]: only plain `{step: <name>}` targets"),
+        "{msg}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 fn no_start(dir: &Path, entry: Option<&str>) -> PathBuf {
     let executor = entry
         .map(|e| format!("executor:\n  spec:\n    entry_step: {e}\n"))
