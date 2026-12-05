@@ -996,6 +996,59 @@ async fn step_set_and_arc_set_use_the_server_scope_rules() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Review r11 #2: structured step and arc `set:` values render like the
+/// server's core `render_value`: object keys are rendered, every string leaf
+/// is typed (numbers, booleans, blank -> null), nested containers recurse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn structured_set_values_render_keys_and_types_like_the_server() {
+    let dir = scratch("set-structured");
+    let pb = write(
+        &dir,
+        r#"workload:
+  field: total
+workflow:
+  - step: start
+    tool:
+      kind: shell
+      cmds:
+        - |
+          echo '{"n": 5, "ok": true}'
+    set:
+      ctx.payload:
+        "{{ field }}": "{{ output.n }}"
+        flag: "{{ output.ok }}"
+        off: "False"
+        blank: ""
+        nested: { list: ["{{ output.n }}", x, 2, null] }
+      ctx.n: "{{ output.n }}"
+    next:
+      arcs:
+        - step: report
+          set:
+            iter.arc:
+              "{{ field }}_arc": "{{ payload.total }}"
+              b: "true"
+  - step: report
+    tool:
+      kind: shell
+      cmds:
+        - echo '{{ payload }}|{{ arc }}|{{ payload.total }}|{{ n }}|{{ ctx.n }}'
+"#,
+    );
+    let o = run_ok(pb);
+    let parts: Vec<&str> = result(&o, "report").split('|').collect();
+    assert_eq!(parts.len(), 5, "{parts:?}");
+    let payload: serde_json::Value = serde_json::from_str(parts[0]).unwrap();
+    assert_eq!(
+        payload,
+        serde_json::json!({"total": 5, "flag": true, "off": false, "blank": null, "nested": {"list": [5, "x", 2, null]}})
+    );
+    let arc: serde_json::Value = serde_json::from_str(parts[1]).unwrap();
+    assert_eq!(arc, serde_json::json!({"total_arc": 5, "b": true}));
+    assert_eq!(&parts[2..], ["5", "5", "5"], "fields and scope stripping as before");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // --------------------------------------------------------------------------
 // Tool pipelines
 // --------------------------------------------------------------------------

@@ -1393,30 +1393,18 @@ impl PlaybookRunner {
         }
     }
 
-    /// Render every string leaf of a JSON value.
+    /// Render a `set:` value the way the server renders step and arc `set:`
+    /// (core `TemplateRenderer::render_value`, review r11 #2): every string
+    /// leaf is rendered once and typed (`"3"` is the number 3, `"true"` a
+    /// boolean, blank null), object keys are rendered too, containers recurse.
     fn render_json_value(
         &self,
         value: &serde_json::Value,
         context: &ExecutionContext,
         result: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value> {
-        Ok(match value {
-            serde_json::Value::String(s) => {
-                serde_json::Value::String(self.render_template_with_result(s, context, result)?)
-            }
-            serde_json::Value::Array(a) => serde_json::Value::Array(
-                a.iter()
-                    .map(|v| self.render_json_value(v, context, result))
-                    .collect::<Result<_>>()?,
-            ),
-            serde_json::Value::Object(m) => {
-                let mut o = serde_json::Map::new();
-                for (k, v) in m {
-                    o.insert(k.clone(), self.render_json_value(v, context, result)?);
-                }
-                serde_json::Value::Object(o)
-            }
-            other => other.clone(),
+        noetl_executor::template::render_value_with(value, &|s| {
+            self.render_template_with_result(s, context, result)
         })
     }
 

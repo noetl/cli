@@ -76,22 +76,29 @@ pub fn render_value(
     variables: &HashMap<String, String>,
     step_results: &HashMap<String, String>,
 ) -> Result<serde_json::Value> {
+    render_value_with(value, &|s| render_template(s, variables, step_results))
+}
+
+/// [`render_value`] with the caller's string renderer (for example one that
+/// also resolves `{{ result.* }}`): string leaves are rendered and typed by
+/// [`typed_value`], object keys are rendered as text, containers recurse.
+pub fn render_value_with(
+    value: &serde_json::Value,
+    render: &dyn Fn(&str) -> Result<String>,
+) -> Result<serde_json::Value> {
     use serde_json::Value as J;
     Ok(match value {
-        J::String(s) => typed_value(&render_template(s, variables, step_results)?),
+        J::String(s) => typed_value(&render(s)?),
         J::Array(items) => J::Array(
             items
                 .iter()
-                .map(|v| render_value(v, variables, step_results))
+                .map(|v| render_value_with(v, render))
                 .collect::<Result<_>>()?,
         ),
         J::Object(map) => {
             let mut out = serde_json::Map::new();
             for (k, v) in map {
-                out.insert(
-                    render_template(k, variables, step_results)?,
-                    render_value(v, variables, step_results)?,
-                );
+                out.insert(render(k)?, render_value_with(v, render)?);
             }
             J::Object(out)
         }
