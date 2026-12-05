@@ -288,6 +288,12 @@ key of the shared grammar and is accepted without a warning.
   loop back-edge, so the server's reduce barrier does not gate it and its
   behaviour there depends on timing; locally it would run once per arrival.
   Move the join out of the loop, or make the fan-out exclusive.
+- Deprecated `case:` routes are not joined: a step reached through `case:`
+  `then:` / `else:` routes runs once per route that reaches it, and the
+  fan-in and loop checks above do not look at `case:` routes. `case:` is
+  rejected by the server, warns locally (`--strict` refuses it) and will be
+  removed in 9.0.0; rewrite it with step `when:` plus a `next:` router to get
+  join semantics.
 
 When a step's `when:` is false, the step is skipped (no tool, no `set`) and
 its own `next` is followed, taking the first matching transition only, as on
