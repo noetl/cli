@@ -1403,9 +1403,7 @@ impl PlaybookRunner {
         context: &ExecutionContext,
         result: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value> {
-        noetl_executor::template::render_value_with(value, &|s| {
-            self.render_template_with_result(s, context, result)
-        })
+        noetl_executor::template::render_value_with(value, &|s| self.render_template_with_result(s, context, result))
     }
 
     /// Evaluate a step's `next:` with the server's rules

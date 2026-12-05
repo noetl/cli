@@ -944,7 +944,10 @@ fn duckdb_database_divergence_is_one_finding_per_tool() {
             ran = dir.join("RAN").display()
         ),
     );
-    let out = noetl(&dir, &["dsl", "validate", "--runtime", "local", "--json", pb.to_str().unwrap()]);
+    let out = noetl(
+        &dir,
+        &["dsl", "validate", "--runtime", "local", "--json", pb.to_str().unwrap()],
+    );
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let found: Vec<(String, String)> = v[0]["warnings"]

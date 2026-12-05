@@ -85,11 +85,7 @@ pub fn evaluate_guard(
 /// minijinja's chainable undefined, i.e. `""` (falsy), so it is never read as
 /// an expression: as bare text, `missing` would be truthy (review r11 #1).
 /// The literals `true` / `false` / `none` (either case) are not names.
-fn is_undefined_path(
-    token: &str,
-    variables: &HashMap<String, String>,
-    step_results: &HashMap<String, String>,
-) -> bool {
+fn is_undefined_path(token: &str, variables: &HashMap<String, String>, step_results: &HashMap<String, String>) -> bool {
     let Some(inner) = token
         .trim()
         .strip_prefix("{{")
@@ -1338,7 +1334,10 @@ mod tests {
         assert!(!evaluate_guard("{{ missing }}{{ missing.x }}", &v, &results).unwrap());
         assert!(!evaluate_guard(" {{ missing }} {{ f }} ", &v, &results).unwrap());
         assert!(evaluate_guard("{{ missing }}{{ t }}", &v, &results).unwrap());
-        assert!(evaluate_guard("{{ missing }} == ''", &v, &results).unwrap(), "text stays");
+        assert!(
+            evaluate_guard("{{ missing }} == ''", &v, &results).unwrap(),
+            "text stays"
+        );
         // Bound values are unchanged, truthy and falsy.
         assert!(evaluate_guard("{{ t }}", &v, &results).unwrap());
         assert!(!evaluate_guard("{{ f }}", &v, &results).unwrap());
@@ -1353,7 +1352,10 @@ mod tests {
         // Expressions keep their rules; raw (non-template) text too.
         assert!(!evaluate_guard("{{ missing == 'x' }}", &v, &results).unwrap());
         assert!(evaluate_guard("{{ 1 == 1 }}", &v, &results).unwrap());
-        assert!(evaluate_guard("missing", &v, &results).unwrap(), "raw bare identifier: as before");
+        assert!(
+            evaluate_guard("missing", &v, &results).unwrap(),
+            "raw bare identifier: as before"
+        );
         assert!(!evaluate_guard("f", &v, &results).unwrap());
     }
 
