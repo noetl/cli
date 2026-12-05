@@ -1348,7 +1348,7 @@ impl PlaybookRunner {
             labeled.insert(task.label.clone(), value);
             context.bind_tracked(&task.label, &sibling, &mut saved);
             for (k, v) in set {
-                context.bind_str_tracked(&k, &v, &mut saved);
+                context.set_nested_tracked(&k, v, &mut saved);
             }
         }
         context.restore(saved);
@@ -1390,7 +1390,7 @@ impl PlaybookRunner {
         &self,
         task: &dsl::PipelineTask,
         context: &mut ExecutionContext,
-    ) -> Result<(serde_json::Value, Vec<(String, String)>)> {
+    ) -> Result<(serde_json::Value, Vec<(String, serde_json::Value)>)> {
         let value = match self.execute_tool(&task.tool, task.retry.as_ref(), context)? {
             Some(s) => serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s)),
             None => serde_json::Value::Null,
@@ -1402,7 +1402,7 @@ impl PlaybookRunner {
             .iter()
             .filter_map(|(k, v)| Some((k.as_str()?.to_string(), serde_json::to_value(v).ok()?)))
             .collect();
-        let rendered = self.render_set(&set, Some(&value.to_string()), context)?;
+        let rendered = self.render_set_values(&set, Some(&value.to_string()), context)?;
         Ok((value, rendered))
     }
 
@@ -1416,6 +1416,20 @@ impl PlaybookRunner {
         result: Option<&str>,
         context: &mut ExecutionContext,
     ) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .render_set_values(set_vars, result, context)?
+            .into_iter()
+            .map(|(k, v)| (k, json_to_text(&v)))
+            .collect())
+    }
+
+    /// [`Self::render_set`] with the rendered values as typed JSON.
+    fn render_set_values(
+        &self,
+        set_vars: &HashMap<String, serde_json::Value>,
+        result: Option<&str>,
+        context: &mut ExecutionContext,
+    ) -> Result<Vec<(String, serde_json::Value)>> {
         let result_json: Option<serde_json::Value> =
             result.map(|s| serde_json::from_str(s).unwrap_or_else(|_| serde_json::Value::String(s.to_string())));
         let mut saved = Saved::default();
@@ -1431,7 +1445,7 @@ impl PlaybookRunner {
         let mut failure = None;
         for key in keys {
             match self.render_json_value(&set_vars[key], context, result_json.as_ref()) {
-                Ok(v) => out.push((key.clone(), json_to_text(&v))),
+                Ok(v) => out.push((key.clone(), v)),
                 Err(e) => {
                     failure = Some(e.context(format!("set: cannot render `{key}`")));
                     break;
@@ -3181,14 +3195,42 @@ impl ExecutionContext {
         self.bind(key, value);
     }
 
-    /// [`Self::bind_str`], remembering what it replaced in `saved`.
-    fn bind_str_tracked(&mut self, key: &str, text: &str, saved: &mut Saved) {
-        let mut keys = vec![key.to_string()];
-        if let Ok(v @ serde_json::Value::Object(_)) = serde_json::from_str::<serde_json::Value>(text) {
-            child_keys(key, &v, 0, &mut keys);
+    /// A pipeline task's `set:` key, the worker's way (`task_sequence`'s
+    /// `set_nested_var`): `a.b.c` writes into the object `a` (created when
+    /// absent; a non-object on the way is replaced by an object), so `{{ a }}`
+    /// shows the merged object and `{{ a.b.c }}` the value.  A two-part key
+    /// whose root holds a non-object is dropped, as the worker drops it.
+    fn set_nested_tracked(&mut self, key: &str, value: serde_json::Value, saved: &mut Saved) {
+        let parts: Vec<&str> = key.split('.').collect();
+        let (Some((last, middle)), Some(root_key)) = (parts[1..].split_last(), parts.first()) else {
+            self.bind_tracked(key, &value, saved);
+            return;
+        };
+        let mut root = match self.variables.get(*root_key) {
+            None => serde_json::json!({}),
+            Some(text) => serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .filter(serde_json::Value::is_object)
+                .unwrap_or_else(|| serde_json::Value::String(text.clone())),
+        };
+        let mut current = &mut root;
+        for part in middle {
+            if !current.is_object() {
+                *current = serde_json::json!({});
+            }
+            current = current
+                .as_object_mut()
+                .expect("an object")
+                .entry(part.to_string())
+                .or_insert_with(|| serde_json::json!({}));
         }
-        self.remember(keys, saved);
-        self.bind_str(key, text);
+        let Some(obj) = current.as_object_mut() else {
+            return;
+        };
+        obj.insert(last.to_string(), value.clone());
+        self.bind_tracked(root_key, &root, saved);
+        // Deeper than `bind_children` reaches: the key itself.
+        self.bind_tracked(key, &value, saved);
     }
 
     /// Save the current value of each key not saved yet.

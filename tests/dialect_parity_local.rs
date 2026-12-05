@@ -1216,6 +1216,46 @@ async fn a_pipeline_task_result_has_the_worker_data_alias() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Review r13: a task's dotted `set:` key writes into the object at its root
+/// (the worker's `set_nested_var`), so later tasks see the merged object; a
+/// two-part key whose root is not an object is dropped, as on the worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipeline_task_set_nests_dotted_keys_like_the_worker() {
+    let dir = scratch("pipeline-nested-set");
+    let pb = write(
+        &dir,
+        r#"workflow:
+  - step: start
+    tool:
+      - name: a
+        kind: shell
+        cmds: ["echo '{\"v\": 1}'"]
+        set:
+          acc.n: "{{ output.v }}"
+          acc.deep.k: x
+          flat: plain
+      - name: b
+        kind: noop
+        set:
+          acc.m: 2
+          flat.sub: lost
+      - name: c
+        kind: shell
+        cmds: ["echo '{{ acc }}|{{ acc.n }} {{ acc.deep.k }} {{ acc.m }}|{{ flat }} [{{ flat.sub }}]'"]
+"#,
+    );
+    let o = run_ok(pb);
+    let r: serde_json::Value = serde_json::from_str(result(&o, "start")).unwrap();
+    let c = r["c"].as_str().unwrap_or_else(|| panic!("{r}"));
+    let parts: Vec<&str> = c.split('|').collect();
+    assert_eq!(parts.len(), 3, "{parts:?}");
+    let acc: serde_json::Value = serde_json::from_str(parts[0]).unwrap();
+    assert_eq!(acc, serde_json::json!({"n": 1, "deep": {"k": "x"}, "m": 2}));
+    assert_eq!(parts[1], "1 x 2");
+    assert_eq!(parts[2], "plain [{{ flat.sub }}]");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Review r13: like the worker's `task_sequence`, a task's `input:` is
 /// rendered and bound before its own tool is rendered (here the `path` of a
 /// `kind: playbook` task), for that task only; `args:` is read the same way.
