@@ -1416,6 +1416,12 @@ impl PlaybookRunner {
     ///   against this step's context and applied before the target runs.
     ///
     /// Exclusive: the first match wins.  Inclusive: every match fires.
+    ///
+    /// A target is entered once per evaluation, as on the server, whose
+    /// orchestrator skips a step "already dispatched in this pass": of several
+    /// matching transitions to the same step (`next: [end, end]`, duplicate
+    /// inclusive arcs), the first one runs it with its `args` / `set`; the
+    /// later ones are dropped, their `set` never rendered (review r7 #3).
     fn evaluate_next(&self, step: &Step, context: &mut ExecutionContext) -> Result<Vec<Transition>> {
         let step_mode = step
             .spec
@@ -1423,7 +1429,16 @@ impl PlaybookRunner {
             .and_then(|s| s.next_mode.as_deref())
             .map(NextMode::parse)
             .unwrap_or_default();
-        let mut out = Vec::new();
+        let mut out: Vec<Transition> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let chatty = self.chatty();
+        let mut first = |target: &str| {
+            let new = seen.insert(target.to_string());
+            if !new && chatty {
+                eprintln!("   ⏭️  Route to {target} already taken in this step's transitions; dropped");
+            }
+            new
+        };
         match &step.next {
             None => {}
             Some(NextSpec::Single(name)) => out.push(Transition {
@@ -1433,6 +1448,9 @@ impl PlaybookRunner {
             }),
             Some(NextSpec::List(names)) => {
                 for name in names {
+                    if !first(name) {
+                        continue;
+                    }
                     out.push(Transition {
                         step: name.clone(),
                         args: None,
@@ -1443,6 +1461,9 @@ impl PlaybookRunner {
             Some(NextSpec::Targets(targets)) => {
                 for t in targets {
                     if self.transition_fires(&t.step, t.when.as_deref(), context)? {
+                        if !first(&t.step) {
+                            continue;
+                        }
                         out.push(Transition {
                             step: t.step.clone(),
                             args: t.args.clone(),
@@ -1463,6 +1484,9 @@ impl PlaybookRunner {
                     .unwrap_or(step_mode);
                 for arc in &router.arcs {
                     if self.transition_fires(&arc.step, arc.when.as_deref(), context)? {
+                        if !first(&arc.step) {
+                            continue;
+                        }
                         let set = match &arc.set_vars {
                             Some(s) => self.render_set(s, None, context)?,
                             None => Vec::new(),

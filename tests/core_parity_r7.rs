@@ -244,6 +244,41 @@ fn nested_tagged_keys_in_a_workbook_action_follow_the_core() {
     assert!(local.contains("enum input"), "{local}");
 }
 
+/// r7 #3: duplicate transitions to one target enter it once, as on the server
+/// (its orchestrator skips a step already dispatched in the same pass); the
+/// first transition's `args` / `set` win.
+#[test]
+fn duplicate_transitions_run_the_target_once() {
+    for (name, next, start_spec, expect) in [
+        ("list", "[t, t]", "", "-"),
+        ("targets", "[{step: t, args: {v: one}}, {step: t, args: {v: two}}]", "    spec: {next_mode: inclusive}\n", "one"),
+        (
+            "router",
+            "{spec: {mode: inclusive}, arcs: [{step: t, set: {ctx.v: one}}, {step: t, when: '{{ true }}', set: {ctx.v: two}}]}",
+            "",
+            "one",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let log = d.join("t.log");
+        let body = format!(
+            "workload: {{v: '-'}}\nworkflow:\n  - step: start\n    tool: {{kind: noop}}\n{start_spec}    next: {next}\n  - step: t\n    tool: {{kind: shell, command: \"echo '{{{{ v }}}}' >> '{}'\"}}\n",
+            log.display()
+        );
+        noetl_orchestrate_core::parse::parse_playbook(&format!("{HEAD}{body}")).expect("core accepts it");
+        let pb = write(d, name, &body);
+        let (ok, err) = run(d, &pb, &[]);
+        assert!(ok, "{name}: run failed:\n{err}");
+        let lines: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines, vec![expect.to_string()], "{name}: target runs:\n{err}");
+    }
+}
+
 /// r7 #2: directory validation finds a playbook whose root `kind` key is
 /// custom-tagged (the core reads it as `kind`); before, it was skipped.
 #[test]
