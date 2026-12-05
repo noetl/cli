@@ -240,7 +240,8 @@ Directories are walked for `*.yaml` / `*.yml` files whose `kind` is
 `noetl schema` prints the JSON Schema of the shared grammar, generated from
 the same core crate. Its `$id` is `https://noetl.ai/schema/v2/playbook.schema.json`.
 The legacy URL `https://noetl.io/schema/playbook.schema.json` serves the same
-file. A `$schema:` key naming either URL is accepted without a warning.
+file. A top-level `$schema:` key (for example, naming either URL) is a known
+key of the shared grammar and is accepted without a warning.
 `schema/playbook.schema.json` in this repository is that output, and
 `tests/schema_guard.rs` keeps it in sync.
 

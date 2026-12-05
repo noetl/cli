@@ -249,23 +249,6 @@ pub fn playbook_schema() -> serde_json::Value {
     noetl_orchestrate_core::dsl::playbook_schema(ToolKindGates::ALL_ON)
 }
 
-/// Schema URLs a playbook may reference with a top-level `$schema:` key.
-pub const SCHEMA_URLS: &[&str] = &[
-    "https://noetl.ai/schema/v2/playbook.schema.json",
-    "https://noetl.io/schema/playbook.schema.json",
-];
-
-/// Drop the core's unknown-key warning for a top-level `$schema:` that points
-/// at one of [`SCHEMA_URLS`] (an editor hint, not grammar).
-pub(crate) fn keep_warning(raw: &Value, w: &ParseWarning) -> bool {
-    !(w.rule == noetl_orchestrate_core::parse::RULE_UNKNOWN_KEY
-        && w.path == "$schema"
-        && raw
-            .get("$schema")
-            .and_then(Value::as_str)
-            .is_some_and(|u| SCHEMA_URLS.contains(&u)))
-}
-
 /// Parse options for local runs: the core grammar with the `mcp` and `agent`
 /// gates open, because the local runtime runs both kinds.
 pub fn local_parse_options() -> ParseOptions {
@@ -632,7 +615,7 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
         }
     };
     let mut core = parsed.playbook;
-    for w in parsed.warnings.into_iter().filter(|w| keep_warning(&raw, w)) {
+    for w in parsed.warnings {
         // Step `vars`: same finding, but the local runtime still applies it.
         if w.rule == noetl_orchestrate_core::parse::RULE_IGNORED_FIELD && w.path.ends_with(".vars") {
             let label = w.step.clone().unwrap_or_default();
@@ -1482,7 +1465,17 @@ pub(crate) fn check_next_shape(value: &Value) -> Result<(), String> {
             let arcs = match map.get("arcs") {
                 Some(Value::Sequence(a)) => a,
                 Some(other) => return Err(format!("`arcs` must be a list, got {}", describe_yaml(other))),
-                // A router with no `arcs` is valid on the server
+                // A map with `step` and no `arcs` is target-shaped; core
+                // 0.2.1 refuses it (with or without `spec`).
+                None if map.contains_key("step") => {
+                    return Err(
+                        "`next` is a map with `step` but no `arcs`: a map is a router, and a router \
+                                without `arcs` dispatches nothing. Write one target as `next: [{step: <name>}]` \
+                                or `next: {arcs: [{step: <name>}]}`"
+                            .to_string(),
+                    )
+                }
+                // Any other router with no `arcs` is valid on the server
                 // (`NextRouter.arcs` defaults to empty) and routes nowhere;
                 // `load_local` reports it as a finding.
                 None => return Ok(()),
@@ -1826,12 +1819,21 @@ mod tests {
         }
     }
 
-    /// A router map with no `arcs` is server-valid (it routes nowhere), so it
-    /// loads, with a finding (fix/local-dialect-loud-ignores semantics).
+    /// A router map with no `arcs` (and no `step`) is server-valid (it routes
+    /// nowhere), so it loads, with a finding (fix/local-dialect-loud-ignores
+    /// semantics). A target-shaped map (`step`, no `arcs`) is refused, as by
+    /// core 0.2.1.
     #[test]
     fn router_without_arcs_loads_with_a_finding() {
+        for bad in ["{step: a}", "{step: a, spec: {mode: exclusive}}"] {
+            let err = load(&format!(
+                "workflow:\n  - step: start\n    tool: {{kind: noop}}\n    next: {bad}\n  - step: a\n    tool: {{kind: noop}}\n"
+            ))
+            .unwrap_err();
+            assert!(err.to_string().contains("`step` but no `arcs`"), "{bad}: {err}");
+        }
         let pb = load(
-            "workflow:\n  - step: start\n    tool: {kind: noop}\n    next: {step: a}\n  - step: a\n    tool: {kind: noop}\n",
+            "workflow:\n  - step: start\n    tool: {kind: noop}\n    next: {spec: {mode: exclusive}}\n  - step: a\n    tool: {kind: noop}\n",
         )
         .expect("server-valid");
         assert!(

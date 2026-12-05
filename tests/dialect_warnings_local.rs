@@ -371,7 +371,9 @@ fn server_valid_router_shapes_warn_by_default_and_fail_under_strict() {
     for (case, next, needle) in [
         (
             "router-without-arcs",
-            "    next:\n      step: done\n",
+            // `{step: done}` (no `arcs`) is refused since core 0.2.1; a
+            // router with only a `spec` is still server-valid.
+            "    next:\n      spec: {mode: exclusive}\n",
             "router map with no `arcs`",
         ),
         (

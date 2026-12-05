@@ -3383,9 +3383,9 @@ checksum = "fcdc9657471e917de19608a327a65eafb0d4bef5df5271c991c85982a5ccdf07"
 
 [[package]]
 name = "noetl-orchestrate-core"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4298072b4389b311d4f425ecc5ff3966d41c8e288d1e53c6eb8f534d656dadd0"
+checksum = "52b6d9f71e05de54ee0e0a8ad5bf0cc6e39328122e63a19747919c174da0cc9f"
 dependencies = [
  "base64 0.22.1",
  "chrono",

@@ -78,11 +78,7 @@ pub fn validate_distributed(content: &str) -> (Vec<String>, Vec<Finding>) {
             playbook_warnings(&raw)
         }
     };
-    let warnings = core_warnings
-        .into_iter()
-        .filter(|w| super::keep_warning(&raw, w))
-        .map(Finding::from)
-        .collect();
+    let warnings = core_warnings.into_iter().map(Finding::from).collect();
     (errors, warnings)
 }
 

@@ -80,13 +80,15 @@ fn schema_has_the_playbook_contract() {
     }
 }
 
-/// A `$schema:` reference to the v2 URL or the legacy URL is accepted, with no
-/// unknown-key warning.
+/// A top-level `$schema:` is a known key in the core (0.2.1): any value is
+/// accepted with no unknown-key warning, locally and on the server. The CLI
+/// has no special case for it.
 #[test]
 fn a_schema_reference_is_accepted() {
     for url in [
         "https://noetl.ai/schema/v2/playbook.schema.json",
         "https://noetl.io/schema/playbook.schema.json",
+        "./my-local-copy.schema.json",
     ] {
         let doc = format!(
             "$schema: {url}\napiVersion: noetl.io/v2\nkind: Playbook\nmetadata: {{name: t}}\nworkflow:\n  - step: start\n    tool: {{kind: noop}}\n"
@@ -100,4 +102,18 @@ fn a_schema_reference_is_accepted() {
             "{url}: {errors:?} {warnings:?}"
         );
     }
+}
+
+/// `$schema` is known only at the top level: on a step it is an unknown key,
+/// reported by the core, the same locally and on the server.
+#[test]
+fn a_nested_schema_key_is_an_unknown_key() {
+    let doc = "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: {name: t}\nworkflow:\n  - step: start\n    $schema: x\n    tool: {kind: noop}\n";
+    let pb = noetl::dsl::load_local(doc).expect("loads");
+    let paths: Vec<&str> = pb.warnings.iter().map(|w| w.path.as_str()).collect();
+    assert_eq!(paths, vec!["workflow[0].$schema"], "{:?}", pb.warnings);
+    let (errors, warnings) = noetl::dsl::validate::validate_str(doc, noetl::dsl::validate::Runtime::Distributed, false);
+    assert!(errors.is_empty(), "{errors:?}");
+    let paths: Vec<&str> = warnings.iter().map(|w| w.path.as_str()).collect();
+    assert_eq!(paths, vec!["workflow[0].$schema"], "{warnings:?}");
 }
