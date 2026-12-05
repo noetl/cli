@@ -241,6 +241,11 @@ file. A `$schema:` key naming either URL is accepted without a warning.
 - Templates are rendered by the CLI's own `{{ ... }}` renderer, not
   minijinja. Filters and expressions beyond plain lookups, comparisons and
   `in` may render differently. Parity is planned as a follow-up.
+- `when:` conditions understand `==`, `!=`, `in`, `not in`, `not`, `and`,
+  `or`, parentheses and a truthy check. A relational operator (`<`, `>`,
+  `<=`, `>=`) is not evaluated locally: the run stops with an error naming
+  the condition, rather than taking the branch silently. Write the condition
+  with `==` / `!=` / `in`, or run the playbook with `--runtime distributed`.
 - Fan-out branches run one after another, not in parallel, and a step
   reached by two branches (a diamond) runs twice; the server runs it once.
   Each branch gets its own copy of the context, as on the server, so target

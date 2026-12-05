@@ -62,16 +62,20 @@ pub fn evaluate_condition(condition: &str, variables: &HashMap<String, String>) 
     // broken lexicographically.  A longer name is therefore always substituted
     // before any name that is a prefix of it, and the same inputs now always
     // produce the same expression.
-    let mut keys: Vec<&String> = variables.keys().collect();
-    keys.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.as_str().cmp(b.as_str())));
-    let mut rendered = expression.to_string();
-    for key in keys {
-        // The value is data, not syntax. Quote it so an `and` / `or` inside
-        // the value (for example `land and sea`) is not read as an operator.
-        // A value that already contains a quote is left bare: wrapping it
-        // would end the atom at that quote.
-        rendered = rendered.replace(key, &quote_substituted(&variables[key]));
+    //
+    // noetl/cli#127 (Codex r3): the substring `replace` itself is gone.  With
+    // workload keys bound bare, as on the server (`a`, `b`, `out`, ...), a
+    // substring pass rewrote the `a` inside `and` and the text inside quoted
+    // literals.  Only a whole identifier token outside quotes is substituted
+    // now; an exact key match makes the longest-first order moot.
+    if let Some(op) = relational_operator(expression) {
+        anyhow::bail!(
+            "condition `{expression}`: the relational operator `{op}` is not supported by the local runtime's \
+             condition evaluator (it would be read as a truthy check). Use `==`, `!=` or `in`, or run the \
+             playbook with --runtime distributed"
+        );
     }
+    let rendered = substitute_variables(expression, variables);
 
     // noetl/cli#112 — a compound `and` / `or` used to fall out of the single
     // comparison arms below (splitting `a == "x" and b == "y"` on `==` yields
@@ -154,6 +158,88 @@ fn eval_clause(rendered: &str) -> bool {
         value.as_str(),
         "" | "false" | "0" | "no" | "none" | "null" | "off" | "{}" | "[]"
     )
+}
+
+/// Words of the expression language, never variable references.
+const KEYWORDS: &[&str] = &["and", "or", "not", "in", "is"];
+
+/// Replace every variable reference with its quoted value.  A reference is a
+/// whole identifier token (`[A-Za-z_][A-Za-z0-9_.]*`, not preceded by an
+/// identifier character) outside quoted literals whose text is exactly a key
+/// of `variables`.  Anything else is left as written.
+fn substitute_variables(expr: &str, variables: &HashMap<String, String>) -> String {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+    let mut out = String::with_capacity(expr.len());
+    let mut quote: Option<char> = None;
+    let mut prev: Option<char> = None;
+    let mut chars = expr.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else if c == '\'' || c == '"' {
+            quote = Some(c);
+        } else if (c.is_ascii_alphabetic() || c == '_') && !prev.is_some_and(ident) {
+            let mut end = i + c.len_utf8();
+            while let Some(&(j, d)) = chars.peek() {
+                if !ident(d) {
+                    break;
+                }
+                end = j + d.len_utf8();
+                chars.next();
+            }
+            let token = &expr[i..end];
+            match variables.get(token) {
+                // The value is data, not syntax. Quote it so an `and` / `or`
+                // inside the value (for example `land and sea`) is not read
+                // as an operator. A value that already contains a quote is
+                // left bare: wrapping it would end the atom at that quote.
+                Some(v) if !KEYWORDS.contains(&token) => out.push_str(&quote_substituted(v)),
+                _ => out.push_str(token),
+            }
+            prev = token.chars().next_back();
+            continue;
+        }
+        out.push(c);
+        prev = Some(c);
+    }
+    out
+}
+
+/// A relational operator (`<`, `>`, `<=`, `>=`) standing as its own word
+/// (whitespace on both sides) outside quoted literals.  The evaluator has no
+/// ordering comparisons; without this check `x > 5` fell through to the
+/// truthy test and was always true.
+fn relational_operator(expr: &str) -> Option<&'static str> {
+    let mut quote: Option<char> = None;
+    for (i, c) in expr.char_indices() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            quote = Some(c);
+            continue;
+        }
+        if c != '<' && c != '>' {
+            continue;
+        }
+        let op: &'static str = match (c, expr[i + 1..].starts_with('=')) {
+            ('<', true) => "<=",
+            ('>', true) => ">=",
+            ('<', false) => "<",
+            _ => ">",
+        };
+        let before = expr[..i].chars().next_back();
+        let after = expr[i + op.len()..].chars().next();
+        if before.is_some_and(char::is_whitespace) && after.is_some_and(char::is_whitespace) {
+            return Some(op);
+        }
+    }
+    None
 }
 
 fn quote_substituted(value: &str) -> String {
@@ -775,6 +861,56 @@ mod tests {
 
     fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// Codex r3: with workload keys bound bare (server shape), a key named
+    /// `a` or `n` must not rewrite the `a` in `and`, the `n` in `not in`, a
+    /// longer name that merely contains it, or text inside a quoted literal.
+    #[test]
+    fn only_whole_identifiers_outside_quotes_are_substituted() {
+        let v = vars(&[
+            ("a", "false"),
+            ("b", "false"),
+            ("n", "x"),
+            ("workload.a", "false"),
+            ("workload.b", "true"),
+        ]);
+        assert!(!evaluate_condition(r#"{{ workload.a == "true" and workload.b == "true" }}"#, &v).unwrap());
+        assert!(evaluate_condition(r#"{{ workload.a == "true" or workload.b == "true" }}"#, &v).unwrap());
+        assert!(!evaluate_condition(r#"{{ a == "true" and b == "false" }}"#, &v).unwrap());
+        assert!(evaluate_condition(r#"{{ n not in ["a", "b"] }}"#, &v).unwrap());
+        assert!(evaluate_condition(r#"{{ "a and b" == "a and b" }}"#, &v).unwrap());
+        assert!(
+            evaluate_condition(r#"{{ banana == banana }}"#, &v).unwrap(),
+            "unknown names stay as written"
+        );
+        assert_eq!(
+            substitute_variables(r#"a == 'a' and ab"#, &v),
+            r#""false" == 'a' and ab"#
+        );
+    }
+
+    /// Codex r3 (ruling 4): `<`, `>`, `<=`, `>=` are not evaluated locally, so
+    /// they are a loud error instead of a silently-true truthy check.  Inside
+    /// quotes, or without surrounding spaces (rendered text such as `<html>`),
+    /// they are left alone.
+    #[test]
+    fn relational_operators_are_refused_loudly() {
+        let v = vars(&[("n", "3")]);
+        for expr in [
+            "{{ n > 5 }}",
+            "{{ n >= 5 }}",
+            "{{ n < 5 }}",
+            "{{ n <= 5 }}",
+            "{{ n == 'x' and n > 1 }}",
+        ] {
+            let err = evaluate_condition(expr, &v).unwrap_err().to_string();
+            assert!(err.contains("relational operator"), "{expr}: {err}");
+            assert!(err.contains("--runtime distributed"), "{expr}: {err}");
+        }
+        assert!(!evaluate_condition("{{ n == '>' }}", &v).unwrap());
+        assert!(evaluate_condition("{{ 'a > b' == 'a > b' }}", &v).unwrap());
+        assert!(evaluate_condition("<html>", &v).unwrap());
     }
 
     #[test]
