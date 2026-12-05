@@ -330,7 +330,7 @@ fn located_case_error(content: &str, expected_path: &str) -> Option<String> {
 /// is, so a duplicate field still reaches the core, which rejects it.
 /// A tagged container map (`!custom {..}`) is looked into, as `as_mapping`
 /// does in the core. Returns whether anything changed.
-fn normalize_outer_keys(v: &mut Value) -> bool {
+pub(crate) fn normalize_outer_keys(v: &mut Value) -> bool {
     let map = match v {
         Value::Mapping(m) => m,
         Value::Tagged(t) => match &mut t.value {
@@ -373,9 +373,49 @@ fn normalize_outer_keys(v: &mut Value) -> bool {
     true
 }
 
+/// Whether a custom tag appears anywhere in `v` (a key or a value, at any
+/// depth).
+///
+/// A step's `tool:` goes through the core's untagged `ToolDefinition`, which
+/// refuses every tagged node in it ("untagged and internally tagged enums do
+/// not support enum input"), unlike the derived decoders of steps, specs and
+/// workbook actions, which read a tagged scalar key as the field (review r7
+/// #2). So the shim does not decode such a tool with its own (exact-key)
+/// lookups, which could read `!custom kind: playbook` as something else: it
+/// leaves the step to the core parse, which refuses it with its own error.
+fn contains_tag(v: &Value) -> bool {
+    match v {
+        Value::Tagged(_) => true,
+        Value::Sequence(s) => s.iter().any(contains_tag),
+        Value::Mapping(m) => m.iter().any(|(k, v)| contains_tag(k) || contains_tag(v)),
+        _ => false,
+    }
+}
+
+/// `v` with every custom tag dropped (keys and values, at any depth). A key
+/// that becomes equal to an earlier one is dropped (the first wins).
+fn untag_deep(v: &Value) -> Value {
+    match v {
+        Value::Tagged(t) => untag_deep(&t.value),
+        Value::Sequence(s) => Value::Sequence(s.iter().map(untag_deep).collect()),
+        Value::Mapping(m) => {
+            let mut out = Mapping::new();
+            for (k, v) in m {
+                let k = untag_deep(k);
+                if !out.contains_key(&k) {
+                    out.insert(k, untag_deep(v));
+                }
+            }
+            Value::Mapping(out)
+        }
+        other => other.clone(),
+    }
+}
+
 /// [`normalize_outer_keys`] on every map outside `next` the shim reads with
 /// exact lookups: the root, `executor` (and its `spec`/`requires`), each
-/// workflow step and its `spec`.
+/// workflow step and its `spec`. Step tools are not normalized: the core
+/// refuses any tag in them (see [`contains_tag`]).
 fn normalize_doc_keys(doc: &mut Value) -> bool {
     let mut changed = normalize_outer_keys(doc);
     let Some(root) = doc.as_mapping_mut() else {
@@ -406,10 +446,16 @@ fn normalize_doc_keys(doc: &mut Value) -> bool {
 /// `tool: {kind: workbook}` references (a later duplicate name wins, as in
 /// the core's map). Entries without a string `name` and a `tool` map are left
 /// out; the core parse reports them.
+///
+/// Custom tags are dropped (review r7 #2): the core's derived `WorkbookTask`
+/// / `ToolSpec` decoders read a tagged key as the field (`!custom kind:
+/// shell`), and the resolved tool lands in a step's `tool:`, where the core
+/// refuses any tag. Where the core refuses a tag in an action, it still does:
+/// the `workbook:` list itself stays in the document it parses.
 fn workbook_index(doc: &Value) -> HashMap<String, Value> {
     let mut index = HashMap::new();
     if let Some(Value::Sequence(tasks)) = doc.get("workbook") {
-        for task in tasks {
+        for task in tasks.iter().map(untag_deep) {
             if let (Some(name), Some(tool @ Value::Mapping(_))) =
                 (task.get("name").and_then(Value::as_str), task.get("tool"))
             {
@@ -548,6 +594,9 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
 
     // ---- workbook actions (for `tool: {kind: workbook}`) -------------------
     let workbook_index = workbook_index(&doc);
+    // Steps whose `tool:` holds a custom tag, left to the core (see
+    // `contains_tag`): step name -> path.
+    let mut tagged_tools: HashMap<String, String> = HashMap::new();
 
     // ---- workflow steps --------------------------------------------------
     let mut step_names: Vec<String> = Vec::new();
@@ -717,6 +766,13 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
             // first, as the core does before it validates (review r7 #1), so
             // everything below sees the tool that runs.
             let tool_val = map.get_mut("tool").expect("tool was inserted above");
+            if contains_tag(tool_val) {
+                // The core parse refuses it with its own error (review r7
+                // #2); should it ever accept it, the step has no local tool
+                // and is refused below, never run as something else.
+                tagged_tools.insert(label.clone(), format!("{path}.tool"));
+                continue;
+            }
             match resolve_workbook_ref(&label, &path, tool_val, &workbook_index, &mut warnings) {
                 Ok(true) => changed = true,
                 Ok(false) => {}
@@ -843,7 +899,31 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
 
     // ---- core parse --------------------------------------------------------
     let text: std::borrow::Cow<str> = if changed {
-        match serde_yaml::to_string(&doc) {
+        // serde_yaml cannot emit a custom-tagged map key (`auth: {!custom
+        // type: bearer}` in a workbook action, which the core reads as
+        // `type`). Then the document goes to the core without tags, and the
+        // tags are checked against the core on the original text: a refusal
+        // caused by a tag (serde's "enum" errors) is the core's verdict.
+        let emitted: Result<Result<String, String>, serde_yaml::Error> = match serde_yaml::to_string(&doc) {
+            Ok(t) => Ok(Ok(t)),
+            Err(e) if !contains_tag(&doc) => Err(e),
+            Err(_) => match parse_playbook_with(content, &local_parse_options()) {
+                Err(core_err @ ParseError::Parse(_)) if core_err.to_string().contains("enum") => {
+                    Ok(Err(core_err.to_string()))
+                }
+                _ => serde_yaml::to_string(&untag_deep(&doc)).map(Ok),
+            },
+        };
+        let emitted = match emitted {
+            Ok(Ok(t)) => Ok(t),
+            Ok(Err(core_msg)) => {
+                rejection.errors = vec![core_msg];
+                rejection.warnings = warnings;
+                return Err(rejection);
+            }
+            Err(e) => Err(e),
+        };
+        match emitted {
             Ok(t) => t.into(),
             Err(e) => {
                 rejection.errors = vec![format!("internal: cannot re-serialize the playbook: {e}")];
@@ -903,7 +983,13 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
     // core disagree on the step's name. Refuse it instead of running the step
     // as a silent no-op (review r6 #1).
     for step in &core.workflow {
-        if !tools.contains_key(&step.step) {
+        if let Some(at) = tagged_tools.get(&step.step) {
+            errors.push(format!(
+                "step '{}': {at}: a custom tag (`!tag`) inside a step tool is refused by the playbook grammar (the \
+                 server's parser: `untagged and internally tagged enums do not support enum input`); remove the tag",
+                step.step
+            ));
+        } else if !tools.contains_key(&step.step) {
             errors.push(format!(
                 "internal: step '{}' was parsed by the playbook grammar but the local runtime has no tool for \
                  it; refusing to run it as a no-op",

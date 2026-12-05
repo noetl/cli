@@ -124,3 +124,139 @@ fn a_missing_workbook_action_is_the_core_error() {
         assert!(out.contains(&core), "{name}: validate does not give the core error {core:?}:\n{out}");
     }
 }
+
+/// r7 #2: the core decodes a step's `tool:` through an untagged enum, which
+/// refuses any custom tag in it (`!custom kind: playbook`, `!custom retry:`, a
+/// tagged pipeline task key, a tagged nested key). The local runtime must
+/// refuse the same playbooks with the core's own error, not read them with
+/// its own lookups and run something else.
+#[test]
+fn a_tagged_step_tool_is_the_core_error() {
+    for (name, tool) in [
+        ("tagged-kind", "{!custom kind: playbook, path: child.yaml}"),
+        ("tagged-retry", "{kind: shell, command: 'true', !custom retry: {max_retries: 2}}"),
+        ("tagged-retry-inner", "{kind: shell, command: 'true', retry: {!custom max_retries: 2}}"),
+        ("tagged-auth-inner", "{kind: http, url: 'http://127.0.0.1:9', auth: {!custom type: bearer}}"),
+        ("tagged-pipeline-kind", "[{name: a, !custom kind: shell, command: 'true'}]"),
+        ("tagged-pipeline-label", "[{!custom a: {kind: shell, command: 'true'}}]"),
+        ("tagged-workbook-ref", "{kind: workbook, !custom name: w}"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let marker = d.join("RAN");
+        let body = format!(
+            "workbook:\n  - {{name: w, tool: {{kind: shell, command: \"touch '{m}'\"}}}}\nworkflow:\n  - step: start\n    args: {{marker: \"{m}\"}}\n    tool: {tool}\n",
+            m = marker.display()
+        );
+        let core = noetl_orchestrate_core::parse::parse_playbook(&format!("{HEAD}{body}"))
+            .expect_err("core refuses it")
+            .to_string();
+        assert!(core.contains("workflow[0].tool"), "{name}: {core}");
+        let pb = write(d, name, &body);
+        let (ok, err) = run(d, &pb, &[]);
+        assert!(!ok, "{name}: run accepted it:\n{err}");
+        assert!(err.contains(&core), "{name}: run does not give the core error {core:?}:\n{err}");
+        assert!(!marker.exists(), "{name}");
+        let (ok, out) = validate(d, &pb, &[]);
+        assert!(!ok, "{name}: validate accepted it:\n{out}");
+        assert!(out.contains(&core), "{name}: validate does not give the core error {core:?}:\n{out}");
+    }
+}
+
+/// r7 #2: in a `workbook:` action the core's derived decoders read a tagged
+/// key as the field (`!custom name`, `!custom kind`, `!custom retry`, a tagged
+/// tool map), so the reference resolves to that tool locally too, with its
+/// retry block.
+#[test]
+fn tagged_keys_in_a_workbook_action_are_the_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let marker = d.join("WB");
+    let body = format!(
+        "workbook:\n  - !custom name: w\n    tool: !custom {{!custom kind: shell, command: \"touch '{}'\", !custom retry: {{max_retries: 2}}}}\nworkflow:\n  - step: start\n    tool: {{kind: workbook, name: w}}\n",
+        marker.display()
+    );
+    let yaml = format!("{HEAD}{body}");
+    let core = noetl_orchestrate_core::parse::parse_playbook(&yaml).expect("core accepts it");
+    let noetl_orchestrate_core::playbook::ToolDefinition::Single(spec) = &core.workflow[0].tool else {
+        panic!("single tool")
+    };
+    assert_eq!(spec.kind.to_string(), "shell");
+    assert!(spec.extra.contains_key("retry"), "{spec:?}");
+    let local = noetl::dsl::load_local(&yaml).expect("loads");
+    assert!(
+        matches!(
+            local.tools.get("start"),
+            Some(LocalStepTool::Single {
+                tool: Tool::Shell { .. },
+                retry: Some(_)
+            })
+        ),
+        "{:?}",
+        local.tools.get("start")
+    );
+    let pb = write(d, "tagged-workbook", &body);
+    let (ok, out) = validate(d, &pb, &["--strict"]);
+    assert!(ok, "validate:\n{out}");
+    let (ok, err) = run(d, &pb, &[]);
+    assert!(ok, "run failed:\n{err}");
+    assert!(marker.exists(), "{err}");
+}
+
+/// r7 #2: a tagged key nested in a workbook action: where the core reads it
+/// as a plain key (`auth`, a JSON map) the playbook loads; where the core
+/// refuses it (`retry`, flattened into the tool's extra fields), the local
+/// runtime gives the core's error. The workbook reference makes the shim
+/// re-emit the document, which serde_yaml cannot do with a tagged key.
+#[test]
+fn nested_tagged_keys_in_a_workbook_action_follow_the_core() {
+    let wb = |tool: &str| {
+        format!(
+            "{HEAD}workbook:\n  - name: w\n    tool: {tool}\nworkflow:\n  - step: start\n    tool: {{kind: workbook, name: w}}\n"
+        )
+    };
+    let ok = wb("{kind: http, url: 'http://127.0.0.1:9', auth: {!custom type: bearer, token: t}}");
+    noetl_orchestrate_core::parse::parse_playbook(&ok).expect("core accepts it");
+    let local = noetl::dsl::load_local(&ok).map_err(|r| r.to_string()).expect("loads");
+    assert!(
+        matches!(
+            local.tools.get("start"),
+            Some(LocalStepTool::Single {
+                tool: Tool::Http { .. },
+                ..
+            })
+        ),
+        "{:?}",
+        local.tools.get("start")
+    );
+
+    let bad = wb("{kind: shell, command: 'true', retry: {!custom max_retries: 1}}");
+    let core = noetl_orchestrate_core::parse::parse_playbook(&bad)
+        .expect_err("core refuses it")
+        .to_string();
+    let local = noetl::dsl::load_local(&bad).expect_err("refused").to_string();
+    assert!(local.contains(&core), "{core:?} vs {local}");
+
+    // A tagged step tool in a document the shim re-emits (no `start` step):
+    // still refused, never run.
+    let yaml = format!("{HEAD}workflow:\n  - step: only\n    tool: {{!custom kind: shell, command: 'true'}}\n");
+    let local = noetl::dsl::load_local(&yaml).expect_err("refused").to_string();
+    assert!(local.contains("enum input"), "{local}");
+}
+
+/// r7 #2: directory validation finds a playbook whose root `kind` key is
+/// custom-tagged (the core reads it as `kind`); before, it was skipped.
+#[test]
+fn directory_validation_finds_a_tagged_root_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let text = "apiVersion: noetl.io/v2\n!custom kind: Playbook\nmetadata: {name: tagged}\nworkflow:\n  - step: start\n    tool: {kind: workbook, name: nope}\n";
+    let core = noetl_orchestrate_core::parse::parse_playbook(text)
+        .expect_err("core reads it as a playbook and refuses the reference")
+        .to_string();
+    std::fs::write(d.join("tagged.yaml"), text).unwrap();
+    let dir_arg = d.display().to_string();
+    let (ok, out) = validate(d, &dir_arg, &[]);
+    assert!(!ok, "the tagged-kind playbook was not validated:\n{out}");
+    assert!(out.contains("tagged.yaml") && out.contains(&core), "{out}");
+}

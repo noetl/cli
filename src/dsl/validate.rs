@@ -255,7 +255,13 @@ fn classify_yaml_file(p: &Path) -> std::result::Result<bool, String> {
     for doc in serde_yaml::Deserializer::from_str(&text) {
         docs.push(Value::deserialize(doc).map_err(|e| format!("not well-formed YAML: {e}"))?);
     }
-    Ok(docs.len() == 1 && docs[0].get("kind").and_then(Value::as_str) == Some("Playbook"))
+    if docs.len() != 1 {
+        return Ok(false);
+    }
+    // A custom-tagged `kind` key is the field, as in the core (review r7 #2).
+    let mut doc = docs.swap_remove(0);
+    super::normalize_outer_keys(&mut doc);
+    Ok(doc.get("kind").and_then(Value::as_str) == Some("Playbook"))
 }
 
 /// Validate every file and print the verdicts. Errors (non-zero exit) when any
