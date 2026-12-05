@@ -3078,6 +3078,20 @@ fn child_keys(key: &str, value: &serde_json::Value, depth: usize, out: &mut Vec<
     }
 }
 
+/// [`child_keys`] with the text each key is bound to.
+fn child_values(key: &str, value: &serde_json::Value, depth: usize, out: &mut Vec<(String, String)>) {
+    if depth >= BIND_DEPTH {
+        return;
+    }
+    if let serde_json::Value::Object(map) = value {
+        for (k, v) in map {
+            let child = format!("{key}.{k}");
+            out.push((child.clone(), json_to_text(v)));
+            child_values(&child, v, depth + 1, out);
+        }
+    }
+}
+
 /// A step result that is a JSON object, parsed.
 fn result_object(result: &str) -> Option<serde_json::Value> {
     if !result.trim_start().starts_with('{') {
@@ -3346,9 +3360,15 @@ impl ExecutionContext {
     /// Every binding, the first one included, starts by dropping whatever was
     /// below `<step>.data` (an earlier result of another shape, a workload key
     /// equal to the step name: the server replaces workload `<step>` with the
-    /// completed result), so no stale alias key survives.
+    /// completed result), so no stale alias key survives.  The
+    /// `<step>.<field>` keys the step's previous result bound (its flattened
+    /// fields, recomputed from the recorded result) are dropped too, each
+    /// only while it still holds the value that result gave it, so a
+    /// changing-shape re-run leaves no stale field and a key something else
+    /// rebound since is kept.
     fn bind_result(&mut self, step_name: &str, result: &str) {
         let object = result_object(result).map(|o| flatten_task_sequence_data(&o));
+        self.unbind_previous_result(step_name);
         self.unbind_tree(&format!("{step_name}.data"));
         if let Some(serde_json::Value::Object(map)) = &object {
             for (k, v) in map {
@@ -3364,6 +3384,35 @@ impl ExecutionContext {
             }
         }
         self.variables.insert(format!("{step_name}.result"), result.to_string());
+    }
+
+    /// Remove the `<step>.<field>` keys (and their children) the step's
+    /// recorded result bound in [`Self::bind_result`], each only while it
+    /// still holds that result's value.  `<step>.data` and `<step>.result`
+    /// are left to the caller.
+    fn unbind_previous_result(&mut self, step_name: &str) {
+        let Some(serde_json::Value::Object(map)) = self
+            .step_results
+            .get(step_name)
+            .and_then(|r| result_object(r))
+            .map(|o| flatten_task_sequence_data(&o))
+        else {
+            return;
+        };
+        let mut owned: Vec<(String, String)> = Vec::new();
+        for (k, v) in &map {
+            if k == "result" || k == "data" {
+                continue;
+            }
+            let key = format!("{step_name}.{k}");
+            owned.push((key.clone(), json_to_text(v)));
+            child_values(&key, v, 1, &mut owned);
+        }
+        for (key, text) in owned {
+            if self.variables.get(&key) == Some(&text) {
+                self.variables.remove(&key);
+            }
+        }
     }
 
     /// Remove `key` and every `key.<...>` below it.
@@ -3822,7 +3871,40 @@ workflow:
         assert_eq!(bound(&ctx, "a.data.id"), None);
     }
 
-    /// Review r1 #3: a real `data` field is bound as deep as the synthetic
+    /// Review r5: a pipeline step re-entered with a result of another shape
+    /// drops the flattened fields its previous result bound, so `a.x` and
+    /// `a.data.x` stay consistent; a key rebound since (a `set:` sharing the
+    /// prefix) and unrelated `a.*` bindings are kept.
+    #[test]
+    fn a_rebound_pipeline_step_drops_its_previous_flattened_fields() {
+        let mut ctx = ExecutionContext::new();
+        ctx.variables.insert("a.keep".into(), "w".into());
+        ctx.set_step_result("a".into(), r#"{"t":{"x":1,"n":{"m":1},"s":1}}"#.into());
+        for key in ["a.x", "a.data.x", "a.t.x", "a.n.m"] {
+            assert_eq!(bound(&ctx, key).as_deref(), Some("1"), "{key}");
+        }
+        ctx.variables.insert("a.s".into(), "set".into());
+
+        ctx.set_step_result("a".into(), r#"{"t":{"y":2}}"#.into());
+        for key in ["a.y", "a.data.y", "a.t.y"] {
+            assert_eq!(bound(&ctx, key).as_deref(), Some("2"), "{key}");
+        }
+        for key in ["a.x", "a.data.x", "a.t.x", "a.n", "a.n.m", "a.data.n"] {
+            assert_eq!(bound(&ctx, key), None, "{key}: stale");
+        }
+        assert_eq!(bound(&ctx, "a.keep").as_deref(), Some("w"), "unrelated binding");
+        assert_eq!(bound(&ctx, "a.s").as_deref(), Some("set"), "rebound since");
+
+        // Back to the first shape: `a.x` and `a.data.x` return together.
+        ctx.set_step_result("a".into(), r#"{"t":{"x":3}}"#.into());
+        for key in ["a.x", "a.data.x"] {
+            assert_eq!(bound(&ctx, key).as_deref(), Some("3"), "{key}");
+        }
+        assert_eq!(bound(&ctx, "a.y"), None);
+        assert_eq!(bound(&ctx, "a.data.y"), None);
+    }
+
+    /// Review r1 #3:a real `data` field is bound as deep as the synthetic
     /// alias, the depth the guard check allows for `<step>.data`.
     #[test]
     fn a_real_data_field_is_bound_as_deep_as_the_synthetic_alias() {
