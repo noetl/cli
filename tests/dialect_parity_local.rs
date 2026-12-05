@@ -908,6 +908,95 @@ async fn duckdb_takes_command_and_typed_params() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Review r11 #3 (owner decision): the local default database file stays, but
+/// a duckdb tool without `db_path` (local `.noetl/state.duckdb`, worker
+/// in-memory) or with the CLI-only `db:` (the worker ignores it) is ONE
+/// `local_runtime` finding; `--strict` refuses it before any step runs.
+#[test]
+fn duckdb_database_divergence_is_one_finding_per_tool() {
+    let dir = scratch("duckdb-db");
+    let pb = write(
+        &dir,
+        &format!(
+            r#"workflow:
+  - step: start
+    tool: {{ kind: shell, cmds: ["touch {ran}"] }}
+    next: implicit
+  - step: implicit
+    tool: {{ kind: duckdb, command: "select 1" }}
+    next: cli_db
+  - step: cli_db
+    tool: {{ kind: duckdb, db: x.duckdb, command: "select 1" }}
+    next: explicit
+  - step: explicit
+    tool: {{ kind: duckdb, db_path: y.duckdb, command: "select 1" }}
+    next: piped
+  - step: piped
+    tool:
+      - name: q
+        kind: duckdb
+        command: "select 1"
+      - name: r
+        kind: duckdb
+        db_path: ":memory:"
+        command: "select 1"
+"#,
+            ran = dir.join("RAN").display()
+        ),
+    );
+    let out = noetl(&dir, &["dsl", "validate", "--runtime", "local", "--json", pb.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let found: Vec<(String, String)> = v[0]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["rule"] == "local_runtime")
+        .map(|w| {
+            (
+                w["path"].as_str().unwrap().to_string(),
+                w["message"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let paths: Vec<&str> = found.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "workflow[1].tool.db_path",
+            "workflow[2].tool.db",
+            "workflow[4].tool[0].db_path"
+        ],
+        "{v:#}"
+    );
+    assert!(
+        found[0].1.contains(".noetl/state.duckdb") && found[0].1.contains("in-memory"),
+        "{}",
+        found[0].1
+    );
+    assert!(
+        found[1].1.contains("CLI-only") && found[1].1.contains("Use `db_path:`"),
+        "{}",
+        found[1].1
+    );
+
+    // Normal run: the findings print as warnings (the run itself needs the
+    // embedded engine, so only the findings are checked here).
+    let out = noetl(&dir, &["run", "-r", "local", pb.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<&str> = dialect_lines(&stderr)
+        .into_iter()
+        .filter(|l| l.contains("duckdb") || l.contains("db_path"))
+        .collect();
+    assert_eq!(lines.len(), 3, "{stderr}");
+    std::fs::remove_file(dir.join("RAN")).ok();
+
+    let out = noetl(&dir, &["run", "-r", "local", "--strict", pb.to_str().unwrap()]);
+    assert!(!out.status.success());
+    assert!(!dir.join("RAN").exists(), "a step ran under --strict");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// CLI-only step `input:` is a deprecated alias of step `args:` (removed in
 /// 10.0.0): it reaches a tool that reads `args` (here the child playbook's
 /// workload) and, during the window, still binds `input.<key>`.

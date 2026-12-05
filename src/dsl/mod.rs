@@ -1118,6 +1118,7 @@ fn decode_step_tool(
                 discarded_shared_tool_keys(label, &format!("{path}.tool"), tool_val, &kind, &[], warnings);
             }
             unknown_nested_tool_keys(label, &format!("{path}.tool"), tool_val, &kind, warnings);
+            duckdb_database_finding(label, &format!("{path}.tool"), tool_val, &kind, warnings);
             let tool = decode_tool(label, &format!("{path}.tool"), tool_val, &mut errors);
             let retry = decode_retry(
                 label,
@@ -1209,6 +1210,7 @@ fn decode_step_tool(
                     discarded_shared_tool_keys(label, &ipath, spec, &kind, &["name", "set"], warnings);
                 }
                 unknown_nested_tool_keys(label, &ipath, spec, &kind, warnings);
+                duckdb_database_finding(label, &ipath, spec, &kind, warnings);
                 let tool = decode_tool(label, &ipath, spec, &mut errors);
                 let retry = decode_retry(label, &ipath, spec, &kind, local_only, &mut errors, warnings);
                 if let Some(Tool::Unsupported) = &tool {
@@ -1389,6 +1391,41 @@ fn unknown_nested_tool_keys(label: &str, path: &str, spec: &Value, kind: &str, o
             ),
         });
     }
+}
+
+/// The database a `kind: duckdb` tool opens differs between the runtimes
+/// unless `db_path` is set (review r11 #3, owner decision: keep the local
+/// default, report it).  Without `db_path` / `db` the local runtime persists to
+/// `.noetl/state.duckdb` next to the playbook while the worker uses an
+/// in-memory database; the CLI-only `db:` is not a worker field, so the worker
+/// ignores it and also runs in memory.  At most one `local_runtime` finding per
+/// tool (`--strict` refuses it).
+fn duckdb_database_finding(label: &str, path: &str, spec: &Value, kind: &str, out: &mut Vec<Finding>) {
+    let Some(m) = spec.as_mapping().filter(|_| kind == "duckdb") else {
+        return;
+    };
+    let has = |k: &str| m.get(Value::from(k)).is_some_and(|v| !v.is_null());
+    let (field, message) = if has("db") {
+        (
+            "db",
+            "`db:` is a CLI-only spelling, not a worker field: locally it names the database file, but the worker \
+             ignores it and uses an in-memory database, so nothing persists there. Use `db_path:` (read by both)",
+        )
+    } else if has("db_path") {
+        return;
+    } else {
+        (
+            "db_path",
+            "no `db_path`: locally this persists to `.noetl/state.duckdb` next to the playbook, but the worker uses \
+             an in-memory database. Set `db_path` explicitly to get the same behaviour in both",
+        )
+    };
+    out.push(Finding {
+        rule: RULE_LOCAL_RUNTIME,
+        step: Some(label.to_string()),
+        path: format!("{path}.{field}"),
+        message: message.to_string(),
+    });
 }
 
 /// Keys of a shared-kind tool spec the local decode discards: one
