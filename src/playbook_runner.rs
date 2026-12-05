@@ -1030,6 +1030,9 @@ impl PlaybookRunner {
         if let Some(result_json) = &step_result {
             context.set_step_result(step_name.to_string(), result_json.clone());
         }
+        // The server builds a fresh guard context for this completion: what
+        // the previous transition wrote no longer outranks it.
+        context.immediate.clear();
         {
             let mut st = self.join_state();
             st.tick += 1;
@@ -1148,6 +1151,7 @@ impl PlaybookRunner {
             for key in keys {
                 context.bind(key, &args[key]);
                 context.bind(&format!("ctx.{key}"), &args[key]);
+                context.immediate.insert(key.clone());
             }
         }
         apply_set(context, &t.set);
@@ -3010,7 +3014,8 @@ fn apply_set(context: &mut ExecutionContext, rendered: &[(String, String)]) {
         clear_root(&mut context.variables, &bare);
         context.bind_str(&format!("ctx.{bare}"), value);
         context.bind_str(&bare, value);
-        context.persisted.insert(bare);
+        context.persisted.insert(bare.clone());
+        context.immediate.insert(bare);
     }
 }
 
@@ -3286,6 +3291,14 @@ struct ExecutionContext {
     /// context, which its guard context lays over the workload and the step
     /// results (orchestrate-core `build_context`).
     persisted: HashSet<String>,
+    /// The bare names written after the server's `build_context` for the
+    /// guards evaluated right now (noetl/cli#132 review r3 #1): the
+    /// just-completed step's `set:`, then a fired transition's target `args`
+    /// and arc `set:` (orchestrate-core `orchestrator.rs` applies them to
+    /// the built context, so they win over run metadata and step results).
+    /// Cleared when the next step completes, where the server builds its
+    /// context afresh.
+    immediate: HashSet<String>,
 }
 
 impl ExecutionContext {
@@ -3300,6 +3313,7 @@ impl ExecutionContext {
             metadata_path: None,
             workload_text: None,
             persisted: HashSet::new(),
+            immediate: HashSet::new(),
         }
     }
 
@@ -3316,6 +3330,7 @@ impl ExecutionContext {
             metadata_path: self.metadata_path.clone(),
             workload_text: self.workload_text.clone(),
             persisted: self.persisted.clone(),
+            immediate: self.immediate.clone(),
         }
     }
 
@@ -3483,14 +3498,20 @@ impl ExecutionContext {
     /// object, each step's result under its name, the persisted `set:`
     /// context, then the run metadata (`path`, ...); the `ctx` / `workload`
     /// shims only fill a name still unbound, and a completed loop step's arcs
-    /// get `event` last.  Locally, for each referenced root:
+    /// get `event` last.  What the orchestrator applies to that built
+    /// context before evaluating a guard (the just-completed step's `set:`,
+    /// a fired transition's target `args` and arc `set:`) wins over all of
+    /// it, for the guards evaluated before the next step completes (review
+    /// r3 #1).  Locally, for each referenced root:
     ///
+    /// - a name in [`Self::immediate`] keeps its binding, over everything;
     /// - `path`: the playbook's `metadata.path`, over any other binding;
     /// - a name a `set:` wrote keeps that binding;
     /// - otherwise `<step>`: the step's result, an object with a `data` key
     ///   added (a copy of itself) unless it has one, over a workload (or
     ///   inherited) binding of the name and over the `ctx` / `workload`
-    ///   namespace for a step so named;
+    ///   namespace for a step so named; a top-level array result is bound
+    ///   as the bare root, so an index path (`loop_step.0.ok`) reaches it;
     /// - `workload`: the effective workload object, over a workload key of
     ///   that name;
     /// - `event` / `event.name` (`loop.done`), only when `loop_done`,
@@ -3525,14 +3546,7 @@ impl ExecutionContext {
             // The winning layer's bindings of `root` and its descendants; a
             // bare `<step>` / `workload` is left to the fill below.
             let mut fresh: HashMap<String, String> = HashMap::new();
-            if root == "path" {
-                let Some(path) = &self.metadata_path else {
-                    continue;
-                };
-                fresh.insert("path".to_string(), path.clone());
-                replace_root(&self.variables, &mut owned, root, fresh);
-                continue;
-            } else if self.persisted.contains(root) {
+            if self.immediate.contains(root) || (root != "path" && self.persisted.contains(root)) {
                 let Some(text) = self.variables.get(root) else {
                     continue;
                 };
@@ -3540,9 +3554,21 @@ impl ExecutionContext {
                 if let Ok(v @ serde_json::Value::Object(_)) = serde_json::from_str::<serde_json::Value>(text) {
                     bind_children_into(&mut fresh, root, &v, 0);
                 }
+            } else if root == "path" {
+                let Some(path) = &self.metadata_path else {
+                    continue;
+                };
+                fresh.insert("path".to_string(), path.clone());
+                replace_root(&self.variables, &mut owned, root, fresh);
+                continue;
             } else if let Some(result) = self.step_results.get(root) {
                 // Any step name, `ctx` and `workload` included (review r2 #1).
                 bind_result_into(&mut fresh, root, result);
+                // A top-level array result (a loop step's) is the bare step
+                // root, so `{{ loop_step.0.ok }}` indexes it (review r3 #2).
+                if let Ok(v @ serde_json::Value::Array(_)) = serde_json::from_str::<serde_json::Value>(result) {
+                    fresh.insert(root.to_string(), json_to_text(&v));
+                }
             } else if let Some(serde_json::Value::Object(map)) = self
                 .workload_text
                 .as_ref()
@@ -3910,11 +3936,17 @@ workflow:
             r#"{"path":"other","fetch":{"w":1},"workload":"key"}"#
         );
 
-        // A `set:` (the persisted context) wins over a step name, not over `path`.
+        // A `set:` is applied after the server's `build_context`: it wins over
+        // a step name and over `path` for the guards right after it (review
+        // r3 #1).  Once the next step completes, the persisted value still
+        // wins over a step name but `metadata.path` wins over it.
         apply_set(
             &mut ctx,
             &[("ctx.fetch".into(), "persisted".into()), ("path".into(), "set".into())],
         );
+        assert!(guard(&ctx, "{{ fetch == 'persisted' }}"));
+        assert!(guard(&ctx, "{{ path == 'set' }}"));
+        ctx.immediate.clear();
         assert!(guard(&ctx, "{{ fetch == 'persisted' }}"));
         assert!(guard(&ctx, "{{ path == 'catalog/path' }}"));
 
@@ -3922,6 +3954,50 @@ workflow:
         ctx.metadata_path = None;
         assert!(guard(&ctx, "{{ path == 'set' }}"));
         assert!(matches!(ctx.guard_variables("{{ path }}", false), Cow::Borrowed(_)));
+    }
+
+    /// noetl/cli#132 review r3 #1: a transition's target `args` are applied
+    /// after the server's `build_context`, so they win over a completed
+    /// step's result and over `path` for the target's guard.
+    #[test]
+    fn guard_target_args_win_over_step_results_and_path() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let guard = |ctx: &ExecutionContext, g: &str| runner.evaluate_guard(g, ctx).unwrap();
+        let mut ctx = ExecutionContext::new();
+        ctx.metadata_path = Some("catalog/path".into());
+        ctx.set_step_result("fetch".into(), r#"{"ok":true,"n":1}"#.into());
+        let mut args = HashMap::new();
+        args.insert("fetch".to_string(), serde_json::json!({"ok": false}));
+        args.insert("path".to_string(), serde_json::json!("arg"));
+        let t = Transition {
+            step: "next".into(),
+            args: Some(args),
+            set: Vec::new(),
+        };
+        runner.apply_transition(&t, &mut ctx);
+        assert!(guard(&ctx, "{{ not fetch.ok }}"));
+        assert!(!guard(&ctx, "{{ fetch.n }}"), "the result's fields are gone");
+        assert!(guard(&ctx, "{{ path == 'arg' }}"));
+        // The next completion ends the args' precedence (they are not persisted).
+        ctx.immediate.clear();
+        assert!(guard(&ctx, "{{ fetch.ok and path == 'catalog/path' }}"));
+    }
+
+    /// noetl/cli#132 review r3 #2: a top-level array result (a loop step's)
+    /// is indexed from the bare step root.
+    #[test]
+    fn guard_indexes_a_top_level_array_result() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let guard = |ctx: &ExecutionContext, g: &str| runner.evaluate_guard(g, ctx).unwrap();
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("loop_step".into(), r#"[{"ok":true,"n":{"m":"x"}},{"ok":false}]"#.into());
+        assert!(guard(&ctx, "{{ loop_step.0.ok }}"));
+        assert!(!guard(&ctx, "{{ loop_step.1.ok }}"));
+        assert!(!guard(&ctx, "{{ loop_step.2.ok }}"));
+        assert!(guard(&ctx, "{{ loop_step.0.n.m == 'x' }}"));
+        assert!(guard(&ctx, "{{ loop_step }}"));
+        ctx.set_step_result("empty".into(), "[]".into());
+        assert!(!guard(&ctx, "{{ empty.0 }}"));
     }
 
     /// A workload bound as the run binds it: `<key>`, `workload.<key>` and

@@ -603,6 +603,99 @@ fn a_step_named_like_a_namespace_replaces_it_in_guards() {
     }
 }
 
+/// Run `pb` plain and with `--strict`: quiet, and each marker in `want`
+/// exists exactly when expected; `dsl validate --runtime local` is quiet too.
+fn assert_routes(name: &str, dir: &Path, pb: &Path, want: &[(&str, bool)]) {
+    for extra in [&[][..], &["--strict"][..]] {
+        for (marker, _) in want {
+            std::fs::remove_file(dir.join(marker)).ok();
+        }
+        let out = noetl_run(dir, pb, extra, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{name} {extra:?}: run failed:\n{stderr}");
+        assert!(dialect_lines(&stderr).is_empty(), "{name} {extra:?}: {stderr}");
+        for (marker, exists) in want {
+            assert_eq!(
+                dir.join(marker).exists(),
+                *exists,
+                "{name} {extra:?}: {marker}:\n{stderr}"
+            );
+        }
+    }
+    let warnings = validate_warnings(dir, pb);
+    assert!(warnings.is_empty(), "{name}: validate: {warnings:#?}");
+}
+
+/// noetl/cli#132 review r3 #1: the server applies the just-completed step's
+/// `set:`, the target `args` and the arc `set:` to the context it built
+/// (`build_context`: workload, step results, persisted context, `path`), so
+/// for the guards right after them they win over `path` and over a completed
+/// step's result.  At the next completion the context is built afresh and
+/// `metadata.path` wins again.
+#[test]
+fn set_and_target_args_win_over_path_and_step_results_in_guards() {
+    // (name, steps, markers and whether each exists)
+    type Case<'a> = (&'a str, &'a str, &'a [(&'a str, bool)]);
+    let cases: [Case; 3] = [
+        (
+            "step-set-over-path",
+            "  - step: start\n    set: {ctx.path: x}\n    tool: {kind: shell, cmds: [\"echo started\"]}\n    next:\n      \
+             - step: done\n        when: \"{{ path == 'x' }}\"\n  - step: done\n    next:\n      - step: after\n        \
+             when: \"{{ path == 'tests/dialect_guard_step_set_over_path' }}\"\n",
+            &[("DONE", true), ("AFTER", true)],
+        ),
+        (
+            "arc-set-over-path",
+            "  - step: start\n    tool: {kind: shell, cmds: [\"echo started\"]}\n    next:\n      arcs:\n        - step: done\n          \
+             set: {ctx.path: y}\n  - step: done\n    when: \"{{ path == 'y' }}\"\n",
+            &[("DONE", true)],
+        ),
+        (
+            "args-over-step-result",
+            "  - step: start\n    tool: {kind: shell, cmds: [\"echo false\"]}\n    next:\n      - step: done\n        args: {start: \
+             true}\n  - step: done\n    when: \"{{ start }}\"\n",
+            &[("DONE", true)],
+        ),
+    ];
+    for (name, steps, want) in cases {
+        let dir = scratch(&format!("guard-{name}"));
+        let mut yaml = header(&format!("dialect_guard_{}", name.replace('-', "_")), &dir);
+        yaml.push_str(steps);
+        yaml.push_str(&touch("DONE"));
+        if want.iter().any(|(m, _)| *m == "AFTER") {
+            yaml.push_str("  - step: after\n");
+            yaml.push_str(&touch("AFTER"));
+        }
+        let pb = dir.join("playbook.yaml");
+        std::fs::write(&pb, yaml).unwrap();
+        assert_routes(name, &dir, &pb, want);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// noetl/cli#132 review r3 #2: a loop step's result is a top-level array;
+/// `{{ loop_step.0.ok }}` indexes it as on the server, in `run` and
+/// `--strict`, and `dsl validate --runtime local` is quiet.
+#[test]
+fn guards_index_a_loop_steps_array_result() {
+    let dir = scratch("guard-loop-array");
+    let mut yaml = header("dialect_guard_loop_array", &dir);
+    yaml.push_str(
+        "  - step: start\n    tool: {kind: shell, cmds: [\"echo started\"]}\n    next:\n      - step: loop_step\n  - \
+         step: loop_step\n    loop: {in: \"{{ workload.items }}\", iterator: it}\n    tool: {kind: shell, cmds: \
+         [\"echo '{\\\"ok\\\": true, \\\"n\\\": {{ it }}}'\"]}\n    next:\n      - step: missing\n        when: \"{{ \
+         loop_step.5.ok }}\"\n      - step: first\n        when: \"{{ loop_step.0.ok and loop_step.1.n == 2 }}\"\n  \
+         - step: first\n",
+    );
+    yaml.push_str(&touch("FIRST"));
+    yaml.push_str("  - step: missing\n");
+    yaml.push_str(&touch("MISSING"));
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+    assert_routes("loop-array", &dir, &pb, &[("FIRST", true), ("MISSING", false)]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Review r10 #2: a guard mixing `{{ }}` with text is rendered and checked
 /// for truthiness as on the server (`{{ workload.flag }} == 'off'` renders
 /// `on == 'off'`, true), and is one `local_runtime` finding, refused by
