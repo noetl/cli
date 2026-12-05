@@ -993,3 +993,78 @@ fn dsl_validate_walks_directories_for_playbooks_only() {
     assert_eq!(v.as_array().unwrap().len(), 1, "{v:#}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Review r1: a directory with one valid playbook and one broken file must
+/// not pass.  Malformed or unreadable YAML is an invalid verdict (non-zero
+/// exit), not "not a playbook"; well-formed non-playbook YAML (including a
+/// multi-document manifest) is still skipped.
+#[test]
+fn dsl_validate_reports_malformed_and_unreadable_yaml_in_a_directory() {
+    let dir = scratch("validate-broken");
+    let tree = dir.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(
+        tree.join("a_ok.yaml"),
+        format!("{HEAD}workflow:\n  - step: start\n    tool: {{ kind: noop }}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        tree.join("b_broken.yaml"),
+        format!("{HEAD}workflow:\n  - step: start\n    tool: {{ kind: noop\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        tree.join("c_manifests.yaml"),
+        "apiVersion: v1\nkind: ConfigMap\n---\napiVersion: v1\nkind: Secret\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = tree.join("d_locked.yaml");
+        std::fs::write(&locked, format!("{HEAD}workflow: []\n")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    // Root can read a 0o000 file; only expect the unreadable verdict when the
+    // permission bit actually bites.
+    let locked_bites = cfg!(unix) && std::fs::read(tree.join("d_locked.yaml")).is_err();
+
+    let out = noetl(&dir, &["dsl", "validate", "--json", tree.to_str().unwrap()]);
+    assert!(!out.status.success(), "a broken file must fail the run");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let got: Vec<(String, bool)> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let name = Path::new(f["file"].as_str().unwrap())
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            (name, f["valid"].as_bool().unwrap())
+        })
+        .collect();
+    let mut want = vec![("a_ok.yaml".to_string(), true), ("b_broken.yaml".to_string(), false)];
+    if locked_bites {
+        want.push(("d_locked.yaml".to_string(), false));
+    }
+    assert_eq!(got, want, "{v:#}");
+    assert!(
+        v[1]["errors"][0].as_str().unwrap().contains("not well-formed YAML"),
+        "{v:#}"
+    );
+    if locked_bites {
+        assert!(
+            v[2]["errors"][0].as_str().unwrap().contains("cannot read file"),
+            "{v:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tree.join("d_locked.yaml"), std::fs::Permissions::from_mode(0o644)).ok();
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

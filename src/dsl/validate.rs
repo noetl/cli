@@ -12,8 +12,9 @@
 //!
 //! Directories are walked recursively; only YAML documents whose top-level
 //! `kind` is `Playbook` are validated from a directory, so a tree with other
-//! manifests can be checked in one go. Files named explicitly are always
-//! validated.
+//! manifests can be checked in one go. A `*.yaml` / `*.yml` file that cannot
+//! be read or is not well-formed YAML is reported as invalid, never skipped.
+//! Files named explicitly are always validated.
 
 use std::path::{Path, PathBuf};
 
@@ -123,24 +124,57 @@ fn cli_only_kind_errors(raw: &Value) -> Vec<String> {
     out
 }
 
+/// A path to give a verdict on, or a directory-walk problem to report as an
+/// invalid entry (never skipped, so a broken file cannot turn a run green).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Candidate {
+    /// A file to validate.
+    File(PathBuf),
+    /// A path the walk could not classify: an unreadable directory or entry,
+    /// or a `*.yaml` file that cannot be read or is not well-formed YAML.
+    Broken(PathBuf, String),
+}
+
 /// Expand the command-line paths: files as given, directories walked for
 /// `*.yaml` / `*.yml` files that are playbooks.
-pub fn expand_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+///
+/// From a directory, a well-formed YAML file whose `kind` is not `Playbook`
+/// (a manifest, a multi-document file) is skipped; a file that cannot be read
+/// or does not parse as YAML is returned as [`Candidate::Broken`], because it
+/// may well be a playbook with a syntax error.
+pub fn expand_paths(paths: &[PathBuf]) -> Vec<Candidate> {
     let mut out = Vec::new();
     for p in paths {
         if p.is_dir() {
-            walk(p, &mut out)?;
+            walk(p, &mut out);
         } else {
-            out.push(p.clone());
+            out.push(Candidate::File(p.clone()));
         }
     }
-    Ok(out)
+    out
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
+fn walk(dir: &Path, out: &mut Vec<Candidate>) {
+    let read = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(e) => {
+            out.push(Candidate::Broken(
+                dir.to_path_buf(),
+                format!("cannot read directory: {e}"),
+            ));
+            return;
+        }
+    };
+    let mut entries = Vec::new();
+    for e in read {
+        match e {
+            Ok(e) => entries.push(e.path()),
+            Err(e) => out.push(Candidate::Broken(
+                dir.to_path_buf(),
+                format!("cannot read a directory entry: {e}"),
+            )),
+        }
+    }
     entries.sort();
     for p in entries {
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
@@ -148,38 +182,49 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
             continue;
         }
         if p.is_dir() {
-            walk(&p, out)?;
-        } else if matches!(p.extension().and_then(|e| e.to_str()), Some("yaml" | "yml")) && is_playbook_file(&p) {
-            out.push(p);
+            walk(&p, out);
+        } else if matches!(p.extension().and_then(|e| e.to_str()), Some("yaml" | "yml")) {
+            match classify_yaml_file(&p) {
+                Ok(true) => out.push(Candidate::File(p)),
+                Ok(false) => {}
+                Err(why) => out.push(Candidate::Broken(p, why)),
+            }
         }
     }
-    Ok(())
 }
 
-fn is_playbook_file(p: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(p) else {
-        return false;
-    };
-    // Multi-document files are not playbooks the parser takes as a whole.
-    serde_yaml::from_str::<Value>(&text)
-        .ok()
-        .and_then(|v| v.get("kind").and_then(Value::as_str).map(|k| k == "Playbook"))
-        .unwrap_or(false)
+/// `Ok(true)`: a playbook; `Ok(false)`: well-formed YAML that is not one
+/// (another `kind`, or several documents, which the parser does not take as a
+/// playbook); `Err`: unreadable, or not well-formed YAML.
+fn classify_yaml_file(p: &Path) -> std::result::Result<bool, String> {
+    use serde::Deserialize;
+    let text = std::fs::read_to_string(p).map_err(|e| format!("cannot read file: {e}"))?;
+    let mut docs = Vec::new();
+    for doc in serde_yaml::Deserializer::from_str(&text) {
+        docs.push(Value::deserialize(doc).map_err(|e| format!("not well-formed YAML: {e}"))?);
+    }
+    Ok(docs.len() == 1 && docs[0].get("kind").and_then(Value::as_str) == Some("Playbook"))
 }
 
 /// Validate every file and print the verdicts. Errors (non-zero exit) when any
 /// file is invalid.
 pub fn run(paths: &[PathBuf], runtime: Runtime, json: bool, strict: bool) -> Result<()> {
     let strict = strict || crate::local_dialect::strict_from_env();
-    let files = expand_paths(paths)?;
+    let files = expand_paths(paths);
     if files.is_empty() {
         anyhow::bail!("no playbook files found in {}", describe_paths(paths));
     }
     let mut verdicts = Vec::with_capacity(files.len());
-    for f in &files {
-        let (errors, warnings) = match std::fs::read_to_string(f) {
-            Ok(text) => validate_str(&text, runtime, strict),
-            Err(e) => (vec![format!("cannot read file: {e}")], Vec::new()),
+    for c in &files {
+        let (f, (errors, warnings)) = match c {
+            Candidate::File(f) => (
+                f,
+                match std::fs::read_to_string(f) {
+                    Ok(text) => validate_str(&text, runtime, strict),
+                    Err(e) => (vec![format!("cannot read file: {e}")], Vec::new()),
+                },
+            ),
+            Candidate::Broken(f, why) => (f, (vec![why.clone()], Vec::new())),
         };
         verdicts.push(Verdict {
             file: f.display().to_string(),
