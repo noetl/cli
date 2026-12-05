@@ -1,11 +1,11 @@
 //! The local runtime stops ignoring things silently (plan issue #6, PR 1).
 //!
 //! - A bare `next: name` (and `next: [a, b]`) routes, as on the server.
-//! - A `next:` the runner cannot interpret is a load-time error naming the step.
-//! - `loop`, step `set`, arc `set`, router-arc `args`, `case` and step `vars`
-//!   each print one `warning[dialect]:` line naming the step, suppressed by
-//!   quiet (`--json`), and refused before any step runs in strict mode
-//!   (`--strict` or `NOETL_LOCAL_STRICT=1`).
+//! - A `next:` the server rejects too is a load-time error naming the step.
+//! - `loop`, step `set`, arc `set`, router-arc `args`, `case`, step `vars` and
+//!   server-valid but odd router shapes each print one `warning[dialect]:`
+//!   line naming the step, suppressed by quiet (`--json`), and refused before
+//!   any step runs in strict mode (`--strict` or `NOETL_LOCAL_STRICT=1`).
 //!
 //! Warnings are asserted on the real binary's stderr; routing and errors run
 //! in-process.
@@ -142,7 +142,7 @@ fn each_warning_fires_once_with_its_step_name() {
         ),
         (
             "start",
-            "`set` on the next target 'looped' is ignored by the local runtime",
+            "`set` on the router arc 'looped' is ignored by the local runtime (the server applies it)",
         ),
         (
             "looped",
@@ -178,12 +178,13 @@ fn each_warning_fires_once_with_its_step_name() {
 fn quiet_suppresses_dialect_warnings() {
     let dir = scratch("quiet");
     let pb = every_construct(&dir);
-    // `--json` sets the runner's quiet mode: stdout is the outcome envelope,
-    // stderr carries no human output.
+    // `--json` sets the runner's quiet mode: stdout is the outcome envelope.
+    // stderr is not empty: `noetl run` always prints its one `runtime:`
+    // provenance line.  That line, and nothing else, is the whole of stderr.
     let out = noetl_run(&dir, &pb, &["--json"], &[]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "run failed:\n{stderr}");
-    assert!(dialect_lines(&stderr).is_empty(), "quiet printed warnings:\n{stderr}");
+    assert_eq!(stderr, "runtime: local (--runtime flag)\n", "quiet stderr");
     let outcome: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is the JSON outcome");
     assert_eq!(outcome["status"], "ok");
     std::fs::remove_dir_all(&dir).ok();
@@ -337,10 +338,100 @@ async fn a_list_of_bare_names_runs_every_one() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Pins today's local fan-out semantics for a diamond
+/// (`start -> [left, right]`, `left -> right`): targets run one after another
+/// in the same context, and `right`, reached twice, runs twice.  The server
+/// runs the branches in parallel and runs `right` once.  Matching that is
+/// runtime parity, plan issue #6 PR 4 (shared core); when it lands, this test
+/// changes to expect `right` once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_fan_out_runs_a_diamond_join_twice() {
+    let dir = scratch("diamond");
+    let mut yaml = header("dialect_diamond", &dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str("    next: [left, right]\n  - step: left\n");
+    yaml.push_str(&touch("LEFT"));
+    yaml.push_str("    next: right\n  - step: right\n");
+    yaml.push_str(
+        r#"    tool:
+      kind: shell
+      cmds:
+        - echo hit >> "{{ workload.out }}/RIGHT_HITS"
+"#,
+    );
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+
+    let outcome = run_ok(pb);
+    let steps: Vec<&str> = outcome.executed_steps.iter().map(String::as_str).collect();
+    // `executed_steps` records each step's first run only, so the repeat
+    // shows in the marker file, not here.
+    assert_eq!(steps, vec!["start", "left", "right"]);
+    let hits = std::fs::read_to_string(dir.join("RIGHT_HITS")).unwrap();
+    assert_eq!(hits.lines().count(), 2, "right ran {hits:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Router shapes the server accepts (it reads them as no-ops, or ignores the
+/// odd key) are warnings by default and errors only under `--strict`.
+#[test]
+fn server_valid_router_shapes_warn_by_default_and_fail_under_strict() {
+    for (case, next, needle) in [
+        (
+            "router-without-arcs",
+            "    next:\n      step: done\n",
+            "router map with no `arcs`",
+        ),
+        (
+            "non-map-arc-args",
+            "    next:\n      arcs:\n        - step: done\n          args: [1]\n",
+            "`args` on the router arc 'done' is not a map",
+        ),
+        (
+            "unknown-arc-key",
+            "    next:\n      arcs:\n        - step: done\n          condition: x\n",
+            "unknown key `next.arcs[0].condition`",
+        ),
+    ] {
+        let dir = scratch(case);
+        let mut yaml = header("dialect_server_valid_router", &dir);
+        yaml.push_str("  - step: start\n");
+        yaml.push_str(&touch("STARTED"));
+        yaml.push_str(next);
+        yaml.push_str("  - step: done\n");
+        yaml.push_str(&touch("DONE"));
+        let pb = dir.join("playbook.yaml");
+        std::fs::write(&pb, yaml).unwrap();
+
+        let out = noetl_run(&dir, &pb, &[], &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{case}: default mode refused it:\n{stderr}");
+        assert!(
+            dialect_lines(&stderr)
+                .iter()
+                .any(|l| l.contains("step 'start': ") && l.contains(needle)),
+            "{case}: no `{needle}` warning:\n{stderr}"
+        );
+        assert!(dir.join("STARTED").exists(), "{case}");
+
+        std::fs::remove_file(dir.join("STARTED")).unwrap();
+        let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{case}: --strict accepted it:\n{stderr}");
+        assert!(
+            stderr.contains("error[dialect]:") && stderr.contains(needle),
+            "{case}:\n{stderr}"
+        );
+        assert!(!dir.join("STARTED").exists(), "{case}: a step ran under --strict");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// Only shapes the server rejects too are load-time errors.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_next_is_a_load_time_error_naming_the_step() {
     for (case, next) in [
-        ("map-without-arcs", "    next:\n      step: done\n"),
         ("number", "    next: 42\n"),
         (
             "arc-without-step",

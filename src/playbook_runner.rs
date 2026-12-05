@@ -620,17 +620,23 @@ impl PlaybookRunner {
                     .map_err(|why| anyhow::anyhow!("step '{}': cannot route `next:`: {}", step_name, why))?;
                 match next_format {
                     NextFormat::Steps(names) => {
-                        // Bare names are unconditional transitions: every
-                        // one runs, in order (server: NextSpec::Single/List).
-                        if names.len() > 1 && self.verbose {
-                            eprintln!("   ⚡ Fan-out to {} steps: {:?}", names.len(), names);
-                        }
-                        for name in &names {
-                            if self.verbose {
-                                eprintln!("   ✓ Route: {} (bare next)", name);
-                            }
-                            self.execute_step(playbook, name, context)?;
-                        }
+                        // Bare names are unconditional transitions to every
+                        // name (server: NextSpec::Single/List, whatever the
+                        // next_mode).  Locally they take exactly the path of
+                        // an inclusive list of `{step: name}` targets: one
+                        // after another, in the same context, and a step
+                        // reached twice (a diamond) runs twice.  The server
+                        // runs branches in parallel and de-duplicates; that
+                        // parity is plan issue #6 PR 4 (shared core).
+                        let targets: Vec<NextStep> = names
+                            .into_iter()
+                            .map(|step| NextStep::Canonical {
+                                step,
+                                when_condition: None,
+                                args: None,
+                            })
+                            .collect();
+                        self.execute_next_steps_with_mode(playbook, &targets, context, &NextMode::Inclusive)?;
                     }
                     NextFormat::Router { spec, arcs } => {
                         // V10 router format: get mode from router.spec

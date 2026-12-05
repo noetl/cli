@@ -314,7 +314,12 @@ impl NextFormat {
     ///   legacy `{when, then}` and `{next}` entries;
     /// - the router map: `next: {spec: {mode: ...}, arcs: [{step, when?, args?}]}`.
     ///
-    /// Anything else is an error rather than a silently dropped transition.
+    /// It errors only on shapes the server rejects too (a number, an arc
+    /// without `step`, a non-string `when`, ...), rather than silently
+    /// dropping the transition.  Shapes the server accepts are accepted here
+    /// with the server's meaning, even when they do nothing: a router map
+    /// without `arcs` routes nowhere, and router-arc `args` that is not a map
+    /// is ignored.  The CLI's dialect check warns about those.
     /// `null` (`next:` with no value) is accepted as "no transitions".
     pub fn parse(value: &serde_yaml::Value) -> Result<NextFormat, String> {
         use serde_yaml::Value;
@@ -365,17 +370,13 @@ impl NextFormat {
                     Some(other) => return Err(format!("`spec` must be a map, got {}", describe_yaml(other))),
                 };
 
-                let arcs_arr = match map.get("arcs") {
+                // A map without `arcs` is a router with no arcs, as on the
+                // server (`NextRouter.arcs` defaults to empty): it routes
+                // nowhere.  The dialect check warns about it.
+                let arcs_arr: &[Value] = match map.get("arcs") {
                     Some(Value::Sequence(a)) => a,
+                    None | Some(Value::Null) => &[],
                     Some(other) => return Err(format!("`arcs` must be a list, got {}", describe_yaml(other))),
-                    None => {
-                        let keys: Vec<String> = map.keys().filter_map(|k| k.as_str().map(str::to_string)).collect();
-                        return Err(format!(
-                            "a map must be the router form `{{spec: ..., arcs: [...]}}`; it has no `arcs` \
-                             (keys: {}). For one target write `next: <step>` or `next: [{{step: <step>}}]`",
-                            keys.join(", ")
-                        ));
-                    }
                 };
 
                 let mut arcs = Vec::with_capacity(arcs_arr.len());
@@ -406,12 +407,12 @@ impl NextFormat {
                             ))
                         }
                     };
+                    // The server ignores router-arc `args` whatever its shape.
+                    // A map still applies locally; anything else is ignored
+                    // here too (the dialect check warns about both).
                     let args = match arc_map.get("args") {
-                        None | Some(Value::Null) => None,
-                        Some(a) => Some(
-                            serde_yaml::from_value(a.clone())
-                                .map_err(|_| format!("arcs[{i}].args must be a map, got {}", describe_yaml(a)))?,
-                        ),
+                        Some(a @ Value::Mapping(_)) => serde_yaml::from_value(a.clone()).ok(),
+                        _ => None,
                     };
                     arcs.push(NextArc {
                         step,
@@ -1436,16 +1437,41 @@ mod next_format_tests {
             ("''", "empty"),
             ("[a, {step: b}]", "not both"),
             ("[{when: x}]", "entry 0"),
-            ("{step: a}", "no `arcs`"),
             ("{arcs: a}", "`arcs` must be a list"),
             ("{arcs: [a]}", "arcs[0] must be a map"),
             ("{arcs: [{when: x}]}", "arcs[0] has no `step`"),
             ("{arcs: [{step: a, when: 1}]}", "arcs[0].when"),
-            ("{arcs: [{step: a, args: [1]}]}", "arcs[0].args"),
             ("{spec: x, arcs: []}", "`spec` must be a map"),
         ] {
             let err = parse(yaml).err().unwrap_or_else(|| panic!("{yaml} should not parse"));
             assert!(err.contains(needle), "{yaml}: {err}");
+        }
+    }
+
+    /// Router shapes the server accepts (with a warning, or as a no-op) are
+    /// not errors here either.
+    #[test]
+    fn server_valid_router_shapes_parse() {
+        for yaml in ["{step: a}", "{spec: {mode: inclusive}}", "{arcs: ~}"] {
+            match parse(yaml).unwrap_or_else(|e| panic!("{yaml}: {e}")) {
+                NextFormat::Router { arcs, .. } => assert!(arcs.is_empty(), "{yaml}"),
+                other => panic!("{yaml}: {other:?}"),
+            }
+        }
+        for yaml in [
+            "{arcs: [{step: a, args: [1]}]}",
+            "{arcs: [{step: a, args: x}]}",
+            "{arcs: [{step: a, args: ~}]}",
+            "{arcs: [{step: a, condition: x, set: {k: 1}}]}",
+        ] {
+            match parse(yaml).unwrap_or_else(|e| panic!("{yaml}: {e}")) {
+                NextFormat::Router { arcs, .. } => {
+                    assert_eq!(arcs.len(), 1, "{yaml}");
+                    assert!(arcs[0].args.is_none(), "{yaml}");
+                    assert!(arcs[0].when_condition.is_none(), "{yaml}");
+                }
+                other => panic!("{yaml}: {other:?}"),
+            }
         }
     }
 

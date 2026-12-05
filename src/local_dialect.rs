@@ -8,7 +8,11 @@
 //!
 //! [`check`] walks the raw YAML (not the typed model, which drops arc `set`
 //! and cannot tell a router arc from a list target) and returns one
-//! [`DialectWarning`] per occurrence, naming the step.  The runner prints each
+//! [`DialectWarning`] per occurrence, naming the step.  It also reports
+//! router `next` shapes the server accepts but that do nothing (a router with
+//! no `arcs`, unknown router/arc keys, router-arc `args` that is not a map);
+//! shapes the server rejects are load-time errors in the runner instead.
+//! The runner prints each
 //! with the [`WARNING_PREFIX`] prefix on stderr unless `quiet` is set, and in
 //! strict mode (`--strict` or `NOETL_LOCAL_STRICT=1`) refuses the playbook
 //! before any step runs.
@@ -32,11 +36,22 @@ pub enum DialectIssue {
     Loop,
     /// Step-level `set:`: ignored locally.
     StepSet,
-    /// `set:` on a `next` target or router arc: ignored locally.
-    ArcSet { target: String },
-    /// `args:` on a router arc (`next: {arcs: [...]}`): applied locally,
-    /// dropped by the server.
+    /// `set:` on a router arc (`next: {arcs: [{step, set}]}`): the server
+    /// applies it, the local runtime ignores it.
+    RouterArcSet { target: String },
+    /// `set:` on a list-form `next` target (`next: [{step, set}]`): ignored
+    /// by the local runtime and by the server alike.
+    ListTargetSet { target: String },
+    /// `args:` map on a router arc: applied locally, ignored by the server.
     RouterArcArgs { target: String },
+    /// `args:` on a router arc that is not a map: ignored everywhere.
+    RouterArcArgsNotMap { target: String },
+    /// A router map (`next: {...}`) with no `arcs`: routes nowhere, here and
+    /// on the server.
+    RouterWithoutArcs,
+    /// A key the router grammar does not define, e.g.
+    /// `next.arcs[0].condition`: ignored here and by the server.
+    UnknownNextKey { path: String },
     /// `case:` on a step: rejected by the server, deprecated locally.
     Case,
     /// Step-level `vars:`: ignored by the server, deprecated locally.
@@ -57,13 +72,29 @@ impl DialectWarning {
         match &self.issue {
             DialectIssue::Loop => "`loop` is not executed by the local runtime yet; the step runs once".to_string(),
             DialectIssue::StepSet => "step `set` is ignored by the local runtime".to_string(),
-            DialectIssue::ArcSet { target } => {
-                format!("`set` on the next target '{target}' is ignored by the local runtime")
+            DialectIssue::RouterArcSet { target } => {
+                format!("`set` on the router arc '{target}' is ignored by the local runtime (the server applies it)")
             }
+            DialectIssue::ListTargetSet { target } => format!(
+                "`set` on the next list entry '{target}' is ignored by the local runtime and by the server; \
+                 to set variables when a transition fires, use the router form \
+                 `next: {{arcs: [{{step, when, set}}]}}`"
+            ),
             DialectIssue::RouterArcArgs { target } => format!(
                 "`args` on the router arc '{target}' works locally, but the server ignores args on router arcs; \
                  use set or canonical next targets"
             ),
+            DialectIssue::RouterArcArgsNotMap { target } => format!(
+                "`args` on the router arc '{target}' is not a map, so it is ignored by the local runtime and by \
+                 the server; use `set` on the arc"
+            ),
+            DialectIssue::RouterWithoutArcs => "`next` is a router map with no `arcs`, so the step routes nowhere \
+                                                (the server reads it the same way). For one target write \
+                                                `next: <step>` or `next: [{step: <step>}]`"
+                .to_string(),
+            DialectIssue::UnknownNextKey { path } => {
+                format!("unknown key `{path}` is ignored by the local runtime and by the server")
+            }
             DialectIssue::Case => "`case:` is rejected by the server and is deprecated in the local runtime; it will \
                                    be removed no earlier than 6.7.0. Use step `when:` and `next[].when:`"
                 .to_string(),
@@ -124,17 +155,30 @@ pub fn check(raw: &Value) -> Vec<DialectWarning> {
         }
         match step.get("next") {
             Some(Value::Sequence(targets)) => scan_targets(targets, &mut push),
-            Some(router @ Value::Mapping(_)) => {
-                if let Some(Value::Sequence(arcs)) = router.get("arcs") {
-                    for arc in arcs {
-                        let target = target_name(arc);
-                        if present(arc, "set") {
-                            push(DialectIssue::ArcSet { target: target.clone() });
-                        }
-                        if present(arc, "args") {
-                            push(DialectIssue::RouterArcArgs { target });
+            Some(router @ Value::Mapping(map)) => {
+                unknown_keys(map, ROUTER_KEYS, "next", &mut push);
+                if let Some(Value::Mapping(spec)) = router.get("spec") {
+                    unknown_keys(spec, ROUTER_SPEC_KEYS, "next.spec", &mut push);
+                }
+                match router.get("arcs") {
+                    Some(Value::Sequence(arcs)) => {
+                        for (j, arc) in arcs.iter().enumerate() {
+                            let Value::Mapping(arc_map) = arc else { continue };
+                            unknown_keys(arc_map, ARC_KEYS, &format!("next.arcs[{j}]"), &mut push);
+                            let target = target_name(arc);
+                            if present(arc, "set") {
+                                push(DialectIssue::RouterArcSet { target: target.clone() });
+                            }
+                            match arc.get("args") {
+                                None => {}
+                                Some(Value::Mapping(_)) => push(DialectIssue::RouterArcArgs { target }),
+                                Some(_) => push(DialectIssue::RouterArcArgsNotMap { target }),
+                            }
                         }
                     }
+                    None | Some(Value::Null) => push(DialectIssue::RouterWithoutArcs),
+                    // Not a list: the runner refuses it at load time.
+                    Some(_) => {}
                 }
             }
             _ => {}
@@ -151,7 +195,7 @@ fn scan_targets(targets: &[Value], push: &mut impl FnMut(DialectIssue)) {
             continue;
         }
         if present(t, "set") {
-            push(DialectIssue::ArcSet { target: target_name(t) });
+            push(DialectIssue::ListTargetSet { target: target_name(t) });
         }
         for nested in ["then", "next"] {
             if let Some(Value::Sequence(inner)) = t.get(nested) {
@@ -168,9 +212,33 @@ fn target_name(v: &Value) -> String {
         .unwrap_or_else(|| "<unnamed>".to_string())
 }
 
-/// The key exists and is not `null` (`set:` with no value is not a finding).
+/// Keys of the router map, its `spec`, and a router arc, as the server's
+/// grammar defines them (orchestrate-core `ROUTER_KEYS`, `ROUTER_SPEC_KEYS`,
+/// `ARC_KEYS`).  `args` on an arc is reported on its own.
+const ROUTER_KEYS: &[&str] = &["spec", "arcs"];
+const ROUTER_SPEC_KEYS: &[&str] = &["mode"];
+const ARC_KEYS: &[&str] = &["step", "when", "set", "args"];
+
+fn unknown_keys(map: &serde_yaml::Mapping, known: &[&str], path: &str, push: &mut impl FnMut(DialectIssue)) {
+    for key in map.keys() {
+        let k = match key.as_str() {
+            Some(s) => s.to_string(),
+            None => serde_yaml::to_string(key)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+        };
+        if !known.contains(&k.as_str()) {
+            push(DialectIssue::UnknownNextKey {
+                path: format!("{path}.{k}"),
+            });
+        }
+    }
+}
+
+/// The key exists, whatever its value: `case: ~` is still a `case` key, and
+/// the server rejects it by key presence.
 fn present(v: &Value, key: &str) -> bool {
-    matches!(v.get(key), Some(x) if !x.is_null())
+    v.get(key).is_some()
 }
 
 #[cfg(test)]
@@ -236,8 +304,8 @@ workflow:
                 ("s_case", &DialectIssue::Case),
                 ("s_vars", &DialectIssue::Vars),
                 ("s_router", &DialectIssue::RouterArcArgs { target: "end".into() }),
-                ("s_router", &DialectIssue::ArcSet { target: "s_set".into() }),
-                ("s_list", &DialectIssue::ArcSet { target: "end".into() }),
+                ("s_router", &DialectIssue::RouterArcSet { target: "s_set".into() }),
+                ("s_list", &DialectIssue::ListTargetSet { target: "end".into() }),
             ]
         );
     }
@@ -257,21 +325,105 @@ workflow:
 "#,
         );
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].issue, DialectIssue::ArcSet { target: "b".into() });
+        assert_eq!(w[0].issue, DialectIssue::ListTargetSet { target: "b".into() });
         assert_eq!(w[0].step, "a");
     }
 
+    /// Detection is by key presence: the server rejects `case: ~` just as it
+    /// rejects any other `case`, so a null value must not slip past `--strict`.
     #[test]
-    fn null_values_are_not_findings() {
+    fn null_values_are_still_findings() {
         let w = check_str(
             r#"
 workflow:
   - step: a
+    case: ~
+    vars:
+    loop: ~
     set:
-    vars: ~
+    next:
+      - step: b
+        set: ~
+      - step: b
+  - step: r
+    next:
+      arcs:
+        - step: b
+          set: ~
+          args: ~
+  - step: b
 "#,
         );
-        assert!(w.is_empty(), "{w:?}");
+        let got: Vec<(&str, &DialectIssue)> = w.iter().map(|w| (w.step.as_str(), &w.issue)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("a", &DialectIssue::Case),
+                ("a", &DialectIssue::Vars),
+                ("a", &DialectIssue::Loop),
+                ("a", &DialectIssue::StepSet),
+                ("a", &DialectIssue::ListTargetSet { target: "b".into() }),
+                ("r", &DialectIssue::RouterArcSet { target: "b".into() }),
+                ("r", &DialectIssue::RouterArcArgsNotMap { target: "b".into() }),
+            ]
+        );
+    }
+
+    /// Router shapes the server accepts but that do nothing, or that carry
+    /// keys it ignores, are warnings (errors only under `--strict`).
+    #[test]
+    fn server_valid_router_shapes_are_warnings() {
+        let w = check_str(
+            r#"
+workflow:
+  - step: no_arcs
+    next:
+      step: b
+  - step: null_arcs
+    next:
+      spec: {mode: inclusive, order: 1}
+      arcs: ~
+  - step: odd_arc
+    next:
+      arcs:
+        - step: b
+          condition: "{{ true }}"
+          args: [1]
+  - step: b
+"#,
+        );
+        let unknown = |p: &str| DialectIssue::UnknownNextKey { path: p.into() };
+        let got: Vec<(&str, DialectIssue)> = w.iter().map(|w| (w.step.as_str(), w.issue.clone())).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("no_arcs", unknown("next.step")),
+                ("no_arcs", DialectIssue::RouterWithoutArcs),
+                ("null_arcs", unknown("next.spec.order")),
+                ("null_arcs", DialectIssue::RouterWithoutArcs),
+                ("odd_arc", unknown("next.arcs[0].condition")),
+                ("odd_arc", DialectIssue::RouterArcArgsNotMap { target: "b".into() }),
+            ]
+        );
+    }
+
+    #[test]
+    fn set_messages_tell_router_arcs_from_list_entries() {
+        let msg = |issue| {
+            DialectWarning {
+                step: "s".into(),
+                issue,
+            }
+            .message()
+        };
+        let router = msg(DialectIssue::RouterArcSet { target: "t".into() });
+        assert!(router.contains("the server applies it"), "{router}");
+        let list = msg(DialectIssue::ListTargetSet { target: "t".into() });
+        assert!(
+            list.contains("ignored by the local runtime and by the server"),
+            "{list}"
+        );
+        assert!(list.contains("router form"), "{list}");
     }
 
     #[test]

@@ -143,20 +143,33 @@ warning[dialect]: ./flow.yaml: step 'fetch': `loop` is not executed by the local
 |---|---|---|
 | `loop:` on a step | `loop` is not executed by the local runtime yet; the step runs once | Step runs once |
 | step `set:` | step `set` is ignored by the local runtime | Ignored (the server applies it) |
-| `set:` on a `next` target or router arc | `set` on the next target '…' is ignored by the local runtime | Ignored (the server applies it) |
-| `args:` on a router arc (`next: {arcs: [...]}`) | `args` on the router arc '…' works locally, but the server ignores args on router arcs; use set or canonical next targets | Applied |
+| `set:` on a router arc (`next: {arcs: [{step, set}]}`) | `set` on the router arc '…' is ignored by the local runtime (the server applies it) | Ignored (the server applies it) |
+| `set:` on a list entry (`next: [{step, set}]`) | `set` on the next list entry '…' is ignored by the local runtime and by the server; … use the router form | Ignored, and the server ignores it too: move it to a router arc |
+| `args:` map on a router arc | `args` on the router arc '…' works locally, but the server ignores args on router arcs; use set or canonical next targets | Applied |
+| `args:` on a router arc that is not a map | `args` on the router arc '…' is not a map, so it is ignored by the local runtime and by the server | Ignored |
+| router `next:` map with no `arcs` | `next` is a router map with no `arcs`, so the step routes nowhere | Routes nowhere (same on the server) |
+| unknown key in a router `next:` (e.g. `next.arcs[0].condition`) | unknown key `…` is ignored by the local runtime and by the server | Ignored |
 | `case:` | `case:` is rejected by the server and is deprecated in the local runtime; it will be removed no earlier than 6.7.0. Use step `when:` and `next[].when:` | Still runs (deprecated) |
 | step `vars:` | step `vars` is ignored by the server; use `set` | Still applied during the deprecation window |
 
-- The warnings are suppressed in quiet mode (`--json`, and `noetl.run()` from
-  the Python wheel), which keeps stderr free of human output.
+A key counts when it is present, even with an empty value (`case: ~` is
+still reported, because the server rejects it).
+
+- The dialect warnings are suppressed in quiet mode (`--json`, and
+  `noetl.run()` from the Python wheel). `noetl run` still prints its one
+  `runtime: …` provenance line to stderr.
 - `--strict`, or `NOETL_LOCAL_STRICT=1`, turns every one of these into an
   `error[dialect]:` that refuses the playbook before its first step runs.
   Strict mode applies to sub-playbooks too.
-- A `next:` value the runner cannot route (a map without `arcs`, an arc
-  without `step`, a number, ...) is always a load-time error naming the step.
-  A bare `next: step_name` routes to that step, and `next: [a, b]` runs both,
-  as on the server.
+- A `next:` value the server rejects too (a number, an arc without `step`, a
+  non-string `when`, a list mixing names and `{step:}` targets, ...) is
+  always a load-time error naming the step.
+- A bare `next: step_name` routes to that step, and `next: [a, b]` goes to
+  both, as on the server. Locally, though, fan-out (a list of names, or an
+  inclusive list of targets or arcs) runs the targets one after another in
+  the same context, and it does not de-duplicate: a step reached twice, as in
+  a diamond (`start -> [left, right]`, `left -> right`), runs twice. The
+  server runs the branches in parallel and runs such a step once.
 
 ### Server Management
 
