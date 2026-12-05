@@ -17,6 +17,7 @@ workload:
   account: work
 workflow:
   - step: start
+    tool: { kind: noop }
     next:
       - step: triage
   - step: triage

@@ -3,6 +3,7 @@ kind: Playbook
 metadata: { name: daemon_tick }
 workflow:
   - step: start
+    tool: { kind: noop }
     next: [ { step: d1 } ]
   - step: d1
     tool: { kind: playbook, path: d1_mcp.yaml, args: { mcp: "{{ workload.mcp }}", peer: "{{ workload.peer }}", a2a: "{{ workload.a2a }}", model: "{{ workload.model }}" }, return_result: true }
