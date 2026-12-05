@@ -149,7 +149,7 @@ warning[dialect]: ./flow.yaml: step 'fetch': `loop` is not executed by the local
 | `args:` on a router arc that is not a map | `args` on the router arc '…' is not a map, so it is ignored by the local runtime and by the server | Ignored |
 | router `next:` map with no `arcs` | `next` is a router map with no `arcs`, so the step routes nowhere | Routes nowhere (same on the server) |
 | unknown key in a `next:` router or list target (e.g. `next.arcs[0].condition`, `next[0].whem`) | unknown key `…` is ignored by the local runtime and by the server | Ignored (a misspelled `when` makes the transition unconditional) |
-| `case:` | `case:` is rejected by the server and is deprecated in the local runtime; it will be removed no earlier than 6.7.0. Use step `when:` and `next[].when:` | Still runs (deprecated) |
+| `case:` | `case:` is rejected by the server and is deprecated in the local runtime; it will be removed in 7.0.0. Use step `when:` and `next[].when:` | Still runs (deprecated) |
 | step `vars:` | step `vars` is ignored by the server; use `set` | Still applied during the deprecation window |
 
 A key counts when it is present, even with an empty value (`case: ~` is

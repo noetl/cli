@@ -97,7 +97,7 @@ impl DialectWarning {
                 format!("unknown key `{path}` is ignored by the local runtime and by the server")
             }
             DialectIssue::Case => "`case:` is rejected by the server and is deprecated in the local runtime; it will \
-                                   be removed no earlier than 6.7.0. Use step `when:` and `next[].when:`"
+                                   be removed in 7.0.0. Use step `when:` and `next[].when:`"
                 .to_string(),
             DialectIssue::Vars => "step `vars` is ignored by the server; use `set` (the local runtime still applies \
                                    `vars` during the deprecation window)"
