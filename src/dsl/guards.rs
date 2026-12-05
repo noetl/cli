@@ -74,10 +74,12 @@ const RUN_METADATA: &[&str] = &["execution_id", "catalog_id", "version"];
 /// noetl/cli#132: a guard now sees what the server's guard context binds
 /// (the runner's `ExecutionContext::guard_variables`): a bare `{{ <step> }}`,
 /// `event` on a loop step's `next:` arcs, `path` (`metadata.path`), the whole
-/// `ctx` / `workload`, and a path at any depth.  What is left: `execution_id`,
-/// `catalog_id`, `version`, `path` without `metadata.path`, and `event`
-/// anywhere but a loop step's `next:`.  `steps.*`, `<step>.data` and
-/// `keychain.*` are findings elsewhere.
+/// `ctx` / `workload`, and a path at any depth, including under the
+/// `<step>.data` alias.  What is left: `execution_id`, `catalog_id`,
+/// `version`, `path` without `metadata.path`, and `event` anywhere but a loop
+/// step's `next:`.  `steps.*` (the result envelope), a bracket-form
+/// `<step>['data']`, and `keychain.*` are findings elsewhere.  Dotted
+/// `<step>.data` is bound.
 ///
 /// Review r5: the run metadata names (and `path` without `metadata.path`)
 /// are findings even when a workload / `set` key has the same name, because
@@ -177,8 +179,12 @@ struct GuardScope {
 /// local runtime.
 fn server_only(reference: &str, bound: &BTreeSet<String>, step_names: &HashSet<String>, scope: GuardScope) -> bool {
     let head = reference.split('.').next().unwrap_or(reference);
-    if head == "keychain" || aliases::unbound_alias(reference, step_names).is_some() {
-        return false; // reported by the keychain / alias findings
+    if head == "keychain" {
+        return false; // reported by the keychain finding
+    }
+    // The server's `steps.<name>` envelope is the alias finding's (noetl/cli#131).
+    if !step_names.contains("steps") && aliases::is_namespace(reference) {
+        return false;
     }
     // The server's run metadata outranks a workload / `set` key of the same
     // name, so a local binding of that name would diverge (review r5 #1).
@@ -445,6 +451,27 @@ mod tests {
 - step: b
   tool: [{name: t1, kind: noop}]
   when: "{{ t1.status }}"
+"#,
+        );
+        assert!(got.is_empty(), "{got:#?}");
+    }
+
+    /// `<step>.data` is bound locally (noetl/cli#131), and a guard resolves a
+    /// path below the bind depth (noetl/cli#132), so neither depth is an
+    /// unbound finding.  `steps.*` (the server's envelope) is the alias
+    /// finding's, at any depth, not this check's.
+    #[test]
+    fn result_aliases_are_not_unbound_guard_findings() {
+        let got = unbound(
+            "{}",
+            r#"
+- step: b
+  when: "{{ steps.b.x.a.b.c and b.data.x.a.b.c and steps.b and b.data }}"
+  next:
+    - step: b
+      when: "{{ steps.b.x.a.b.c.d }}"
+    - step: b
+      when: "{{ b.data.x.a.b.c.d }}"
 "#,
         );
         assert!(got.is_empty(), "{got:#?}");

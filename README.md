@@ -253,12 +253,32 @@ key of the shared grammar and is accepted without a warning.
 
 #### Known differences
 
+Most of these are tracked as follow-ups: template parity ([#130](https://github.com/noetl/cli/issues/130)),
+the `steps.<name>` / `<step>.data` aliases ([#131](https://github.com/noetl/cli/issues/131)), names the server
+binds in guards ([#132](https://github.com/noetl/cli/issues/132)), tool result shapes
+([#133](https://github.com/noetl/cli/issues/133)) and the `case:` `else` routing
+([#129](https://github.com/noetl/cli/issues/129)).
+
 - Templates are rendered by the CLI's own `{{ ... }}` renderer, not
   minijinja. Filters and expressions beyond plain lookups, comparisons and
   `in` may render differently. Parity is planned as a follow-up.
 - Plain lookups resolve only names the local runtime binds: workload keys
   (`k`, `workload.k`, `ctx.k`), `set` / target-`args` keys, loop bindings and
-  step results as `<step>.result` and `<step>.<field>`. A name it does not
+  step results as `<step>.result`, `<step>.<field>` and, as on the server,
+  (for an object result without its own `data` field) `<step>.data` /
+  `<step>.data.<field>`. As on the server, an object result whose values
+  are all objects (a pipeline's `{label: result}` map) also exposes each
+  value's fields directly (`{t: {x: 1}}` gives `<step>.x` and
+  `<step>.data.x`). `<step>.data` is bound in dotted form only: a bracket
+  form (`fetch['data'].id`) is a `local_runtime` warning, and `--strict`
+  refuses it. The server's `steps.<name>` is the worker's result envelope,
+  which the local runtime does not produce: every `steps.<name>` reference
+  is a `local_runtime` warning (`--strict` refuses it). A step named `steps`
+  keeps its own fields as `steps.<field>` locally, where the server's
+  `steps` namespace wins, so it is a `local_runtime` warning too, as is a
+  step named `<other>.data` (or `steps.<x>`): locally its own fields win
+  over `<other>`'s `data` alias in any completion order. A name it
+  does not
   bind is left as literal text, not an error, except in a `when:` guard:
   there `{{ name }}` / `{{ a.b }}` that nothing binds is undefined and renders
   empty, so the guard is false, as on the server. A guard also sees what the
@@ -271,23 +291,20 @@ key of the shared grammar and is accepted without a warning.
   step's result over a workload key, a `set:` value over a step's result).
   The just-completed step's `set:`, a transition's target `args` and the arc
   `set:` are applied after that, so the guards right after them (the
-  completed step's arcs, the target's `when:`) see them over everything. A guard naming what the server binds and the local
-  runtime has no value for (`execution_id`, `catalog_id`, `version`, `path`
-  without `metadata.path`; `event` outside a loop step's `next:`) is false
-  locally, and is a `local_runtime` warning (`--strict` refuses it). This
-  holds even when a workload or `set:` key has the same name: the local run
-  then uses that key, but the server's run metadata outranks it, so the
-  guard can differ. The whole `ctx` / `workload` is truthy in a bare guard
-  (`{{ ctx }}`, `{{ not workload }}`), but a field read through it
-  (`ctx.execution_id`, `ctx.steps`, `ctx.<step>.status`, `ctx.<set var>`,
-  `workload.<x>` without a workload key `x`) is resolved by the server from
-  its whole execution context, which the local runtime does not build: only
-  `ctx.<workload key>` / `workload.<workload key>` match, and every other
-  field read is a `local_runtime` warning (`--strict` refuses it).
-  The server's result aliases
-  `steps.<name>` and `<step>.data` are **not** bound locally: each reference
-  is a `local_runtime` warning, and `--strict` refuses it. Write
-  `<step>.result` / `<step>.<field>` instead, or run distributed.
+  completed step's arcs, the target's `when:`) see them over everything. A
+  guard naming what the server binds and the local runtime has no value for
+  (`execution_id`, `catalog_id`, `version`, `path` without `metadata.path`;
+  `event` outside a loop step's `next:`) is false locally, and is a
+  `local_runtime` warning (`--strict` refuses it). This holds even when a
+  workload or `set:` key has the same name: the local run then uses that key,
+  but the server's run metadata outranks it, so the guard can differ. The
+  whole `ctx` / `workload` is truthy in a bare guard (`{{ ctx }}`,
+  `{{ not workload }}`), but a field read through it (`ctx.execution_id`,
+  `ctx.steps`, `ctx.<step>.status`, `ctx.<set var>`, `workload.<x>` without a
+  workload key `x`) is resolved by the server from its whole execution
+  context, which the local runtime does not build: only `ctx.<workload key>` /
+  `workload.<workload key>` match, and every other field read is a
+  `local_runtime` warning (`--strict` refuses it).
 - `when:` conditions understand `==`, `!=`, `in`, `not in`, `not`, `and`,
   `or`, parentheses and a truthy check. A relational operator (`<`, `>`,
   `<=`, `>=`) is not evaluated locally: the run stops with an error naming

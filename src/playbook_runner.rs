@@ -8,7 +8,7 @@ use std::fs;
 #[cfg(not(feature = "duckdb-integration"))]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::dsl::{self, LocalPlaybook, LocalStepTool};
 use noetl_orchestrate_core::playbook::{NextSpec, Step};
@@ -744,6 +744,7 @@ impl PlaybookRunner {
         // `ctx` shim (the whole context), as `{{ ctx.k }}`.  All three come
         // from the same value, so they can never disagree (Codex r4 #4).
         let mut context = ExecutionContext::new();
+        context.step_names = Arc::new(playbook.core.workflow.iter().map(|s| s.step.clone()).collect());
         for (k, v) in &self.inherited {
             context.set_variable(k.clone(), v.clone());
         }
@@ -3020,9 +3021,12 @@ fn apply_set(context: &mut ExecutionContext, rendered: &[(String, String)], dura
         if !durable {
             context.save_durable(&bare);
         }
-        // The value replaces the old one, descendants included.
-        clear_root(&mut context.variables, &format!("ctx.{bare}"));
-        clear_root(&mut context.variables, &bare);
+        // The value replaces the old one, descendants included, and those
+        // keys are no longer a step result's (`result_owner`). A non-durable
+        // overlay saved the previous owners in `save_durable` and puts them
+        // back when the target completes.
+        clear_root_owned(context, &format!("ctx.{bare}"));
+        clear_root_owned(context, &bare);
         context.bind_str(&format!("ctx.{bare}"), value);
         context.bind_str(&bare, value);
         if durable {
@@ -3101,9 +3105,26 @@ fn child_result(outcome: &RunOutcome, result_step: Option<&str>) -> Result<Optio
 }
 
 /// Variables a scoped binding replaced, to put back afterwards (`None`: the
-/// key did not exist).
+/// key did not exist), each with the step whose result had bound it, if any.
 #[derive(Default)]
-struct Saved(Vec<(String, Option<String>)>);
+struct Saved(Vec<(String, Option<String>, Option<String>)>);
+
+/// One durable binding a transition overlaid: the key, its text, and the step
+/// whose result owned it, if any.
+#[derive(Clone)]
+struct DurableBinding {
+    key: String,
+    value: String,
+    owner: Option<String>,
+}
+
+/// One transition overlay of durable `set:` bindings, restored when the
+/// target completes.
+#[derive(Clone)]
+struct Overlay {
+    name: String,
+    saved: Vec<DurableBinding>,
+}
 
 /// How deep [`ExecutionContext::bind_children`] descends into a JSON object.
 /// A guard reaches deeper through [`ExecutionContext::guard_variables`].
@@ -3123,18 +3144,72 @@ fn bind_children_into(vars: &mut HashMap<String, String>, key: &str, value: &ser
     }
 }
 
-/// [`ExecutionContext::bind_result`] on a variable map.
-fn bind_result_into(vars: &mut HashMap<String, String>, step_name: &str, result: &str) {
-    if result.trim_start().starts_with('{') {
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(result) {
-            for (k, v) in &map {
-                if k == "result" {
-                    continue;
-                }
-                let key = format!("{step_name}.{k}");
-                vars.insert(key.clone(), json_to_text(v));
-                bind_children_into(vars, &key, v, 1);
+/// Whether `key` (below `<step>.data`) belongs to another step named
+/// `<step>.data` or `<step>.data.<x>`: the explicit step's binding wins over
+/// `<step>`'s `data` alias (review r7 #2).
+fn shadowed_key(step_names: &HashSet<String>, step: &str, key: &str) -> bool {
+    let data = format!("{step}.data");
+    step_names.iter().any(|other| {
+        (*other == data || other.starts_with(&format!("{data}."))) && key.starts_with(&format!("{other}."))
+    })
+}
+
+/// [`ExecutionContext::bind_data`] on a variable map.
+fn bind_data_into(
+    vars: &mut HashMap<String, String>,
+    step_names: &HashSet<String>,
+    step: &str,
+    key: &str,
+    value: &serde_json::Value,
+    depth: usize,
+) {
+    if shadowed_key(step_names, step, key) {
+        return;
+    }
+    vars.insert(key.to_string(), json_to_text(value));
+    if depth >= BIND_DEPTH {
+        return;
+    }
+    if let serde_json::Value::Object(map) = value {
+        for (k, v) in map {
+            bind_data_into(vars, step_names, step, &format!("{key}.{k}"), v, depth + 1);
+        }
+    }
+}
+
+/// [`ExecutionContext::bind_result`] on a variable map: the same `<step>.*`
+/// keys (flattened pipeline results, the `<step>.data` alias), without the
+/// result-ownership bookkeeping. A guard's step-result layer rebinds from
+/// this so `<step>.data` survives the overlay (noetl/cli#131 and #132).
+fn bind_result_into(
+    vars: &mut HashMap<String, String>,
+    step_name: &str,
+    result: &str,
+    step_names: &HashSet<String>,
+) {
+    let object = result_object(result).map(|o| flatten_task_sequence_data(&o));
+    if let Some(serde_json::Value::Object(map)) = &object {
+        for (k, v) in map {
+            if k == "result" {
+                continue;
             }
+            let key = format!("{step_name}.{k}");
+            if k == "data" {
+                bind_data_into(vars, step_names, step_name, &key, v, 0);
+                continue;
+            }
+            vars.insert(key.clone(), json_to_text(v));
+            bind_children_into(vars, &key, v, 1);
+        }
+        if !map.contains_key("data") {
+            bind_data_into(
+                vars,
+                step_names,
+                step_name,
+                &format!("{step_name}.data"),
+                object.as_ref().expect("an object"),
+                0,
+            );
         }
     }
     vars.insert(format!("{step_name}.result"), result.to_string());
@@ -3144,6 +3219,15 @@ fn bind_result_into(vars: &mut HashMap<String, String>, step_name: &str, result:
 fn clear_root(vars: &mut HashMap<String, String>, root: &str) {
     let child = format!("{root}.");
     vars.retain(|k, _| k != root && !k.starts_with(&child));
+}
+
+/// [`clear_root`] on the context, also dropping those keys' step-result
+/// ownership so a later re-run does not treat the replacement as the old
+/// result's field.
+fn clear_root_owned(context: &mut ExecutionContext, root: &str) {
+    clear_root(&mut context.variables, root);
+    let child = format!("{root}.");
+    context.result_owner.retain(|k, _| k != root && !k.starts_with(&child));
 }
 
 /// Whether `key` is `root` or one of its descendants.
@@ -3183,13 +3267,20 @@ fn workload_value_text(value: &serde_json::Value) -> Result<String, serde_yaml::
 }
 
 /// A step result as the server's guard context holds it under the step's
-/// name: an object gains a `data` key (a copy of itself) unless it has one.
+/// name: a pipeline object is flattened like [`flatten_task_sequence_data`],
+/// then an object gains a `data` key (a copy of itself) unless it has one.
 fn step_guard_text(result: &str) -> String {
     let value = serde_json::from_str(result).unwrap_or_else(|_| serde_json::Value::String(result.to_string()));
     let value = match value {
-        serde_json::Value::Object(mut map) if !map.contains_key("data") => {
-            map.insert("data".to_string(), serde_json::Value::Object(map.clone()));
-            serde_json::Value::Object(map)
+        serde_json::Value::Object(_) => {
+            let flat = flatten_task_sequence_data(&value);
+            match flat {
+                serde_json::Value::Object(mut map) if !map.contains_key("data") => {
+                    map.insert("data".to_string(), serde_json::Value::Object(map.clone()));
+                    serde_json::Value::Object(map)
+                }
+                other => other,
+            }
         }
         other => other,
     };
@@ -3274,6 +3365,40 @@ fn child_keys(key: &str, value: &serde_json::Value, depth: usize, out: &mut Vec<
     }
 }
 
+/// A step result that is a JSON object, parsed.
+fn result_object(result: &str) -> Option<serde_json::Value> {
+    if !result.trim_start().starts_with('{') {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(result)
+        .ok()
+        .filter(serde_json::Value::is_object)
+}
+
+/// orchestrate-core 0.2.1 `state::flatten_task_sequence_data`, verbatim: a
+/// non-empty object whose values are ALL objects (a pipeline's `{label:
+/// result}` map) gets each value's fields merged in at the top level, the
+/// labels kept; the last label in map order wins a collision (both sides use
+/// serde_json's sorted map).  Anything else is returned unchanged.
+fn flatten_task_sequence_data(data: &serde_json::Value) -> serde_json::Value {
+    let map = match data.as_object() {
+        Some(m) if !m.is_empty() => m,
+        _ => return data.clone(),
+    };
+    if !map.values().all(serde_json::Value::is_object) {
+        return data.clone();
+    }
+    let mut merged = map.clone();
+    for value in map.values() {
+        if let serde_json::Value::Object(task_map) = value {
+            for (k, v) in task_map {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    serde_json::Value::Object(merged)
+}
+
 struct ExecutionContext {
     variables: HashMap<String, String>,
     step_results: HashMap<String, String>,
@@ -3313,11 +3438,18 @@ struct ExecutionContext {
     /// context afresh.
     immediate: HashSet<String>,
     /// The durable `set:` bindings a transition's target `args` or arc
-    /// `set:` overlaid, in overlay order: the name and what it and `ctx.<name>`
-    /// (descendants included) held before (noetl/cli#132 review r4 #2).
+    /// `set:` overlaid, in overlay order (noetl/cli#132 review r4 #2).
     /// Restored when the target completes, where the server rebuilds its
     /// context from the persisted values.
-    overlaid: Vec<(String, Vec<(String, String)>)>,
+    overlaid: Vec<Overlay>,
+    /// `<step>.<field>` keys a step result bound, and that step, while no
+    /// other binding has written the key since: what a re-run of the step
+    /// drops, whatever value a later binding gave the key (review r6).
+    result_owner: HashMap<String, String>,
+    /// The playbook's step names: a step named `<other>.data` (or below it)
+    /// owns the keys under its name, which `<other>`'s `data` binding then
+    /// leaves alone (review r7 #2).
+    step_names: Arc<HashSet<String>>,
 }
 
 impl ExecutionContext {
@@ -3334,6 +3466,34 @@ impl ExecutionContext {
             persisted: HashSet::new(),
             immediate: HashSet::new(),
             overlaid: Vec::new(),
+            result_owner: HashMap::new(),
+            step_names: Arc::default(),
+        }
+    }
+
+    /// Whether `key` (below `<step>.data`) belongs to another step named
+    /// `<step>.data` or `<step>.data.<x>`: the explicit step's binding wins
+    /// over `<step>`'s `data` alias, whatever order the two complete or merge
+    /// in (review r7 #2; the DSL reports the collision).
+    fn shadowed(&self, step: &str, key: &str) -> bool {
+        shadowed_key(&self.step_names, step, key)
+    }
+
+    /// Bind `<step>.data` (the synthetic alias or a real `data` field) like
+    /// [`Self::bind`], skipping the keys another step owns
+    /// ([`Self::shadowed`]).
+    fn bind_data(&mut self, step: &str, key: &str, value: &serde_json::Value, depth: usize) {
+        if self.shadowed(step, key) {
+            return;
+        }
+        self.put(key.to_string(), json_to_text(value));
+        if depth >= BIND_DEPTH {
+            return;
+        }
+        if let serde_json::Value::Object(map) = value {
+            for (k, v) in map {
+                self.bind_data(step, &format!("{key}.{k}"), v, depth + 1);
+            }
         }
     }
 
@@ -3352,6 +3512,8 @@ impl ExecutionContext {
             persisted: self.persisted.clone(),
             immediate: self.immediate.clone(),
             overlaid: self.overlaid.clone(),
+            result_owner: self.result_owner.clone(),
+            step_names: Arc::clone(&self.step_names),
         }
     }
 
@@ -3360,15 +3522,21 @@ impl ExecutionContext {
     /// in that branch.  `base` is the snapshot the branch was forked from;
     /// only what the branch recorded on top of it is merged, so a branch that
     /// still carries the snapshot's copy of a result never overwrites a newer
-    /// value an earlier sibling recorded.
+    /// value an earlier sibling recorded.  The merged results' own bindings
+    /// (`<step>.<field>`, `<step>.data`) come along, in step-name order, so a
+    /// `final_step` run on this context sees them; later siblings fork from
+    /// the snapshot taken before the first branch, so they still do not.
     fn absorb_outcome(&mut self, base: &Self, branch: Self) {
         for name in branch.executed_steps {
             if !self.executed_steps.contains(&name) {
                 self.executed_steps.push(name);
             }
         }
-        for (name, value) in branch.step_results {
+        let mut results: Vec<(String, String)> = branch.step_results.into_iter().collect();
+        results.sort();
+        for (name, value) in results {
             if base.step_results.get(&name) != Some(&value) {
+                self.bind_result(&name, &value);
                 self.step_results.insert(name, value);
             }
         }
@@ -3393,7 +3561,13 @@ impl ExecutionContext {
     }
 
     fn set_variable(&mut self, key: String, value: String) {
-        self.variables.insert(key, value);
+        self.put(key, value);
+    }
+
+    /// Write a variable; the key is no longer a step result's binding.
+    fn put(&mut self, key: String, text: String) {
+        self.result_owner.remove(&key);
+        self.variables.insert(key, text);
     }
 
     /// Before a transition overlays `name`: remember the durable `set:`
@@ -3404,26 +3578,47 @@ impl ExecutionContext {
             .persisted
             .iter()
             .any(|p| under_root(name, p) || under_root(p, name));
-        if !durable || self.overlaid.iter().any(|(n, _)| n == name) {
+        if !durable || self.overlaid.iter().any(|o| o.name == name) {
             return;
         }
         let ctx_name = format!("ctx.{name}");
-        let saved = self
+        let keys: Vec<(String, String)> = self
             .variables
             .iter()
             .filter(|(k, _)| under_root(k, name) || under_root(k, &ctx_name))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        self.overlaid.push((name.to_string(), saved));
+        let saved = keys
+            .into_iter()
+            .map(|(key, value)| DurableBinding {
+                owner: self.result_owner.get(&key).cloned(),
+                key,
+                value,
+            })
+            .collect();
+        self.overlaid.push(Overlay {
+            name: name.to_string(),
+            saved,
+        });
     }
 
     /// The target completed: put back the durable bindings its transition
     /// overlaid, latest overlay first so an earlier, wider one wins.
     fn restore_durable(&mut self) {
-        while let Some((name, saved)) = self.overlaid.pop() {
-            clear_root(&mut self.variables, &name);
-            clear_root(&mut self.variables, &format!("ctx.{name}"));
-            self.variables.extend(saved);
+        while let Some(overlay) = self.overlaid.pop() {
+            clear_root_owned(self, &overlay.name);
+            clear_root_owned(self, &format!("ctx.{}", overlay.name));
+            for binding in overlay.saved {
+                self.variables.insert(binding.key.clone(), binding.value);
+                match binding.owner {
+                    Some(step) => {
+                        self.result_owner.insert(binding.key, step);
+                    }
+                    None => {
+                        self.result_owner.remove(&binding.key);
+                    }
+                }
+            }
         }
     }
 
@@ -3432,19 +3627,28 @@ impl ExecutionContext {
     /// the string templates can reach `{{ item.id }}` the way the server's
     /// Jinja context does.
     fn bind(&mut self, key: &str, value: &serde_json::Value) {
-        self.variables.insert(key.to_string(), json_to_text(value));
+        self.put(key.to_string(), json_to_text(value));
         self.bind_children(key, value, 0);
     }
 
     /// Bind only an object's fields as `key.<field>`.
     fn bind_children(&mut self, key: &str, value: &serde_json::Value, depth: usize) {
-        bind_children_into(&mut self.variables, key, value, depth);
+        if depth >= BIND_DEPTH {
+            return;
+        }
+        if let serde_json::Value::Object(map) = value {
+            for (k, v) in map {
+                let child = format!("{key}.{k}");
+                self.put(child.clone(), json_to_text(v));
+                self.bind_children(&child, v, depth + 1);
+            }
+        }
     }
 
     /// Bind `key` to rendered text; text holding a JSON object also binds its
     /// fields.
     fn bind_str(&mut self, key: &str, text: &str) {
-        self.variables.insert(key.to_string(), text.to_string());
+        self.put(key.to_string(), text.to_string());
         if text.trim_start().starts_with('{') {
             if let Ok(v @ serde_json::Value::Object(_)) = serde_json::from_str::<serde_json::Value>(text) {
                 self.bind_children(key, &v, 0);
@@ -3501,16 +3705,21 @@ impl ExecutionContext {
     /// Save the current value of each key not saved yet.
     fn remember(&self, keys: Vec<String>, saved: &mut Saved) {
         for k in keys {
-            if !saved.0.iter().any(|(s, _)| s == &k) {
+            if !saved.0.iter().any(|(s, _, _)| s == &k) {
                 let old = self.variables.get(&k).cloned();
-                saved.0.push((k, old));
+                let owner = self.result_owner.get(&k).cloned();
+                saved.0.push((k, old, owner));
             }
         }
     }
 
     /// Put back what a scoped binding replaced.
     fn restore(&mut self, saved: Saved) {
-        for (k, old) in saved.0.into_iter().rev() {
+        for (k, old, owner) in saved.0.into_iter().rev() {
+            match owner {
+                Some(step) => self.result_owner.insert(k.clone(), step),
+                None => self.result_owner.remove(&k),
+            };
             match old {
                 Some(v) => self.variables.insert(k, v),
                 None => self.variables.remove(&k),
@@ -3532,11 +3741,105 @@ impl ExecutionContext {
         self.completions += 1;
     }
 
-    /// Bind a step result's variables: `<step>.result` is the whole result,
-    /// and a JSON object result's fields are reachable as `<step>.<field>`
-    /// (the server's `{{ step_name.field }}`).
+    /// Bind a step result's variables, the shapes the server's template
+    /// context gives a step's user data (orchestrate-core 0.2.1
+    /// `WorkflowState::build_context` / `extract_user_data`):
+    ///
+    /// - `<step>.result` is the whole result as recorded (local spelling);
+    /// - a JSON object result is first flattened like the server's
+    ///   `flatten_task_sequence_data`: when every value is an object (a
+    ///   pipeline's `{label: result}` map), each value's fields are merged in
+    ///   at the top level too (later label in map order wins), the labels
+    ///   staying; the flattened object's fields are `<step>.<field>`;
+    /// - a flattened object WITHOUT a `data` field also gets the server's
+    ///   synthetic `<step>.data`, the whole flattened object
+    ///   (`<step>.data.<field>`, as deep as `<step>.<field>`).  An object with
+    ///   its own `data` field keeps that field, bound as deep as the synthetic
+    ///   alias (the guard check's depth for `<step>.data`); a non-object
+    ///   result (text, array, scalar) has no alias.
+    ///
+    /// The server's `steps.<step>` is the worker's result envelope, which the
+    /// local runtime does not produce, so it is not bound: the DSL reports
+    /// every `steps.<x>` reference (noetl/cli#131 review r4 #1).  Only
+    /// `<step>.*` keys are written, so steps never overwrite each other's
+    /// keys, whatever order they complete or merge in.
+    ///
+    /// Every binding, the first one included, starts by dropping whatever was
+    /// below `<step>.data` (an earlier result of another shape, a workload key
+    /// equal to the step name: the server replaces workload `<step>` with the
+    /// completed result), so no stale alias key survives.  The
+    /// `<step>.<field>` keys the step's previous result bound (its flattened
+    /// fields and their children) are dropped too, each only while no other
+    /// binding has written it since (`result_owner`, not value equality), so
+    /// a changing-shape re-run leaves no stale field and a key something else
+    /// rebound since is kept, even rebound to the same value.
+    ///
+    /// A step named `<step>.data` (or `<step>.data.<x>`) owns the keys below
+    /// its name: `<step>`'s `data` binding neither writes nor drops them, so
+    /// that step's own fields win in any completion or merge order (review r7
+    /// #2; the DSL reports the collision as a `local_runtime` finding).
     fn bind_result(&mut self, step_name: &str, result: &str) {
-        bind_result_into(&mut self.variables, step_name, result);
+        let object = result_object(result).map(|o| flatten_task_sequence_data(&o));
+        self.unbind_previous_result(step_name);
+        let data = format!("{step_name}.data");
+        let below = format!("{data}.");
+        let stale: Vec<String> = self
+            .variables
+            .keys()
+            .filter(|k| (**k == data || k.starts_with(&below)) && !self.shadowed(step_name, k))
+            .cloned()
+            .collect();
+        for k in stale {
+            self.variables.remove(&k);
+        }
+        if let Some(serde_json::Value::Object(map)) = &object {
+            for (k, v) in map {
+                if k == "result" {
+                    continue;
+                }
+                let key = format!("{step_name}.{k}");
+                if k == "data" {
+                    self.bind_data(step_name, &key, v, 0);
+                    continue;
+                }
+                self.put(key.clone(), json_to_text(v));
+                self.bind_children(&key, v, 1);
+            }
+            if !map.contains_key("data") {
+                self.bind_data(step_name, &data, object.as_ref().expect("an object"), 0);
+            }
+            for (k, v) in map {
+                if k == "result" || k == "data" {
+                    continue;
+                }
+                let key = format!("{step_name}.{k}");
+                let mut keys = vec![key.clone()];
+                child_keys(&key, v, 1, &mut keys);
+                for key in keys {
+                    self.result_owner.insert(key, step_name.to_string());
+                }
+            }
+        }
+        self.put(format!("{step_name}.result"), result.to_string());
+    }
+
+    /// Remove the `<step>.<field>` keys (and their children) the step's
+    /// previous result bound in [`Self::bind_result`] that no other binding
+    /// has written since.  `<step>.data` and `<step>.result` are left to the
+    /// caller.
+    fn unbind_previous_result(&mut self, step_name: &str) {
+        let mut owned: Vec<String> = Vec::new();
+        self.result_owner.retain(|key, step| {
+            if step == step_name {
+                owned.push(key.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for key in owned {
+            self.variables.remove(&key);
+        }
     }
 
     /// The variables a `when:` guard is evaluated against (noetl/cli#132):
@@ -3613,14 +3916,24 @@ impl ExecutionContext {
                 fresh.insert("path".to_string(), path.clone());
                 replace_root(&self.variables, &mut owned, root, fresh);
                 continue;
-            } else if let Some(result) = self.step_results.get(root) {
+            } else if let Some(result) = self.step_results.get(root).cloned() {
                 // Any step name, `ctx` and `workload` included (review r2 #1).
-                bind_result_into(&mut fresh, root, result);
+                // The same `<step>.data` alias the template context binds
+                // (noetl/cli#131); a step named under this root keeps its keys.
+                bind_result_into(&mut fresh, root, &result, &self.step_names);
                 // A top-level array result (a loop step's) is the bare step
                 // root, so `{{ loop_step.0.ok }}` indexes it (review r3 #2).
-                if let Ok(v @ serde_json::Value::Array(_)) = serde_json::from_str::<serde_json::Value>(result) {
+                if let Ok(v @ serde_json::Value::Array(_)) = serde_json::from_str::<serde_json::Value>(&result) {
                     fresh.insert(root.to_string(), json_to_text(&v));
                 }
+                let step_names = Arc::clone(&self.step_names);
+                let kept: Vec<(String, String)> = self
+                    .variables
+                    .iter()
+                    .filter(|(k, _)| shadowed_key(&step_names, root, k))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                fresh.extend(kept);
             } else if let Some(serde_json::Value::Object(map)) = self
                 .workload_text
                 .as_ref()
@@ -3753,7 +4066,9 @@ impl ExecutionContext {
     /// run bookkeeping from `run`, so [`Self::absorb_outcome`] afterwards
     /// merges back only what the join and its successors did.
     fn adopt_results(&mut self, run: &Self) {
-        for (name, value) in &run.step_results {
+        let mut results: Vec<(&String, &String)> = run.step_results.iter().collect();
+        results.sort();
+        for (name, value) in results {
             if self.step_results.get(name) != Some(value) {
                 self.bind_result(name, value);
                 self.step_results.insert(name.clone(), value.clone());
@@ -4384,5 +4699,415 @@ workflow:
             ctx.variables["check.result"].starts_with('{'),
             "<step>.result stays the whole result"
         );
+    }
+
+    // The server's result aliases (orchestrate-core 0.2.1
+    // `WorkflowState::build_context`), one test per case of its rule.
+
+    fn bound(ctx: &ExecutionContext, key: &str) -> Option<String> {
+        ctx.variables.get(key).cloned()
+    }
+
+    /// No key of the `steps` namespace, which on the server holds the
+    /// worker's result envelope (review r4 #1).
+    fn namespace_keys(ctx: &ExecutionContext) -> Vec<&String> {
+        ctx.variables
+            .keys()
+            .filter(|k| *k == "steps" || k.starts_with("steps."))
+            .collect()
+    }
+
+    /// A flat object result: the synthetic `<step>.data` is the whole
+    /// result, so `a.x` and `a.data.x` agree.  `steps.a` is not bound.
+    #[test]
+    fn a_flat_object_result_gets_the_synthetic_data_alias() {
+        let mut ctx = ExecutionContext::new();
+        let result = r#"{"id":7,"status":"ok","n":{"m":1}}"#;
+        ctx.set_step_result("a".into(), result.into());
+        for key in ["a.id", "a.data.id"] {
+            assert_eq!(bound(&ctx, key).as_deref(), Some("7"), "{key}");
+        }
+        for key in ["a.n.m", "a.data.n.m"] {
+            assert_eq!(bound(&ctx, key).as_deref(), Some("1"), "{key}");
+        }
+        assert!(namespace_keys(&ctx).is_empty(), "{:?}", namespace_keys(&ctx));
+        let data: serde_json::Value = serde_json::from_str(&ctx.variables["a.data"]).unwrap();
+        assert_eq!(data, serde_json::from_str::<serde_json::Value>(result).unwrap());
+    }
+
+    /// A result with its own `data` field keeps it: no synthetic alias.
+    #[test]
+    fn a_result_with_its_own_data_field_keeps_it() {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"data":{"id":1},"id":2}"#.into());
+        assert_eq!(bound(&ctx, "a.data.id").as_deref(), Some("1"));
+        assert_eq!(bound(&ctx, "a.id").as_deref(), Some("2"));
+        assert_eq!(bound(&ctx, "a.data").as_deref(), Some(r#"{"id":1}"#));
+        assert_eq!(bound(&ctx, "a.data.data"), None);
+
+        // A non-object `data` field wins too.
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"data":null,"id":2}"#.into());
+        assert_eq!(bound(&ctx, "a.data").as_deref(), Some(""));
+        assert_eq!(bound(&ctx, "a.data.id"), None);
+    }
+
+    /// An empty object is still an object: `<step>.data` is `{}`.
+    #[test]
+    fn an_empty_object_result_gets_an_empty_data_alias() {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), "{}".into());
+        assert_eq!(bound(&ctx, "a.data").as_deref(), Some("{}"));
+    }
+
+    /// Text, an array or a scalar: `<step>.result` only, no `<step>.data`.
+    #[test]
+    fn a_non_object_result_has_no_data_alias() {
+        for result in ["hello", "[1,2]", "42", "true", "{not json"] {
+            let mut ctx = ExecutionContext::new();
+            ctx.set_step_result("a".into(), result.into());
+            assert_eq!(bound(&ctx, "a.result").as_deref(), Some(result), "{result}");
+            assert_eq!(bound(&ctx, "a.data"), None, "{result}");
+            let keys: Vec<&String> = ctx.variables.keys().collect();
+            assert_eq!(keys, vec!["a.result"], "{result}: no fields");
+        }
+    }
+
+    /// The synthetic `<step>.data` reaches as deep as `<step>.<field>`.
+    #[test]
+    fn aliases_bind_as_deep_as_step_fields() {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"k":{"x":{"y":{"z":{"w":1}}}}}"#.into());
+        assert!(ctx.variables.contains_key("a.k.x.y.z"));
+        assert!(!ctx.variables.contains_key("a.k.x.y.z.w"));
+        assert!(ctx.variables.contains_key("a.data.k.x.y.z"));
+        assert!(!ctx.variables.contains_key("a.data.k.x.y.z.w"));
+    }
+
+    /// Review r4 #2: orchestrate-core's `flatten_task_sequence_data` runs
+    /// before the result is bound.  A pipeline's `{label: result}` map (every
+    /// value an object) exposes each task's fields at the top level too, the
+    /// labels staying, so `{t: {x: 1}}` gives `a.x`, `a.data.x` and `a.t.x`.
+    #[test]
+    fn a_task_sequence_map_is_flattened_like_the_server() {
+        let mut ctx = ExecutionContext::new();
+        let result = r#"{"t":{"x":1}}"#;
+        ctx.set_step_result("a".into(), result.into());
+        for key in ["a.x", "a.data.x", "a.t.x", "a.data.t.x"] {
+            assert_eq!(bound(&ctx, key).as_deref(), Some("1"), "{key}");
+        }
+        assert_eq!(
+            bound(&ctx, "a.result").as_deref(),
+            Some(result),
+            "the result as recorded"
+        );
+        let data: serde_json::Value = serde_json::from_str(&ctx.variables["a.data"]).unwrap();
+        assert_eq!(data, serde_json::json!({"t": {"x": 1}, "x": 1}));
+
+        // A collision: the later label in (sorted) map order wins.
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"t2":{"x":2},"t1":{"x":1,"y":1}}"#.into());
+        assert_eq!(bound(&ctx, "a.x").as_deref(), Some("2"));
+        assert_eq!(bound(&ctx, "a.y").as_deref(), Some("1"));
+        assert_eq!(bound(&ctx, "a.data.x").as_deref(), Some("2"));
+
+        // A task's own `data` field becomes the step's: no synthetic alias.
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"t":{"data":{"k":1},"status":"ok"}}"#.into());
+        assert_eq!(bound(&ctx, "a.data").as_deref(), Some(r#"{"k":1}"#));
+        assert_eq!(bound(&ctx, "a.data.k").as_deref(), Some("1"));
+        assert_eq!(bound(&ctx, "a.status").as_deref(), Some("ok"));
+
+        // Not every value an object, or empty: unchanged.
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"t":{"x":1},"n":2}"#.into());
+        assert_eq!(bound(&ctx, "a.x"), None);
+        assert_eq!(bound(&ctx, "a.t.x").as_deref(), Some("1"));
+        assert_eq!(
+            flatten_task_sequence_data(&serde_json::json!({})),
+            serde_json::json!({})
+        );
+    }
+
+    /// Review r1 #2: a step bound again with a result of another shape
+    /// (loop re-entry) leaves none of the previous alias keys behind.
+    #[test]
+    fn a_rebound_step_drops_its_previous_alias_keys() {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"id":7,"n":{"m":1}}"#.into());
+        assert_eq!(bound(&ctx, "a.data.n.m").as_deref(), Some("1"));
+        ctx.set_step_result("a".into(), "42".into());
+        assert_eq!(bound(&ctx, "a.result").as_deref(), Some("42"));
+        let stale: Vec<&String> = ctx
+            .variables
+            .keys()
+            .filter(|k| *k == "a.data" || k.starts_with("a.data."))
+            .collect();
+        assert!(stale.is_empty(), "{stale:?}");
+
+        // Synthetic `data` -> a real `data` field: only the new field's keys.
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"id":7}"#.into());
+        ctx.set_step_result("a".into(), r#"{"data":{"z":1}}"#.into());
+        assert_eq!(bound(&ctx, "a.data").as_deref(), Some(r#"{"z":1}"#));
+        assert_eq!(bound(&ctx, "a.data.z").as_deref(), Some("1"));
+        assert_eq!(bound(&ctx, "a.data.id"), None);
+    }
+
+    /// Review r5: a pipeline step re-entered with a result of another shape
+    /// drops the flattened fields its previous result bound, so `a.x` and
+    /// `a.data.x` stay consistent; a key rebound since (a `set:` sharing the
+    /// prefix) and unrelated `a.*` bindings are kept.
+    #[test]
+    fn a_rebound_pipeline_step_drops_its_previous_flattened_fields() {
+        let mut ctx = ExecutionContext::new();
+        ctx.variables.insert("a.keep".into(), "w".into());
+        ctx.set_step_result("a".into(), r#"{"t":{"x":1,"n":{"m":1},"s":1}}"#.into());
+        for key in ["a.x", "a.data.x", "a.t.x", "a.n.m"] {
+            assert_eq!(bound(&ctx, key).as_deref(), Some("1"), "{key}");
+        }
+        ctx.set_variable("a.s".into(), "set".into());
+
+        ctx.set_step_result("a".into(), r#"{"t":{"y":2}}"#.into());
+        for key in ["a.y", "a.data.y", "a.t.y"] {
+            assert_eq!(bound(&ctx, key).as_deref(), Some("2"), "{key}");
+        }
+        for key in ["a.x", "a.data.x", "a.t.x", "a.n", "a.n.m", "a.data.n"] {
+            assert_eq!(bound(&ctx, key), None, "{key}: stale");
+        }
+        assert_eq!(bound(&ctx, "a.keep").as_deref(), Some("w"), "unrelated binding");
+        assert_eq!(bound(&ctx, "a.s").as_deref(), Some("set"), "rebound since");
+
+        // Back to the first shape: `a.x` and `a.data.x` return together.
+        ctx.set_step_result("a".into(), r#"{"t":{"x":3}}"#.into());
+        for key in ["a.x", "a.data.x"] {
+            assert_eq!(bound(&ctx, key).as_deref(), Some("3"), "{key}");
+        }
+        assert_eq!(bound(&ctx, "a.y"), None);
+        assert_eq!(bound(&ctx, "a.data.y"), None);
+    }
+
+    /// Review r6: a key a later binding rewrote to the SAME value the step's
+    /// result gave it belongs to that binding, so a changing-shape re-run of
+    /// the step keeps it (ownership, not value equality).
+    #[test]
+    fn a_same_valued_rebinding_survives_a_changing_shape_rerun() {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"t":{"x":1,"s":1}}"#.into());
+        assert_eq!(bound(&ctx, "a.s").as_deref(), Some("1"));
+        ctx.set_variable("a.s".into(), "1".into());
+
+        ctx.set_step_result("a".into(), r#"{"t":{"y":2}}"#.into());
+        assert_eq!(bound(&ctx, "a.s").as_deref(), Some("1"), "same-valued set binding");
+        assert_eq!(bound(&ctx, "a.x"), None, "stale result field");
+        assert_eq!(bound(&ctx, "a.y").as_deref(), Some("2"));
+
+        // A scoped binding put back restores the result's ownership too.
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"t":{"x":1}}"#.into());
+        let mut saved = Saved::default();
+        ctx.bind_tracked("a.x", &serde_json::json!(1), &mut saved);
+        ctx.restore(saved);
+        ctx.set_step_result("a".into(), r#"{"t":{"y":2}}"#.into());
+        assert_eq!(bound(&ctx, "a.x"), None, "restored result field is stale");
+    }
+
+    /// Review r1 #3:a real `data` field is bound as deep as the synthetic
+    /// alias, the depth the guard check allows for `<step>.data`.
+    #[test]
+    fn a_real_data_field_is_bound_as_deep_as_the_synthetic_alias() {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"data":{"k":{"x":{"y":{"z":{"w":1}}}}}}"#.into());
+        assert!(ctx.variables.contains_key("a.data.k.x.y.z"));
+        assert!(!ctx.variables.contains_key("a.data.k.x.y.z.w"));
+    }
+
+    /// Review r2 #3 / r4 #3: every key a step literally named `steps` owns
+    /// (`steps.<field>`, the synthetic `steps.data`, `steps.result`) is its
+    /// own, whatever order it and the steps named `a` / `data` / `result`
+    /// complete in, and whatever order fan-out branches holding them are
+    /// absorbed in.  The DSL reports the playbook as ambiguous.
+    #[test]
+    fn a_step_named_steps_keeps_its_own_keys_in_any_order() {
+        let named_steps = r#"{"a":{"q":2},"own":3}"#;
+        let results = [
+            ("steps", named_steps),
+            ("a", r#"{"p":1}"#),
+            ("data", r#"{"d":1}"#),
+            ("result", r#"{"x":2}"#),
+        ];
+        let check = |ctx: &ExecutionContext, how: &str| {
+            assert_eq!(bound(ctx, "steps.a").as_deref(), Some(r#"{"q":2}"#), "{how}");
+            assert_eq!(bound(ctx, "steps.a.q").as_deref(), Some("2"), "{how}");
+            assert_eq!(bound(ctx, "steps.a.p"), None, "{how}");
+            assert_eq!(bound(ctx, "steps.own").as_deref(), Some("3"), "{how}");
+            assert_eq!(bound(ctx, "steps.data").as_deref(), Some(named_steps), "{how}");
+            assert_eq!(bound(ctx, "steps.data.own").as_deref(), Some("3"), "{how}");
+            assert_eq!(bound(ctx, "steps.data.d"), None, "{how}");
+            assert_eq!(bound(ctx, "steps.result").as_deref(), Some(named_steps), "{how}");
+            assert_eq!(bound(ctx, "steps.result.x"), None, "{how}");
+            assert_eq!(bound(ctx, "a.p").as_deref(), Some("1"), "{how}");
+            assert_eq!(bound(ctx, "data.d").as_deref(), Some("1"), "{how}");
+            assert_eq!(bound(ctx, "result.x").as_deref(), Some("2"), "{how}");
+        };
+
+        // Completion order: `steps` first, then last.
+        let complete = |order: &[(&str, &str)]| {
+            let mut ctx = ExecutionContext::new();
+            for (name, result) in order {
+                ctx.set_step_result((*name).into(), (*result).into());
+            }
+            ctx
+        };
+        let mut reversed = results;
+        reversed.reverse();
+        let steps_first = complete(&results[..]);
+        let steps_last = complete(&reversed[..]);
+        check(&steps_first, "steps completes first");
+        check(&steps_last, "steps completes last");
+        assert_eq!(steps_first.variables, steps_last.variables);
+
+        // Merge order: one fan-out branch per step, absorbed both ways, and
+        // one branch holding all of them (absorbed in step-name order).
+        let absorb = |order: &[(&str, &str)]| {
+            let mut parent = ExecutionContext::new();
+            let snapshot = parent.fork();
+            for (name, result) in order {
+                let mut branch = snapshot.fork();
+                branch.set_step_result((*name).into(), (*result).into());
+                parent.absorb_outcome(&snapshot, branch);
+            }
+            parent
+        };
+        let merged_first = absorb(&results[..]);
+        let merged_last = absorb(&reversed[..]);
+        check(&merged_first, "steps merged first");
+        check(&merged_last, "steps merged last");
+        assert_eq!(merged_first.variables, merged_last.variables);
+        let mut parent = ExecutionContext::new();
+        let snapshot = parent.fork();
+        parent.absorb_outcome(&snapshot, complete(&reversed[..]));
+        check(&parent, "one branch");
+        assert_eq!(parent.variables, merged_first.variables);
+    }
+
+    /// Review r3: `steps.result`, the whole result of a step named `steps`,
+    /// survives a step named `result` in either completion order, as read
+    /// by a filter and by an expression guard.
+    #[test]
+    fn a_step_named_steps_keeps_steps_result_across_a_result_step() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let named_steps = r#"{"result":"field","k":1}"#;
+        let result_step = r#"{"x":2}"#;
+        let run = |first: (&str, &str), second: (&str, &str)| {
+            let mut ctx = ExecutionContext::new();
+            ctx.set_step_result(first.0.into(), first.1.into());
+            ctx.set_step_result(second.0.into(), second.1.into());
+            ctx
+        };
+        let steps_first = run(("steps", named_steps), ("result", result_step));
+        let result_first = run(("result", result_step), ("steps", named_steps));
+        for ctx in [&steps_first, &result_first] {
+            assert_eq!(
+                runner.render_template("{{ steps.result | trim }}", ctx).unwrap(),
+                named_steps
+            );
+            assert_eq!(bound(ctx, "steps.result.x"), None);
+            assert_eq!(bound(ctx, "result.x").as_deref(), Some("2"));
+        }
+        assert_eq!(steps_first.variables, result_first.variables);
+
+        // A text result, through an expression guard.
+        for (first, second) in [
+            (("steps", "kept"), ("result", "other")),
+            (("result", "other"), ("steps", "kept")),
+        ] {
+            let ctx = run(first, second);
+            assert!(runner.evaluate_condition("{{ steps.result == 'kept' }}", &ctx).unwrap());
+        }
+    }
+
+    /// Review r2 #2: the FIRST binding drops alias keys already present (a
+    /// workload key equal to the step name), as the server replaces workload
+    /// `<step>` with the completed result.
+    #[test]
+    fn the_first_binding_drops_stale_alias_keys() {
+        let mut ctx = ExecutionContext::new();
+        let workload: serde_json::Value = serde_json::json!({"data": {"old": 1}});
+        ctx.bind("a", &workload);
+        assert_eq!(bound(&ctx, "a.data.old").as_deref(), Some("1"));
+        ctx.set_step_result("a".into(), r#"{"id":1}"#.into());
+        assert_eq!(bound(&ctx, "a.data.old"), None);
+        assert_eq!(bound(&ctx, "a.data").as_deref(), Some(r#"{"id":1}"#));
+        assert_eq!(bound(&ctx, "a.data.id").as_deref(), Some("1"));
+    }
+
+    /// Review r2 #1: results absorbed from fan-out branches are bound in the
+    /// parent context (a `final_step` runs on it), while a later sibling,
+    /// forked from the snapshot, still does not see an earlier one's.
+    #[test]
+    fn absorbed_branch_results_are_bound_in_the_parent() {
+        let mut parent = ExecutionContext::new();
+        let snapshot = parent.fork();
+        let mut a = snapshot.fork();
+        a.set_step_result("a".into(), r#"{"x":1}"#.into());
+        parent.absorb_outcome(&snapshot, a);
+        let b = snapshot.fork();
+        assert_eq!(bound(&b, "a.x"), None, "sibling isolation");
+        for key in ["a.x", "a.data.x"] {
+            assert_eq!(bound(&parent, key).as_deref(), Some("1"), "{key}");
+        }
+    }
+
+    /// Review r7 #2: with steps `a` and `a.data`, the keys below `a.data.`
+    /// are step `a.data`'s, whichever of the two completes (or is merged)
+    /// first; `a`'s alias keeps the bare `a.data`.
+    #[test]
+    fn a_step_named_data_alias_wins_in_any_order() {
+        let names: Arc<HashSet<String>> = Arc::new(["a", "a.data"].map(String::from).into());
+        let a = ("a", r#"{"x":"alias","y":"alias"}"#);
+        let a_data = ("a.data", r#"{"x":"step"}"#);
+        let expect = |ctx: &ExecutionContext, how: &str| {
+            assert_eq!(bound(ctx, "a.data.x").as_deref(), Some("step"), "{how}");
+            assert_eq!(bound(ctx, "a.data.y"), None, "{how}");
+            assert_eq!(bound(ctx, "a.data.result").as_deref(), Some(a_data.1), "{how}");
+            assert_eq!(bound(ctx, "a.data.data.x").as_deref(), Some("step"), "{how}");
+            assert_eq!(bound(ctx, "a.data").as_deref(), Some(a.1), "{how}");
+            assert_eq!(bound(ctx, "a.x").as_deref(), Some("alias"), "{how}");
+        };
+        for (first, second) in [(a, a_data), (a_data, a)] {
+            let how = format!("{} then {}", first.0, second.0);
+            let mut ctx = ExecutionContext::new();
+            ctx.step_names = Arc::clone(&names);
+            ctx.set_step_result(first.0.into(), first.1.into());
+            ctx.set_step_result(second.0.into(), second.1.into());
+            expect(&ctx, &how);
+            // A re-run of either keeps the other's keys.
+            ctx.set_step_result(first.0.into(), first.1.into());
+            expect(&ctx, &format!("{how}, {} again", first.0));
+
+            // Merged from fan-out branches, in either completion order.
+            let mut parent = ExecutionContext::new();
+            parent.step_names = Arc::clone(&names);
+            let snapshot = parent.fork();
+            for (name, result) in [first, second] {
+                let mut branch = snapshot.fork();
+                branch.set_step_result(name.into(), result.into());
+                parent.absorb_outcome(&snapshot, branch);
+            }
+            expect(&parent, &format!("merged, {how}"));
+        }
+    }
+
+    /// A join adopts the aliases of results recorded in sibling branches.
+    #[test]
+    fn a_join_adopts_the_aliases_of_sibling_results() {
+        let mut run = ExecutionContext::new();
+        let mut join = run.fork();
+        run.set_step_result("b".into(), r#"{"id":3}"#.into());
+        join.adopt_results(&run);
+        for key in ["b.id", "b.data.id"] {
+            assert_eq!(bound(&join, key).as_deref(), Some("3"), "{key}");
+        }
     }
 }
