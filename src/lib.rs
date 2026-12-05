@@ -21,6 +21,7 @@ mod config;
 mod credential_cli;
 mod instance;
 pub mod local_buffer;
+pub mod playbook_compat;
 pub mod local_dialect;
 pub mod playbook_runner;
 mod provider_cli;
@@ -2071,6 +2072,7 @@ async fn run_playbook(
             // Distributed execution via server
             let (path, version) = match &exec_ctx.ref_type {
                 RefType::File(file_path) => {
+                    playbook_compat::ensure_distributed_allowed_file(file_path)?;
                     // For file refs, we need to register first or use a different approach
                     eprintln!("Warning: Executing local file via distributed runtime");
                     eprintln!(

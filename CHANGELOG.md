@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [6.4.7](https://github.com/noetl/cli/compare/v6.4.6...v6.4.7) (2026-12-05)
+
+### Bug Fixes
+
+* **local:** accept command as an alias for cmds in shell steps; refuse --runtime distributed for executor.profile: local ([87fa3bf](https://github.com/noetl/cli/commit/87fa3bf34ad07b8985c5f80c7d7bd75c4f590824))
+* **run:** fail closed when a distributed playbook file can't be read or parsed ([47ced8d](https://github.com/noetl/cli/commit/47ced8deb44ccbd7b4f9a26225ea53d511ebcdcd))
+
 ## [6.4.6](https://github.com/noetl/cli/compare/v6.4.5...v6.4.6) (2026-12-05)
 
 ### Bug Fixes
