@@ -9913,18 +9913,25 @@ mod tests {
     }
 
     /// A live process whose argv[0] is `.../noetl-worker` (a symlink to
-    /// `sleep`): `server stop` must leave it alone, `worker stop` must stop it.
+    /// `sh` running a sleep loop): `server stop` must leave it alone,
+    /// `worker stop` must stop it.
     #[cfg(unix)]
     #[test]
     fn stop_signals_only_the_matching_component() {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("noetl-worker");
-        let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+        // A shell, not `sleep`: newer distros ship a multicall coreutils whose
+        // `sleep` refuses to run under another name. The shell loop keeps the
+        // process alive while its name (comm/argv[0]) is `noetl-worker`.
+        let sh = ["/bin/sh", "/usr/bin/sh"]
             .into_iter()
             .find(|p| std::path::Path::new(p).exists())
-            .expect("sleep binary");
-        std::os::unix::fs::symlink(sleep, &fake).unwrap();
-        let mut child = std::process::Command::new(&fake).arg("60").spawn().unwrap();
+            .expect("sh binary");
+        std::os::unix::fs::symlink(sh, &fake).unwrap();
+        let mut child = std::process::Command::new(&fake)
+            .args(["-c", "while :; do sleep 1; done"])
+            .spawn()
+            .unwrap();
         let pid = child.id() as i32;
         // Reap the child as soon as it exits so no zombie lingers for the
         // stop loop to wait on.
