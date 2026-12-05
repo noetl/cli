@@ -3057,9 +3057,9 @@ fn child_result(outcome: &RunOutcome, result_step: Option<&str>) -> Result<Optio
 }
 
 /// Variables a scoped binding replaced, to put back afterwards (`None`: the
-/// key did not exist).
+/// key did not exist), each with the step whose result had bound it, if any.
 #[derive(Default)]
-struct Saved(Vec<(String, Option<String>)>);
+struct Saved(Vec<(String, Option<String>, Option<String>)>);
 
 /// How deep [`ExecutionContext::bind_children`] descends into a JSON object.
 const BIND_DEPTH: usize = 4;
@@ -3074,20 +3074,6 @@ fn child_keys(key: &str, value: &serde_json::Value, depth: usize, out: &mut Vec<
             let child = format!("{key}.{k}");
             out.push(child.clone());
             child_keys(&child, v, depth + 1, out);
-        }
-    }
-}
-
-/// [`child_keys`] with the text each key is bound to.
-fn child_values(key: &str, value: &serde_json::Value, depth: usize, out: &mut Vec<(String, String)>) {
-    if depth >= BIND_DEPTH {
-        return;
-    }
-    if let serde_json::Value::Object(map) = value {
-        for (k, v) in map {
-            let child = format!("{key}.{k}");
-            out.push((child.clone(), json_to_text(v)));
-            child_values(&child, v, depth + 1, out);
         }
     }
 }
@@ -3146,6 +3132,10 @@ struct ExecutionContext {
     /// a loop `in: "{{ key }}"` reads the value itself, like the server,
     /// where the variable is the container (review r8 #2).
     collections: HashMap<String, (String, serde_json::Value)>,
+    /// `<step>.<field>` keys a step result bound, and that step, while no
+    /// other binding has written the key since: what a re-run of the step
+    /// drops, whatever value a later binding gave the key (review r6).
+    result_owner: HashMap<String, String>,
 }
 
 impl ExecutionContext {
@@ -3157,6 +3147,7 @@ impl ExecutionContext {
             last_result_step: None,
             completions: 0,
             collections: HashMap::new(),
+            result_owner: HashMap::new(),
         }
     }
 
@@ -3170,6 +3161,7 @@ impl ExecutionContext {
             last_result_step: self.last_result_step.clone(),
             completions: self.completions,
             collections: self.collections.clone(),
+            result_owner: self.result_owner.clone(),
         }
     }
 
@@ -3217,7 +3209,13 @@ impl ExecutionContext {
     }
 
     fn set_variable(&mut self, key: String, value: String) {
-        self.variables.insert(key, value);
+        self.put(key, value);
+    }
+
+    /// Write a variable; the key is no longer a step result's binding.
+    fn put(&mut self, key: String, text: String) {
+        self.result_owner.remove(&key);
+        self.variables.insert(key, text);
     }
 
     /// Bind `key` to a JSON value: the key holds its text, and an object's
@@ -3225,7 +3223,7 @@ impl ExecutionContext {
     /// the string templates can reach `{{ item.id }}` the way the server's
     /// Jinja context does.
     fn bind(&mut self, key: &str, value: &serde_json::Value) {
-        self.variables.insert(key.to_string(), json_to_text(value));
+        self.put(key.to_string(), json_to_text(value));
         self.bind_children(key, value, 0);
     }
 
@@ -3237,7 +3235,7 @@ impl ExecutionContext {
         if let serde_json::Value::Object(map) = value {
             for (k, v) in map {
                 let child = format!("{key}.{k}");
-                self.variables.insert(child.clone(), json_to_text(v));
+                self.put(child.clone(), json_to_text(v));
                 self.bind_children(&child, v, depth + 1);
             }
         }
@@ -3246,7 +3244,7 @@ impl ExecutionContext {
     /// Bind `key` to rendered text; text holding a JSON object also binds its
     /// fields.
     fn bind_str(&mut self, key: &str, text: &str) {
-        self.variables.insert(key.to_string(), text.to_string());
+        self.put(key.to_string(), text.to_string());
         if text.trim_start().starts_with('{') {
             if let Ok(v @ serde_json::Value::Object(_)) = serde_json::from_str::<serde_json::Value>(text) {
                 self.bind_children(key, &v, 0);
@@ -3303,16 +3301,21 @@ impl ExecutionContext {
     /// Save the current value of each key not saved yet.
     fn remember(&self, keys: Vec<String>, saved: &mut Saved) {
         for k in keys {
-            if !saved.0.iter().any(|(s, _)| s == &k) {
+            if !saved.0.iter().any(|(s, _, _)| s == &k) {
                 let old = self.variables.get(&k).cloned();
-                saved.0.push((k, old));
+                let owner = self.result_owner.get(&k).cloned();
+                saved.0.push((k, old, owner));
             }
         }
     }
 
     /// Put back what a scoped binding replaced.
     fn restore(&mut self, saved: Saved) {
-        for (k, old) in saved.0.into_iter().rev() {
+        for (k, old, owner) in saved.0.into_iter().rev() {
+            match owner {
+                Some(step) => self.result_owner.insert(k.clone(), step),
+                None => self.result_owner.remove(&k),
+            };
             match old {
                 Some(v) => self.variables.insert(k, v),
                 None => self.variables.remove(&k),
@@ -3362,10 +3365,10 @@ impl ExecutionContext {
     /// equal to the step name: the server replaces workload `<step>` with the
     /// completed result), so no stale alias key survives.  The
     /// `<step>.<field>` keys the step's previous result bound (its flattened
-    /// fields, recomputed from the recorded result) are dropped too, each
-    /// only while it still holds the value that result gave it, so a
-    /// changing-shape re-run leaves no stale field and a key something else
-    /// rebound since is kept.
+    /// fields and their children) are dropped too, each only while no other
+    /// binding has written it since (`result_owner`, not value equality), so
+    /// a changing-shape re-run leaves no stale field and a key something else
+    /// rebound since is kept, even rebound to the same value.
     fn bind_result(&mut self, step_name: &str, result: &str) {
         let object = result_object(result).map(|o| flatten_task_sequence_data(&o));
         self.unbind_previous_result(step_name);
@@ -3376,42 +3379,43 @@ impl ExecutionContext {
                     continue;
                 }
                 let key = format!("{step_name}.{k}");
-                self.variables.insert(key.clone(), json_to_text(v));
+                self.put(key.clone(), json_to_text(v));
                 self.bind_children(&key, v, if k == "data" { 0 } else { 1 });
             }
             if !map.contains_key("data") {
                 self.bind(&format!("{step_name}.data"), object.as_ref().expect("an object"));
             }
+            for (k, v) in map {
+                if k == "result" || k == "data" {
+                    continue;
+                }
+                let key = format!("{step_name}.{k}");
+                let mut keys = vec![key.clone()];
+                child_keys(&key, v, 1, &mut keys);
+                for key in keys {
+                    self.result_owner.insert(key, step_name.to_string());
+                }
+            }
         }
-        self.variables.insert(format!("{step_name}.result"), result.to_string());
+        self.put(format!("{step_name}.result"), result.to_string());
     }
 
     /// Remove the `<step>.<field>` keys (and their children) the step's
-    /// recorded result bound in [`Self::bind_result`], each only while it
-    /// still holds that result's value.  `<step>.data` and `<step>.result`
-    /// are left to the caller.
+    /// previous result bound in [`Self::bind_result`] that no other binding
+    /// has written since.  `<step>.data` and `<step>.result` are left to the
+    /// caller.
     fn unbind_previous_result(&mut self, step_name: &str) {
-        let Some(serde_json::Value::Object(map)) = self
-            .step_results
-            .get(step_name)
-            .and_then(|r| result_object(r))
-            .map(|o| flatten_task_sequence_data(&o))
-        else {
-            return;
-        };
-        let mut owned: Vec<(String, String)> = Vec::new();
-        for (k, v) in &map {
-            if k == "result" || k == "data" {
-                continue;
+        let mut owned: Vec<String> = Vec::new();
+        self.result_owner.retain(|key, step| {
+            if step == step_name {
+                owned.push(key.clone());
+                false
+            } else {
+                true
             }
-            let key = format!("{step_name}.{k}");
-            owned.push((key.clone(), json_to_text(v)));
-            child_values(&key, v, 1, &mut owned);
-        }
-        for (key, text) in owned {
-            if self.variables.get(&key) == Some(&text) {
-                self.variables.remove(&key);
-            }
+        });
+        for key in owned {
+            self.variables.remove(&key);
         }
     }
 
@@ -3883,7 +3887,7 @@ workflow:
         for key in ["a.x", "a.data.x", "a.t.x", "a.n.m"] {
             assert_eq!(bound(&ctx, key).as_deref(), Some("1"), "{key}");
         }
-        ctx.variables.insert("a.s".into(), "set".into());
+        ctx.set_variable("a.s".into(), "set".into());
 
         ctx.set_step_result("a".into(), r#"{"t":{"y":2}}"#.into());
         for key in ["a.y", "a.data.y", "a.t.y"] {
@@ -3902,6 +3906,31 @@ workflow:
         }
         assert_eq!(bound(&ctx, "a.y"), None);
         assert_eq!(bound(&ctx, "a.data.y"), None);
+    }
+
+    /// Review r6: a key a later binding rewrote to the SAME value the step's
+    /// result gave it belongs to that binding, so a changing-shape re-run of
+    /// the step keeps it (ownership, not value equality).
+    #[test]
+    fn a_same_valued_rebinding_survives_a_changing_shape_rerun() {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"t":{"x":1,"s":1}}"#.into());
+        assert_eq!(bound(&ctx, "a.s").as_deref(), Some("1"));
+        ctx.set_variable("a.s".into(), "1".into());
+
+        ctx.set_step_result("a".into(), r#"{"t":{"y":2}}"#.into());
+        assert_eq!(bound(&ctx, "a.s").as_deref(), Some("1"), "same-valued set binding");
+        assert_eq!(bound(&ctx, "a.x"), None, "stale result field");
+        assert_eq!(bound(&ctx, "a.y").as_deref(), Some("2"));
+
+        // A scoped binding put back restores the result's ownership too.
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"t":{"x":1}}"#.into());
+        let mut saved = Saved::default();
+        ctx.bind_tracked("a.x", &serde_json::json!(1), &mut saved);
+        ctx.restore(saved);
+        ctx.set_step_result("a".into(), r#"{"t":{"y":2}}"#.into());
+        assert_eq!(bound(&ctx, "a.x"), None, "restored result field is stale");
     }
 
     /// Review r1 #3:a real `data` field is bound as deep as the synthetic
