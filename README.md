@@ -100,7 +100,7 @@ noetl run hello.yaml
 - **HTTP Actions** - Make REST API calls with automatic pagination
 - **Conditional Flow** - Dynamic routing with case/when/then/else
 - **Playbook Composition** - Call sub-playbooks for modularity
-- **Server/Worker Management** - Start/stop distributed services
+- **Legacy Server/Worker Cleanup** - Stop processes left by the old Python server/worker (the server and worker themselves are `noetl-control-plane` / `noetl-worker`)
 - **Kubernetes Operations** - Deploy to K8s clusters
 - **Database Management** - Initialize and validate schemas
 
@@ -124,34 +124,51 @@ noetl run playbook.yaml --set env=prod --set version=v2.5.5
 noetl run playbook.yaml --verbose
 ```
 
-### Server Management
+### Running the NoETL Server and Worker
 
-Start NoETL server:
-```bash
-noetl server start
-noetl server start --init-db  # Initialize database on startup
-```
+The NoETL server and worker are the Rust binaries **`noetl-control-plane`**
+(from [noetl/server](https://github.com/noetl/server)) and **`noetl-worker`**
+(from [noetl/worker](https://github.com/noetl/worker)). The `noetl` CLI does not
+start them: `noetl server start` and `noetl worker start` were removed together
+with the old Python server/worker. They now exit with an error that explains
+what to run instead.
 
-Stop NoETL server:
+Ways to get them running:
+
+- **Run the binaries directly.** CLI release archives and the `.deb` include
+  `noetl-control-plane` and `noetl-worker` next to `noetl`/`ntl` when noetl/server
+  and noetl/worker publish a prebuilt binary for that platform. You can also build
+  them with noetl/ops:
+  ```bash
+  # from a noetl/ops checkout
+  scripts/local-build/noetl-local-build.sh --repos server,worker
+  ```
+- **Deploy to Kubernetes (kind or GKE)** with noetl/ops
+  `automation/development/noetl.yaml`.
+
+Both binaries need `NOETL_COMMAND_BUS`, `NOETL_EVENT_BUS` and the EHDB addresses
+in their environment. There are no defaults; see the noetl/ops deployment for a
+working configuration. To initialize the database schema (what the old
+`noetl server start --init-db` did), run `noetl db init` against the running
+server. It calls `POST /api/db/init`.
+
+#### Cleaning up after the legacy Python server/worker
+
+`noetl server stop` and `noetl worker stop` stay available to stop processes that
+an older CLI started from PID files in `~/.noetl`. They only signal the process
+if its command line identifies it as a NoETL server/worker (`noetl.server`,
+`noetl.worker`, `noetl-control-plane`, `noetl-worker`). If the PID now belongs to
+something else, they refuse to signal it and delete the stale PID file.
+
 ```bash
 noetl server stop
 noetl server stop --force  # Force stop without confirmation
-```
-
-### Worker Management
-
-Start NoETL worker:
-```bash
-noetl worker start
-noetl worker start --max-workers 4
-```
-
-Stop NoETL worker:
-```bash
-noetl worker stop  # Interactive selection if multiple workers
-noetl worker stop --name my-worker
+noetl worker stop          # Interactive selection if multiple PID files
 noetl worker stop --name my-worker --force
 ```
+
+When no `--name` is given, `noetl worker stop` uses `WORKER_POOL_NAME` (or the
+legacy `NOETL_WORKER_POOL_NAME`) to pick the PID file if one matches.
 
 ### Database Management
 
@@ -410,7 +427,7 @@ noetl execute rerun 522107710393811426 --json
 
 Get execution status:
 ```bash
-noetl execute status 522107710393811426 --json
+noetl status 522107710393811426 --json
 ```
 
 #### Credentials
@@ -479,7 +496,7 @@ noetl execute rerun <execution_id>
 
 Get Execution Status:
 ```bash
-noetl execute status <execution_id>
+noetl status <execution_id>
 ```
 
 List Resources:
@@ -547,21 +564,11 @@ RUN cargo build --release
 COPY --from=rust-builder /build/target/release/noetl /usr/local/bin/noetl
 ```
 
-The Kubernetes manifests use the Rust CLI for server and worker management:
-
-**Server deployment:**
-```yaml
-command: ["noetl"]
-args: ["server", "start"]
-```
-
-**Worker deployment:**
-```yaml
-command: ["noetl"]
-args: ["worker", "start"]
-```
-
-This provides a unified binary for both local development and containerized deployments.
+The `noetl` CLI is not the server or worker entrypoint in Kubernetes. The server
+and worker deployments run the Rust binaries `noetl-control-plane` and
+`noetl-worker` directly, from the `ghcr.io/noetl/server` and `ghcr.io/noetl/worker`
+images. Their manifests and environment (`NOETL_COMMAND_BUS`, `NOETL_EVENT_BUS`,
+EHDB addresses) live in noetl/ops; deploy with `automation/development/noetl.yaml`.
 
 ## Command Reference
 
@@ -573,8 +580,10 @@ Common operations with the `noetl` CLI:
 | Deploy to K8s | `noetl k8s deploy` |
 | Redeploy to K8s | `noetl k8s redeploy` |
 | Reset K8s deployment | `noetl k8s reset` |
-| Start server | `noetl server start` |
-| Start worker | `noetl worker start` |
+| Start server | `noetl-control-plane` (or deploy with noetl/ops `automation/development/noetl.yaml`) |
+| Start worker | `noetl-worker` (or deploy with noetl/ops `automation/development/noetl.yaml`) |
+| Initialize DB schema | `noetl db init` (against a running server) |
+| Execution status | `noetl status <execution_id>` |
 
 ## Release and Distribution Channels
 
@@ -626,6 +635,15 @@ Each CLI release must ship archives containing both binaries:
 
 - `noetl`
 - `ntl`
+
+When noetl/server and noetl/worker publish a prebuilt binary for the same target,
+the release also bundles `noetl-control-plane` and `noetl-worker` in the archive
+and in the `.deb` (`/usr/bin`). They are downloaded from those repos' GitHub
+releases by `ci/fetch-companion-binaries.sh` and are not compiled in this
+workflow. The workflow defaults to their latest releases; to pin, set the repo
+variables `NOETL_SERVER_RELEASE` / `NOETL_WORKER_RELEASE` (e.g. `2.3.4`). If no
+binary is published for a target, the job logs a warning and ships the archive
+without it.
 
 Verification examples:
 
