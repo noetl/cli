@@ -10,6 +10,7 @@
 //! mode that reads `frame.max_rows` / `frame.row_concurrency`, is refused
 //! locally), so a templated value never needs rendering here.
 
+use noetl::dsl::local_parse_options;
 use noetl::dsl::validate::{validate_str_at, Runtime};
 use noetl::PlaybookRunner;
 use noetl_orchestrate_core::parse::{parse_playbook_with, ParseOptions, RULE_IGNORED_FIELD, RULE_UNKNOWN_KEY};
@@ -64,14 +65,29 @@ fn e2e_fixtures_parse_with_the_core() {
     }
 }
 
-/// `noetl dsl validate --runtime local` gets past the parser on both
-/// fixtures: what it still refuses is what the local runtime cannot run
-/// (python / postgres kinds, tool policy rules), never a numeric field.
+/// Both unmodified fixtures parse with the local runtime's parse options
+/// (the shared core parser `load_local` uses). `validate --runtime local`
+/// refuses these fixtures for their python / postgres tools before it reaches
+/// that parser, so this calls it directly.
 #[test]
-fn e2e_fixtures_have_no_parse_error_locally() {
+fn e2e_fixtures_parse_with_local_parse_options() {
+    for name in ["frame_heartbeat_regression.yaml", "state_report_synthetic_load.yaml"] {
+        let (_, text) = fixture(name);
+        if let Err(e) = parse_playbook_with(&text, &local_parse_options()) {
+            panic!("{name}: local parse error: {e}");
+        }
+    }
+}
+
+/// `noetl dsl validate --runtime local` refuses both fixtures only for what
+/// the local runtime cannot run (python / postgres kinds, tool policy rules),
+/// never for a numeric field.
+#[test]
+fn e2e_fixtures_are_refused_locally_only_for_runtime_limits() {
     for name in ["frame_heartbeat_regression.yaml", "state_report_synthetic_load.yaml"] {
         let (path, text) = fixture(name);
         let (errors, _) = validate_str_at(&path, &text, Runtime::Local, false);
+        assert!(!errors.is_empty(), "{name}: expected a local runtime refusal");
         for e in &errors {
             assert!(
                 e.starts_with("uses tool kinds the local runtime cannot run")
