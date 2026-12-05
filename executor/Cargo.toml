@@ -27,6 +27,9 @@ name = "noetl-executor"
 # `ExecutorRequires`) and `RuntimeCapabilities`, which gains the per-runtime tool
 # kind lists.  `Tool::Shell` accepts the server's `command` as an alias of `cmds` (replaced
 # by a separate field in 0.18.0).
+# The legacy `case:` types are the typed, strict reading from noetl/cli#126
+# (`ThenBlock::Single` is `SingleThen` with `OneOrMany`; shapes are errors,
+# unknown keys are ignored and reported by the CLI, keys in `CASE_*_KEYS`).
 # `capabilities::validate_capabilities` takes the playbook name and its
 # `executor:` block instead of the removed `Playbook`.  Removing public types is
 # breaking, so a 0.x MINOR.

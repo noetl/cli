@@ -169,7 +169,7 @@ What the server rejects but the local runtime still runs prints a
 `warning[dialect]:` line to stderr, naming the file and the step:
 
 ```
-warning[dialect]: ./flow.yaml: step 'route': `case:` is rejected by the server and is deprecated in the local runtime; it will be removed no earlier than 6.7.0. Use step `when:` and `next[].when:`
+warning[dialect]: ./flow.yaml: step 'route': `case:` is rejected by the server and is deprecated in the local runtime; it will be removed in 7.0.0. Use step `when:` and `next[].when:`
 ```
 
 | Construct | Status | Locally | Write instead |
@@ -182,8 +182,8 @@ warning[dialect]: ./flow.yaml: step 'route': `case:` is rejected by the server a
 | `provider`, `auth`, `sink` tool kinds, step `input:`, root `executor:` | CLI-only, not deprecated | supported | — (`noetl dsl validate --runtime distributed` reports them as errors) |
 
 **Deprecation timeline.** The deprecated constructs keep working, with the
-warning, through CLI 6.5.x and 6.6.x. They will be refused no earlier than
-6.7.0, and only in a separate, owner-approved release.
+warning, through CLI 6.5.x and 6.6.x. They will be removed in
+the 7.0.0 major release, in a separate, owner-approved change.
 
 - Warnings are suppressed in quiet mode (`--json`, and `noetl.run()` from the
   Python wheel), which keeps stderr free of human output.
@@ -196,13 +196,23 @@ warning, through CLI 6.5.x and 6.6.x. They will be refused no earlier than
   the step. So is a `next` target that names no step in the playbook.
 - A key counts when it is present, even with an empty value (`case: ~` is
   still reported, because the server rejects it).
-- Inside a `case:` (deprecated and local-only), the `then:` and `else:`
-  blocks are **strict**, unlike the rest of the playbook where unknown keys
-  only warn. An unknown key in a route at any depth (e.g.
-  `then: [{step: deploy, whne: ...}]`), a legacy `{then: [...]}` route without
-  `when`, an empty list (`then: []`, `then: {next: []}`, `else: []`) or a
-  `pipe` is a load-time error naming the step, the case index and the path
-  inside it.
+- Inside a `case:` (deprecated and local-only; the server rejects it), an
+  unknown key follows the same rule as everywhere else: it is ignored, with a
+  `warning[dialect]:` naming the step and its path (e.g. `case[0].els` beside
+  `when` / `then`, or `case[0].then[1].whne` in
+  `then: [..., {step: deploy, whne: ...}]`), and `--strict` /
+  `NOETL_LOCAL_STRICT=1` turns it into an error before any step runs. Check
+  these warnings: a misspelt `when` makes a route unconditional, and a
+  misspelt `else` never runs.
+- What a `case:` cannot mean is always a load-time error naming the step, the
+  case index and the path, before any step runs, in quiet mode too: no
+  condition or two of them on one entry (`when`, `rhai`, `when_rhai`), a
+  scalar or keyless route, a legacy `{then: [...]}` route without `when`, an
+  empty list (`then: []`, `then: {next: []}`, `then: [{next: []}]`,
+  `else: []`), a `pipe` (even `pipe: ~`), or a route at any depth of `then:`
+  / `else:` to a step the playbook does not have (`then: [{step: typo}]`).
+  The JSON schema has no `case:`: it describes the shared grammar, which
+  does not include it.
 
 #### Checking playbooks: `noetl dsl validate`
 

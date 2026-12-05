@@ -2011,7 +2011,8 @@ async fn run_playbook(
     // Build variables from payload and --set flags
     let vars = build_variables(payload.as_deref(), &variables)?;
 
-    // `--json` owns stdout (one outcome envelope), even with `--verbose`.
+    // `--json` owns stdout (one outcome envelope), even with `--verbose`:
+    // the human-readable context block is skipped entirely.
     if verbose && !json {
         println!("Execution Context:");
         println!("  Reference: {}", reference);

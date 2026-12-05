@@ -14,7 +14,7 @@
 //!    CLI-only by design. The shim takes them out of the document before the
 //!    core parse and keeps them in side tables, each with a
 //!    `warning[dialect]` (see [`Finding`]):
-//!    - `case:` blocks (deprecated; removal no earlier than 6.7.0) go to
+//!    - `case:` blocks (deprecated; removed in 7.0.0) go to
 //!      [`LocalPlaybook::cases`] and run exactly as before;
 //!    - the top-level `executor:` block (CLI-only: `profile`, `requires`,
 //!      `spec.entry_step`, `spec.final_step`) goes to
@@ -78,8 +78,9 @@ pub const RULE_CLI_ONLY: &str = "cli_only";
 /// here and on the server (e.g. a router map with no `arcs`).
 pub const RULE_NO_EFFECT: &str = "no_effect";
 
-/// Where the deprecation window ends, for messages.
-pub const REMOVAL_NOT_BEFORE: &str = "6.7.0";
+/// The release that removes the deprecated constructs (owner decision: the
+/// 7.0.0 major, after warnings in 6.5.x and 6.6.x), for messages.
+pub const REMOVAL_VERSION: &str = "7.0.0";
 
 /// Tool kinds the local runtime runs but the server does not accept: the
 /// local runtime's kind list ([`RuntimeCapabilities::local`]) minus the core
@@ -368,9 +369,28 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                     .message(),
                 });
                 if !case_val.is_null() {
+                    // Unknown keys inside `case:` (owner decision: warnings
+                    // until 7.0.0, errors under `--strict`): the parser
+                    // ignores them, so report each with its path.
+                    let unknown_case_keys = match &case_val {
+                        Value::Sequence(entries) => crate::local_dialect::unknown_case_key_paths(entries),
+                        _ => Vec::new(),
+                    };
                     match serde_path_to_error::deserialize::<_, Vec<CaseCondition>>(case_val) {
                         Ok(c) => {
                             cases.insert(label.clone(), c);
+                            for at in unknown_case_keys {
+                                warnings.push(Finding {
+                                    rule: noetl_orchestrate_core::parse::RULE_UNKNOWN_KEY,
+                                    step: Some(label.clone()),
+                                    path: format!("{path}.{at}"),
+                                    message: crate::local_dialect::DialectWarning {
+                                        step: label.clone(),
+                                        issue: crate::local_dialect::DialectIssue::UnknownCaseKey { path: at },
+                                    }
+                                    .message(),
+                                });
+                            }
                         }
                         Err(e) => {
                             let at = e.path().to_string();
@@ -417,7 +437,7 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                     path: format!("{path}.tool"),
                     message: format!(
                         "a step without `tool:` runs as `kind: noop` locally, but the server rejects it; add \
-                         `tool: {{kind: noop}}`. Deprecated: refused no earlier than {REMOVAL_NOT_BEFORE}"
+                         `tool: {{kind: noop}}`. Deprecated: refused from {REMOVAL_VERSION}"
                     ),
                 });
             }
@@ -439,7 +459,7 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                         message: format!(
                             "legacy `next: [{{when, then}}]` entries are rejected by the server; the local runtime \
                              runs them as `next: {{spec: {{mode: {}}}, arcs: [{{step, when}}]}}`, write that \
-                             instead. Deprecated: refused no earlier than {REMOVAL_NOT_BEFORE}",
+                             instead. Deprecated: refused from {REMOVAL_VERSION}",
                             if inclusive { "inclusive" } else { "exclusive" }
                         ),
                     });
@@ -507,7 +527,7 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
             message: format!(
                 "the workflow has no step named `start`; the server rejects it. The local runtime starts at \
                  '{entry}' (--target > `start` > executor.spec.entry_step > workflow[0]). Rename the entry step \
-                 to `start`. Deprecated: refused no earlier than {REMOVAL_NOT_BEFORE}"
+                 to `start`. Deprecated: refused from {REMOVAL_VERSION}"
             ),
         });
         if let Some(Value::Sequence(steps)) = doc.get_mut("workflow") {
@@ -593,7 +613,7 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                 step: w.step.clone(),
                 path: w.path.clone(),
                 message: format!(
-                    "{}; removal no earlier than {REMOVAL_NOT_BEFORE}",
+                    "{}; removed in {REMOVAL_VERSION}",
                     crate::local_dialect::DialectWarning {
                         step: label,
                         issue: crate::local_dialect::DialectIssue::Vars,

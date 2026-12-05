@@ -142,8 +142,8 @@ fn each_warning_fires_once_with_its_step_name() {
         ("looped", "step `vars` is ignored by the server; use `set`"),
         (
             "looped",
-            "`case:` is rejected by the server and is deprecated in the local runtime; it will be removed no \
-             earlier than 6.7.0",
+            "`case:` is rejected by the server and is deprecated in the local runtime; it will be removed \
+             in 7.0.0",
         ),
     ];
     assert_eq!(lines.len(), expected.len(), "dialect lines:\n{}", lines.join("\n"));

@@ -144,8 +144,12 @@ impl PlaybookRunner {
         self
     }
 
+    /// Verbose diagnostics.  Quiet dominates: once the runner is quiet
+    /// (`--json`), verbose stays off whatever order the builders run in, so
+    /// `--json --verbose` keeps stdout to the JSON envelope and stderr free of
+    /// progress chatter.
     pub fn with_verbose(mut self, verbose: bool) -> Self {
-        self.verbose = verbose;
+        self.verbose = verbose && !self.quiet;
         self
     }
 
@@ -156,6 +160,11 @@ impl PlaybookRunner {
         self.verbose && !self.quiet
     }
 
+    /// Whether verbose diagnostics are on (always false when quiet).
+    pub fn is_verbose(&self) -> bool {
+        self.chatty()
+    }
+
     pub fn with_target(mut self, target: Option<String>) -> Self {
         self.target = target;
         self
@@ -163,6 +172,10 @@ impl PlaybookRunner {
 
     pub fn with_quiet(mut self, quiet: bool) -> Self {
         self.quiet = quiet;
+        if quiet {
+            // Quiet dominates verbose (see `with_verbose`).
+            self.verbose = false;
+        }
         self
     }
 
@@ -183,7 +196,8 @@ impl PlaybookRunner {
     ///
     /// 1. the core parse and validation, the local transition shim and the
     ///    local runtime's limits (all errors at once);
-    /// 2. every case `then:` must route somewhere and must not ask for `pipe`
+    /// 2. every case `then:` / `else:` route, at every depth, must route
+    ///    somewhere, to a step of this playbook, and must not ask for `pipe`
     ///    ([`case_then_errors`]);
     /// 3. findings are printed as `warning[dialect]:` lines (unless `quiet`),
     ///    or refused in strict mode.
@@ -2119,9 +2133,13 @@ fn refuse_remote_reference(path: &str) -> Result<()> {
 /// message per problem (not per block), each naming the step, the case index
 /// and the path of the route inside it.
 ///
-/// The strict reading of case routes already refuses scalars, unknown keys and
-/// missing required keys; what types cannot express is checked here, before
-/// any step runs, at every depth:
+/// The typed reading of case routes already refuses scalars, wrong types and
+/// missing required keys (unknown keys are dialect warnings, see
+/// [`crate::local_dialect`]); what types cannot express is checked here,
+/// before any step runs, at every depth:
+/// - a route to a step this playbook does not have (`then: [{step: typo}]`)
+///   would fail only when the case matched, after earlier steps had run
+///   (the server validates every reference at parse time; same wording);
 /// - an empty list (`then: []`, `then: {next: []}`, `then: [{next: []}]`,
 ///   `then: [{when: c, then: []}]`, `else: []`) is inert: a matched case
 ///   routed nowhere and, because a matched case suppresses the step's own
@@ -2133,29 +2151,44 @@ fn refuse_remote_reference(path: &str) -> Result<()> {
 pub(crate) fn case_then_errors(playbook: &LocalPlaybook) -> Vec<String> {
     const EMPTY: &str = "an empty list routes nowhere; list at least one route";
 
-    fn route(route: &NextStep, at: &str, errors: &mut Vec<String>) {
-        match route {
-            NextStep::Canonical { .. } => {}
-            NextStep::Conditional { when, then } => {
-                if when.is_none() {
-                    errors.push(format!("{at}: a `then:` route without `when` never runs"));
+    struct Walk<'a> {
+        names: std::collections::HashSet<&'a str>,
+        errors: Vec<String>,
+    }
+
+    impl Walk<'_> {
+        fn route(&mut self, route: &NextStep, at: &str) {
+            match route {
+                NextStep::Canonical { step, .. } => {
+                    if !self.names.contains(step.as_str()) {
+                        self.errors.push(format!("{at}: references unknown step '{step}'"));
+                    }
                 }
-                routes(then, &format!("{at}.then"), errors);
+                NextStep::Conditional { when, then } => {
+                    if when.is_none() {
+                        self.errors
+                            .push(format!("{at}: a `then:` route without `when` never runs"));
+                    }
+                    self.routes(then, &format!("{at}.then"));
+                }
+                NextStep::NextAction { next } => self.routes(next, &format!("{at}.next")),
             }
-            NextStep::NextAction { next } => routes(next, &format!("{at}.next"), errors),
+        }
+
+        fn routes(&mut self, list: &[NextStep], at: &str) {
+            if list.is_empty() {
+                self.errors.push(format!("{at}: {EMPTY}"));
+            }
+            for (i, r) in list.iter().enumerate() {
+                self.route(r, &format!("{at}[{i}]"));
+            }
         }
     }
 
-    fn routes(list: &[NextStep], at: &str, errors: &mut Vec<String>) {
-        if list.is_empty() {
-            errors.push(format!("{at}: {EMPTY}"));
-        }
-        for (i, r) in list.iter().enumerate() {
-            route(r, &format!("{at}[{i}]"), errors);
-        }
-    }
-
-    let mut errors = Vec::new();
+    let mut walk = Walk {
+        names: playbook.core.workflow.iter().map(|s| s.step.as_str()).collect(),
+        errors: Vec::new(),
+    };
     for step in &playbook.core.workflow {
         let Some(cases) = playbook.cases.get(&step.step) else {
             continue;
@@ -2163,15 +2196,15 @@ pub(crate) fn case_then_errors(playbook: &LocalPlaybook) -> Vec<String> {
         for (i, case) in cases.iter().enumerate() {
             let at = format!("step '{}': case[{i}]", step.step);
             match &case.then {
-                ThenBlock::List(list) => routes(list, &format!("{at}.then"), &mut errors),
+                ThenBlock::List(list) => walk.routes(list, &format!("{at}.then")),
                 ThenBlock::Single(single) => {
                     let at_next = format!("{at}.then.next");
                     match &single.next {
-                        noetl_executor::playbook::OneOrMany::Many(list) => routes(list, &at_next, &mut errors),
-                        noetl_executor::playbook::OneOrMany::One(one) => route(one, &at_next, &mut errors),
+                        noetl_executor::playbook::OneOrMany::Many(list) => walk.routes(list, &at_next),
+                        noetl_executor::playbook::OneOrMany::One(one) => walk.route(one, &at_next),
                     }
                     if single.pipe.is_some() {
-                        errors.push(format!(
+                        walk.errors.push(format!(
                             "{at}.then.pipe: `pipe` needs the distributed runtime (noetl run --runtime distributed); \
                              the local runtime cannot run it"
                         ));
@@ -2179,11 +2212,11 @@ pub(crate) fn case_then_errors(playbook: &LocalPlaybook) -> Vec<String> {
                 }
             }
             if let Some(else_steps) = &case.else_steps {
-                routes(else_steps, &format!("{at}.else"), &mut errors);
+                walk.routes(else_steps, &format!("{at}.else"));
             }
         }
     }
-    errors
+    walk.errors
 }
 
 /// Apply rendered `set:` mutations with the server's scope rule
