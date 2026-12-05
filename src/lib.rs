@@ -2869,6 +2869,15 @@ where
 
 /// The body of the former `main`: everything after argv parsing.
 async fn dispatch(cli: Cli) -> Result<()> {
+    // `server` / `worker` need no config, contexts or HTTP client: handle them
+    // before `Config::load()` so a malformed ~/.noetl/config.yaml can never
+    // mask the retired-`start` message (or block PID-file cleanup).
+    match cli.command {
+        Some(Commands::Server { command }) => return run_server_command(command, legacy_pid_dir).await,
+        Some(Commands::Worker { command }) => return run_worker_command(command, legacy_pid_dir).await,
+        _ => {}
+    }
+
     let mut config = Config::load()?;
 
     if matches!(cli.command, Some(Commands::Console)) {
@@ -3321,11 +3330,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Some(Commands::Push(args)) => {
             buffer_cli::run_push(&client, &base_url, args).await?;
         }
-        Some(Commands::Server { command }) => {
-            run_server_command(command, legacy_pid_dir).await?;
-        }
-        Some(Commands::Worker { command }) => {
-            run_worker_command(command, legacy_pid_dir).await?;
+        Some(Commands::Server { .. }) | Some(Commands::Worker { .. }) => {
+            unreachable!("server/worker are dispatched before the config is loaded")
         }
         Some(Commands::Db { command }) => match command {
             DbCommand::Init => {
@@ -7057,27 +7063,75 @@ fn worker_pid_name_from_env() -> Option<String> {
     Some(worker_pid_name(primary, legacy))
 }
 
-/// Does this command line belong to a NoETL server/worker process?
-///
-/// Matches the legacy Python processes (`python -m noetl.server`,
-/// `python -m noetl.worker`) and the Rust binaries (`noetl-control-plane`,
-/// `noetl-worker`, `noetl-server`).  A bare "noetl" is deliberately NOT
-/// enough: the `noetl` CLI itself (and its test binaries) contain it.
-fn is_noetl_service_command_line(command_line: &str) -> bool {
-    const MARKERS: &[&str] = &[
-        "noetl.server",
-        "noetl.worker",
-        "noetl-control-plane",
-        "noetl-worker",
-        "noetl-server",
-        "noetl_server",
-        "noetl_worker",
-    ];
-    MARKERS.iter().any(|m| command_line.contains(m))
+impl LegacyComponent {
+    /// Executable basenames that identify this component's process.
+    fn binaries(self) -> &'static [&'static str] {
+        match self {
+            LegacyComponent::Server => &["noetl-control-plane", "noetl-server"],
+            LegacyComponent::Worker => &["noetl-worker"],
+        }
+    }
+
+    /// Python module the legacy `start` ran as `python -m <module>`.
+    fn python_module(self) -> &'static str {
+        match self {
+            LegacyComponent::Server => "noetl.server",
+            LegacyComponent::Worker => "noetl.worker",
+        }
+    }
 }
 
-/// Best-effort command line (process name, executable and argv) of `pid`.
-fn process_command_line(pid: i32) -> Option<String> {
+/// What we can learn about a live process: its name, executable and argv.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ProcessIdentity {
+    name: String,
+    exe: Option<String>,
+    argv: Vec<String>,
+}
+
+impl ProcessIdentity {
+    fn describe(&self) -> String {
+        if !self.argv.is_empty() {
+            self.argv.join(" ")
+        } else if let Some(exe) = &self.exe {
+            exe.clone()
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+fn path_basename(s: &str) -> &str {
+    s.rsplit(['/', '\\']).next().unwrap_or(s)
+}
+
+/// Is this process the given legacy component?
+///
+/// Exact, component-specific matching: the process name, the executable's
+/// basename or argv[0]'s basename must equal one of the component's Rust
+/// binaries, or argv must contain `-m <module>` for the legacy Python module.
+/// Substrings anywhere in argv (e.g. `tail -f /tmp/noetl-worker.log`) do not
+/// count, and `server stop` never accepts a worker (nor vice versa).
+fn process_matches_component(identity: &ProcessIdentity, component: LegacyComponent) -> bool {
+    let is_binary = |s: &str| {
+        let base = path_basename(s);
+        let base = base.strip_suffix(".exe").unwrap_or(base);
+        component.binaries().contains(&base)
+    };
+    if is_binary(&identity.name)
+        || identity.exe.as_deref().is_some_and(is_binary)
+        || identity.argv.first().is_some_and(|a| is_binary(a))
+    {
+        return true;
+    }
+    let module = component.python_module();
+    identity.argv.windows(2).any(|w| w[0] == "-m" && w[1] == module)
+        || identity.argv.iter().any(|a| a.strip_prefix("-m") == Some(module))
+}
+
+/// Best-effort identity (process name, executable and argv) of `pid`;
+/// `None` when the process does not exist.
+fn process_identity(pid: i32) -> Option<ProcessIdentity> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
     let spid = sysinfo::Pid::from(pid as usize);
@@ -7089,32 +7143,60 @@ fn process_command_line(pid: i32) -> Option<String> {
             .with_exe(UpdateKind::Always),
     );
     let process = system.process(spid)?;
-    let mut parts: Vec<String> = vec![process.name().to_string_lossy().into_owned()];
-    if let Some(exe) = process.exe() {
-        parts.push(exe.display().to_string());
-    }
-    let cmd: Vec<String> = process.cmd().iter().map(|s| s.to_string_lossy().into_owned()).collect();
-    let have_cmd = !cmd.is_empty();
-    parts.extend(cmd);
+    let mut identity = ProcessIdentity {
+        name: process.name().to_string_lossy().into_owned(),
+        exe: process.exe().map(|p| p.display().to_string()),
+        argv: process.cmd().iter().map(|s| s.to_string_lossy().into_owned()).collect(),
+    };
 
     // sysinfo cannot always read another process's argv (e.g. on macOS);
-    // fall back to `ps`, which can.
+    // fall back to `ps`, which can (argv is re-split on whitespace).
     #[cfg(unix)]
-    if !have_cmd {
+    if identity.argv.is_empty() {
         if let Ok(out) = std::process::Command::new("ps")
             .args(["-p", &pid.to_string(), "-o", "command="])
             .output()
         {
-            let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !line.is_empty() {
-                parts.push(line);
-            }
+            identity.argv = String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
         }
     }
-    #[cfg(not(unix))]
-    let _ = have_cmd;
 
-    Some(parts.join(" "))
+    Some(identity)
+}
+
+/// Re-check, right before signalling, that `pid` is still the component.
+/// On a mismatch (exit or PID reuse) the PID file is removed and the caller
+/// must not signal.
+fn still_the_component(component: LegacyComponent, pid: i32, pid_file: &Path) -> Result<bool> {
+    match process_identity(pid) {
+        Some(identity) if process_matches_component(&identity, component) => Ok(true),
+        Some(identity) => {
+            remove_pid_file(pid_file)?;
+            println!(
+                "Not signalling PID {}: it is no longer a NoETL {} (command line: {}). Removed PID file {}.",
+                pid,
+                component.command(),
+                identity.describe(),
+                pid_file.display()
+            );
+            Ok(false)
+        }
+        None => {
+            remove_pid_file(pid_file)?;
+            println!("NoETL {} (PID {}) has exited.", component.command(), pid);
+            Ok(false)
+        }
+    }
+}
+
+fn remove_pid_file(pid_file: &Path) -> Result<()> {
+    match std::fs::remove_file(pid_file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 /// What a legacy PID file points at.
@@ -7124,16 +7206,18 @@ enum LegacyPidState {
     Missing,
     /// The process is gone; the PID file was removed.
     Dead(i32),
-    /// A live process that is not a NoETL server/worker (PID reuse); the PID
-    /// file was removed and the process must NOT be signalled.
+    /// A live process that is not this NoETL component (PID reuse, or the
+    /// other component); the PID file was removed and the process must NOT
+    /// be signalled.
     NotNoetl { pid: i32, command_line: String },
-    /// A live NoETL server/worker process: safe to signal.
+    /// A live process of this NoETL component: safe to signal.
     Noetl(i32),
 }
 
 /// Inspect a legacy PID file, removing it when it is stale (dead process,
-/// unparsable content, or a PID now owned by a non-NoETL process).
-fn inspect_legacy_pid_file(pid_file: &Path) -> Result<LegacyPidState> {
+/// unparsable content, or a PID now owned by something other than
+/// `component`).
+fn inspect_legacy_pid_file(component: LegacyComponent, pid_file: &Path) -> Result<LegacyPidState> {
     if !pid_file.exists() {
         return Ok(LegacyPidState::Missing);
     }
@@ -7149,22 +7233,25 @@ fn inspect_legacy_pid_file(pid_file: &Path) -> Result<LegacyPidState> {
             ));
         }
     };
-    match process_command_line(pid) {
+    match process_identity(pid) {
         None => {
             std::fs::remove_file(pid_file)?;
             Ok(LegacyPidState::Dead(pid))
         }
-        Some(command_line) if is_noetl_service_command_line(&command_line) => Ok(LegacyPidState::Noetl(pid)),
-        Some(command_line) => {
+        Some(identity) if process_matches_component(&identity, component) => Ok(LegacyPidState::Noetl(pid)),
+        Some(identity) => {
             std::fs::remove_file(pid_file)?;
-            Ok(LegacyPidState::NotNoetl { pid, command_line })
+            Ok(LegacyPidState::NotNoetl {
+                pid,
+                command_line: identity.describe(),
+            })
         }
     }
 }
 
 async fn stop_legacy_process(component: LegacyComponent, pid_file: &Path, force: bool) -> Result<()> {
     let label = component.command();
-    let pid = match inspect_legacy_pid_file(pid_file)? {
+    let pid = match inspect_legacy_pid_file(component, pid_file)? {
         LegacyPidState::Missing => {
             println!(
                 "No running NoETL {} found (no PID file at {}).",
@@ -7210,36 +7297,54 @@ async fn stop_legacy_process(component: LegacyComponent, pid_file: &Path, force:
         }
     }
 
+    // The confirmation prompt can take arbitrarily long: re-check identity.
+    if !still_the_component(component, pid, pid_file)? {
+        return Ok(());
+    }
     println!("Stopping NoETL {} with PID {}...", label, pid);
     send_signal(pid, nix::sys::signal::Signal::SIGTERM)?;
 
     // Wait for graceful shutdown (10 seconds)
     for _ in 0..20 {
         if !process_exists(pid) {
-            std::fs::remove_file(pid_file)?;
+            remove_pid_file(pid_file)?;
             println!("NoETL {} stopped successfully.", label);
             return Ok(());
         }
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
     }
 
-    if force {
+    let kill = if force {
         println!("The {} didn't stop gracefully. Force killing...", label);
-        send_signal(pid, nix::sys::signal::Signal::SIGKILL)?;
+        true
     } else {
         print!("The {} didn't stop gracefully. Force kill? [y/N]: ", label);
         std::io::Write::flush(&mut std::io::stdout())?;
 
         let mut input = String::new();
         std::io::stdin().read_line(&mut input)?;
+        input.trim().eq_ignore_ascii_case("y")
+    };
 
-        if input.trim().eq_ignore_ascii_case("y") {
-            println!("Force killing NoETL {} with PID {}...", label, pid);
-            send_signal(pid, nix::sys::signal::Signal::SIGKILL)?;
-        }
+    if !kill {
+        println!(
+            "NoETL {} (PID {}) is still running; kept PID file {}.",
+            label,
+            pid,
+            pid_file.display()
+        );
+        return Ok(());
     }
 
-    std::fs::remove_file(pid_file)?;
+    // The PID may have been released and reused during the grace period or
+    // the prompt: never SIGKILL without re-checking identity.
+    if !still_the_component(component, pid, pid_file)? {
+        return Ok(());
+    }
+    println!("Force killing NoETL {} with PID {}...", label, pid);
+    send_signal(pid, nix::sys::signal::Signal::SIGKILL)?;
+
+    remove_pid_file(pid_file)?;
     println!("NoETL {} stopped.", label);
 
     Ok(())
@@ -9654,7 +9759,7 @@ mod tests {
         let own_pid = std::process::id() as i32;
         std::fs::write(&pid_file, own_pid.to_string()).unwrap();
 
-        match crate::inspect_legacy_pid_file(&pid_file).unwrap() {
+        match crate::inspect_legacy_pid_file(crate::LegacyComponent::Server, &pid_file).unwrap() {
             crate::LegacyPidState::NotNoetl { pid, .. } => assert_eq!(pid, own_pid),
             other => panic!("the test's own PID must be refused, got {other:?}"),
         }
@@ -9682,34 +9787,126 @@ mod tests {
         std::fs::write(&pid_file, dead_pid.to_string()).unwrap();
 
         assert_eq!(
-            crate::inspect_legacy_pid_file(&pid_file).unwrap(),
+            crate::inspect_legacy_pid_file(crate::LegacyComponent::Worker, &pid_file).unwrap(),
             crate::LegacyPidState::Dead(dead_pid)
         );
         assert!(!pid_file.exists(), "a dead PID file must be removed");
         assert_eq!(
-            crate::inspect_legacy_pid_file(&pid_file).unwrap(),
+            crate::inspect_legacy_pid_file(crate::LegacyComponent::Worker, &pid_file).unwrap(),
             crate::LegacyPidState::Missing
         );
     }
 
+    fn ident(name: &str, exe: Option<&str>, argv: &str) -> crate::ProcessIdentity {
+        crate::ProcessIdentity {
+            name: name.to_string(),
+            exe: exe.map(str::to_string),
+            argv: argv.split_whitespace().map(str::to_string).collect(),
+        }
+    }
+
     #[test]
-    fn noetl_service_command_lines_are_recognised() {
-        for yes in [
-            "python -m noetl.server --host 0.0.0.0 --port 8082",
-            "/usr/bin/python3 -m noetl.worker",
+    fn process_identity_matching_is_exact_and_component_specific() {
+        use crate::process_matches_component as m;
+        use crate::LegacyComponent::{Server, Worker};
+
+        let py_server = ident(
+            "python3",
+            Some("/usr/bin/python3.12"),
+            "python -m noetl.server --port 8082",
+        );
+        let py_worker = ident("python3", None, "/usr/bin/python3 -m noetl.worker");
+        let cp = ident(
+            "noetl-control-p", // Linux truncates comm to 15 bytes
+            Some("/usr/local/bin/noetl-control-plane"),
             "/usr/local/bin/noetl-control-plane",
-            "noetl-worker",
+        );
+        let legacy_rust_server = ident("noetl-server", None, "");
+        let rust_worker = ident("noetl-worker", Some("/opt/noetl/noetl-worker"), "noetl-worker");
+
+        for (who, id) in [
+            ("py server", &py_server),
+            ("cp", &cp),
+            ("noetl-server", &legacy_rust_server),
         ] {
-            assert!(crate::is_noetl_service_command_line(yes), "{yes}");
+            assert!(m(id, Server), "server stop must accept {who}");
+            assert!(!m(id, Worker), "worker stop must refuse {who}");
         }
+        for (who, id) in [("py worker", &py_worker), ("rust worker", &rust_worker)] {
+            assert!(m(id, Worker), "worker stop must accept {who}");
+            assert!(!m(id, Server), "server stop must refuse {who}");
+        }
+
+        // Substrings elsewhere in argv never identify a process.
         for no in [
-            "/usr/bin/noetl status 1",
-            "bash",
-            "/target/debug/deps/noetl-0123abcd",
-            "sleep 100",
+            ident("tail", Some("/usr/bin/tail"), "tail -f /tmp/noetl-worker.log"),
+            ident("vim", None, "vim noetl-control-plane.yaml"),
+            ident("grep", None, "grep -m noetl.server.log"),
+            ident("python3", None, "python -m pytest tests/noetl.server"),
+            ident("noetl", Some("/usr/bin/noetl"), "/usr/bin/noetl server stop"),
+            ident("noetl-0123abcd", Some("/target/debug/deps/noetl-0123abcd"), ""),
+            ident("bash", None, "bash -c noetl-worker"),
         ] {
-            assert!(!crate::is_noetl_service_command_line(no), "{no}");
+            assert!(!m(&no, Server) && !m(&no, Worker), "{no:?}");
         }
+    }
+
+    /// A live process whose argv[0] is `.../noetl-worker` (a symlink to
+    /// `sleep`): `server stop` must leave it alone, `worker stop` must stop it.
+    #[cfg(unix)]
+    #[test]
+    fn stop_signals_only_the_matching_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("noetl-worker");
+        let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .expect("sleep binary");
+        std::os::unix::fs::symlink(sleep, &fake).unwrap();
+        let mut child = std::process::Command::new(&fake).arg("60").spawn().unwrap();
+        let pid = child.id() as i32;
+        // Reap the child as soon as it exits so no zombie lingers for the
+        // stop loop to wait on.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(child.wait());
+        });
+        // Give exec a moment so argv reflects the new image.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        let pid_file = dir.path().join("noetl_server.pid");
+        std::fs::write(&pid_file, pid.to_string()).unwrap();
+        block_on(crate::stop_legacy_process(
+            crate::LegacyComponent::Server,
+            &pid_file,
+            true,
+        ))
+        .unwrap();
+        assert!(!pid_file.exists(), "the mismatched PID file is removed");
+        assert!(rx.try_recv().is_err(), "server stop must not signal a worker");
+
+        let pid_file = dir.path().join("noetl_worker_default.pid");
+        std::fs::write(&pid_file, pid.to_string()).unwrap();
+        block_on(crate::stop_legacy_process(
+            crate::LegacyComponent::Worker,
+            &pid_file,
+            true,
+        ))
+        .unwrap();
+        let status = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker stop must terminate it")
+            .unwrap();
+        assert!(!status.success(), "terminated by a signal: {status:?}");
+        assert!(!pid_file.exists());
+    }
+
+    #[test]
+    fn the_live_test_process_is_neither_component() {
+        // The live test process stands in for "a process that is not a server".
+        let own = crate::process_identity(std::process::id() as i32).expect("own process");
+        assert!(!crate::process_matches_component(&own, crate::LegacyComponent::Server));
+        assert!(!crate::process_matches_component(&own, crate::LegacyComponent::Worker));
     }
 
     #[test]

@@ -13,12 +13,11 @@ noetl run <playbook_path> [--set key=value]
 # Pass variables
 noetl run playbook.yaml --set env=prod --set version=v2.5.5
 
-# Server management
-noetl server start [--init-db]
+# Server / worker: the Rust binaries `noetl-control-plane` and `noetl-worker`
+# (not started by this CLI; `noetl server start` / `noetl worker start` were
+# removed). Deploy them with noetl/ops automation/development/noetl.yaml.
+# `stop` only cleans up processes left by the old Python server/worker:
 noetl server stop [--force]
-
-# Worker management
-noetl worker start [--max-workers 4]
 noetl worker stop [--name <name>] [--force]
 
 # Database operations

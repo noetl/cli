@@ -137,8 +137,9 @@ Ways to get them running:
 
 - **Run the binaries directly.** CLI release archives and the `.deb` include
   `noetl-control-plane` and `noetl-worker` next to `noetl`/`ntl` when noetl/server
-  and noetl/worker publish a prebuilt binary for that platform. You can also build
-  them with noetl/ops:
+  and noetl/worker publish a prebuilt binary for that platform (see
+  [CLI Tarball Contract](#cli-tarball-contract); their releases don't attach
+  binaries yet). You can also build them with noetl/ops:
   ```bash
   # from a noetl/ops checkout
   scripts/local-build/noetl-local-build.sh --repos server,worker
@@ -155,10 +156,15 @@ server. It calls `POST /api/db/init`.
 #### Cleaning up after the legacy Python server/worker
 
 `noetl server stop` and `noetl worker stop` stay available to stop processes that
-an older CLI started from PID files in `~/.noetl`. They only signal the process
-if its command line identifies it as a NoETL server/worker (`noetl.server`,
-`noetl.worker`, `noetl-control-plane`, `noetl-worker`). If the PID now belongs to
-something else, they refuse to signal it and delete the stale PID file.
+an older CLI started from PID files in `~/.noetl`. They only signal a process
+that is exactly the requested component: for `server stop`, its executable (or
+argv[0]) is `noetl-control-plane` or `noetl-server`, or it runs
+`python -m noetl.server`; for `worker stop`, `noetl-worker` or
+`python -m noetl.worker`. A worker never satisfies `server stop`, and the name
+appearing elsewhere in the command line (such as a log file path) does not count.
+If the PID now belongs to something else, they refuse to signal it and delete the
+stale PID file. The identity is checked again right before SIGTERM and SIGKILL.
+These commands do not read `~/.noetl/config.yaml`.
 
 ```bash
 noetl server stop
@@ -566,9 +572,12 @@ COPY --from=rust-builder /build/target/release/noetl /usr/local/bin/noetl
 
 The `noetl` CLI is not the server or worker entrypoint in Kubernetes. The server
 and worker deployments run the Rust binaries `noetl-control-plane` and
-`noetl-worker` directly, from the `ghcr.io/noetl/server` and `ghcr.io/noetl/worker`
-images. Their manifests and environment (`NOETL_COMMAND_BUS`, `NOETL_EVENT_BUS`,
-EHDB addresses) live in noetl/ops; deploy with `automation/development/noetl.yaml`.
+`noetl-worker` directly. Their manifests and environment (`NOETL_COMMAND_BUS`,
+`NOETL_EVENT_BUS`, EHDB addresses) live in noetl/ops; deploy with
+`automation/development/noetl.yaml`. On kind (`ci/manifests/kind/noetl`), that
+playbook builds the server and worker images natively on the host, loads them
+into the cluster as `localhost/...` images and points the deployments at those
+tags; it does not pull them from a registry.
 
 ## Command Reference
 
@@ -643,7 +652,17 @@ releases by `ci/fetch-companion-binaries.sh` and are not compiled in this
 workflow. The workflow defaults to their latest releases; to pin, set the repo
 variables `NOETL_SERVER_RELEASE` / `NOETL_WORKER_RELEASE` (e.g. `2.3.4`). If no
 binary is published for a target, the job logs a warning and ships the archive
-without it.
+without it. Every packaging step ends with a summary line, also written to the
+job summary, such as
+`Companion binaries (linux-x86_64): bundled=[none] missing=[noetl-control-plane,noetl-worker]`.
+
+**Dependency:** this only bundles anything once noetl/server and noetl/worker
+attach per-target binaries (for example
+`noetl-control-plane-x86_64-unknown-linux-gnu.tar.gz`) to their GitHub releases.
+Until they do, archives and the `.deb` contain only `noetl` and `ntl`, and the
+summary line reports both companions as missing. The Apple Silicon archives
+built on the Mac Studio by noetl/ops `scripts/local-build/noetl-publish-mac.sh`
+don't use this script and contain only `noetl` and `ntl` for now.
 
 Verification examples:
 

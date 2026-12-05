@@ -6,7 +6,9 @@
 # Nothing is compiled here: the binaries are downloaded from the noetl/server
 # and noetl/worker GitHub releases with `gh release download`.  A binary that
 # is not published for the requested target is skipped with a warning; the
-# script never fails the release because a companion binary is missing.
+# script never fails the release because a companion binary is missing.  It
+# always ends with one summary line listing what was bundled and what is
+# missing (also appended to $GITHUB_STEP_SUMMARY when set).
 #
 # Usage:
 #   ci/fetch-companion-binaries.sh <dest_dir> <artifact_os> <artifact_arch>
@@ -51,6 +53,9 @@ warn() {
   echo "::warning title=$1::$2"
 }
 
+BUNDLED=()
+MISSING=()
+
 fetch_one() {
   local repo="$1" binary="$2" release="$3"
   local work
@@ -73,6 +78,7 @@ fetch_one() {
     "${pattern_args[@]}" --dir "${work}/dl" >/dev/null 2>"${work}/err"; then
     warn "${binary} not bundled (${OS}-${ARCH})" \
       "No ${OS}-${ARCH} asset found in noetl/${repo} release '${release:-latest}': $(tr '\n' ' ' <"${work}/err"). The archive ships without ${binary}."
+    MISSING+=("${binary}")
     rm -rf "${work}"
     return 0
   fi
@@ -99,12 +105,26 @@ fetch_one() {
   if [[ -z "${found}" ]]; then
     warn "${binary} not bundled (${OS}-${ARCH})" \
       "noetl/${repo} release '${release:-latest}' has a ${OS}-${ARCH} asset but no '${binary}' binary inside it. The archive ships without ${binary}."
+    MISSING+=("${binary}")
   else
     install -m 0755 "${found}" "${DEST}/${binary}"
     echo "Bundled ${binary} from noetl/${repo} release '${release:-latest}' (${OS}-${ARCH})."
+    BUNDLED+=("${binary}")
   fi
   rm -rf "${work}"
 }
 
 fetch_one server noetl-control-plane "${NOETL_SERVER_RELEASE:-latest}"
 fetch_one worker noetl-worker "${NOETL_WORKER_RELEASE:-latest}"
+
+# One explicit summary line per target, in the job log and (on GitHub) in the
+# job summary, so an archive shipping without the companions is never silent.
+join() { local IFS=','; echo "${*:-none}"; }
+summary="Companion binaries (${OS}-${ARCH}): bundled=[$(join ${BUNDLED[@]+"${BUNDLED[@]}"})] missing=[$(join ${MISSING[@]+"${MISSING[@]}"})]"
+echo "${summary}"
+if [[ ${#MISSING[@]} -gt 0 ]]; then
+  echo "::warning title=Companion binaries missing (${OS}-${ARCH})::${summary}. noetl/server and noetl/worker must attach per-target binaries to their GitHub releases for these to be bundled."
+fi
+if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+  echo "- ${summary}" >>"${GITHUB_STEP_SUMMARY}"
+fi
