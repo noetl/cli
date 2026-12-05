@@ -69,8 +69,8 @@ const RUN_METADATA: &[&str] = &["execution_id", "catalog_id", "path", "version"]
 /// undefined (empty, false) locally, but is one `local_runtime` finding per
 /// guard, refused by `--strict`.  Classes: a bare `{{ <step> }}`, `event.*`,
 /// run metadata, the whole `ctx` / `workload` object, and a path deeper than
-/// the local context binds (`BIND_DEPTH` in the runner).  `keychain.*` is
-/// already a finding elsewhere.
+/// the local context binds (`BIND_DEPTH` in the runner).  `keychain.*` and
+/// `steps.*` are already findings elsewhere.
 pub(super) fn unbound_guard_findings(
     workload: Option<&Value>,
     workflow: &[Value],
@@ -118,6 +118,9 @@ fn server_only(reference: &str, bound: &BTreeSet<String>, step_names: &HashSet<S
     if head == "keychain" {
         return false; // reported by the keychain finding
     }
+    if !step_names.contains("steps") && aliases::is_namespace(reference) {
+        return false; // reported by the alias finding (the server's envelope)
+    }
     let locally_bound = bound.contains(head);
     if !locally_bound {
         if segs.len() == 1 && (step_names.contains(head) || head == "ctx" || head == "workload") {
@@ -130,9 +133,8 @@ fn server_only(reference: &str, bound: &BTreeSet<String>, step_names: &HashSet<S
     // The runner binds a value's fields down to `BIND_DEPTH` (4) levels below
     // the key that holds it: `<key>` and `<step>.<field>` hold a value, and
     // `workload.<key>`, `ctx.<key>`, `iter.<key>`, `output.data` are keys too,
-    // as are the result aliases `steps.<step>` and `<step>.data`.
-    let step_alias = (head == "steps" && segs.len() > 1 && step_names.contains(segs[1]))
-        || (step_names.contains(head) && segs.get(1) == Some(&"data"));
+    // as is the result alias `<step>.data`.
+    let step_alias = step_names.contains(head) && segs.get(1) == Some(&"data");
     let rooted_deeper =
         matches!(head, "workload" | "ctx" | "iter") || (head == "output" && segs.get(1) == Some(&"data")) || step_alias;
     let known = locally_bound || step_names.contains(head) || rooted_deeper || head == "output";
@@ -291,8 +293,9 @@ mod tests {
         assert!(got.is_empty(), "{got:#?}");
     }
 
-    /// The result aliases `steps.<step>` and `<step>.data` are bound locally,
-    /// as deep as `<step>.<field>`; only a path deeper than that is reported.
+    /// The result alias `<step>.data` is bound locally, as deep as
+    /// `<step>.<field>`; only a path deeper than that is reported.  `steps.*`
+    /// (the server's envelope) is the alias finding's, at any depth.
     #[test]
     fn result_aliases_are_bound_down_to_the_field_depth() {
         let got = unbound(
@@ -308,11 +311,9 @@ mod tests {
 "#,
         );
         let paths: Vec<(&str, &str)> = got.iter().map(|(_, p, m)| (p.as_str(), m.as_str())).collect();
-        assert_eq!(paths.len(), 2, "{got:#?}");
-        assert_eq!(paths[0].0, "workflow[0].next[0].when");
-        assert!(paths[0].1.contains("`steps.b.x.a.b.c.d`"), "{got:#?}");
-        assert_eq!(paths[1].0, "workflow[0].next[1].when");
-        assert!(paths[1].1.contains("`b.data.x.a.b.c.d`"), "{got:#?}");
+        assert_eq!(paths.len(), 1, "{got:#?}");
+        assert_eq!(paths[0].0, "workflow[0].next[1].when");
+        assert!(paths[0].1.contains("`b.data.x.a.b.c.d`"), "{got:#?}");
     }
 
     fn findings(yaml: &str) -> Vec<(String, String)> {

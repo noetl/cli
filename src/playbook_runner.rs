@@ -3088,6 +3088,30 @@ fn result_object(result: &str) -> Option<serde_json::Value> {
         .filter(serde_json::Value::is_object)
 }
 
+/// orchestrate-core 0.2.1 `state::flatten_task_sequence_data`, verbatim: a
+/// non-empty object whose values are ALL objects (a pipeline's `{label:
+/// result}` map) gets each value's fields merged in at the top level, the
+/// labels kept; the last label in map order wins a collision (both sides use
+/// serde_json's sorted map).  Anything else is returned unchanged.
+fn flatten_task_sequence_data(data: &serde_json::Value) -> serde_json::Value {
+    let map = match data.as_object() {
+        Some(m) if !m.is_empty() => m,
+        _ => return data.clone(),
+    };
+    if !map.values().all(serde_json::Value::is_object) {
+        return data.clone();
+    }
+    let mut merged = map.clone();
+    for value in map.values() {
+        if let serde_json::Value::Object(task_map) = value {
+            for (k, v) in task_map {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    serde_json::Value::Object(merged)
+}
+
 struct ExecutionContext {
     variables: HashMap<String, String>,
     step_results: HashMap<String, String>,
@@ -3141,7 +3165,7 @@ impl ExecutionContext {
     /// only what the branch recorded on top of it is merged, so a branch that
     /// still carries the snapshot's copy of a result never overwrites a newer
     /// value an earlier sibling recorded.  The merged results' own bindings
-    /// (`<step>.<field>`, `<step>.data`, `steps.<step>`) come along, so a
+    /// (`<step>.<field>`, `<step>.data`) come along, in step-name order, so a
     /// `final_step` run on this context sees them; later siblings fork from
     /// the snapshot taken before the first branch, so they still do not.
     fn absorb_outcome(&mut self, base: &Self, branch: Self) {
@@ -3150,7 +3174,9 @@ impl ExecutionContext {
                 self.executed_steps.push(name);
             }
         }
-        for (name, value) in branch.step_results {
+        let mut results: Vec<(String, String)> = branch.step_results.into_iter().collect();
+        results.sort();
+        for (name, value) in results {
             if base.step_results.get(&name) != Some(&value) {
                 self.bind_result(&name, &value);
                 self.step_results.insert(name, value);
@@ -3295,68 +3321,41 @@ impl ExecutionContext {
     }
 
     /// Bind a step result's variables, the shapes the server's template
-    /// context gives it (orchestrate-core 0.2.1 `WorkflowState::build_context`):
+    /// context gives a step's user data (orchestrate-core 0.2.1
+    /// `WorkflowState::build_context` / `extract_user_data`):
     ///
-    /// - `<step>.result` is the whole result (local spelling), and a JSON
-    ///   object result's fields are reachable as `<step>.<field>`;
-    /// - `steps.<step>` is the whole result, and an object's fields are
-    ///   `steps.<step>.<field>`, as deep as `<step>.<field>`;
-    /// - an object result WITHOUT a `data` field also gets the server's
-    ///   synthetic `<step>.data`, the whole result (`<step>.data.<field>`, as
-    ///   deep as `<step>.<field>`).  An object with its own `data` field keeps
-    ///   that field, bound as deep as the synthetic alias (the guard check's
-    ///   depth for `<step>.data`); a non-object result (text, array, scalar)
-    ///   has no alias.
+    /// - `<step>.result` is the whole result as recorded (local spelling);
+    /// - a JSON object result is first flattened like the server's
+    ///   `flatten_task_sequence_data`: when every value is an object (a
+    ///   pipeline's `{label: result}` map), each value's fields are merged in
+    ///   at the top level too (later label in map order wins), the labels
+    ///   staying; the flattened object's fields are `<step>.<field>`;
+    /// - a flattened object WITHOUT a `data` field also gets the server's
+    ///   synthetic `<step>.data`, the whole flattened object
+    ///   (`<step>.data.<field>`, as deep as `<step>.<field>`).  An object with
+    ///   its own `data` field keeps that field, bound as deep as the synthetic
+    ///   alias (the guard check's depth for `<step>.data`); a non-object
+    ///   result (text, array, scalar) has no alias.
+    ///
+    /// The server's `steps.<step>` is the worker's result envelope, which the
+    /// local runtime does not produce, so it is not bound: the DSL reports
+    /// every `steps.<x>` reference (noetl/cli#131 review r4 #1).  Only
+    /// `<step>.*` keys are written, so steps never overwrite each other's
+    /// keys, whatever order they complete or merge in.
     ///
     /// Every binding, the first one included, starts by dropping whatever was
-    /// below `<step>.data` and `steps.<step>` (an earlier result of another
-    /// shape, a workload key equal to the step name: the server replaces
-    /// workload `<step>` with the completed result), so no stale alias key
-    /// survives.
-    ///
-    /// A step literally named `steps` keeps its own fields as
-    /// `steps.<field>`, as before the aliases existed: where one of them
-    /// collides with another step's `steps.<step>` alias, the field wins,
-    /// whatever order the steps complete in.  The DSL reports such a
-    /// playbook as ambiguous (the server's namespace wins there).
+    /// below `<step>.data` (an earlier result of another shape, a workload key
+    /// equal to the step name: the server replaces workload `<step>` with the
+    /// completed result), so no stale alias key survives.
     fn bind_result(&mut self, step_name: &str, result: &str) {
-        let object = result_object(result);
-        if step_name == "steps" {
-            // Its previous own fields go; other steps' aliases come back
-            // underneath its new ones.
-            let previous = self.step_results.get("steps").and_then(|r| result_object(r));
-            if let Some(serde_json::Value::Object(old)) = previous {
-                for k in old.keys() {
-                    self.unbind_tree(&format!("steps.{k}"));
-                }
-            }
-            self.unbind_tree("steps.data");
-            // `steps.result` is its whole result, never a `result` step's alias.
-            self.unbind_tree("steps.result");
-            let others: Vec<(String, String)> = self
-                .step_results
-                .iter()
-                .filter(|(name, _)| name.as_str() != "steps" && name.as_str() != "result")
-                .map(|(name, value)| (name.clone(), value.clone()))
-                .collect();
-            for (name, value) in others {
-                self.bind_namespace(&name, &value, result_object(&value).as_ref());
-            }
-        } else {
-            self.unbind_tree(&format!("{step_name}.data"));
-            if step_name != "result" || !self.step_results.contains_key("steps") {
-                self.unbind_tree(&format!("steps.{step_name}"));
-            }
-        }
+        let object = result_object(result).map(|o| flatten_task_sequence_data(&o));
+        self.unbind_tree(&format!("{step_name}.data"));
         if let Some(serde_json::Value::Object(map)) = &object {
             for (k, v) in map {
                 if k == "result" {
                     continue;
                 }
                 let key = format!("{step_name}.{k}");
-                if step_name == "steps" {
-                    self.unbind_tree(&key);
-                }
                 self.variables.insert(key.clone(), json_to_text(v));
                 self.bind_children(&key, v, if k == "data" { 0 } else { 1 });
             }
@@ -3365,39 +3364,6 @@ impl ExecutionContext {
             }
         }
         self.variables.insert(format!("{step_name}.result"), result.to_string());
-        self.bind_namespace(step_name, result, object.as_ref());
-        // A field of the step named `steps` wins over the alias it collides
-        // with (`steps.<step_name>`); `steps.result` stays its whole result.
-        let own = if step_name == "steps" {
-            object.clone()
-        } else if step_name == "result" {
-            None
-        } else {
-            self.step_results.get("steps").and_then(|r| result_object(r))
-        };
-        if let Some(field) = own.as_ref().and_then(|o| o.get(step_name)) {
-            let key = format!("steps.{step_name}");
-            self.unbind_tree(&key);
-            self.variables.insert(key.clone(), json_to_text(field));
-            self.bind_children(&key, field, if step_name == "data" { 0 } else { 1 });
-        }
-    }
-
-    /// The server's `steps.<step>` namespace alias: the whole result, and an
-    /// object's fields as deep as `<step>.<field>`.  Whatever was below the
-    /// key before (an earlier result) goes.  `steps.result` belongs to a step
-    /// named `steps` (its whole result) once one completed: a step named
-    /// `result` gets no alias then.
-    fn bind_namespace(&mut self, step_name: &str, result: &str, object: Option<&serde_json::Value>) {
-        if step_name == "result" && self.step_results.contains_key("steps") {
-            return;
-        }
-        let key = format!("steps.{step_name}");
-        self.unbind_tree(&key);
-        self.variables.insert(key.clone(), result.to_string());
-        if let Some(value) = object {
-            self.bind_children(&key, value, 0);
-        }
     }
 
     /// Remove `key` and every `key.<...>` below it.
@@ -3412,7 +3378,9 @@ impl ExecutionContext {
     /// run bookkeeping from `run`, so [`Self::absorb_outcome`] afterwards
     /// merges back only what the join and its successors did.
     fn adopt_results(&mut self, run: &Self) {
-        for (name, value) in &run.step_results {
+        let mut results: Vec<(&String, &String)> = run.step_results.iter().collect();
+        results.sort();
+        for (name, value) in results {
             if self.step_results.get(name) != Some(value) {
                 self.bind_result(name, value);
                 self.step_results.insert(name.clone(), value.clone());
@@ -3708,20 +3676,29 @@ workflow:
         ctx.variables.get(key).cloned()
     }
 
-    /// A flat object result: `steps.<step>` and the synthetic `<step>.data`
-    /// are the whole result, so `a.x`, `a.data.x` and `steps.a.x` agree.
+    /// No key of the `steps` namespace, which on the server holds the
+    /// worker's result envelope (review r4 #1).
+    fn namespace_keys(ctx: &ExecutionContext) -> Vec<&String> {
+        ctx.variables
+            .keys()
+            .filter(|k| *k == "steps" || k.starts_with("steps."))
+            .collect()
+    }
+
+    /// A flat object result: the synthetic `<step>.data` is the whole
+    /// result, so `a.x` and `a.data.x` agree.  `steps.a` is not bound.
     #[test]
-    fn a_flat_object_result_gets_steps_and_synthetic_data_aliases() {
+    fn a_flat_object_result_gets_the_synthetic_data_alias() {
         let mut ctx = ExecutionContext::new();
         let result = r#"{"id":7,"status":"ok","n":{"m":1}}"#;
         ctx.set_step_result("a".into(), result.into());
-        for key in ["a.id", "a.data.id", "steps.a.id"] {
+        for key in ["a.id", "a.data.id"] {
             assert_eq!(bound(&ctx, key).as_deref(), Some("7"), "{key}");
         }
-        for key in ["a.n.m", "a.data.n.m", "steps.a.n.m"] {
+        for key in ["a.n.m", "a.data.n.m"] {
             assert_eq!(bound(&ctx, key).as_deref(), Some("1"), "{key}");
         }
-        assert_eq!(bound(&ctx, "steps.a").as_deref(), Some(result));
+        assert!(namespace_keys(&ctx).is_empty(), "{:?}", namespace_keys(&ctx));
         let data: serde_json::Value = serde_json::from_str(&ctx.variables["a.data"]).unwrap();
         assert_eq!(data, serde_json::from_str::<serde_json::Value>(result).unwrap());
     }
@@ -3732,7 +3709,6 @@ workflow:
         let mut ctx = ExecutionContext::new();
         ctx.set_step_result("a".into(), r#"{"data":{"id":1},"id":2}"#.into());
         assert_eq!(bound(&ctx, "a.data.id").as_deref(), Some("1"));
-        assert_eq!(bound(&ctx, "steps.a.data.id").as_deref(), Some("1"));
         assert_eq!(bound(&ctx, "a.id").as_deref(), Some("2"));
         assert_eq!(bound(&ctx, "a.data").as_deref(), Some(r#"{"id":1}"#));
         assert_eq!(bound(&ctx, "a.data.data"), None);
@@ -3750,36 +3726,75 @@ workflow:
         let mut ctx = ExecutionContext::new();
         ctx.set_step_result("a".into(), "{}".into());
         assert_eq!(bound(&ctx, "a.data").as_deref(), Some("{}"));
-        assert_eq!(bound(&ctx, "steps.a").as_deref(), Some("{}"));
     }
 
-    /// Text, an array or a scalar: `steps.<step>` only, no `<step>.data`.
+    /// Text, an array or a scalar: `<step>.result` only, no `<step>.data`.
     #[test]
     fn a_non_object_result_has_no_data_alias() {
         for result in ["hello", "[1,2]", "42", "true", "{not json"] {
             let mut ctx = ExecutionContext::new();
             ctx.set_step_result("a".into(), result.into());
-            assert_eq!(bound(&ctx, "steps.a").as_deref(), Some(result), "{result}");
             assert_eq!(bound(&ctx, "a.result").as_deref(), Some(result), "{result}");
             assert_eq!(bound(&ctx, "a.data"), None, "{result}");
-            assert!(
-                !ctx.variables.keys().any(|k| k.starts_with("steps.a.")),
-                "{result}: no fields"
-            );
+            let keys: Vec<&String> = ctx.variables.keys().collect();
+            assert_eq!(keys, vec!["a.result"], "{result}: no fields");
         }
     }
 
-    /// Both aliases reach as deep as `<step>.<field>`.
+    /// The synthetic `<step>.data` reaches as deep as `<step>.<field>`.
     #[test]
     fn aliases_bind_as_deep_as_step_fields() {
         let mut ctx = ExecutionContext::new();
         ctx.set_step_result("a".into(), r#"{"k":{"x":{"y":{"z":{"w":1}}}}}"#.into());
         assert!(ctx.variables.contains_key("a.k.x.y.z"));
         assert!(!ctx.variables.contains_key("a.k.x.y.z.w"));
-        for prefix in ["a.data", "steps.a"] {
-            assert!(ctx.variables.contains_key(&format!("{prefix}.k.x.y.z")), "{prefix}");
-            assert!(!ctx.variables.contains_key(&format!("{prefix}.k.x.y.z.w")), "{prefix}");
+        assert!(ctx.variables.contains_key("a.data.k.x.y.z"));
+        assert!(!ctx.variables.contains_key("a.data.k.x.y.z.w"));
+    }
+
+    /// Review r4 #2: orchestrate-core's `flatten_task_sequence_data` runs
+    /// before the result is bound.  A pipeline's `{label: result}` map (every
+    /// value an object) exposes each task's fields at the top level too, the
+    /// labels staying, so `{t: {x: 1}}` gives `a.x`, `a.data.x` and `a.t.x`.
+    #[test]
+    fn a_task_sequence_map_is_flattened_like_the_server() {
+        let mut ctx = ExecutionContext::new();
+        let result = r#"{"t":{"x":1}}"#;
+        ctx.set_step_result("a".into(), result.into());
+        for key in ["a.x", "a.data.x", "a.t.x", "a.data.t.x"] {
+            assert_eq!(bound(&ctx, key).as_deref(), Some("1"), "{key}");
         }
+        assert_eq!(
+            bound(&ctx, "a.result").as_deref(),
+            Some(result),
+            "the result as recorded"
+        );
+        let data: serde_json::Value = serde_json::from_str(&ctx.variables["a.data"]).unwrap();
+        assert_eq!(data, serde_json::json!({"t": {"x": 1}, "x": 1}));
+
+        // A collision: the later label in (sorted) map order wins.
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"t2":{"x":2},"t1":{"x":1,"y":1}}"#.into());
+        assert_eq!(bound(&ctx, "a.x").as_deref(), Some("2"));
+        assert_eq!(bound(&ctx, "a.y").as_deref(), Some("1"));
+        assert_eq!(bound(&ctx, "a.data.x").as_deref(), Some("2"));
+
+        // A task's own `data` field becomes the step's: no synthetic alias.
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"t":{"data":{"k":1},"status":"ok"}}"#.into());
+        assert_eq!(bound(&ctx, "a.data").as_deref(), Some(r#"{"k":1}"#));
+        assert_eq!(bound(&ctx, "a.data.k").as_deref(), Some("1"));
+        assert_eq!(bound(&ctx, "a.status").as_deref(), Some("ok"));
+
+        // Not every value an object, or empty: unchanged.
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"t":{"x":1},"n":2}"#.into());
+        assert_eq!(bound(&ctx, "a.x"), None);
+        assert_eq!(bound(&ctx, "a.t.x").as_deref(), Some("1"));
+        assert_eq!(
+            flatten_task_sequence_data(&serde_json::json!({})),
+            serde_json::json!({})
+        );
     }
 
     /// Review r1 #2: a step bound again with a result of another shape
@@ -3790,12 +3805,11 @@ workflow:
         ctx.set_step_result("a".into(), r#"{"id":7,"n":{"m":1}}"#.into());
         assert_eq!(bound(&ctx, "a.data.n.m").as_deref(), Some("1"));
         ctx.set_step_result("a".into(), "42".into());
-        assert_eq!(bound(&ctx, "steps.a").as_deref(), Some("42"));
         assert_eq!(bound(&ctx, "a.result").as_deref(), Some("42"));
         let stale: Vec<&String> = ctx
             .variables
             .keys()
-            .filter(|k| k.starts_with("steps.a.") || *k == "a.data" || k.starts_with("a.data."))
+            .filter(|k| *k == "a.data" || k.starts_with("a.data."))
             .collect();
         assert!(stale.is_empty(), "{stale:?}");
 
@@ -3806,8 +3820,6 @@ workflow:
         assert_eq!(bound(&ctx, "a.data").as_deref(), Some(r#"{"z":1}"#));
         assert_eq!(bound(&ctx, "a.data.z").as_deref(), Some("1"));
         assert_eq!(bound(&ctx, "a.data.id"), None);
-        assert_eq!(bound(&ctx, "steps.a.id"), None);
-        assert_eq!(bound(&ctx, "steps.a.data.z").as_deref(), Some("1"));
     }
 
     /// Review r1 #3: a real `data` field is bound as deep as the synthetic
@@ -3820,40 +3832,73 @@ workflow:
         assert!(!ctx.variables.contains_key("a.data.k.x.y.z.w"));
     }
 
-    /// Review r2 #3: a step literally named `steps` keeps its own fields as
-    /// `steps.<field>` (the behaviour before the aliases), whichever
-    /// completes first; another step's alias binds only where no such field
-    /// collides.  The DSL reports the playbook as ambiguous.
+    /// Review r2 #3 / r4 #3: every key a step literally named `steps` owns
+    /// (`steps.<field>`, the synthetic `steps.data`, `steps.result`) is its
+    /// own, whatever order it and the steps named `a` / `data` / `result`
+    /// complete in, and whatever order fan-out branches holding them are
+    /// absorbed in.  The DSL reports the playbook as ambiguous.
     #[test]
-    fn a_step_named_steps_keeps_its_own_fields_in_any_order() {
-        let a = r#"{"p":1}"#;
-        let b = r#"{"r":4}"#;
+    fn a_step_named_steps_keeps_its_own_keys_in_any_order() {
         let named_steps = r#"{"a":{"q":2},"own":3}"#;
-        let mut a_first = ExecutionContext::new();
-        a_first.set_step_result("a".into(), a.into());
-        a_first.set_step_result("b".into(), b.into());
-        a_first.set_step_result("steps".into(), named_steps.into());
-        let mut steps_first = ExecutionContext::new();
-        steps_first.set_step_result("steps".into(), named_steps.into());
-        steps_first.set_step_result("a".into(), a.into());
-        steps_first.set_step_result("b".into(), b.into());
-        for ctx in [&a_first, &steps_first] {
-            assert_eq!(bound(ctx, "steps.a").as_deref(), Some(r#"{"q":2}"#));
-            assert_eq!(bound(ctx, "steps.a.q").as_deref(), Some("2"));
-            assert_eq!(bound(ctx, "steps.a.p"), None);
-            assert_eq!(bound(ctx, "steps.own").as_deref(), Some("3"));
-            assert_eq!(bound(ctx, "steps.b.r").as_deref(), Some("4"));
-            assert_eq!(bound(ctx, "a.p").as_deref(), Some("1"));
-        }
-        assert_eq!(a_first.variables, steps_first.variables);
+        let results = [
+            ("steps", named_steps),
+            ("a", r#"{"p":1}"#),
+            ("data", r#"{"d":1}"#),
+            ("result", r#"{"x":2}"#),
+        ];
+        let check = |ctx: &ExecutionContext, how: &str| {
+            assert_eq!(bound(ctx, "steps.a").as_deref(), Some(r#"{"q":2}"#), "{how}");
+            assert_eq!(bound(ctx, "steps.a.q").as_deref(), Some("2"), "{how}");
+            assert_eq!(bound(ctx, "steps.a.p"), None, "{how}");
+            assert_eq!(bound(ctx, "steps.own").as_deref(), Some("3"), "{how}");
+            assert_eq!(bound(ctx, "steps.data").as_deref(), Some(named_steps), "{how}");
+            assert_eq!(bound(ctx, "steps.data.own").as_deref(), Some("3"), "{how}");
+            assert_eq!(bound(ctx, "steps.data.d"), None, "{how}");
+            assert_eq!(bound(ctx, "steps.result").as_deref(), Some(named_steps), "{how}");
+            assert_eq!(bound(ctx, "steps.result.x"), None, "{how}");
+            assert_eq!(bound(ctx, "a.p").as_deref(), Some("1"), "{how}");
+            assert_eq!(bound(ctx, "data.d").as_deref(), Some("1"), "{how}");
+            assert_eq!(bound(ctx, "result.x").as_deref(), Some("2"), "{how}");
+        };
 
-        // Re-bound with other fields: the previous ones go, `a`'s alias
-        // comes back where the field no longer collides.
-        a_first.set_step_result("steps".into(), r#"{"z":5}"#.into());
-        assert_eq!(bound(&a_first, "steps.own"), None);
-        assert_eq!(bound(&a_first, "steps.z").as_deref(), Some("5"));
-        assert_eq!(bound(&a_first, "steps.a.p").as_deref(), Some("1"));
-        assert_eq!(bound(&a_first, "steps.a.q"), None);
+        // Completion order: `steps` first, then last.
+        let complete = |order: &[(&str, &str)]| {
+            let mut ctx = ExecutionContext::new();
+            for (name, result) in order {
+                ctx.set_step_result((*name).into(), (*result).into());
+            }
+            ctx
+        };
+        let mut reversed = results;
+        reversed.reverse();
+        let steps_first = complete(&results[..]);
+        let steps_last = complete(&reversed[..]);
+        check(&steps_first, "steps completes first");
+        check(&steps_last, "steps completes last");
+        assert_eq!(steps_first.variables, steps_last.variables);
+
+        // Merge order: one fan-out branch per step, absorbed both ways, and
+        // one branch holding all of them (absorbed in step-name order).
+        let absorb = |order: &[(&str, &str)]| {
+            let mut parent = ExecutionContext::new();
+            let snapshot = parent.fork();
+            for (name, result) in order {
+                let mut branch = snapshot.fork();
+                branch.set_step_result((*name).into(), (*result).into());
+                parent.absorb_outcome(&snapshot, branch);
+            }
+            parent
+        };
+        let merged_first = absorb(&results[..]);
+        let merged_last = absorb(&reversed[..]);
+        check(&merged_first, "steps merged first");
+        check(&merged_last, "steps merged last");
+        assert_eq!(merged_first.variables, merged_last.variables);
+        let mut parent = ExecutionContext::new();
+        let snapshot = parent.fork();
+        parent.absorb_outcome(&snapshot, complete(&reversed[..]));
+        check(&parent, "one branch");
+        assert_eq!(parent.variables, merged_first.variables);
     }
 
     /// Review r3: `steps.result`, the whole result of a step named `steps`,
@@ -3900,14 +3945,11 @@ workflow:
         let mut ctx = ExecutionContext::new();
         let workload: serde_json::Value = serde_json::json!({"data": {"old": 1}});
         ctx.bind("a", &workload);
-        ctx.set_variable("steps.a.old".into(), "1".into());
         assert_eq!(bound(&ctx, "a.data.old").as_deref(), Some("1"));
         ctx.set_step_result("a".into(), r#"{"id":1}"#.into());
         assert_eq!(bound(&ctx, "a.data.old"), None);
-        assert_eq!(bound(&ctx, "steps.a.old"), None);
         assert_eq!(bound(&ctx, "a.data").as_deref(), Some(r#"{"id":1}"#));
         assert_eq!(bound(&ctx, "a.data.id").as_deref(), Some("1"));
-        assert_eq!(bound(&ctx, "steps.a.id").as_deref(), Some("1"));
     }
 
     /// Review r2 #1: results absorbed from fan-out branches are bound in the
@@ -3922,7 +3964,7 @@ workflow:
         parent.absorb_outcome(&snapshot, a);
         let b = snapshot.fork();
         assert_eq!(bound(&b, "a.x"), None, "sibling isolation");
-        for key in ["a.x", "a.data.x", "steps.a.x"] {
+        for key in ["a.x", "a.data.x"] {
             assert_eq!(bound(&parent, key).as_deref(), Some("1"), "{key}");
         }
     }
@@ -3934,7 +3976,7 @@ workflow:
         let mut join = run.fork();
         run.set_step_result("b".into(), r#"{"id":3}"#.into());
         join.adopt_results(&run);
-        for key in ["b.id", "b.data.id", "steps.b.id"] {
+        for key in ["b.id", "b.data.id"] {
             assert_eq!(bound(&join, key).as_deref(), Some("3"), "{key}");
         }
     }

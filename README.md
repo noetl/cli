@@ -259,13 +259,18 @@ key of the shared grammar and is accepted without a warning.
 - Plain lookups resolve only names the local runtime binds: workload keys
   (`k`, `workload.k`, `ctx.k`), `set` / target-`args` keys, loop bindings and
   step results as `<step>.result`, `<step>.<field>` and, as on the server,
-  `steps.<step>` / `steps.<step>.<field>` and (for an object result without
-  its own `data` field) `<step>.data` / `<step>.data.<field>`. The aliases
-  are bound in dotted form only: a bracket form (`steps["fetch"].status`,
-  `fetch['data'].id`) is a `local_runtime` warning, and `--strict` refuses
-  it. A step named `steps` keeps its own fields as `steps.<field>` locally,
-  where the server's `steps` namespace wins, so it is a `local_runtime`
-  warning too. A name it does not
+  (for an object result without its own `data` field) `<step>.data` /
+  `<step>.data.<field>`. As on the server, an object result whose values
+  are all objects (a pipeline's `{label: result}` map) also exposes each
+  value's fields directly (`{t: {x: 1}}` gives `<step>.x` and
+  `<step>.data.x`). `<step>.data` is bound in dotted form only: a bracket
+  form (`fetch['data'].id`) is a `local_runtime` warning, and `--strict`
+  refuses it. The server's `steps.<name>` is the worker's result envelope,
+  which the local runtime does not produce: every `steps.<name>` reference
+  is a `local_runtime` warning (`--strict` refuses it). A step named `steps`
+  keeps its own fields as `steps.<field>` locally, where the server's
+  `steps` namespace wins, so it is a `local_runtime` warning too. A name it
+  does not
   bind is left as literal text, not an error, except in a `when:` guard:
   there `{{ name }}` / `{{ a.b }}` that nothing binds is undefined and renders
   empty, so the guard is false, as on the server. A guard naming something

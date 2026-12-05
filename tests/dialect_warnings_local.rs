@@ -291,11 +291,12 @@ fn a_root_keychain_is_one_local_runtime_finding() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// The server's result aliases render locally (noetl/cli#131, replacing the
-/// review r5 #2 findings): for a flat object result, `{{ steps.a.x }}`,
+/// The server's `<name>.data` result alias renders locally (noetl/cli#131,
+/// replacing the review r5 #2 findings): for a flat object result,
 /// `{{ a.data.x }}` and `{{ a.x }}` are the same value, in a shell command
-/// and in a `when:` on each alias; a result with its own `data` field keeps
-/// it.  No dialect warning, and `--strict` runs it.
+/// and in a `when:`; a result with its own `data` field keeps it.  No dialect
+/// warning, and `--strict` runs it.  (`steps.<name>` is the server's result
+/// envelope, not bound locally: see the findings test below.)
 #[test]
 fn server_result_aliases_render_locally() {
     let dir = scratch("aliases");
@@ -311,17 +312,8 @@ fn server_result_aliases_render_locally() {
     tool:
       kind: shell
       cmds:
-        - echo "{{ steps.start.id }} {{ start.data.id }} {{ start.id }} {{ steps.start.status }} {{ own.data.id }} {{ steps.own.data.id }} {{ own.id }}" > "{{ workload.out }}/ECHO"
+        - echo "{{ start.data.id }} {{ start.id }} {{ start.data.status }} {{ own.data.id }} {{ own.id }}" > "{{ workload.out }}/ECHO"
     next:
-      arcs:
-        - {step: via_steps, when: "{{ steps.start.status == 'ok' }}"}
-        - {step: done}
-  - step: via_steps
-"#,
-    );
-    yaml.push_str(&touch("VIA_STEPS"));
-    yaml.push_str(
-        r#"    next:
       arcs:
         - {step: via_data, when: "{{ start.data.status == 'ok' }}"}
         - {step: done}
@@ -334,7 +326,7 @@ fn server_result_aliases_render_locally() {
     std::fs::write(&pb, yaml).unwrap();
 
     for extra in [&[][..], &["--strict"][..]] {
-        for marker in ["ECHO", "VIA_STEPS", "VIA_DATA"] {
+        for marker in ["ECHO", "VIA_DATA"] {
             std::fs::remove_file(dir.join(marker)).ok();
         }
         let out = noetl_run(&dir, &pb, extra, &[]);
@@ -342,11 +334,7 @@ fn server_result_aliases_render_locally() {
         assert!(out.status.success(), "{extra:?}: run failed:\n{stderr}");
         assert!(dialect_lines(&stderr).is_empty(), "{extra:?}: {stderr}");
         let echoed = std::fs::read_to_string(dir.join("ECHO")).expect("the shell step ran");
-        assert_eq!(echoed.trim(), "7 7 7 ok 1 1 2", "{extra:?}");
-        assert!(
-            dir.join("VIA_STEPS").exists(),
-            "{extra:?}: `steps.<step>` guard was false"
-        );
+        assert_eq!(echoed.trim(), "7 7 ok 1 2", "{extra:?}");
         assert!(
             dir.join("VIA_DATA").exists(),
             "{extra:?}: `<step>.data` guard was false"
@@ -355,9 +343,74 @@ fn server_result_aliases_render_locally() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// noetl/cli#131 review r4 #2: a pipeline step's result is the `{label:
+/// result}` map, which the server flattens (orchestrate-core
+/// `flatten_task_sequence_data`) before binding it: `{t: {x: 1}}` gives
+/// `step.x` and `step.data.x`, and `step.t.x` stays.  On a collision the
+/// later label (sorted) wins; a task's own `data` field is the step's
+/// `data`.  The same in a shell command and in a guard, quiet under
+/// `--strict`.
+#[test]
+fn pipeline_results_are_flattened_like_the_server() {
+    let dir = scratch("pipeline-flatten");
+    let mut yaml = header("dialect_pipeline_flatten", &dir);
+    yaml.push_str(
+        r#"  - step: start
+    tool:
+      - name: t
+        kind: noop
+        result: {x: 1, s: ok}
+    next: two
+  - step: two
+    tool:
+      - name: t2
+        kind: noop
+        result: {x: 2}
+      - name: t1
+        kind: noop
+        result: {x: 1, y: 5}
+    next: own
+  - step: own
+    tool:
+      - name: t
+        kind: noop
+        result: {data: {k: 3}, status: ok}
+    next: use
+  - step: use
+    tool:
+      kind: shell
+      cmds:
+        - echo "{{ start.x }} {{ start.data.x }} {{ start.t.x }} {{ two.x }} {{ two.y }} {{ two.data.x }} {{ own.data.k }} {{ own.status }}" > "{{ workload.out }}/ECHO"
+    next:
+      arcs:
+        - {step: via_flat, when: "{{ start.s == 'ok' and start.data.s == 'ok' }}"}
+        - {step: done}
+  - step: via_flat
+"#,
+    );
+    yaml.push_str(&touch("VIA_FLAT"));
+    yaml.push_str("    next: done\n  - step: done\n    tool: {kind: noop}\n");
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+
+    for extra in [&[][..], &["--strict"][..]] {
+        for marker in ["ECHO", "VIA_FLAT"] {
+            std::fs::remove_file(dir.join(marker)).ok();
+        }
+        let out = noetl_run(&dir, &pb, extra, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{extra:?}: run failed:\n{stderr}");
+        assert!(dialect_lines(&stderr).is_empty(), "{extra:?}: {stderr}");
+        let echoed = std::fs::read_to_string(dir.join("ECHO")).expect("the shell step ran");
+        assert_eq!(echoed.trim(), "1 1 1 2 5 2 3 ok", "{extra:?}");
+        assert!(dir.join("VIA_FLAT").exists(), "{extra:?}: flattened guard was false");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// noetl/cli#131 review r2 #1: after a fan-out `start -> [a, b]`, a
 /// `final_step` run after quiescence (on the parent context the branches'
-/// results are absorbed into) renders `steps.a.x`, `a.data.x` and `a.x`.
+/// results are absorbed into) renders `a.data.x` and `a.x`.
 #[test]
 fn fan_out_result_aliases_reach_the_final_step() {
     let dir = scratch("fanout-aliases");
@@ -377,7 +430,7 @@ fn fan_out_result_aliases_reach_the_final_step() {
     tool:
       kind: shell
       cmds:
-        - echo "{{ steps.a.x }} {{ a.data.x }} {{ a.x }} {{ steps.b.x }} {{ b.data.x }} {{ b.x }}" > "{{ workload.out }}/ECHO"
+        - echo "{{ a.data.x }} {{ a.x }} {{ b.data.x }} {{ b.x }}" > "{{ workload.out }}/ECHO"
 "#,
     );
     let pb = dir.join("playbook.yaml");
@@ -388,16 +441,19 @@ fn fan_out_result_aliases_reach_the_final_step() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{extra:?}: run failed:\n{stderr}");
         let echoed = std::fs::read_to_string(dir.join("ECHO")).expect("the final step ran");
-        assert_eq!(echoed.trim(), "1 1 1 2 2 2", "{extra:?}");
+        assert_eq!(echoed.trim(), "1 1 2 2", "{extra:?}");
     }
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// noetl/cli#131 review r1 #1: the local renderer binds the result aliases
-/// in dotted form only, so a bracket-form reference (`steps["start"].id`,
-/// `start['data'].id`) is one `local_runtime` finding per reference, for
-/// `run` and `dsl validate --runtime local`, and `--strict` refuses it
-/// before any step runs.  The dotted forms stay quiet (test above).
+/// noetl/cli#131 review r1 #1 / r4 #1: the local renderer binds `<step>.data`
+/// in dotted form only, so a bracket-form `start['data'].id` is one
+/// `local_runtime` finding; `steps.<name>` is the server's result envelope,
+/// which the local runtime does not produce, so every `steps` reference,
+/// dotted or bracket, is one too (the server's `steps.start.id` would read
+/// the envelope, not the user's `id`).  For `run` and `dsl validate --runtime
+/// local`; `--strict` refuses them before any step runs.  The dotted
+/// `<step>.data` stays quiet (test above).
 #[test]
 fn bracket_form_result_aliases_are_findings() {
     let dir = scratch("bracket-aliases");
@@ -418,25 +474,27 @@ fn bracket_form_result_aliases_are_findings() {
     let pb = dir.join("playbook.yaml");
     std::fs::write(&pb, yaml).unwrap();
     let pb_s = pb.to_str().unwrap();
-    let wanted = ["`steps['start']`", "`steps[\"start\"].id`", "`start['data'].id`"];
+    let wanted = [
+        ("`steps['start']`", "result envelope"),
+        ("`steps[\"start\"].id`", "result envelope"),
+        ("`start['data'].id`", "only in dotted form"),
+        ("`steps.start.id`", "result envelope"),
+    ];
 
     let out = noetl_run(&dir, &pb, &[], &[]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "run failed:\n{stderr}");
     let lines = dialect_lines(&stderr);
-    assert_eq!(lines.len(), 3, "{stderr}");
-    for (line, want) in lines.iter().zip(wanted) {
-        assert!(
-            line.contains(want) && line.contains("only in dotted form"),
-            "{want}: {stderr}"
-        );
+    assert_eq!(lines.len(), 4, "{stderr}");
+    for (line, (want, why)) in lines.iter().zip(wanted) {
+        assert!(line.contains(want) && line.contains(why), "{want}: {stderr}");
     }
 
     std::fs::remove_file(dir.join("STARTED")).ok();
     let out = noetl_run(&dir, &pb, &["--strict"], &[]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
-    assert!(stderr.contains("refuses 3 construct(s)"), "{stderr}");
+    assert!(stderr.contains("refuses 4 construct(s)"), "{stderr}");
     assert!(!dir.join("STARTED").exists(), "a step ran before the strict check");
 
     let val = noetl_validate(&dir, &["--json", pb_s]);
@@ -449,15 +507,15 @@ fn bracket_form_result_aliases_are_findings() {
         .filter(|w| w["rule"] == "local_runtime")
         .map(|w| w["message"].as_str().unwrap())
         .collect();
-    assert_eq!(messages.len(), 3, "{v:#}");
-    for (message, want) in messages.iter().zip(wanted) {
-        assert!(message.contains(want), "{want}: {v:#}");
+    assert_eq!(messages.len(), 4, "{v:#}");
+    for (message, (want, why)) in messages.iter().zip(wanted) {
+        assert!(message.contains(want) && message.contains(why), "{want}: {v:#}");
     }
 
     let val = noetl_validate(&dir, &["--strict", pb_s]);
     let val_out = String::from_utf8_lossy(&val.stdout);
     assert!(!val.status.success(), "validate --strict accepted it:\n{val_out}");
-    assert!(val_out.contains("strict mode refuses 3 warning(s)"), "{val_out}");
+    assert!(val_out.contains("strict mode refuses 4 warning(s)"), "{val_out}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
