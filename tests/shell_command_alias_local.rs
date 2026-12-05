@@ -1,6 +1,6 @@
 //! `tool: { kind: shell, command: ... }` is an alias for `cmds` on the local
 //! runtime. Before, `Tool::Shell` only knew `cmds` (defaulting to empty), so a
-//! `command:` step silently ran nothing (noetl/cli#11).
+//! `command:` step silently ran nothing (product-fix plan #11).
 
 use noetl::PlaybookRunner;
 use std::path::PathBuf;

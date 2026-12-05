@@ -2031,11 +2031,7 @@ async fn run_playbook(
             // Distributed execution via server
             let (path, version) = match &exec_ctx.ref_type {
                 RefType::File(file_path) => {
-                    playbook_compat::ensure_distributed_allowed(
-                        &serde_yaml::from_str(&std::fs::read_to_string(file_path).unwrap_or_default())
-                            .unwrap_or(serde_yaml::Value::Null),
-                        &file_path.display().to_string(),
-                    )?;
+                    playbook_compat::ensure_distributed_allowed_file(file_path)?;
                     // For file refs, we need to register first or use a different approach
                     eprintln!("Warning: Executing local file via distributed runtime");
                     eprintln!(

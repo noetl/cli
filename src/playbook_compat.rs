@@ -73,6 +73,19 @@ pub fn ensure_distributed_allowed(doc: &Value, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Read and parse the playbook at `path`, then apply
+/// [`ensure_distributed_allowed`]. Read or YAML errors are propagated (with
+/// the path) rather than treated as an empty document, so the guard fails
+/// closed instead of letting an unreadable playbook reach submission.
+pub fn ensure_distributed_allowed_file(path: &std::path::Path) -> Result<()> {
+    use anyhow::Context;
+    let display = path.display().to_string();
+    let src = std::fs::read_to_string(path).with_context(|| format!("failed to read playbook '{}'", display))?;
+    let doc: Value =
+        serde_yaml::from_str(&src).with_context(|| format!("failed to parse playbook '{}' as YAML", display))?;
+    ensure_distributed_allowed(&doc, &display)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +180,37 @@ workflow:
         ] {
             ensure_distributed_allowed(&parse(src), "p.yaml").unwrap();
         }
+    }
+
+    #[test]
+    fn distributed_file_guard_fails_closed_on_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.yaml");
+        let err = format!("{:#}", ensure_distributed_allowed_file(&path).unwrap_err());
+        assert!(err.contains("failed to read playbook"), "{err}");
+        assert!(err.contains("missing.yaml"), "{err}");
+    }
+
+    #[test]
+    fn distributed_file_guard_fails_closed_on_invalid_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.yaml");
+        std::fs::write(&path, "executor: { profile: local\nworkflow: [\n").unwrap();
+        let err = format!("{:#}", ensure_distributed_allowed_file(&path).unwrap_err());
+        assert!(err.contains("failed to parse playbook"), "{err}");
+        assert!(err.contains("bad.yaml"), "{err}");
+    }
+
+    #[test]
+    fn distributed_file_guard_reads_profile_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("local.yaml");
+        std::fs::write(&local, "executor: { profile: local }\nworkflow: []\n").unwrap();
+        let err = ensure_distributed_allowed_file(&local).unwrap_err().to_string();
+        assert!(err.contains("must be run with --runtime local"), "{err}");
+
+        let ok = dir.path().join("ok.yaml");
+        std::fs::write(&ok, "executor: { profile: distributed }\nworkflow: []\n").unwrap();
+        ensure_distributed_allowed_file(&ok).unwrap();
     }
 }
