@@ -444,16 +444,15 @@ impl PlaybookRunner {
     }
 
     fn execute_step(&self, playbook: &LocalPlaybook, step_name: &str, context: &mut ExecutionContext) -> Result<()> {
-        // Find the step
+        // A defined `end` step (aggregator / cleanup) runs like any other
+        // step, as on the server (orchestrate-core `orchestrator.rs`: "If
+        // `end` is defined as a real step ... fall through to the normal
+        // dispatch path").  The shared parser rejects a `next: end` whose
+        // workflow does not define `end`, so there is no implicit `end` here.
         let step = playbook
             .core
             .get_step(step_name)
             .context(format!("Step '{}' not found", step_name))?;
-
-        // Terminal "end" step - no-op for backwards compatibility
-        if step_name == "end" {
-            return Ok(());
-        }
 
         // Evaluate step.when enablement guard (canonical v2)
         if let Some(when_guard) = &step.when {
@@ -474,8 +473,16 @@ impl PlaybookRunner {
                 // taking the FIRST matching transition only ("once we've
                 // decided to skip, we've already committed to the single-path
                 // chain"), with that transition's args / arc `set` applied.
-                // No matching transition ends the branch.
-                if let Some(t) = self.evaluate_next(step, context)?.into_iter().next() {
+                // No matching transition ends the branch, and so does a
+                // chained `end` target: the server completes the workflow
+                // there without dispatching a defined `end` step (the
+                // skip-chain's `target_name == "end"` arm).
+                if let Some(t) = self
+                    .evaluate_next(step, context)?
+                    .into_iter()
+                    .next()
+                    .filter(|t| t.step != "end")
+                {
                     self.apply_transition(&t, context);
                     self.execute_step(playbook, &t.step, context)?;
                 }
@@ -562,12 +569,16 @@ impl PlaybookRunner {
                 // local runtime runs the branches one after another, each on
                 // its own copy of the variables; only the run bookkeeping
                 // (step results, executed order, last result) is merged back.
+                // Every branch forks from ONE snapshot of the producer taken
+                // before the first branch runs, so a later branch never sees
+                // an earlier sibling's results (review r2).
                 _ => {
+                    let snapshot = context.fork();
                     for t in &transitions {
-                        let mut branch = context.fork();
+                        let mut branch = snapshot.fork();
                         self.apply_transition(t, &mut branch);
                         self.execute_step(playbook, &t.step, &mut branch)?;
-                        context.absorb_outcome(branch);
+                        context.absorb_outcome(&snapshot, branch);
                     }
                 }
             }
@@ -2337,6 +2348,9 @@ struct ExecutionContext {
     /// (updated on every completion, including back-edge re-runs).
     /// This is the sink's input.
     last_result_step: Option<String>,
+    /// Number of step completions recorded so far (fan-out merge uses it to
+    /// tell whether a branch completed anything).
+    completions: u64,
 }
 
 impl ExecutionContext {
@@ -2346,6 +2360,7 @@ impl ExecutionContext {
             step_results: HashMap::new(),
             executed_steps: Vec::new(),
             last_result_step: None,
+            completions: 0,
         }
     }
 
@@ -2357,20 +2372,31 @@ impl ExecutionContext {
             step_results: self.step_results.clone(),
             executed_steps: self.executed_steps.clone(),
             last_result_step: self.last_result_step.clone(),
+            completions: self.completions,
         }
     }
 
     /// Take back a finished branch's run bookkeeping (results, executed
     /// order, last result), but not its variables: what a branch bound stays
-    /// in that branch.
-    fn absorb_outcome(&mut self, branch: Self) {
+    /// in that branch.  `base` is the snapshot the branch was forked from;
+    /// only what the branch recorded on top of it is merged, so a branch that
+    /// still carries the snapshot's copy of a result never overwrites a newer
+    /// value an earlier sibling recorded.
+    fn absorb_outcome(&mut self, base: &Self, branch: Self) {
         for name in branch.executed_steps {
             if !self.executed_steps.contains(&name) {
                 self.executed_steps.push(name);
             }
         }
-        self.step_results = branch.step_results;
-        self.last_result_step = branch.last_result_step;
+        for (name, value) in branch.step_results {
+            if base.step_results.get(&name) != Some(&value) {
+                self.step_results.insert(name, value);
+            }
+        }
+        if branch.completions > base.completions {
+            self.last_result_step = branch.last_result_step;
+        }
+        self.completions += branch.completions - base.completions;
     }
 
     /// Result of the most recently completed step, if any.
@@ -2481,6 +2507,7 @@ impl ExecutionContext {
         }
         self.step_results.insert(step_name.clone(), result.clone());
         self.last_result_step = Some(step_name.clone());
+        self.completions += 1;
         // Also set as variable for easy access
         self.variables.insert(format!("{}.result", step_name), result);
     }

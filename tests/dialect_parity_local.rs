@@ -360,6 +360,59 @@ async fn fan_out_branches_do_not_see_each_others_bindings() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Review r2: a workflow that defines an `end` step runs its tool (cleanup /
+/// aggregation), as the server dispatches a defined `end`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_defined_end_step_runs_its_action() {
+    let dir = scratch("end-action");
+    let marker = dir.join("cleaned.txt");
+    let pb = write(
+        &dir,
+        &format!(
+            r#"workflow:
+  - step: start
+    tool: {{ kind: shell, cmds: [echo s] }}
+    next: end
+  - step: end
+    tool: {{ kind: shell, cmds: ["echo done > '{m}'; echo ended {{{{ start.result }}}}"] }}
+"#,
+            m = marker.display()
+        ),
+    );
+    let o = run_ok(pb);
+    assert_eq!(o.executed_steps, vec!["start", "end"]);
+    assert_eq!(result(&o, "end"), "ended s");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "done");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Review r2: every fan-out branch forks from one snapshot of the producer,
+/// so a later branch does not see an earlier sibling's results (neither
+/// `{{ a.result }}` nor `{{ a.<field> }}`), while the run outcome still
+/// records every branch's result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fan_out_branches_do_not_see_each_others_results() {
+    let dir = scratch("fan-out-results");
+    let pb = write(
+        &dir,
+        r#"workflow:
+  - step: start
+    tool: { kind: shell, cmds: [echo s] }
+    next: [a, b]
+  - step: a
+    tool: { kind: shell, cmds: ["echo '{\"v\": 1}'"] }
+  - step: b
+    tool: { kind: shell, cmds: ["echo b [{{ a.result }}] [{{ a.v }}] [{{ start.result }}]"] }
+"#,
+    );
+    let o = run_ok(pb);
+    assert_eq!(o.executed_steps, vec!["start", "a", "b"]);
+    assert_eq!(result(&o, "b"), "b [{{ a.result }}] [{{ a.v }}] [s]");
+    assert!(result(&o, "a").contains("\"v\""), "a's result is kept");
+    assert_eq!(o.final_result.as_deref().map(str::trim), Some(result(&o, "b")));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Review r1: a step whose `when` is false is skipped and its own `next` is
 /// followed, taking the first matching transition only (orchestrate-core's
 /// enable-guard chain), with that transition's args applied.  The skipped
