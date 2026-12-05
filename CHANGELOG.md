@@ -2,6 +2,30 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.0.0](https://github.com/noetl/cli/compare/v8.0.1...v9.0.0) (2026-12-05)
+
+### ⚠ BREAKING CHANGES
+
+* **cli:** playbooks that ran on 8.x can now fail or warn:
+a fan-in join inside a loop is refused before any step runs;
+--strict also refuses keychain, steps.*/.data aliases,
+no_next_is_error/policy, tool-less steps and unknown auth keys;
+relational conditions such as {{ n > 5 }} or n>5 are errors instead of
+silently truthy; multiline shell commands run as one shell; diamond joins
+(outside loops) and duplicate next targets run once; `start` wins over
+executor.entry_step; guards on names nothing binds are false and mixed
+text-plus-template guards are truthy as on the server; structured tool
+configs and set values render typed ("02134" is sent as 2134); DuckDB
+takes command: and typed params and reports its default database; loop
+in: text follows the server; workload and arg context, router-arc args
+and false-guard handling follow the server; `noetl schema` has a new $id and requires step
+tool; noetl::playbook_runner no longer re-exports Playbook/Step/
+StepSpec/NextArc and noetl-executor 0.19.0 drops its document model.
+
+### Features
+
+* **cli:** parse and validate playbooks with the server's DSL crate ([8215838](https://github.com/noetl/cli/commit/8215838963d723cdd3db6900dd5d533966443b07))
+
 ## [8.0.1](https://github.com/noetl/cli/compare/v8.0.0...v8.0.1) (2026-12-05)
 
 ### Bug Fixes
