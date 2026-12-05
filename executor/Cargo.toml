@@ -1,5 +1,9 @@
 [package]
 name = "noetl-executor"
+# 0.19.2 — `RuntimeCapabilities::distributed` no longer advertises `iterator`.
+# Server 4.x refuses it (`ToolKind::retirement` in noetl-orchestrate-core 0.2);
+# the list was a stale subset that still named a retired kind. No API change:
+# a PATCH.
 # 0.19.1 — docs only: the README and the playbook module docs now say the core
 # parser landed with 0.19.0 (noetl/cli#134); no API change.
 # 0.19.0 — plan issue #6 ("one playbook language"), built on noetl-tools 6.
@@ -149,7 +153,7 @@ name = "noetl-executor"
 # replaces _prev/_results injection with explicit set:/input: forward-
 # only data binding.  Bumped from noetl-tools "2.21" → "3" so both the
 # CLI and noetl-worker resolve to the same major version.
-version = "0.19.1"
+version = "0.19.2"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
