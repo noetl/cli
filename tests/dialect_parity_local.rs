@@ -310,6 +310,117 @@ async fn target_list_follows_step_next_mode_and_merges_args() {
 }
 
 // --------------------------------------------------------------------------
+// Step `args` (review r1 BLOCKER): the tool's input, as on the server
+// --------------------------------------------------------------------------
+
+/// The server ships step `args` with the command and the worker makes it the
+/// tool's own `args` (its input) when the tool sets none.  For `kind:
+/// playbook` that is the child's input: its workload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_args_become_the_tool_input_of_a_direct_tool() {
+    let dir = scratch("step-args");
+    let child = dir.join("child.yaml");
+    std::fs::write(
+        &child,
+        format!(
+            "{HEAD}workload:\n  greeting: default\n  n: 0\nworkflow:\n  - step: start\n    tool: {{ kind: shell, cmds: [\"echo {{{{ workload.greeting }}}}:{{{{ workload.n }}}}\"] }}\n"
+        ),
+    )
+    .unwrap();
+    let pb = write(
+        &dir,
+        &format!(
+            r#"workload:
+  who: world
+workflow:
+  - step: start
+    args:
+      greeting: "hi-{{{{ workload.who }}}}"
+      n: 3
+    tool:
+      kind: playbook
+      path: "{child}"
+      return_result: true
+"#,
+            child = child.display()
+        ),
+    );
+    let o = run_ok(pb);
+    assert_eq!(result(&o, "start"), "hi-world:3");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Where the server does not read step `args` (a kind with no input, a tool
+/// that sets its own input, a pipeline), the local runtime does not either,
+/// and says so instead of dropping it silently.  `--strict` refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_args_the_tool_does_not_read_are_findings() {
+    let dir = scratch("step-args-unread");
+    let child = dir.join("child.yaml");
+    std::fs::write(
+        &child,
+        format!(
+            "{HEAD}workflow:\n  - step: start\n    tool: {{ kind: shell, cmds: [\"echo {{{{ workload.k }}}}\"] }}\n"
+        ),
+    )
+    .unwrap();
+    let pb = write(
+        &dir,
+        &format!(
+            r#"workflow:
+  - step: start
+    args: {{ k: from-step }}
+    tool: {{ kind: shell, cmds: ["echo [{{{{ k }}}}]"] }}
+    next: own
+  - step: own
+    args: {{ k: from-step }}
+    tool:
+      kind: playbook
+      path: "{child}"
+      input: {{ k: from-tool }}
+      return_result: true
+    next: piped
+  - step: piped
+    args: {{ k: from-step }}
+    tool:
+      - name: only
+        kind: shell
+        cmds: ["echo [{{{{ k }}}}]"]
+"#,
+            child = child.display()
+        ),
+    );
+    let out = noetl(&dir, &["run", "-r", "local", pb.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let lines = dialect_lines(&stderr);
+    assert_eq!(lines.len(), 3, "{stderr}");
+    assert!(
+        lines[0].contains("step 'start': step `args` is not read by `kind: shell`"),
+        "{stderr}"
+    );
+    assert!(
+        lines[1].contains("step 'own': step `args` is ignored because the tool sets its own `input`"),
+        "{stderr}"
+    );
+    assert!(
+        lines[2].contains("step 'piped': step `args` does not reach the tasks of a tool pipeline"),
+        "{stderr}"
+    );
+
+    // Behaviour matches the server: nothing reads the step args.
+    let o = run_ok(pb.clone());
+    assert_eq!(result(&o, "start"), "[{{ k }}]");
+    assert_eq!(result(&o, "own"), "from-tool");
+    let piped: serde_json::Value = serde_json::from_str(result(&o, "piped")).unwrap();
+    assert_eq!(piped, serde_json::json!({"only": "[{{ k }}]"}));
+
+    let out = noetl(&dir, &["run", "-r", "local", "--strict", pb.to_str().unwrap()]);
+    assert!(!out.status.success());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// --------------------------------------------------------------------------
 // set
 // --------------------------------------------------------------------------
 

@@ -30,6 +30,11 @@
 //!      they stay CLI-only. The core sees a `noop` placeholder; the full
 //!      config is kept in [`LocalPlaybook::tools`].
 //!
+//!    Step `args:` (canonical) stays in the document and, as on the server,
+//!    becomes the tool's own input when the tool sets none ([`bind_step_args`];
+//!    a finding where no tool reads it). Step `input:` is not an alias of it:
+//!    it binds `input.<key>` template variables, which `args` never did.
+//!
 //!    Step `vars:` is left in the document: the core parses and ignores it
 //!    (server semantics) and the local runtime still applies it during the
 //!    window.
@@ -375,7 +380,9 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                             step: Some(label.clone()),
                             path: format!("{path}.input"),
                             message: "step-level `input` is applied by the local runtime only; the server ignores \
-                                      it. Put inputs on the tool (`tool: {input: ...}`) or write variables with `set`"
+                                      it. It binds `input.<key>` template variables for the step, which step \
+                                      `args` does not do (step `args` is the tool's input). Put inputs on the tool \
+                                      (`tool: {input: ...}`) or write variables with `set`"
                                 .to_string(),
                         });
                         step_input.insert(label.clone(), m);
@@ -451,8 +458,16 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                 }
             }
 
-            // tool decode (single or pipeline), local-only kinds -> noop placeholder
+            // step args: the tool's input, with the server's semantics
+            let step_args = map.get("args").cloned();
             let tool_val = map.get_mut("tool").expect("tool was inserted above");
+            if let Some(args @ Value::Mapping(_)) = &step_args {
+                if let Some(finding) = bind_step_args(&label, &path, args, tool_val, &mut changed) {
+                    warnings.push(finding);
+                }
+            }
+
+            // tool decode (single or pipeline), local-only kinds -> noop placeholder
             match decode_step_tool(&label, &path, tool_val, &local_only, &mut changed) {
                 Ok((t, mut bad)) => {
                     unsupported.append(&mut bad);
@@ -758,6 +773,82 @@ fn decode_step_tool(
             describe_yaml(other)
         )]),
     }
+}
+
+/// Step-level `args:` with the server's semantics.
+///
+/// The server does not render step `args` into the context: it ships the map
+/// with the command (`command.issued` `context.args`), and the worker copies
+/// it into the tool config as the tool's own `args` (its input; `input:` is
+/// the same `ToolSpec` field) when the tool does not set one (noetl/worker
+/// `executor/command.rs`). The tool then renders and reads it like an input it
+/// declared itself. So, locally:
+///
+/// - a single tool with an input map and none of its own gets the step `args`
+///   as that input: `kind: playbook` (`input`, the child's workload), `kind:
+///   mcp` (`arguments`), `kind: rhai` (`args`, values as strings, the local
+///   rhai tool's type);
+/// - a tool that sets its own input keeps it, and the step `args` is ignored,
+///   as on the server (finding);
+/// - kinds with no input map (`shell`, `http`, `duckdb`, ...) and tool
+///   pipelines (`task_sequence` reads each task's own `input:`) do not read it,
+///   here or on the server (finding).
+///
+/// Returns the finding, if any. Mutates `tool_val` (and sets `changed`) only
+/// when the step `args` becomes the tool's input.
+fn bind_step_args(label: &str, path: &str, args: &Value, tool_val: &mut Value, changed: &mut bool) -> Option<Finding> {
+    let no_effect = |message: String| Finding {
+        rule: RULE_NO_EFFECT,
+        step: Some(label.to_string()),
+        path: format!("{path}.args"),
+        message,
+    };
+    let Value::Mapping(tool) = tool_val else {
+        return Some(no_effect(
+            "step `args` does not reach the tasks of a tool pipeline (here and on the server); give each task its \
+             own `input:`"
+                .to_string(),
+        ));
+    };
+    let kind = tool.get("kind").and_then(Value::as_str).unwrap_or_default().to_string();
+    // (field the input goes to, fields that already count as the tool's input)
+    let (field, own): (&str, &[&str]) = match kind.as_str() {
+        "playbook" => ("input", &["input", "args"]),
+        "mcp" => ("arguments", &["arguments", "args"]),
+        "rhai" => ("args", &["args"]),
+        _ => {
+            return Some(no_effect(format!(
+                "step `args` is not read by `kind: {kind}` (here and on the server): the step `args` map becomes \
+                 the tool's input, and this kind takes none. Reference the values in the tool directly, or write \
+                 them with `set` on an earlier step"
+            )))
+        }
+    };
+    if let Some(have) = own.iter().find(|k| tool.contains_key(**k)) {
+        return Some(no_effect(format!(
+            "step `args` is ignored because the tool sets its own `{have}` (the server does the same); merge them \
+             into the tool's `{have}`"
+        )));
+    }
+    let value = if kind == "rhai" {
+        let mut m = Mapping::new();
+        for (k, v) in args.as_mapping().into_iter().flatten() {
+            let s = match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                Value::Null => String::new(),
+                other => serde_json::to_string(other).unwrap_or_default(),
+            };
+            m.insert(k.clone(), Value::String(s));
+        }
+        Value::Mapping(m)
+    } else {
+        args.clone()
+    };
+    tool.insert(key(field), value);
+    *changed = true;
+    None
 }
 
 fn kind_of(spec: &Value) -> String {
