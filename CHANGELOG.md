@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [8.0.1](https://github.com/noetl/cli/compare/v8.0.0...v8.0.1) (2026-12-05)
+
+### Bug Fixes
+
+* **executor:** bump noetl-executor to 0.17.0 for the typed case then-block API ([a878050](https://github.com/noetl/cli/commit/a878050e7e81601b5041c81271823ac74c6b8b50))
+* **local:** keep line/column in playbook parse errors after the shell alias merge ([c6757a1](https://github.com/noetl/cli/commit/c6757a10c49eba354b0d4bfdf6d0f8051691557d)), closes [noetl/cli#122](https://github.com/noetl/cli/issues/122) [#126](https://github.com/noetl/cli/issues/126)
+* **local:** review r2: strict case entries, refuse pipe: null, typed args in schema ([f619f14](https://github.com/noetl/cli/commit/f619f142c5669f2fa0ee2229fd7997e453956968)), closes [#5](https://github.com/noetl/cli/issues/5)
+* **local:** review r3: case unknown keys warn, case targets checked at load, schema matches ([34dc6e4](https://github.com/noetl/cli/commit/34dc6e4e8e828aa30611c50c0dd072cb2be5a2c0))
+* **local:** review r4: quiet beats verbose in case runs; schema refuses pipe ([8ddb07e](https://github.com/noetl/cli/commit/8ddb07e82716f02cdb14e0e5b79be9529d70f5b8))
+* **local:** review r7: removal in 9.0.0; locations survive the shim; else routes once ([bee9d40](https://github.com/noetl/cli/commit/bee9d402fcfe0f31c17545898befc32b59b409c3))
+* **local:** review r8: non-string unknown keys warn; case pipe guidance; vars timeline ([59d2bc2](https://github.com/noetl/cli/commit/59d2bc2dbf5c623a5b9a63e735d9f2daf0f5661d))
+* **local:** review: strict case routes, recursive empty-route checks, minItems in the schema ([12a0eed](https://github.com/noetl/cli/commit/12a0eed01b3895d41894e92dff8964d0df6cccaf)), closes [#5](https://github.com/noetl/cli/issues/5)
+* **local:** route case then-lists and reject malformed then blocks at load time ([cbf5fde](https://github.com/noetl/cli/commit/cbf5fde6f411ade1edd8ff961e605b747ac6dc88))
+* **schema:** review r5: case schema mirrors parser dispatch ([59fd46e](https://github.com/noetl/cli/commit/59fd46e0e6a78aee843781062df8f51615f0746e))
+
 ## [8.0.0](https://github.com/noetl/cli/compare/v7.0.0...v8.0.0) (2026-12-05)
 
 ### ⚠ BREAKING CHANGES
