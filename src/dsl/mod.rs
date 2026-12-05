@@ -654,6 +654,11 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
             });
             continue;
         }
+        // Step `spec.timeout` / `spec.on_error`: the local-runtime finding
+        // below covers them, once (review r5 #5).
+        if w.rule == noetl_orchestrate_core::parse::RULE_IGNORED_FIELD && is_step_spec_unread_path(&w.path) {
+            continue;
+        }
         warnings.push(w.into());
     }
     if synthetic_start {
@@ -690,7 +695,10 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                         rule: RULE_LOCAL_RUNTIME,
                         step: Some(step.step.clone()),
                         path: format!("{path}.spec.{field}"),
-                        message: format!("step `spec.{field}` is not applied by the local runtime"),
+                        message: format!(
+                            "step `spec.{field}` is not applied by the local runtime (nor by the server: no \
+                             runtime reads it)"
+                        ),
                     });
                 }
             }
@@ -710,6 +718,17 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
         executor,
         warnings,
     })
+}
+
+/// `workflow[<i>].spec.timeout` / `workflow[<i>].spec.on_error`.
+fn is_step_spec_unread_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("workflow[") else {
+        return false;
+    };
+    let Some((idx, field)) = rest.split_once("].spec.") else {
+        return false;
+    };
+    idx.chars().all(|c| c.is_ascii_digit()) && matches!(field, "timeout" | "on_error")
 }
 
 /// Decode a step's `tool:` into the local typed config.

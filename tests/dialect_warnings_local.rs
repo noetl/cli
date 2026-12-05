@@ -213,6 +213,37 @@ fn strict_flag_refuses_before_any_step_runs() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Step `spec.timeout` / `spec.on_error`: one finding each, not one from the
+/// core parser plus one from the CLI (review r5 #5); `--strict` refuses two.
+#[test]
+fn step_timeout_and_on_error_are_reported_once_each() {
+    let dir = scratch("spec-once");
+    let mut yaml = header("dialect_spec_once", &dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str("    spec:\n      timeout: 30\n      on_error: continue\n");
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+
+    let out = noetl_run(&dir, &pb, &[], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run failed:\n{stderr}");
+    let lines = dialect_lines(&stderr);
+    assert_eq!(lines.len(), 2, "dialect lines:\n{}", lines.join("\n"));
+    for field in ["timeout", "on_error"] {
+        let n = lines.iter().filter(|l| l.contains(&format!("spec.{field}"))).count();
+        assert_eq!(n, 1, "spec.{field} reported {n} times:\n{stderr}");
+    }
+
+    std::fs::remove_file(dir.join("STARTED")).ok();
+    let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
+    assert!(stderr.contains("refuses 2 construct(s)"), "{stderr}");
+    assert!(!dir.join("STARTED").exists(), "a step ran before the strict check");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn strict_builder_refuses_in_process_even_when_quiet() {
     let dir = scratch("strict-builder");
