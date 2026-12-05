@@ -25,7 +25,7 @@
 //!   `Tool::Provider` step — the same builder the worker dispatch uses.
 
 use anyhow::{bail, Context, Result};
-use noetl_executor::playbook::{Playbook, Tool};
+use noetl_executor::playbook::Tool;
 use noetl_executor::tools_bridge::to_tools_config;
 use noetl_tools::context::ExecutionContext as ToolsExecutionContext;
 use noetl_tools::registry::{AuthConfig, AuthType, Tool as ToolsRegistryTool, ToolConfig};
@@ -127,9 +127,15 @@ pub struct ProviderCommonArgs {
     /// templated step fields resolve.
     #[arg(long)]
     pub workload: Option<String>,
-    /// Emit machine-readable JSON instead of a table.
+    /// Emit machine-readable JSON instead of a table.  Like `noetl run
+    /// --json`, it also silences the playbook's `warning[dialect]:` lines.
     #[arg(long)]
     pub json: bool,
+    /// Refuse the playbook, before any provider call, if the playbook loader
+    /// reports any finding (an unknown key, a deprecated construct, ...),
+    /// exactly as `noetl run --strict` does.  Same as NOETL_LOCAL_STRICT=1.
+    #[arg(long)]
+    pub strict: bool,
 }
 
 /// One declared provider resource, lifted out of the playbook.
@@ -160,7 +166,7 @@ pub async fn run(client: &Client, command: ProviderCommand) -> Result<()> {
 
 /// `plan` — dry-run every declared resource, print the `would_call`.
 async fn plan(common: &ProviderCommonArgs) -> Result<()> {
-    let resources = load_resources(&common.playbook)?;
+    let resources = load_resources(common)?;
     let ctx = build_context(common)?;
     let tool = ProviderTool::new();
 
@@ -205,7 +211,7 @@ async fn plan(common: &ProviderCommonArgs) -> Result<()> {
 
 /// `drift` — last-known-desired vs live actual, per resource.
 async fn drift(client: &Client, common: &ProviderCommonArgs, auth_token: Option<String>) -> Result<()> {
-    let resources = load_resources(&common.playbook)?;
+    let resources = load_resources(common)?;
     let ctx = build_context(common)?;
     let model = load_ownership_model(client, common).await?;
     let tool = ProviderTool::new();
@@ -279,7 +285,7 @@ async fn drift(client: &Client, common: &ProviderCommonArgs, auth_token: Option<
 /// `orphans` — owned-but-undeclared resources for the stack + cross-stack
 /// conflicts.
 async fn orphans(client: &Client, common: &ProviderCommonArgs) -> Result<()> {
-    let resources = load_resources(&common.playbook)?;
+    let resources = load_resources(common)?;
     let ctx = build_context(common)?;
     let facts = load_facts(client, common).await?;
     let model = provider_state::fold_facts(&facts);
@@ -346,7 +352,7 @@ async fn adopt(
     apply: bool,
     confirm: Option<String>,
 ) -> Result<()> {
-    let resources = load_resources(&common.playbook)?;
+    let resources = load_resources(common)?;
     let target = pick_target(&resources, step.as_deref())?;
     let ctx = build_context(common)?;
     let model = load_ownership_model_offline_or_server(common).await?;
@@ -414,14 +420,30 @@ async fn adopt(
 // ---------------------------------------------------------------------------
 
 /// Parse a playbook and lift out its `kind: provider` steps.
-fn load_resources(path: &Path) -> Result<Vec<DeclaredResource>> {
+///
+/// The loader's findings are reported exactly as `noetl run` reports them
+/// ([`crate::playbook_runner::surface_findings`]): `warning[dialect]:` lines on
+/// stderr (silenced by `--json`), or, with `--strict` / NOETL_LOCAL_STRICT=1,
+/// an error before any provider call.
+fn load_resources(common: &ProviderCommonArgs) -> Result<Vec<DeclaredResource>> {
+    let path = common.playbook.as_path();
     let content = std::fs::read_to_string(path).with_context(|| format!("reading playbook {}", path.display()))?;
-    let pb: Playbook =
-        serde_yaml::from_str(&content).with_context(|| format!("parsing playbook {}", path.display()))?;
+    // The same loader `noetl run --runtime local` uses (shared core parse +
+    // local transition shim); `provider` is a CLI-only kind it keeps.
+    let mut pb = crate::dsl::load_local(&content)
+        .map_err(|rej| anyhow::anyhow!("parsing playbook {}: {}", path.display(), rej))?;
+    crate::playbook_runner::surface_findings(path, &pb.warnings, common.strict, common.json)?;
     let mut out = Vec::new();
-    for step in pb.workflow {
-        if let Some(tool @ Tool::Provider { .. }) = step.tool {
-            out.push(DeclaredResource { step: step.step, tool });
+    for step in &pb.core.workflow {
+        if let Some(crate::dsl::LocalStepTool::Single {
+            tool: tool @ Tool::Provider { .. },
+            ..
+        }) = pb.tools.remove(&step.step)
+        {
+            out.push(DeclaredResource {
+                step: step.step.clone(),
+                tool,
+            });
         }
     }
     if out.is_empty() {
@@ -720,6 +742,58 @@ fn print_json(v: &serde_json::Value) {
 }
 
 #[cfg(test)]
+mod load_resources_tests {
+    use super::*;
+
+    fn common(playbook: PathBuf, strict: bool) -> ProviderCommonArgs {
+        ProviderCommonArgs {
+            playbook,
+            stack: None,
+            server: None,
+            facts_file: None,
+            facts_out: None,
+            execution: None,
+            endpoint: None,
+            workload: None,
+            json: true,
+            strict,
+        }
+    }
+
+    /// Codex r4 finding 5: the loader's findings are not dropped. An unknown
+    /// provider key loads (a warning) by default and is refused in strict
+    /// mode, with the same `error[dialect]:` report `noetl run --strict` gives.
+    #[test]
+    fn unknown_provider_key_warns_and_strict_refuses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pb = dir.path().join("pb.yaml");
+        std::fs::write(
+            &pb,
+            "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: {name: t}\nworkflow:\n  - step: start\n    \
+             tool: {kind: provider, provider: gcp, action: noop, bogus_key: 1}\n",
+        )
+        .unwrap();
+        // The finding exists (it is what gets surfaced).
+        let loaded = crate::dsl::load_local(&std::fs::read_to_string(&pb).unwrap()).unwrap();
+        assert!(
+            loaded.warnings.iter().any(|w| w.to_string().contains("bogus_key")),
+            "{:?}",
+            loaded.warnings
+        );
+
+        let ok = load_resources(&common(pb.clone(), false)).expect("default mode warns, does not refuse");
+        assert_eq!(ok.len(), 1);
+
+        let err = load_resources(&common(pb, true))
+            .err()
+            .expect("strict refuses")
+            .to_string();
+        assert!(err.contains("error[dialect]:") && err.contains("strict mode"), "{err}");
+        assert!(err.contains("bogus_key"), "{err}");
+    }
+}
+
+#[cfg(test)]
 mod facts_sink_tests {
     use super::*;
 
@@ -795,6 +869,7 @@ mod facts_sink_tests {
             endpoint: None,
             workload: None,
             json: false,
+            strict: false,
         };
         maybe_append_applied_fact(&common, &planned_data).unwrap();
         let after = std::fs::read_to_string(&path).unwrap();
@@ -847,6 +922,7 @@ mod facts_sink_tests {
             endpoint: None,
             workload: None,
             json: false,
+            strict: false,
         };
         let client = Client::new();
         let a = provider_state::fold_facts(&load_facts(&client, &args(&jsonl)).await.unwrap());

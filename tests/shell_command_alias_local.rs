@@ -1,6 +1,7 @@
-//! `tool: { kind: shell, command: ... }` is an alias for `cmds` on the local
-//! runtime. Before, `Tool::Shell` only knew `cmds` (defaulting to empty), so a
-//! `command:` step silently ran nothing (product-fix plan #11).
+//! `tool: { kind: shell, command: ... }` runs on the local runtime, as ONE
+//! process (noetl/tools#126). Before noetl/cli#122, `Tool::Shell` only knew
+//! `cmds` (defaulting to empty), so a `command:` step silently ran nothing
+//! (product-fix plan #11).
 
 use noetl::PlaybookRunner;
 use std::path::PathBuf;
@@ -33,7 +34,7 @@ workflow:
     let outcome = PlaybookRunner::new(path).with_quiet(true).run().unwrap();
     assert_eq!(outcome.status, "ok");
     let out = outcome.step_results.get("start").expect("start step has a result");
-    assert!(out.contains("hi"), "command: alias must run: {out:?}");
+    assert!(out.contains("hi"), "command: must run: {out:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -82,9 +83,32 @@ workflow:
     );
     let err = PlaybookRunner::new(path).with_quiet(true).run().unwrap_err();
     let msg = format!("{err:#}");
-    assert!(
-        msg.contains("step `start`") && msg.contains("`command` and `cmds`"),
-        "{msg}"
+    assert!(msg.contains("step 'start'") && msg.contains("not both"), "{msg}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_command_multiline_is_one_process() {
+    // A variable set on the first line is visible on the second: one script,
+    // not one process per line.
+    let (dir, path) = write(
+        "multiline",
+        r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: multiline }
+workflow:
+  - step: start
+    tool:
+      kind: shell
+      command: |
+        X=one-process
+        echo "$X"
+"#,
+        None,
     );
+    let outcome = PlaybookRunner::new(path).with_quiet(true).run().unwrap();
+    let out = outcome.step_results.get("start").cloned().unwrap_or_default();
+    assert!(out.contains("one-process"), "{out:?}");
     std::fs::remove_dir_all(&dir).ok();
 }

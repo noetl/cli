@@ -3,6 +3,7 @@ kind: Playbook
 metadata: { name: d1_mcp }
 workflow:
   - step: start
+    tool: { kind: noop }
     next: [ { step: call } ]
   - step: call
     tool:

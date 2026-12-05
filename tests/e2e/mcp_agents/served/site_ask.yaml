@@ -15,6 +15,7 @@ metadata:
       card: { name: site-asker, description: Answers questions about the site., version: "1" }
 workflow:
   - step: start
+    tool: { kind: noop }
     next: [ { step: answer } ]
   - step: answer
     tool: { kind: shell, cmds: [ "echo \"site ok ({{ workload.question }}) via $NOETL_E2E_WHO\"" ] }

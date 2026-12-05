@@ -75,6 +75,7 @@ async fn shell_single_command_returns_trimmed_stdout() {
     let vars = empty_vars();
     let bridge = ctx(&vars);
     let tool = Tool::Shell {
+        command: None,
         cmds: CmdsList::Single("echo hello-bridge".into()),
     };
     let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
@@ -88,6 +89,7 @@ async fn shell_multiple_returns_last_command_stdout() {
     let vars = empty_vars();
     let bridge = ctx(&vars);
     let tool = Tool::Shell {
+        command: None,
         cmds: CmdsList::Multiple(vec!["echo first".into(), "echo second".into(), "echo last".into()]),
     };
     let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
@@ -99,6 +101,7 @@ async fn shell_nonzero_exit_propagates_error() {
     let vars = empty_vars();
     let bridge = ctx(&vars);
     let tool = Tool::Shell {
+        command: None,
         cmds: CmdsList::Single("exit 42".into()),
     };
     let err = dispatch_via_registry(&tool, &bridge).await.unwrap_err();
@@ -151,6 +154,7 @@ async fn duckdb_in_memory_select_returns_rows_array() {
     let bridge = ctx(&vars);
     let tool = Tool::DuckDb {
         db: ":memory:".into(),
+        command: None,
         query: Some("SELECT 1 AS id, 'alpha' AS name UNION ALL SELECT 2, 'beta'".into()),
         params: vec![],
     };
@@ -174,6 +178,7 @@ async fn duckdb_in_memory_non_select_returns_status_ok() {
     let bridge = ctx(&vars);
     let tool = Tool::DuckDb {
         db: ":memory:".into(),
+        command: None,
         query: Some("CREATE TABLE t (id INTEGER)".into()),
         params: vec![],
     };
@@ -193,6 +198,7 @@ async fn duckdb_select_empty_result_returns_empty_array() {
     let bridge = ctx(&vars);
     let tool = Tool::DuckDb {
         db: ":memory:".into(),
+        command: None,
         query: Some("SELECT 1 AS id WHERE 1 = 0".into()),
         params: vec![],
     };
@@ -203,6 +209,32 @@ async fn duckdb_select_empty_result_returns_empty_array() {
     let outcome = outcome.unwrap();
     let parsed: serde_json::Value = serde_json::from_str(outcome.result.as_deref().unwrap()).unwrap();
     assert_eq!(parsed.as_array().unwrap().len(), 0);
+}
+
+/// r10 #1: the server grammar, `command:` with typed positional params, runs
+/// on the real engine and binds numbers / booleans / null as such.
+#[tokio::test]
+async fn duckdb_command_with_typed_params_binds_them_typed() {
+    let vars = empty_vars();
+    let bridge = ctx(&vars);
+    let tool = Tool::DuckDb {
+        db: ":memory:".into(),
+        command: Some("SELECT ? AS n, ? AS b, ? AS z, ? AS s, ? AS f".into()),
+        query: None,
+        params: serde_json::from_value(serde_json::json!([41, true, null, "x", 2.5])).unwrap(),
+    };
+    let outcome = dispatch_via_registry(&tool, &bridge).await;
+    if duckdb_engine_absent(&outcome) {
+        return;
+    }
+    let outcome = outcome.unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(outcome.result.as_deref().unwrap()).unwrap();
+    // A string-bound "41" / "true" would come back as a JSON string.
+    assert_eq!(
+        parsed[0],
+        serde_json::json!({"n": 41, "b": true, "z": null, "s": "x", "f": 2.5}),
+        "{parsed}"
+    );
 }
 
 // ---- Bail-loudly paths (§ H.10) -------------------------------------
@@ -285,6 +317,7 @@ async fn shell_does_not_rerender_prerendered_markers() {
     let vars = secret_vars();
     let bridge = ctx(&vars);
     let tool = Tool::Shell {
+        command: None,
         cmds: CmdsList::Single(r#"echo "x {{ workload.secret }} {% if 1 %}y{% endif %}""#.into()),
     };
     let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();

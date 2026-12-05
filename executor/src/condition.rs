@@ -29,8 +29,147 @@ use std::collections::HashMap;
 /// Variable references are substituted from the supplied `variables` map
 /// before the comparison is run.
 pub fn evaluate_condition(condition: &str, variables: &HashMap<String, String>) -> Result<bool> {
+    evaluate_expression(condition, variables)
+}
+
+/// Evaluate a step `when:` or transition guard as written in the playbook,
+/// rendering it exactly once, as the server does (orchestrate-core
+/// `TemplateRenderer::evaluate_condition`: render, then truthiness).
+///
+/// - No `{{ }}`: the text is an expression; identifiers are substituted once
+///   ([`evaluate_condition`]).
+/// - One whole `{{ token }}` the template renderer resolves (`{{ a }}`,
+///   `{{ x | lower }}`, `{{ step.result }}`): the value is the result, checked
+///   for truthiness only.  It is never read as an expression, so a value that
+///   names another variable (`a: b`) is the string `b`, truthy (review r9 #1).
+/// - One whole `{{ name }}` / `{{ a.b }}` that nothing binds: undefined, which
+///   the server (minijinja chainable undefined) renders as `""`, so FALSE
+///   (review r11 #1).  Raw text without `{{ }}` is not affected.
+/// - One whole `{{ expression }}` the renderer leaves alone
+///   (`{{ a == 'x' }}`): evaluated with identifiers substituted once.
+/// - Template tokens mixed with text (`{{ a }} == 'x'`,
+///   [`is_mixed_template_guard`]): as on the server, the whole string is
+///   rendered and the TEXT is checked for truthiness; the text outside the
+///   tokens is never evaluated as an expression (review r10 #2).  So with
+///   `a: b`, `{{ a }} == 'false'` renders `b == 'false'`, which is true.  A
+///   token the renderer resolves is its value, an unbound name renders `""`,
+///   any other token is evaluated as an expression and renders `true` /
+///   `false`.  The CLI reports such a
+///   guard as a `local_runtime` finding (`--strict` refuses it).
+pub fn evaluate_guard(
+    guard: &str,
+    variables: &HashMap<String, String>,
+    step_results: &HashMap<String, String>,
+) -> Result<bool> {
+    let trimmed = guard.trim();
+    if !trimmed.contains("{{") {
+        return evaluate_condition(trimmed, variables);
+    }
+    if !is_mixed_template_guard(trimmed) {
+        let (value, count) =
+            crate::template::render_template_tokens_with(trimmed, variables, step_results, &|v| Some(v.to_string()))
+                .expect("identity wrap never refuses");
+        return if count == 1 {
+            Ok(is_truthy_text(&value))
+        } else if is_undefined_path(trimmed, variables, step_results) {
+            Ok(false)
+        } else {
+            evaluate_condition(trimmed, variables)
+        };
+    }
+    Ok(is_truthy_text(&render_mixed_guard(trimmed, variables, step_results)?))
+}
+
+/// A `{{ name }}` / `{{ a.b.c }}` token naming a plain identifier path that
+/// nothing in the local context binds.  The server renders it with
+/// minijinja's chainable undefined, i.e. `""` (falsy), so it is never read as
+/// an expression: as bare text, `missing` would be truthy (review r11 #1).
+/// The literals `true` / `false` / `none` (either case) are not names.
+fn is_undefined_path(token: &str, variables: &HashMap<String, String>, step_results: &HashMap<String, String>) -> bool {
+    let Some(inner) = token
+        .trim()
+        .strip_prefix("{{")
+        .and_then(|t| t.strip_suffix("}}"))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    let is_path = !inner.is_empty()
+        && inner.split('.').enumerate().all(|(i, seg)| {
+            let mut chars = seg.chars();
+            match chars.next() {
+                Some(c) if c.is_ascii_alphabetic() || c == '_' || (i > 0 && c.is_ascii_digit()) => {
+                    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+                }
+                _ => false,
+            }
+        });
+    if !is_path || matches!(inner, "true" | "True" | "false" | "False" | "none" | "None") {
+        return false;
+    }
+    let bound_result = inner
+        .strip_suffix(".result")
+        .is_some_and(|step| step_results.contains_key(step));
+    !variables.contains_key(inner) && !bound_result
+}
+
+/// A guard with template tokens AND other text (`{{ a }} == 'x'`,
+/// `{{ a }}{{ b }}`): not one whole `{{ ... }}`.  The server renders it and
+/// checks the rendered text for truthiness, so any comparison outside the
+/// braces is text, almost always true.
+pub fn is_mixed_template_guard(guard: &str) -> bool {
+    let t = guard.trim();
+    t.contains("{{") && !(t.starts_with("{{") && t.ends_with("}}") && t.matches("{{").count() == 1)
+}
+
+/// Render every `{{ ... }}` token of a mixed guard once: a token the template
+/// renderer resolves is its value, any other is evaluated as an expression
+/// (`true` / `false`).  Text outside the tokens is kept as written.
+fn render_mixed_guard(
+    guard: &str,
+    variables: &HashMap<String, String>,
+    step_results: &HashMap<String, String>,
+) -> Result<String> {
+    let mut out = String::with_capacity(guard.len());
+    let mut rest = guard;
+    while let Some(start) = rest.find("{{") {
+        let Some(len) = rest[start..].find("}}").map(|e| e + 2) else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let token = &rest[start..start + len];
+        let (value, count) =
+            crate::template::render_template_tokens_with(token, variables, step_results, &|v| Some(v.to_string()))
+                .expect("identity wrap never refuses");
+        if count == 1 {
+            out.push_str(&value);
+        } else if !is_undefined_path(token, variables, step_results) {
+            // (An undefined name renders as "" on the server: review r11 #1.)
+            out.push_str(if evaluate_condition(token, variables)? {
+                "true"
+            } else {
+                "false"
+            });
+        }
+        rest = &rest[start + len..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// The server's truthiness of a rendered value (see [`eval_clause`]).
+fn is_truthy_text(value: &str) -> bool {
+    !matches!(
+        value.trim().to_lowercase().as_str(),
+        "" | "false" | "0" | "no" | "none" | "null" | "off" | "{}" | "[]"
+    )
+}
+
+/// [`evaluate_condition`].
+fn evaluate_expression(condition: &str, variables: &HashMap<String, String>) -> Result<bool> {
     // Extract content from {{ ... }} if present.
-    let expression = if condition.trim().starts_with("{{") && condition.trim().ends_with("}}") {
+    let templated = condition.trim().starts_with("{{") && condition.trim().ends_with("}}");
+    let expression = if templated {
         condition
             .trim()
             .strip_prefix("{{")
@@ -62,16 +201,26 @@ pub fn evaluate_condition(condition: &str, variables: &HashMap<String, String>) 
     // broken lexicographically.  A longer name is therefore always substituted
     // before any name that is a prefix of it, and the same inputs now always
     // produce the same expression.
-    let mut keys: Vec<&String> = variables.keys().collect();
-    keys.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.as_str().cmp(b.as_str())));
-    let mut rendered = expression.to_string();
-    for key in keys {
-        // The value is data, not syntax. Quote it so an `and` / `or` inside
-        // the value (for example `land and sea`) is not read as an operator.
-        // A value that already contains a quote is left bare: wrapping it
-        // would end the atom at that quote.
-        rendered = rendered.replace(key, &quote_substituted(&variables[key]));
+    //
+    // noetl/cli#127 (Codex r3): the substring `replace` itself is gone.  With
+    // workload keys bound bare, as on the server (`a`, `b`, `out`, ...), a
+    // substring pass rewrote the `a` inside `and` and the text inside quoted
+    // literals.  Only a whole identifier token outside quotes is substituted
+    // now; an exact key match makes the longest-first order moot.
+    if let Some(op) = relational_operator(expression, templated) {
+        anyhow::bail!(
+            "condition `{expression}`: the relational operator `{op}` is not supported by the local runtime's \
+             condition evaluator (it would be read as a truthy check). Use `==`, `!=` or `in`, or run the \
+             playbook with --runtime distributed"
+        );
     }
+    let rendered = substitute_variables(expression, variables).map_err(|name| {
+        anyhow::anyhow!(
+            "condition `{expression}`: the value of `{name}` contains both a single and a double quote, so \
+             the local runtime's condition evaluator cannot embed it as data safely. Remove one quote kind \
+             from the value, or run the playbook with --runtime distributed"
+        )
+    })?;
 
     // noetl/cli#112 — a compound `and` / `or` used to fall out of the single
     // comparison arms below (splitting `a == "x" and b == "y"` on `==` yields
@@ -149,18 +298,180 @@ fn eval_clause(rendered: &str) -> bool {
     // same way as the server, so one playbook could take different branches in
     // `--runtime local` and on a cluster.  That divergence is a defect in its
     // own right.
-    let value = strip_quotes(rendered).trim().to_lowercase();
-    !matches!(
-        value.as_str(),
-        "" | "false" | "0" | "no" | "none" | "null" | "off" | "{}" | "[]"
-    )
+    is_truthy_text(&strip_quotes(rendered))
 }
 
-fn quote_substituted(value: &str) -> String {
-    if value.contains('"') || value.contains('\'') {
-        value.to_string()
+/// Words of the expression language, never variable references.
+const KEYWORDS: &[&str] = &["and", "or", "not", "in", "is"];
+
+/// Replace every variable reference with its quoted value.  A reference is a
+/// whole identifier token (`[A-Za-z_][A-Za-z0-9_.]*`, not preceded by an
+/// identifier character) outside quoted literals whose text is exactly a key
+/// of `variables`.  Anything else is left as written.
+///
+/// Errors with the variable name when a value cannot be quoted as data (see
+/// [`quote_substituted`]).
+fn substitute_variables(expr: &str, variables: &HashMap<String, String>) -> std::result::Result<String, String> {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+    let mut out = String::with_capacity(expr.len());
+    let mut quote: Option<char> = None;
+    let mut prev: Option<char> = None;
+    let mut chars = expr.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else if c == '\'' || c == '"' {
+            quote = Some(c);
+        } else if (c.is_ascii_alphabetic() || c == '_') && !prev.is_some_and(ident) {
+            let mut end = i + c.len_utf8();
+            while let Some(&(j, d)) = chars.peek() {
+                if !ident(d) {
+                    break;
+                }
+                end = j + d.len_utf8();
+                chars.next();
+            }
+            let token = &expr[i..end];
+            match variables.get(token) {
+                // The value is data, not syntax. Quote it so an `and` / `or`
+                // or a quote inside the value (for example `land and sea`,
+                // `'x' or true`) is never read as an operator (review r5 #4).
+                Some(v) if !KEYWORDS.contains(&token) => {
+                    out.push_str(&quote_substituted(v).ok_or_else(|| token.to_string())?)
+                }
+                _ => out.push_str(token),
+            }
+            prev = token.chars().next_back();
+            continue;
+        }
+        out.push(c);
+        prev = Some(c);
+    }
+    Ok(out)
+}
+
+/// A relational operator (`<`, `>`, `<=`, `>=`) outside quoted literals.  The
+/// evaluator has no ordering comparisons; without this check `x > 5` fell
+/// through to the truthy test and was always true.
+///
+/// In a `{{ ... }}` expression (`templated`) every unquoted `<` / `>` is an
+/// operator, `{{ n>5 }}` included (review r5 #3).
+///
+/// Raw text that is not a template may be a rendered value that is markup
+/// (`<html>`, `<b>x</b>`), so there an operator is recognised in two shapes
+/// only (review r8 #1):
+///
+/// - spaced: an unquoted `<`, `>`, `<=` or `>=` with whitespace on both sides,
+///   anywhere in the text (`n > 5`, `a == 'x' and n >= 1`);
+/// - compact: a whole clause (after splitting on top-level `and` / `or`, and
+///   removing a leading `not` and wrapping parentheses) that is exactly
+///   `<operand><op><operand>`, where an operand is an identifier
+///   (`[A-Za-z_][A-Za-z0-9_.]*`), a number (`-?digits[.digits]`) or a quoted
+///   literal: `n>5`, `n>=5`, `a<b`, `x.y<='z'`.
+///
+/// Markup never has that compact shape: a tag starts with `<` (no left
+/// operand) and closes with `>` (`<html>`), and `x<br>` or `a<b>c` leave text
+/// after the right operand.  A rendered value that is literally `a<b` is
+/// refused; that is loud, never a silently-true branch.
+fn relational_operator(expr: &str, templated: bool) -> Option<&'static str> {
+    if !templated {
+        if let Some(op) = compact_relational_clause(expr) {
+            return Some(op);
+        }
+    }
+    let mut quote: Option<char> = None;
+    for (i, c) in expr.char_indices() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            quote = Some(c);
+            continue;
+        }
+        if c != '<' && c != '>' {
+            continue;
+        }
+        let op: &'static str = match (c, expr[i + 1..].starts_with('=')) {
+            ('<', true) => "<=",
+            ('>', true) => ">=",
+            ('<', false) => "<",
+            _ => ">",
+        };
+        let before = expr[..i].chars().next_back();
+        let after = expr[i + op.len()..].chars().next();
+        if templated || (before.is_some_and(char::is_whitespace) && after.is_some_and(char::is_whitespace)) {
+            return Some(op);
+        }
+    }
+    None
+}
+
+/// The operator of the first clause of raw text that is exactly
+/// `<operand><op><operand>` (see [`relational_operator`]).
+fn compact_relational_clause(expr: &str) -> Option<&'static str> {
+    let expr = expr.trim();
+    if let Some(inner) = unwrap_parens(expr) {
+        return compact_relational_clause(inner);
+    }
+    for sep in ["or", "and"] {
+        let parts = split_top_level(expr, sep);
+        if parts.len() > 1 {
+            return parts.iter().find_map(|part| compact_relational_clause(part));
+        }
+    }
+    if let Some(rest) = strip_unary_not(expr) {
+        return compact_relational_clause(rest);
+    }
+    let rest = expr[operand_len(expr)?..].trim_start();
+    let op = ["<=", ">=", "<", ">"].into_iter().find(|op| rest.starts_with(op))?;
+    let rest = rest[op.len()..].trim_start();
+    rest[operand_len(rest)?..].trim().is_empty().then_some(op)
+}
+
+/// Byte length of the identifier, number or quoted literal that starts `s`.
+fn operand_len(s: &str) -> Option<usize> {
+    let first = s.chars().next()?;
+    if first == '\'' || first == '"' {
+        return s[1..].find(first).map(|end| end + 2);
+    }
+    if first.is_ascii_alphabetic() || first == '_' {
+        return Some(
+            s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                .unwrap_or(s.len()),
+        );
+    }
+    let digits = |t: &str| t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+    let sign = usize::from(first == '-');
+    let int = digits(&s[sign..]);
+    if int == 0 {
+        return None;
+    }
+    let mut len = sign + int;
+    if s[len..].starts_with('.') {
+        let frac = digits(&s[len + 1..]);
+        if frac > 0 {
+            len += 1 + frac;
+        }
+    }
+    Some(len)
+}
+
+/// A substituted value as one quoted literal, delimited by the quote kind the
+/// value does not contain (the evaluator has no escapes).  `None` when it
+/// contains both kinds: refusing is the only safe choice until the evaluator
+/// parses escapes.
+fn quote_substituted(value: &str) -> Option<String> {
+    if !value.contains('"') {
+        Some(format!("\"{value}\""))
+    } else if !value.contains('\'') {
+        Some(format!("'{value}'"))
     } else {
-        format!("\"{value}\"")
+        None
     }
 }
 
@@ -775,6 +1086,277 @@ mod tests {
 
     fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// Codex r3: with workload keys bound bare (server shape), a key named
+    /// `a` or `n` must not rewrite the `a` in `and`, the `n` in `not in`, a
+    /// longer name that merely contains it, or text inside a quoted literal.
+    #[test]
+    fn only_whole_identifiers_outside_quotes_are_substituted() {
+        let v = vars(&[
+            ("a", "false"),
+            ("b", "false"),
+            ("n", "x"),
+            ("workload.a", "false"),
+            ("workload.b", "true"),
+        ]);
+        assert!(!evaluate_condition(r#"{{ workload.a == "true" and workload.b == "true" }}"#, &v).unwrap());
+        assert!(evaluate_condition(r#"{{ workload.a == "true" or workload.b == "true" }}"#, &v).unwrap());
+        assert!(!evaluate_condition(r#"{{ a == "true" and b == "false" }}"#, &v).unwrap());
+        assert!(evaluate_condition(r#"{{ n not in ["a", "b"] }}"#, &v).unwrap());
+        assert!(evaluate_condition(r#"{{ "a and b" == "a and b" }}"#, &v).unwrap());
+        assert!(
+            evaluate_condition(r#"{{ banana == banana }}"#, &v).unwrap(),
+            "unknown names stay as written"
+        );
+        assert_eq!(
+            substitute_variables(r#"a == 'a' and ab"#, &v).unwrap(),
+            r#""false" == 'a' and ab"#
+        );
+    }
+
+    /// Codex r3 (ruling 4), r5 #3: `<`, `>`, `<=`, `>=` are not evaluated
+    /// locally, so inside a `{{ ... }}` expression every unquoted one, spaced
+    /// or compact, is a loud error instead of a silently-true truthy check.
+    /// Inside string literals they are data.  Raw text that is not a template
+    /// (a rendered value such as `<html>`) is markup unless the operator
+    /// stands alone between spaces.
+    #[test]
+    fn relational_operators_are_refused_loudly() {
+        let v = vars(&[("n", "3")]);
+        for expr in [
+            "{{ n > 5 }}",
+            "{{ n >= 5 }}",
+            "{{ n < 5 }}",
+            "{{ n <= 5 }}",
+            "{{ n == 'x' and n > 1 }}",
+            "{{ n>5 }}",
+            "{{ n>=5 }}",
+            "{{ n<5 }}",
+            "{{ n<=5 }}",
+            "{{n>5}}",
+            "{{ n == 'x' or n>1 }}",
+            "{{ (n)>(1) }}",
+            "{{ n >5 }}",
+            "{{ n< 5 }}",
+            "n > 5",
+        ] {
+            let err = evaluate_condition(expr, &v).unwrap_err().to_string();
+            assert!(err.contains("relational operator"), "{expr}: {err}");
+            assert!(err.contains("--runtime distributed"), "{expr}: {err}");
+        }
+        // Quoted operators are string data, in either quote kind.
+        assert!(!evaluate_condition("{{ n == '>' }}", &v).unwrap());
+        assert!(!evaluate_condition(r#"{{ n == ">=" }}"#, &v).unwrap());
+        assert!(evaluate_condition("{{ 'a > b' == 'a > b' }}", &v).unwrap());
+        assert!(evaluate_condition("{{ 'a>b' == 'a>b' }}", &v).unwrap());
+        assert!(evaluate_condition(r#"{{ "<b>" in "<b>x</b>" }}"#, &v).unwrap());
+        // Raw, non-template text keeps the markup tolerance.
+        assert!(evaluate_condition("<html>", &v).unwrap());
+    }
+
+    /// Review r8 #1: raw (non-`{{ }}`) compact comparisons are refused like
+    /// the spaced ones: a clause that is exactly `<operand><op><operand>`.
+    #[test]
+    fn raw_compact_relational_operators_are_refused() {
+        let v = vars(&[("n", "3"), ("a", "x"), ("b", "y")]);
+        for (expr, op) in [
+            ("n>5", ">"),
+            ("n>=5", ">="),
+            ("n<5", "<"),
+            ("n<=5", "<="),
+            ("a<b", "<"),
+            ("n >5", ">"),
+            ("n< 5", "<"),
+            ("n>-1", ">"),
+            ("n>1.5", ">"),
+            ("workload.n>=5", ">="),
+            ("'a'<'b'", "<"),
+            ("(n>5)", ">"),
+            ("not n>5", ">"),
+            ("n == '3' and n>1", ">"),
+            ("n == 'x' or (n<1)", "<"),
+        ] {
+            let err = evaluate_condition(expr, &v).unwrap_err().to_string();
+            assert!(err.contains(&format!("relational operator `{op}`")), "{expr}: {err}");
+            assert!(err.contains("--runtime distributed"), "{expr}: {err}");
+        }
+    }
+
+    /// Review r8 #1: raw rendered markup and quoted operators stay data.
+    #[test]
+    fn raw_markup_and_quoted_operators_are_not_relational() {
+        let v = vars(&[("n", "3")]);
+        for expr in [
+            "<html>",
+            "<b>x</b>",
+            "x<br>",
+            "a<b>c",
+            "<p>or</p>",
+            "<div class='a'>",
+            "'n>5'",
+            r#""a<b""#,
+            "n == 'a<b'",
+            r#""<b>" in "<b>x</b>""#,
+            "n<",
+            ">5",
+        ] {
+            assert!(
+                compact_relational_clause(expr).is_none(),
+                "{expr} must not be read as a comparison"
+            );
+            assert!(evaluate_condition(expr, &v).is_ok(), "{expr}");
+        }
+        assert!(evaluate_condition("<b>x</b>", &v).unwrap());
+        assert!(!evaluate_condition("n == 'a<b'", &v).unwrap());
+        assert!(evaluate_condition(r#""<b>" in "<b>x</b>""#, &v).unwrap());
+    }
+
+    /// Review r5 #4: a substituted value is data.  Quotes inside it cannot
+    /// close the literal and inject `or true` (minijinja treats the value as
+    /// data too); a value with both quote kinds is refused, not guessed.
+    #[test]
+    fn substituted_values_cannot_inject_condition_syntax() {
+        let v = vars(&[
+            ("flag", "'x' or true"),
+            ("dq", r#""x" or true"#),
+            ("both", r#"it's "x""#),
+            ("plain", "expected"),
+        ]);
+        assert!(!evaluate_condition("{{ flag == 'expected' }}", &v).unwrap());
+        assert!(!evaluate_condition(r#"{{ dq == "expected" }}"#, &v).unwrap());
+        assert!(evaluate_condition(r#"{{ flag == "'x' or true" }}"#, &v).unwrap());
+        assert!(evaluate_condition(r#"{{ dq == '"x" or true' }}"#, &v).unwrap());
+        assert!(!evaluate_condition("{{ flag != flag }}", &v).unwrap());
+        assert!(evaluate_condition("{{ plain == 'expected' }}", &v).unwrap());
+        assert!(evaluate_condition("{{ 'or' in flag }}", &v).unwrap());
+        assert_eq!(substitute_variables("flag", &v).unwrap(), r#""'x' or true""#);
+        assert_eq!(substitute_variables("dq", &v).unwrap(), r#"'"x" or true'"#);
+
+        let err = evaluate_condition("{{ both == 'x' }}", &v).unwrap_err().to_string();
+        assert!(
+            err.contains("value of `both` contains both a single and a double quote"),
+            "{err}"
+        );
+        assert!(!err.contains("it's"), "the value itself is not echoed: {err}");
+        // A name that is not referenced is never quoted, so it cannot fail.
+        assert!(evaluate_condition("{{ plain == 'expected' }}", &v).unwrap());
+    }
+
+    /// Review r9 #1: a guard is rendered once.  A rendered value that names
+    /// another variable is data (the server renders `{{ a }}` to the string
+    /// `b`, which is truthy), never substituted a second time.
+    #[test]
+    fn guards_are_rendered_exactly_once() {
+        let v = vars(&[
+            ("a", "b"),
+            ("b", "false"),
+            ("workload.a", "b"),
+            ("workload.b", "false"),
+            ("s", "fetch"),
+            ("fetch", "false"),
+        ]);
+        let none = HashMap::new();
+        for guard in ["{{ a }}", "{{ workload.a }}", "{{ s }}", "  {{ a }}  "] {
+            assert!(evaluate_guard(guard, &v, &none).unwrap(), "{guard}");
+        }
+        assert!(!evaluate_guard("{{ b }}", &v, &none).unwrap());
+        // Expressions the renderer leaves alone substitute identifiers once.
+        assert!(evaluate_guard("{{ a == 'b' }}", &v, &none).unwrap());
+        assert!(!evaluate_guard("{{ a == 'false' }}", &v, &none).unwrap());
+        assert!(evaluate_guard("{{a}}", &v, &none).unwrap());
+        // Step results render once too.
+        let results = vars(&[("prev", "b")]);
+        assert!(evaluate_guard("{{ prev.result }}", &v, &results).unwrap());
+        // Raw (non-template) conditions keep the earlier rules.
+        assert!(!evaluate_guard("b", &v, &none).unwrap());
+        assert!(evaluate_guard("a == 'b'", &v, &none).unwrap());
+        let err = evaluate_guard("n>5", &v, &none).unwrap_err().to_string();
+        assert!(err.contains("relational operator `>`"), "{err}");
+        // A whole-token guard is a plain value: no quoting needed.
+        let q = vars(&[("both", r#"it's "x""#)]);
+        assert!(evaluate_guard("{{ both }}", &q, &none).unwrap());
+    }
+
+    /// Review r10 #2: a guard mixing template tokens with text follows the
+    /// server (orchestrate-core `evaluate_condition`): the whole string is
+    /// rendered and the rendered TEXT is checked for truthiness.  The
+    /// comparison outside the braces is never evaluated.
+    #[test]
+    fn mixed_template_guards_follow_server_render_then_truthiness() {
+        let v = vars(&[("a", "b"), ("b", "false"), ("e", ""), ("z", "0")]);
+        let none = HashMap::new();
+        // Server: `b == 'false'`, `b == 'b'`, `b == b`, `b > 5`: non-empty, true.
+        for guard in [
+            "{{ a }} == 'false'",
+            "{{ a }} == 'b'",
+            "{{ a }} == b",
+            "{{ a }} > 5",
+            "{{ b }} == 'true'",
+            "{{ b }} and {{ b }}",
+        ] {
+            assert!(is_mixed_template_guard(guard), "{guard}");
+            assert!(evaluate_guard(guard, &v, &none).unwrap(), "{guard}");
+        }
+        // Rendered text that is falsy as a whole: false, as on the server.
+        assert!(!evaluate_guard("{{ e }}{{ e }}", &v, &none).unwrap());
+        assert!(!evaluate_guard("{{ e }} {{ z }}", &v, &none).unwrap(), "`0` after trim");
+        assert!(!evaluate_guard("{{ b }}{{ e }}", &v, &none).unwrap());
+        // A value with quotes is data in rendered text, never an error.
+        let q = vars(&[("flag", "'x' or true"), ("both", r#"it's "x""#)]);
+        assert!(evaluate_guard("{{ flag }} == 'expected'", &q, &none).unwrap());
+        assert!(evaluate_guard("{{ both }} == 'x'", &q, &none).unwrap());
+        // An expression token renders its value: `true` here, non-empty text.
+        assert!(evaluate_guard("{{ a == 'b' }}{{ e }}", &v, &none).unwrap());
+        // Whole-token guards are not mixed.
+        for guard in ["{{ a }}", "  {{ a == 'b' }} ", "a == 'b'"] {
+            assert!(!is_mixed_template_guard(guard), "{guard}");
+        }
+    }
+
+    /// Review r11 #1 (owner decision): an unbound name in a guard is undefined,
+    /// which the server renders as `""`: false, whole token or mixed.
+    #[test]
+    fn unbound_guard_names_are_undefined_like_the_server() {
+        let v = vars(&[("t", "yes"), ("f", "false"), ("o.k", "1")]);
+        let results = vars(&[("prev", "done")]);
+        for guard in [
+            "{{ missing }}",
+            "{{missing}}",
+            "{{ missing.x }}",
+            "{{ o.k.deeper }}",
+            "{{ nope.result }}",
+            "{{ _x.y_1.0 }}",
+        ] {
+            assert!(!evaluate_guard(guard, &v, &results).unwrap(), "{guard}");
+        }
+        // Mixed: the undefined token renders "".
+        assert!(!evaluate_guard("{{ missing }}{{ missing.x }}", &v, &results).unwrap());
+        assert!(!evaluate_guard(" {{ missing }} {{ f }} ", &v, &results).unwrap());
+        assert!(evaluate_guard("{{ missing }}{{ t }}", &v, &results).unwrap());
+        assert!(
+            evaluate_guard("{{ missing }} == ''", &v, &results).unwrap(),
+            "text stays"
+        );
+        // Bound values are unchanged, truthy and falsy.
+        assert!(evaluate_guard("{{ t }}", &v, &results).unwrap());
+        assert!(!evaluate_guard("{{ f }}", &v, &results).unwrap());
+        assert!(evaluate_guard("{{t}}", &v, &results).unwrap());
+        assert!(evaluate_guard("{{ o.k }}", &v, &results).unwrap());
+        assert!(evaluate_guard("{{ prev.result }}", &v, &results).unwrap());
+        // Literals are not names.
+        assert!(evaluate_guard("{{ true }}", &v, &results).unwrap());
+        assert!(evaluate_guard("{{ True }}", &v, &results).unwrap());
+        assert!(!evaluate_guard("{{ false }}", &v, &results).unwrap());
+        assert!(!evaluate_guard("{{ none }}", &v, &results).unwrap());
+        // Expressions keep their rules; raw (non-template) text too.
+        assert!(!evaluate_guard("{{ missing == 'x' }}", &v, &results).unwrap());
+        assert!(evaluate_guard("{{ 1 == 1 }}", &v, &results).unwrap());
+        assert!(
+            evaluate_guard("missing", &v, &results).unwrap(),
+            "raw bare identifier: as before"
+        );
+        assert!(!evaluate_guard("f", &v, &results).unwrap());
     }
 
     #[test]

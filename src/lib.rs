@@ -19,6 +19,7 @@
 mod buffer_cli;
 mod config;
 mod credential_cli;
+pub mod dsl;
 mod instance;
 pub mod local_buffer;
 pub mod local_dialect;
@@ -175,10 +176,11 @@ struct RunArgs {
     #[arg(long)]
     event_buffer: bool,
 
-    /// Local runtime: refuse the playbook, before any step runs, if it uses a
-    /// construct the local runtime ignores or the server does not accept
-    /// (`loop`, step or arc `set`, router-arc `args`, `case`, step `vars`).
-    /// Without it those are `warning[dialect]:` lines on stderr.
+    /// Local runtime: refuse the playbook, before any step runs, if it has any
+    /// dialect finding: a deprecated construct the server rejects (`case`,
+    /// step `vars`, no `start` step, a step without `tool`, legacy
+    /// `{when, then}` next entries), a parallel loop run sequentially, or an
+    /// unknown key. Without it those are `warning[dialect]:` lines on stderr.
     /// Same as NOETL_LOCAL_STRICT=1.
     #[arg(long)]
     strict: bool,
@@ -707,13 +709,17 @@ enum Commands {
     Push(buffer_cli::PushArgs),
     /// Print the JSON Schema for a playbook document
     ///
-    /// Generated from the Rust playbook model in `noetl-executor`, so it
-    /// cannot drift from what the parser accepts. Draft 2020-12. Point an
-    /// editor at the written file for completion and inline documentation
-    /// while authoring playbooks.
+    /// The schema of the shared playbook grammar, from the server's
+    /// `noetl-orchestrate-core` crate (the same parser `noetl run` and the
+    /// server use), with the `mcp` / `agent` kinds open. Draft 2020-12,
+    /// $id https://noetl.ai/schema/v2/playbook.schema.json (the legacy URL
+    /// https://noetl.io/schema/playbook.schema.json serves the same file).
+    /// Point an editor at the written file for completion and inline
+    /// documentation while authoring playbooks.
     ///
-    /// Permissive by design: it describes and completes, it does not reject
-    /// unknown keys, because the parser does not either.
+    /// Permissive like the parser: unknown keys are not rejected (the parser
+    /// warns about them; see `noetl dsl validate`). CLI-only tool kinds
+    /// (provider, auth, sink) are not in it.
     ///
     /// EXAMPLES:
     ///     noetl schema
@@ -723,6 +729,52 @@ enum Commands {
         /// Write the schema here instead of stdout
         #[arg(long, short)]
         output: Option<String>,
+    },
+    /// Check playbooks against the shared playbook grammar
+    #[command(verbatim_doc_comment)]
+    Dsl {
+        #[command(subcommand)]
+        command: DslCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum DslCommand {
+    /// Validate playbooks without running them
+    ///
+    /// Parses each file with the server's parser (`noetl-orchestrate-core`)
+    /// and reports errors and `warning[dialect]` findings. Directories are
+    /// walked for `*.yaml` / `*.yml` files whose `kind` is `Playbook`.
+    ///
+    /// --runtime local        what `noetl run` (local) accepts: the server
+    ///                        grammar plus the transition shim (`case:`,
+    ///                        step `vars`, no `start` step, a step without a
+    ///                        tool) and the CLI-only kinds provider/auth/sink;
+    ///                        the same preflight as `noetl run`, including
+    ///                        `case:` route checks and `executor:` requirements
+    /// --runtime distributed  what the server accepts: shim constructs and
+    ///                        CLI-only kinds are errors
+    ///
+    /// Exits non-zero when any file is invalid. --strict (or
+    /// NOETL_LOCAL_STRICT=1) turns warnings into errors.
+    ///
+    /// EXAMPLES:
+    ///     noetl dsl validate playbooks/
+    ///     noetl dsl validate --runtime distributed --json flow.yaml
+    #[command(verbatim_doc_comment)]
+    Validate {
+        /// Playbook files or directories
+        #[arg(required = true)]
+        files: Vec<std::path::PathBuf>,
+        /// Which runtime's rules to apply
+        #[arg(long, value_enum, default_value = "local")]
+        runtime: dsl::validate::Runtime,
+        /// Print one JSON verdict per file
+        #[arg(long)]
+        json: bool,
+        /// Treat warnings as errors
+        #[arg(long)]
+        strict: bool,
     },
 }
 
@@ -1992,8 +2044,8 @@ async fn run_playbook(
     // Build variables from payload and --set flags
     let vars = build_variables(payload.as_deref(), &variables)?;
 
-    // `--json` dominates `--verbose`: stdout carries only the JSON document,
-    // so the human-readable context block is skipped entirely.
+    // `--json` owns stdout (one outcome envelope), even with `--verbose`:
+    // the human-readable context block is skipped entirely.
     if verbose && !json {
         println!("Execution Context:");
         println!("  Reference: {}", reference);
@@ -3327,7 +3379,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             },
         },
         Some(Commands::Schema { output }) => {
-            let schema = noetl_executor::playbook::playbook_json_schema();
+            let schema = dsl::playbook_schema();
             let text = serde_json::to_string_pretty(&schema)? + "\n";
             match output {
                 Some(path) => {
@@ -3337,6 +3389,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 None => print!("{text}"),
             }
         }
+        Some(Commands::Dsl { command }) => match command {
+            DslCommand::Validate {
+                files,
+                runtime,
+                json,
+                strict,
+            } => dsl::validate::run(&files, runtime, json, strict)?,
+        },
         Some(Commands::Provider { command }) => {
             provider_cli::run(&client, command).await?;
         }

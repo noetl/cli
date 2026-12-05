@@ -145,7 +145,9 @@ workflow:
         "legacy behaviour: no result without return_result, got {:?}",
         outcome.step_results
     );
-    assert_eq!(outcome.final_result, None);
+    // The last step with a result is the (tool-less, so noop) `start`.
+    let last: serde_json::Value = serde_json::from_str(outcome.final_result.as_deref().unwrap()).unwrap();
+    assert_eq!(last, serde_json::json!({"status": "ok", "message": "noop"}));
     std::fs::remove_dir_all(&dir).ok();
 }
 

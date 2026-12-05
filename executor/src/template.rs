@@ -33,6 +33,79 @@ pub fn render_template(
     Ok(render_tokens(template, variables, step_results, None))
 }
 
+/// The JSON value the server's core renderer
+/// (`noetl_orchestrate_core::template::TemplateRenderer::render_to_value`)
+/// makes of a rendered string: a JSON object / array text parses as JSON;
+/// `true` / `True` / `false` / `False` is a boolean; an integer or finite
+/// float is a number; `null`, `None` or blank is null; anything else stays
+/// the (untrimmed) string.  Like the core, this applies to every string, a
+/// literal one included.
+pub fn typed_value(rendered: &str) -> serde_json::Value {
+    use serde_json::Value as J;
+    let trimmed = rendered.trim();
+    if (trimmed.starts_with('{') && trimmed.ends_with('}')) || (trimmed.starts_with('[') && trimmed.ends_with(']')) {
+        if let Ok(v) = serde_json::from_str(rendered) {
+            return v;
+        }
+    }
+    match trimmed {
+        "true" | "True" => return J::Bool(true),
+        "false" | "False" => return J::Bool(false),
+        _ => {}
+    }
+    if let Ok(i) = trimmed.parse::<i64>() {
+        return J::Number(i.into());
+    }
+    if let Ok(f) = trimmed.parse::<f64>() {
+        if let Some(n) = serde_json::Number::from_f64(f) {
+            return J::Number(n);
+        }
+    }
+    if trimmed == "null" || trimmed == "None" || trimmed.is_empty() {
+        return J::Null;
+    }
+    J::String(rendered.to_string())
+}
+
+/// Render a tool-config structure the way the server builds a command
+/// (core `TemplateRenderer::render_value`): every string leaf is rendered
+/// once and typed by [`typed_value`], object KEYS are rendered too (as
+/// text), containers recurse, and non-string scalars are kept.
+pub fn render_value(
+    value: &serde_json::Value,
+    variables: &HashMap<String, String>,
+    step_results: &HashMap<String, String>,
+) -> Result<serde_json::Value> {
+    render_value_with(value, &|s| render_template(s, variables, step_results))
+}
+
+/// [`render_value`] with the caller's string renderer (for example one that
+/// also resolves `{{ result.* }}`): string leaves are rendered and typed by
+/// [`typed_value`], object keys are rendered as text, containers recurse.
+pub fn render_value_with(
+    value: &serde_json::Value,
+    render: &dyn Fn(&str) -> Result<String>,
+) -> Result<serde_json::Value> {
+    use serde_json::Value as J;
+    Ok(match value {
+        J::String(s) => typed_value(&render(s)?),
+        J::Array(items) => J::Array(
+            items
+                .iter()
+                .map(|v| render_value_with(v, render))
+                .collect::<Result<_>>()?,
+        ),
+        J::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                out.insert(render(k)?, render_value_with(v, render)?);
+            }
+            J::Object(out)
+        }
+        other => other.clone(),
+    })
+}
+
 /// Filter token: `{{ var | filter }}`.
 const FILTER_PATTERN: &str = r"\{\{\s*(?P<fvar>[a-zA-Z_][a-zA-Z0-9_.]*)\s*\|\s*(?P<fname>[a-zA-Z_]+)\s*\}\}";
 /// Plain token: exactly `{{ key }}` (one space each side), matching the
@@ -73,6 +146,41 @@ fn render_tokens(
     });
 
     rendered.trim().to_string()
+}
+
+/// Render the `{{ ... }}` tokens [`render_template`] resolves, passing each
+/// substituted value through `wrap` (for example to quote it as data).
+/// Unresolved tokens stay as written.  Returns the rendered text (not
+/// trimmed) and the number of tokens substituted; `Err` carries the token
+/// whose value `wrap` refused.
+pub fn render_template_tokens_with(
+    template: &str,
+    variables: &HashMap<String, String>,
+    step_results: &HashMap<String, String>,
+    wrap: &dyn Fn(&str) -> Option<String>,
+) -> std::result::Result<(String, usize), String> {
+    let token_regex = regex::Regex::new(&format!("{}|{}", FILTER_PATTERN, PLAIN_PATTERN)).unwrap();
+    let mut count = 0usize;
+    let mut refused: Option<String> = None;
+    let rendered = token_regex.replace_all(template, |caps: &regex::Captures| {
+        let value = if let (Some(var), Some(filter)) = (caps.name("fvar"), caps.name("fname")) {
+            Some(resolve_filter(variables, var.as_str(), filter.as_str()))
+        } else {
+            resolve_plain(variables, step_results, &caps["key"]).map(str::to_string)
+        };
+        let Some(value) = value else {
+            return caps[0].to_string();
+        };
+        count += 1;
+        wrap(&value).unwrap_or_else(|| {
+            refused.get_or_insert_with(|| caps[0].to_string());
+            String::new()
+        })
+    });
+    match refused {
+        Some(token) => Err(token),
+        None => Ok((rendered.into_owned(), count)),
+    }
 }
 
 /// Resolve a `{{ var | filter }}` token.  Missing variables render as
@@ -256,6 +364,41 @@ mod tests {
 
     fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn typed_value_follows_the_core_renderer() {
+        use serde_json::json;
+        for (text, want) in [
+            ("3", json!(3)),
+            ("-2", json!(-2)),
+            ("2.5", json!(2.5)),
+            ("true", json!(true)),
+            ("False", json!(false)),
+            ("null", json!(null)),
+            ("None", json!(null)),
+            ("", json!(null)),
+            ("  ", json!(null)),
+            (r#"{"a": [1]}"#, json!({"a": [1]})),
+            ("[1, \"x\"]", json!([1, "x"])),
+            ("{not json}", json!("{not json}")),
+            ("TRUE", json!("TRUE")),
+            ("n=3", json!("n=3")),
+            ("inf", json!("inf")),
+        ] {
+            assert_eq!(typed_value(text), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn render_value_renders_keys_and_types_leaves() {
+        let v = vars(&[("field", "total"), ("count", "3"), ("b", "true")]);
+        let none = HashMap::new();
+        let value = serde_json::json!({"{{ field }}": "{{ count }}", "l": ["{{ b }}", 1, null, {"x": "{{ field }}"}]});
+        assert_eq!(
+            render_value(&value, &v, &none).unwrap(),
+            serde_json::json!({"total": 3, "l": [true, 1, null, {"x": "total"}]})
+        );
     }
 
     #[test]

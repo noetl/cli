@@ -30,7 +30,7 @@
 //!   the runner's filesystem helpers.  The registry would dispatch
 //!   sinks through the same `noetl-tools` registry, but the tool kind
 //!   doesn't exist on the worker side yet (PR-2c-8 may add it).
-//! - The CLI's `Tool::DuckDb { db, query, params }` opens a fresh
+//! - The CLI's `Tool::DuckDb { db, command, query, params }` opens a fresh
 //!   DuckDB connection per call.  `noetl-tools::tools::duckdb`
 //!   manages a pool.  Semantic difference; needs careful migration.
 //!
@@ -58,7 +58,11 @@ use anyhow::Result;
 use bytes::Bytes;
 use noetl_tools::auth::GcpAuth;
 use noetl_tools::context::ExecutionContext as ToolsExecutionContext;
-use noetl_tools::registry::{AuthConfig as ToolsAuthConfig, Tool as ToolsRegistryTool, ToolConfig};
+use noetl_tools::error::ToolError;
+/// noetl-tools' retry policy type, re-exported so the CLI parses a tool's
+/// `retry:` block into exactly what [`dispatch_with_retry`] hands over.
+pub use noetl_tools::registry::RetryConfig;
+use noetl_tools::registry::{AuthConfig as ToolsAuthConfig, Tool as ToolsRegistryTool, ToolConfig, ToolRegistry};
 use noetl_tools::result::{ToolResult, ToolStatus};
 use noetl_tools::tools::{AgentSession, DuckdbTool, HttpTool, McpTool, ProviderTool, RhaiTool, ShellTool};
 use object_store::path::Path as StorePath;
@@ -233,29 +237,28 @@ pub fn to_tools_context_for_rhai(bridge: &BridgeContext) -> ToolsExecutionContex
 /// current behaviour of emitting an error.
 pub fn to_tools_config(tool: &Tool) -> ToolConfig {
     let (kind, config) = match tool {
-        Tool::Shell { cmds } => {
-            // noetl-tools::ShellConfig expects a single `command`
-            // string.  CLI's CmdsList::Multiple becomes a newline-
-            // joined block (one bash invocation with a multi-line
-            // script); CmdsList::Single becomes the string verbatim.
+        Tool::Shell { command, cmds } => {
+            // The noetl/tools#126 shape, never joined and never split:
+            // `command` (or a `cmds` string) is ONE process; a `cmds` list
+            // stays a list, each entry its own process. With both set, both
+            // keys are emitted so ShellConfig refuses the config instead of
+            // picking one.
             //
-            // Important: this is the per-call ToolConfig shape.  The
-            // Tool::Shell arm of `dispatch_via_registry` does NOT use
-            // this helper because the CLI's runtime semantics require
-            // one bash invocation PER command (independent process,
-            // no shared cwd/env state) — the dispatch arm loops and
-            // builds per-command ToolConfigs via [`shell_command_config`].
-            (
-                "shell",
-                serde_json::json!({
-                    "command": match cmds {
-                        CmdsList::Single(s) => s.clone(),
-                        CmdsList::Multiple(v) => v.join("\n"),
-                    },
-                    "shell": "bash",
-                    "capture": true,
-                }),
-            )
+            // The Tool::Shell arm of `dispatch_via_registry` does not use
+            // this helper: it resolves the processes with
+            // [`shell_processes`] and runs each through
+            // [`shell_command_config`].
+            let mut cfg = serde_json::json!({ "shell": "bash", "capture": true });
+            match (command, cmds) {
+                (Some(c), CmdsList::Multiple(v)) if v.is_empty() => cfg["command"] = serde_json::json!(c),
+                (Some(c), other) => {
+                    cfg["command"] = serde_json::json!(c);
+                    cfg["cmds"] = cmds_json(other);
+                }
+                (None, CmdsList::Single(s)) => cfg["command"] = serde_json::json!(s),
+                (None, CmdsList::Multiple(v)) => cfg["cmds"] = serde_json::json!(v),
+            }
+            ("shell", cfg)
         }
         Tool::Http {
             method,
@@ -278,7 +281,7 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
                 "url": url,
                 "headers": headers,
                 "params": params,
-                "body": body.as_deref().map(http_body_value),
+                "body": body.as_ref().map(http_body_json),
             }),
         ),
         Tool::Playbook {
@@ -297,30 +300,22 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
                 "result_step": result_step,
             }),
         ),
-        Tool::DuckDb { db, query, params } => (
+        Tool::DuckDb {
+            db,
+            command,
+            query,
+            params,
+        } => (
             // noetl-tools' DuckdbConfig schema uses `db_path` (not
-            // `db`), `query` is required (so we substitute an empty
-            // string when the CLI doesn't carry one — the dispatch
-            // arm short-circuits in that case), and params are
-            // `Vec<serde_json::Value>` rather than `Vec<String>`.
-            // Conversion is faithful: a CLI string param becomes a
-            // JSON string value bound at the `?` placeholder by
-            // noetl-tools' DuckdbTool.
-            //
-            // Compatibility note: the CLI's pre-PR-2c-6
-            // `execute_duckdb_query` accepted but **ignored** the
-            // `params` field (signature was `_params: &[String]`).
-            // The bridge now binds them, which is a feature gain
-            // documented in the PR body and on the executor-crate-
-            // architecture wiki page.
+            // `db`) and `query` (alias `command`); `command` wins here
+            // and a missing one becomes an empty string (the dispatch
+            // arm refuses both cases via `duckdb_sql`).  Params pass
+            // through as the JSON values they are.
             "duckdb",
             serde_json::json!({
                 "db_path": db,
-                "query": query.clone().unwrap_or_default(),
-                "params": params
-                    .iter()
-                    .map(|p| serde_json::Value::String(p.clone()))
-                    .collect::<Vec<_>>(),
+                "query": command.clone().or_else(|| query.clone()).unwrap_or_default(),
+                "params": params,
                 "as_objects": true,
             }),
         ),
@@ -529,6 +524,10 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
             put("client_name", Some(serde_json::json!("noetl-cli")));
             ("mcp", serde_json::Value::Object(cfg))
         }
+        Tool::Noop { message, result } => (
+            "noop",
+            serde_json::json!({"message": message, "result": result.as_ref().map(yaml_to_json)}),
+        ),
         Tool::Unsupported => ("unsupported", serde_json::json!({})),
     };
 
@@ -536,15 +535,49 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
         kind: kind.to_string(),
         config,
         timeout: None,
+        // The tool's `retry:` block is set at dispatch (`dispatch_with_retry`).
         retry: None,
         auth: None,
     }
 }
 
-/// Build a single-command ToolConfig for the shell tool.  Used by
-/// the `Tool::Shell` dispatch arm to preserve the CLI's per-command
-/// bash-invocation semantics (independent process, no shared
-/// cwd/env state across commands).
+fn cmds_json(cmds: &CmdsList) -> serde_json::Value {
+    match cmds {
+        CmdsList::Single(s) => serde_json::json!(s),
+        CmdsList::Multiple(v) => serde_json::json!(v),
+    }
+}
+
+/// The processes a `kind: shell` tool runs, in order (the noetl/tools#126
+/// contract):
+///
+/// - `command: <string>`: one process. A multi-line value is one script.
+/// - `cmds: <string>`: one process, like `command:`.
+/// - `cmds: [a, b, ...]`: one process per entry.
+/// - both `command` and a non-empty `cmds`: an error.
+///
+/// Nothing is split on newlines. Blank entries are skipped, and an empty tool
+/// runs nothing.
+pub fn shell_processes(command: Option<&str>, cmds: &CmdsList) -> Result<Vec<String>> {
+    let cmds_set = match cmds {
+        CmdsList::Single(_) => true,
+        CmdsList::Multiple(v) => !v.is_empty(),
+    };
+    let all: Vec<String> = match (command, cmds_set) {
+        (Some(_), true) => anyhow::bail!(
+            "shell tool: set either `command` (one process) or `cmds` (a list, one process per entry), not both"
+        ),
+        (Some(c), false) => vec![c.to_string()],
+        (None, _) => match cmds {
+            CmdsList::Single(s) => vec![s.clone()],
+            CmdsList::Multiple(v) => v.clone(),
+        },
+    };
+    Ok(all.into_iter().filter(|c| !c.trim().is_empty()).collect())
+}
+
+/// Build a single-process ToolConfig for the shell tool. The `Tool::Shell`
+/// dispatch arm runs one of these per entry of [`shell_processes`].
 fn shell_command_config(command: &str) -> ToolConfig {
     ToolConfig {
         kind: "shell".to_string(),
@@ -567,6 +600,16 @@ fn shell_command_config(command: &str) -> ToolConfig {
 /// verbatim as the request body.
 fn http_body_value(body: &str) -> serde_json::Value {
     serde_json::from_str(body).unwrap_or_else(|_| serde_json::Value::String(body.to_string()))
+}
+
+/// A rendered `body:` for noetl-tools: a string goes through
+/// [`http_body_value`] (quoted-JSON bodies keep working); an object, array
+/// or scalar is already JSON and is sent as is (review r9 #3).
+fn http_body_json(body: &serde_json::Value) -> serde_json::Value {
+    match body {
+        serde_json::Value::String(s) => http_body_value(s),
+        other => other.clone(),
+    }
 }
 
 /// Resolve a CLI [`AuthConfig`] to a Bearer token using noetl-tools'
@@ -676,7 +719,7 @@ fn http_tool_config(
     url: &str,
     headers: &HashMap<String, String>,
     params: &HashMap<String, String>,
-    body: Option<&str>,
+    body: Option<&serde_json::Value>,
     auth_header: Option<(String, String)>,
 ) -> ToolConfig {
     let mut merged_headers = headers.clone();
@@ -690,7 +733,7 @@ fn http_tool_config(
             "url": url,
             "headers": merged_headers,
             "params": params,
-            "body": body.map(http_body_value),
+            "body": body.map(http_body_json),
         }),
         timeout: None,
         retry: None,
@@ -734,16 +777,13 @@ fn reshape_http_result(result: ToolResult) -> Result<BridgeOutcome> {
 /// directory are handled at the CLI call site BEFORE the bridge is
 /// invoked, so this helper receives an already-resolved absolute
 /// path string (or `:memory:` for in-memory mode).
-fn duckdb_tool_config(db_path: &str, query: &str, params: &[String]) -> ToolConfig {
+fn duckdb_tool_config(db_path: &str, query: &str, params: &[serde_json::Value]) -> ToolConfig {
     ToolConfig {
         kind: "duckdb".to_string(),
         config: serde_json::json!({
             "db_path": db_path,
             "query": query,
-            "params": params
-                .iter()
-                .map(|p| serde_json::Value::String(p.clone()))
-                .collect::<Vec<_>>(),
+            "params": params,
             // CLI's pre-PR-2c-6 SELECT result shape was an array of
             // JSON objects keyed by column name; `as_objects: true`
             // matches that.  `reshape_duckdb_result` then unwraps
@@ -754,6 +794,24 @@ fn duckdb_tool_config(db_path: &str, query: &str, params: &[String]) -> ToolConf
         retry: None,
         auth: None,
     }
+}
+
+/// The SQL of a `kind: duckdb` step: `command:` (canonical, the server's
+/// spelling) or `query:` (the CLI alias), exactly one of them, non-blank.
+/// A step with neither used to succeed without running anything; the worker
+/// refuses it (`DuckdbConfig.query` is required), and so does the CLI now.
+pub fn duckdb_sql<'a>(command: Option<&'a str>, query: Option<&'a str>) -> Result<&'a str> {
+    let sql = match (command, query) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("duckdb: set `command:` or its alias `query:`, not both")
+        }
+        (Some(s), None) | (None, Some(s)) => s,
+        (None, None) => anyhow::bail!("duckdb: the step has no SQL; set `command:` (or its alias `query:`)"),
+    };
+    if sql.trim().is_empty() {
+        anyhow::bail!("duckdb: `command:` is empty");
+    }
+    Ok(sql)
 }
 
 /// Reshape noetl-tools' DuckDB result envelope back to the CLI's
@@ -822,62 +880,50 @@ fn reshape_duckdb_result(mut result: ToolResult) -> Result<BridgeOutcome> {
     from_tools_result(result)
 }
 
-/// Prepare the variable map for a sub-playbook invocation.
+/// A sub-playbook's workload overrides: its `input:` (DSL v2) or, when that is
+/// empty, its `args:` (DSL v1 legacy), each value rendered against the parent
+/// context by the caller-supplied `render` closure (the CLI passes
+/// `|t| self.render_template(t, context)`).
 ///
-/// Used by the CLI's `Tool::Playbook` arm (which keeps owning the
-/// tree-walker recursion per § H.10).  The helper merges the
-/// parent context's variables with the sub-playbook's
-/// `input:` (DSL v2) or `args:` (DSL v1 legacy), each rendered
-/// against the parent context via the caller-supplied
-/// `render_template` closure and prefixed with `workload.` to
-/// match the sub-playbook's expected variable shape.
+/// Used by the CLI's `Tool::Playbook` arm (which keeps owning the tree-walker
+/// recursion per § H.10). The child merges the returned map over its own
+/// `workload:` defaults into ONE effective workload and binds every key as
+/// `k`, `workload.k` and `ctx.k` from it, so an override can never be visible
+/// under one alias and the default under another (0.19.0; this replaces
+/// `prepare_sub_playbook_vars`, which wrote only `workload.k` into a copy of
+/// the parent's variables).
 ///
-/// `input` takes precedence over `args` when both are present —
-/// same precedence the CLI's pre-PR-2c-7 inline implementation
-/// applied.
-///
-/// `parent_vars`, `args`, and `input` correspond directly to the
-/// caller's `context.variables`, `Tool::Playbook.args`, and
-/// `Tool::Playbook.input` fields.  The `render` closure receives
-/// each template string and is expected to return the rendered
-/// value (the CLI passes `|t| self.render_template(t, context)`).
-///
-/// Returning a fresh `HashMap` rather than mutating in place makes
-/// the helper easy to test and matches how the inline
-/// implementation operated.
-pub fn prepare_sub_playbook_vars<F>(
-    parent_vars: &HashMap<String, String>,
+/// Scalars become strings, as rendered. A nested map or list is rendered as
+/// YAML text and read back, so its fields stay addressable
+/// (`{{ k.field }}`); if the rendered text is not YAML it stays a string.
+pub fn sub_playbook_workload<F>(
     args: &HashMap<String, String>,
     input: &HashMap<String, serde_yaml::Value>,
     mut render: F,
-) -> Result<HashMap<String, String>>
+) -> Result<serde_json::Map<String, serde_json::Value>>
 where
     F: FnMut(&str) -> Result<String>,
 {
-    let mut sub_vars = parent_vars.clone();
-
+    let mut out = serde_json::Map::new();
     if !input.is_empty() {
-        // DSL v2: tool.input takes precedence — render and prefix
-        // with `workload.`.
         for (key, value_yaml) in input {
-            let template = match value_yaml {
-                serde_yaml::Value::String(s) => s.clone(),
-                serde_yaml::Value::Number(n) => n.to_string(),
-                serde_yaml::Value::Bool(b) => b.to_string(),
-                other => serde_yaml::to_string(other)?.trim().to_string(),
+            let value = match value_yaml {
+                serde_yaml::Value::String(s) => serde_json::Value::String(render(s)?),
+                serde_yaml::Value::Number(n) => serde_json::Value::String(render(&n.to_string())?),
+                serde_yaml::Value::Bool(b) => serde_json::Value::String(render(&b.to_string())?),
+                other => {
+                    let text = render(serde_yaml::to_string(other)?.trim())?;
+                    serde_yaml::from_str::<serde_json::Value>(&text).unwrap_or(serde_json::Value::String(text))
+                }
             };
-            let value = render(&template)?;
-            sub_vars.insert(format!("workload.{}", key), value);
+            out.insert(key.clone(), value);
         }
-    } else if !args.is_empty() {
-        // DSL v1 legacy: args field — prefix with `workload.`.
+    } else {
         for (key, template) in args {
-            let value = render(template)?;
-            sub_vars.insert(format!("workload.{}", key), value);
+            out.insert(key.clone(), serde_json::Value::String(render(template)?));
         }
     }
-
-    Ok(sub_vars)
+    Ok(out)
 }
 
 /// Apply post-resolution `Tool::Auth` side-effects to the CLI's
@@ -1209,9 +1255,56 @@ fn escape_template_markers(s: &str) -> String {
 /// adapts via `tokio::runtime::Handle::current().block_on(...)` if
 /// the call site is sync — see PR-2c-3's wiring for the pattern.
 pub async fn dispatch_via_registry(tool: &Tool, bridge: &BridgeContext<'_>) -> Result<BridgeOutcome> {
-    let _config = to_tools_config(tool);
-    let _ctx = to_tools_context(bridge);
+    dispatch_with_retry(tool, bridge, None).await
+}
 
+/// Run one noetl-tools tool through a one-entry [`ToolRegistry`], with
+/// `retry` set as `ToolConfig.retry` (noetl/tools#127).
+///
+/// There is one retry engine. `ToolRegistry::execute` applies `retry` exactly
+/// as it does for the worker, and the bridge never loops itself, so a
+/// retryable failure is never retried twice. Calling the tool's own `execute`
+/// directly, as the bridge used to, would bypass that engine.
+async fn run_registered<T: ToolsRegistryTool + 'static>(
+    tool: T,
+    config: ToolConfig,
+    retry: Option<&RetryConfig>,
+    ctx: &ToolsExecutionContext,
+) -> std::result::Result<ToolResult, ToolError> {
+    let (registry, name) = single_tool_registry(tool);
+    run_in_registry(&registry, name, config, retry, ctx).await
+}
+
+/// A registry holding just `tool`, and the name it is registered under.
+fn single_tool_registry<T: ToolsRegistryTool + 'static>(tool: T) -> (ToolRegistry, &'static str) {
+    let name = tool.name();
+    let mut registry = ToolRegistry::new();
+    registry.register(tool);
+    (registry, name)
+}
+
+/// See [`run_registered`].
+async fn run_in_registry(
+    registry: &ToolRegistry,
+    name: &str,
+    mut config: ToolConfig,
+    retry: Option<&RetryConfig>,
+    ctx: &ToolsExecutionContext,
+) -> std::result::Result<ToolResult, ToolError> {
+    config.retry = retry.cloned();
+    registry.execute(name, &config, ctx).await
+}
+
+/// [`dispatch_via_registry`] with the tool's own `retry:` block, parsed as
+/// noetl-tools' [`RetryConfig`]. It is passed to noetl-tools as
+/// `ToolConfig.retry` for every kind the bridge dispatches (shell, http,
+/// duckdb, rhai, provider, mcp). For a shell `cmds:` list it applies to each
+/// process.
+pub async fn dispatch_with_retry(
+    tool: &Tool,
+    bridge: &BridgeContext<'_>,
+    retry: Option<&RetryConfig>,
+) -> Result<BridgeOutcome> {
     match tool {
         Tool::Rhai { .. } => {
             // PR-2c-3: first real tool replacement.  Builds a
@@ -1231,23 +1324,23 @@ pub async fn dispatch_via_registry(tool: &Tool, bridge: &BridgeContext<'_>) -> R
             // rhai needs a nested variable shape so
             // `workload.region` is a Rhai field-access expression.
             let ctx = to_tools_context_for_rhai(bridge);
-            let result = rhai_tool
-                .execute(&config, &ctx)
+            let result = run_registered(rhai_tool, config, retry, &ctx)
                 .await
                 .map_err(|e| anyhow::anyhow!("rhai dispatch failed: {}", e))?;
             from_tools_result(result)
         }
-        Tool::Shell { cmds } => {
+        Tool::Shell { command, cmds } => {
             // PR-2c-4: dispatch through noetl_tools::ShellTool.
             //
-            // CLI semantics preserved:
-            // - CmdsList::Single splits on newlines into individual
-            //   commands; each runs in its own bash invocation.
-            // - CmdsList::Multiple runs each element in its own
-            //   bash invocation in order.
+            // Processes per the noetl/tools#126 contract (see
+            // [`shell_processes`]):
+            // - `command:` or a `cmds:` string is ONE bash invocation;
+            //   a multi-line value runs as one script.
+            // - A `cmds:` list runs each element in its own bash
+            //   invocation, in order.
             // - Bails on first non-zero exit (CLI's existing
             //   `anyhow::bail!("Command failed ...")`).
-            // - Returns the last command's stdout as the step result.
+            // - Returns the last process's stdout as the step result.
             //
             // Note vs CLI: noetl-tools' ShellTool collects stdout +
             // stderr and returns them in the ToolResult at the end
@@ -1257,23 +1350,14 @@ pub async fn dispatch_via_registry(tool: &Tool, bridge: &BridgeContext<'_>) -> R
             // longer see real-time output.  Documented in the PR
             // body and on the executor-crate-architecture wiki
             // page's semantic-divergence table.
-            let commands: Vec<String> = match cmds {
-                CmdsList::Single(cmd) => cmd
-                    .lines()
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-                    .collect(),
-                CmdsList::Multiple(c) => c.clone(),
-            };
+            let commands = shell_processes(command.as_deref(), cmds)?;
 
-            let shell_tool = ShellTool::new();
+            let (registry, name) = single_tool_registry(ShellTool::new());
             let ctx = to_tools_context(bridge);
             let mut last_outcome = BridgeOutcome::empty();
             for command in commands {
                 let config = escape_prerendered(shell_command_config(&command));
-                let result = shell_tool
-                    .execute(&config, &ctx)
+                let result = run_in_registry(&registry, name, config, retry, &ctx)
                     .await
                     .map_err(|e| anyhow::anyhow!("shell dispatch failed: {}", e))?;
 
@@ -1338,18 +1422,21 @@ pub async fn dispatch_via_registry(tool: &Tool, bridge: &BridgeContext<'_>) -> R
                 url,
                 headers,
                 params,
-                body.as_deref(),
+                body.as_ref(),
                 auth_header,
             ));
-            let http_tool = HttpTool::new();
             let ctx = to_tools_context(bridge);
-            let result = http_tool
-                .execute(&config, &ctx)
+            let result = run_registered(HttpTool::new(), config, retry, &ctx)
                 .await
                 .map_err(|e| anyhow::anyhow!("http dispatch failed: {}", e))?;
             reshape_http_result(result)
         }
-        Tool::DuckDb { db, query, params } => {
+        Tool::DuckDb {
+            db,
+            command,
+            query,
+            params,
+        } => {
             // PR-2c-6: dispatch through noetl_tools::DuckdbTool.
             //
             // CLI semantics preserved:
@@ -1363,27 +1450,14 @@ pub async fn dispatch_via_registry(tool: &Tool, bridge: &BridgeContext<'_>) -> R
             // - Non-SELECT queries return the literal envelope
             //   `{"status": "ok"}` (CLI never exposed
             //   noetl-tools' `affected_rows`).
-            // - Empty / missing query short-circuits to an empty
-            //   outcome, matching the CLI arm's
-            //   `if let Some(query_str) = query` guard.
-            //
-            // Feature gain: CLI's pre-PR-2c-6 inline impl took a
-            // `_params: &[String]` and silently ignored it.  The
-            // bridge now binds those params as JSON values at
-            // `?` placeholders.  Playbooks that had a stale
-            // `params:` list under a query without `?` placeholders
-            // continue to work (DuckDB ignores extra params); any
-            // playbook that *intended* the params would now see
-            // them applied — documented in the PR body.
-            let query = match query {
-                Some(q) if !q.trim().is_empty() => q,
-                _ => return Ok(BridgeOutcome::empty()),
-            };
+            // - A missing, doubled or blank `command:` / `query:` is an
+            //   error (`duckdb_sql`), never a successful no-op.
+            // - Params are bound as the JSON values they are (numbers,
+            //   booleans, null, strings) at `?` placeholders.
+            let query = duckdb_sql(command.as_deref(), query.as_deref())?;
             let config = escape_prerendered(duckdb_tool_config(db, query, params));
-            let duckdb_tool = DuckdbTool::new();
             let ctx = to_tools_context(bridge);
-            let result = duckdb_tool
-                .execute(&config, &ctx)
+            let result = run_registered(DuckdbTool::new(), config, retry, &ctx)
                 .await
                 .map_err(|e| anyhow::anyhow!("duckdb dispatch failed: {}", e))?;
             reshape_duckdb_result(result)
@@ -1417,7 +1491,7 @@ pub async fn dispatch_via_registry(tool: &Tool, bridge: &BridgeContext<'_>) -> R
             // Sub-playbook variable preparation (the input + args
             // merging logic the CLI's call site performs before
             // recursing) DOES move into the executor as
-            // [`prepare_sub_playbook_vars`] — that part is reusable
+            // [`sub_playbook_workload`] — that part is reusable
             // and testable independent of the tree walker.
             anyhow::bail!(
                 "Tool::Playbook is not bridgeable: sub-playbook \
@@ -1494,9 +1568,7 @@ pub async fn dispatch_via_registry(tool: &Tool, bridge: &BridgeContext<'_>) -> R
                 None => None,
             };
             let ctx = to_tools_context(bridge);
-            let provider_tool = ProviderTool::new();
-            let result = provider_tool
-                .execute(&config, &ctx)
+            let result = run_registered(ProviderTool::new(), config, retry, &ctx)
                 .await
                 .map_err(|e| anyhow::anyhow!("provider dispatch failed: {}", e))?;
             from_tools_result(result)
@@ -1507,8 +1579,7 @@ pub async fn dispatch_via_registry(tool: &Tool, bridge: &BridgeContext<'_>) -> R
             // and on the cluster.  `auth:` resolves from the local
             // credential store (env var, then the 0600 file).
             let (config, ctx) = mcp_tool_config(tool, bridge)?;
-            let result = McpTool::new()
-                .execute(&escape_prerendered(config), &ctx)
+            let result = run_registered(McpTool::new(), escape_prerendered(config), retry, &ctx)
                 .await
                 .map_err(|e| anyhow::anyhow!("mcp dispatch failed: {}", e))?;
             from_tools_result(result)
@@ -1520,9 +1591,23 @@ pub async fn dispatch_via_registry(tool: &Tool, bridge: &BridgeContext<'_>) -> R
             // would answer its tool calls with nothing; fail loudly instead.
             anyhow::bail!("agent steps are driven by the runner via start_agent_session")
         }
+        Tool::Noop { message, result } => from_tools_result(ToolResult::success(noop_result(
+            message.as_deref(),
+            result.as_ref().map(yaml_to_json),
+        ))),
         Tool::Unsupported => {
             anyhow::bail!("unsupported tool kind");
         }
+    }
+}
+
+/// The result of a `kind: noop` step from its rendered `message` / `result`,
+/// as the worker's `NoopTool` builds it: the explicit `result` (a `null` one
+/// counts as unset), else `{status: "ok", message: <message or "noop">}`.
+pub fn noop_result(message: Option<&str>, result: Option<serde_json::Value>) -> serde_json::Value {
+    match result {
+        Some(v) if !v.is_null() => v,
+        _ => serde_json::json!({"status": "ok", "message": message.unwrap_or("noop")}),
     }
 }
 
@@ -1699,11 +1784,13 @@ mod tests {
     #[test]
     fn to_tools_config_shell_single_cmd() {
         let tool = Tool::Shell {
+            command: None,
             cmds: CmdsList::Single("ls -la".into()),
         };
         let cfg = to_tools_config(&tool);
         assert_eq!(cfg.kind, "shell");
         assert_eq!(cfg.config["command"], "ls -la");
+        assert!(cfg.config.get("cmds").is_none());
         assert_eq!(cfg.config["shell"], "bash");
         assert_eq!(cfg.config["capture"], true);
         assert!(cfg.timeout.is_none());
@@ -2029,16 +2116,66 @@ mod tests {
     }
 
     #[test]
-    fn to_tools_config_shell_multiple_cmds_joins_with_newlines() {
-        // The to_tools_config helper produces a SINGLE-command shape
-        // by joining; the dispatch arm instead loops per command to
-        // preserve the CLI's "fresh bash per command" semantics.
+    fn to_tools_config_shell_cmds_list_stays_a_list() {
+        // noetl/tools#126: a `cmds` list is one process per entry, so it is
+        // never joined into one multi-line `command`.
         let tool = Tool::Shell {
+            command: None,
             cmds: CmdsList::Multiple(vec!["echo one".into(), "echo two".into()]),
         };
         let cfg = to_tools_config(&tool);
         assert_eq!(cfg.kind, "shell");
-        assert_eq!(cfg.config["command"], "echo one\necho two");
+        assert_eq!(cfg.config["cmds"], serde_json::json!(["echo one", "echo two"]));
+        assert!(cfg.config.get("command").is_none());
+    }
+
+    #[test]
+    fn to_tools_config_shell_multiline_command_is_verbatim() {
+        let tool = Tool::Shell {
+            command: Some("X=1\necho \"$X\"".into()),
+            cmds: CmdsList::default(),
+        };
+        let cfg = to_tools_config(&tool);
+        assert_eq!(cfg.config["command"], "X=1\necho \"$X\"");
+        assert!(cfg.config.get("cmds").is_none());
+    }
+
+    #[test]
+    fn to_tools_config_shell_both_keys_are_kept_for_the_tool_to_refuse() {
+        let tool = Tool::Shell {
+            command: Some("echo a".into()),
+            cmds: CmdsList::Multiple(vec!["echo b".into()]),
+        };
+        let cfg = to_tools_config(&tool);
+        assert_eq!(cfg.config["command"], "echo a");
+        assert_eq!(cfg.config["cmds"], serde_json::json!(["echo b"]));
+    }
+
+    #[test]
+    fn shell_processes_follows_the_tools_126_contract() {
+        let multi = "X=1\necho \"$X\"";
+        // `command`: one process, never split.
+        assert_eq!(
+            shell_processes(Some(multi), &CmdsList::default()).unwrap(),
+            vec![multi.to_string()]
+        );
+        // `cmds` string: one process too.
+        assert_eq!(
+            shell_processes(None, &CmdsList::Single(multi.into())).unwrap(),
+            vec![multi.to_string()]
+        );
+        // `cmds` list: one process per entry; blank entries skipped.
+        assert_eq!(
+            shell_processes(None, &CmdsList::Multiple(vec!["a".into(), " ".into(), "b".into()])).unwrap(),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        // Empty tool: nothing to run.
+        assert!(shell_processes(None, &CmdsList::default()).unwrap().is_empty());
+        // Both: refused.
+        let err = shell_processes(Some("a"), &CmdsList::Single("b".into())).unwrap_err();
+        assert!(err.to_string().contains("not both"), "{err}");
+        let err = shell_processes(Some("a"), &CmdsList::Multiple(vec!["b".into()])).unwrap_err();
+        assert!(err.to_string().contains("not both"), "{err}");
     }
 
     #[test]
@@ -2084,6 +2221,27 @@ mod tests {
         };
         let cfg = to_tools_config(&tool);
         assert_eq!(cfg.config["body"], "not json at all");
+    }
+
+    /// Review r9 #3: structured bodies are JSON as written, never reparsed.
+    #[test]
+    fn to_tools_config_http_sends_structured_bodies_as_json() {
+        for body in [
+            serde_json::json!({"k": "v", "n": [1, 2]}),
+            serde_json::json!(["a", 1]),
+            serde_json::json!(42),
+            serde_json::json!(true),
+        ] {
+            let tool = Tool::Http {
+                method: "POST".into(),
+                url: "https://example.com".into(),
+                headers: HashMap::new(),
+                params: HashMap::new(),
+                body: Some(body.clone()),
+                auth: None,
+            };
+            assert_eq!(to_tools_config(&tool).config["body"], body);
+        }
     }
 
     #[test]
@@ -2286,21 +2444,55 @@ mod tests {
 
     #[test]
     fn duckdb_tool_config_emits_noetl_tools_schema() {
-        let cfg = duckdb_tool_config(":memory:", "SELECT 1", &["arg1".to_string()]);
+        let params = serde_json::json!(["arg1", 42, true, null]);
+        let cfg = duckdb_tool_config(":memory:", "SELECT 1", params.as_array().unwrap());
         assert_eq!(cfg.kind, "duckdb");
         assert_eq!(cfg.config["db_path"], ":memory:");
         assert_eq!(cfg.config["query"], "SELECT 1");
         assert_eq!(cfg.config["as_objects"], true);
-        assert_eq!(
-            cfg.config["params"],
-            serde_json::json!([serde_json::Value::String("arg1".into())])
-        );
+        assert_eq!(cfg.config["params"], params, "typed params pass through as typed");
+    }
+
+    #[test]
+    fn duckdb_sql_takes_command_or_query_exactly_once() {
+        assert_eq!(duckdb_sql(Some("select 1"), None).unwrap(), "select 1");
+        assert_eq!(duckdb_sql(None, Some("select 2")).unwrap(), "select 2");
+        let both = duckdb_sql(Some("a"), Some("b")).unwrap_err().to_string();
+        assert!(both.contains("not both"), "{both}");
+        let none = duckdb_sql(None, None).unwrap_err().to_string();
+        assert!(none.contains("no SQL") && none.contains("command:"), "{none}");
+        assert!(duckdb_sql(Some("  "), None).is_err());
+    }
+
+    #[test]
+    fn duckdb_decodes_the_server_grammar() {
+        let tool: Tool =
+            serde_yaml::from_str("kind: duckdb\ndb_path: x.duckdb\ncommand: select ?\nparams: [42, true, null, s]\n")
+                .unwrap();
+        match tool {
+            Tool::DuckDb {
+                db,
+                command,
+                query,
+                params,
+            } => {
+                assert_eq!(db, "x.duckdb");
+                assert_eq!(command.as_deref(), Some("select ?"));
+                assert!(query.is_none());
+                assert_eq!(
+                    serde_json::Value::Array(params),
+                    serde_json::json!([42, true, null, "s"])
+                );
+            }
+            other => panic!("expected duckdb, got {other:?}"),
+        }
     }
 
     #[test]
     fn to_tools_config_duckdb_carries_path_and_query() {
         let tool = Tool::DuckDb {
             db: "warehouse.db".into(),
+            command: None,
             query: Some("SELECT count(*) FROM orders".into()),
             params: vec![],
         };
@@ -2315,11 +2507,25 @@ mod tests {
     fn to_tools_config_duckdb_missing_query_becomes_empty_string() {
         let tool = Tool::DuckDb {
             db: ":memory:".into(),
+            command: None,
             query: None,
             params: vec![],
         };
         let cfg = to_tools_config(&tool);
         assert_eq!(cfg.config["query"], "");
+    }
+
+    #[test]
+    fn to_tools_config_duckdb_prefers_command() {
+        let tool = Tool::DuckDb {
+            db: ":memory:".into(),
+            command: Some("SELECT 1".into()),
+            query: None,
+            params: vec![serde_json::json!(7)],
+        };
+        let cfg = to_tools_config(&tool);
+        assert_eq!(cfg.config["query"], "SELECT 1");
+        assert_eq!(cfg.config["params"], serde_json::json!([7]));
     }
 
     #[test]
@@ -2402,6 +2608,7 @@ mod tests {
         let bridge = bridge_ctx(&vars);
         let tool = Tool::DuckDb {
             db: ":memory:".into(),
+            command: None,
             query: Some("SELECT 1 AS num, 'hello' AS msg".into()),
             params: vec![],
         };
@@ -2414,107 +2621,99 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_duckdb_missing_query_returns_empty_outcome() {
-        // Mirrors the CLI arm's `if let Some(query_str) = query` guard:
-        // a Tool::DuckDb with no query falls through to None.
+    async fn dispatch_duckdb_missing_sql_is_an_error() {
+        // r10 #1: a step with neither `command:` nor `query:` used to
+        // succeed without running anything.
         let vars = empty_vars();
         let bridge = bridge_ctx(&vars);
         let tool = Tool::DuckDb {
             db: ":memory:".into(),
+            command: None,
             query: None,
             params: vec![],
         };
-        let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
-        assert!(outcome.result.is_none());
+        let err = dispatch_via_registry(&tool, &bridge).await.unwrap_err().to_string();
+        assert!(err.contains("no SQL"), "{err}");
     }
 
     #[tokio::test]
-    async fn dispatch_duckdb_empty_query_returns_empty_outcome() {
+    async fn dispatch_duckdb_blank_query_is_an_error() {
         let vars = empty_vars();
         let bridge = bridge_ctx(&vars);
         let tool = Tool::DuckDb {
             db: ":memory:".into(),
+            command: None,
             query: Some("   ".into()), // whitespace only
             params: vec![],
         };
-        let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
-        assert!(outcome.result.is_none());
+        assert!(dispatch_via_registry(&tool, &bridge).await.is_err());
     }
 
-    // ---- PR-2c-7 — sub-playbook variable preparation ------------------
+    // ---- sub-playbook workload overrides (0.19.0) ------------------------
 
-    #[test]
-    fn prepare_sub_playbook_vars_passes_parent_vars_through() {
-        let parent: HashMap<String, String> = [("vars.timeout".into(), "30".into())].into();
-        let sub = prepare_sub_playbook_vars(&parent, &HashMap::new(), &HashMap::new(), |t| Ok(t.to_string())).unwrap();
-        assert_eq!(sub.get("vars.timeout"), Some(&"30".to_string()));
+    fn id(t: &str) -> Result<String> {
+        Ok(t.to_string())
     }
 
     #[test]
-    fn prepare_sub_playbook_vars_v2_input_takes_precedence_over_v1_args() {
-        let parent: HashMap<String, String> = HashMap::new();
+    fn sub_playbook_workload_v2_input_takes_precedence_over_v1_args() {
         let mut input = HashMap::new();
         input.insert("region".into(), serde_yaml::Value::String("us-east-1".into()));
         let mut args = HashMap::new();
         args.insert("region".into(), "us-west-1".into());
-
-        let sub = prepare_sub_playbook_vars(&parent, &args, &input, |t| Ok(t.to_string())).unwrap();
-        // input wins; args ignored when input is non-empty.
-        assert_eq!(sub.get("workload.region"), Some(&"us-east-1".to_string()));
+        let w = sub_playbook_workload(&args, &input, id).unwrap();
+        // input wins; args ignored when input is non-empty.  Keys are bare
+        // workload keys: the child derives every alias from them.
+        assert_eq!(w.get("region"), Some(&serde_json::json!("us-east-1")));
+        assert_eq!(w.len(), 1);
     }
 
     #[test]
-    fn prepare_sub_playbook_vars_v1_args_used_when_input_empty() {
-        let parent: HashMap<String, String> = HashMap::new();
+    fn sub_playbook_workload_v1_args_used_when_input_empty() {
         let mut args = HashMap::new();
         args.insert("tier".into(), "prod".into());
-        let sub = prepare_sub_playbook_vars(&parent, &args, &HashMap::new(), |t| Ok(t.to_string())).unwrap();
-        assert_eq!(sub.get("workload.tier"), Some(&"prod".to_string()));
+        let w = sub_playbook_workload(&args, &HashMap::new(), id).unwrap();
+        assert_eq!(w.get("tier"), Some(&serde_json::json!("prod")));
     }
 
     #[test]
-    fn prepare_sub_playbook_vars_renders_input_templates() {
-        let parent: HashMap<String, String> = HashMap::new();
+    fn sub_playbook_workload_renders_input_templates() {
         let mut input = HashMap::new();
         input.insert("url".into(), serde_yaml::Value::String("{{base}}/api".into()));
-        let sub = prepare_sub_playbook_vars(&parent, &HashMap::new(), &input, |t| {
+        let w = sub_playbook_workload(&HashMap::new(), &input, |t| {
             Ok(t.replace("{{base}}", "https://example.com"))
         })
         .unwrap();
-        assert_eq!(sub.get("workload.url"), Some(&"https://example.com/api".to_string()));
+        assert_eq!(w.get("url"), Some(&serde_json::json!("https://example.com/api")));
     }
 
     #[test]
-    fn prepare_sub_playbook_vars_coerces_yaml_numbers_and_bools() {
-        let parent: HashMap<String, String> = HashMap::new();
+    fn sub_playbook_workload_coerces_scalars_and_keeps_nested_maps() {
         let mut input = HashMap::new();
         input.insert(
             "timeout".into(),
             serde_yaml::Value::Number(serde_yaml::Number::from(30)),
         );
         input.insert("verbose".into(), serde_yaml::Value::Bool(true));
-        let sub = prepare_sub_playbook_vars(&parent, &HashMap::new(), &input, |t| Ok(t.to_string())).unwrap();
-        assert_eq!(sub.get("workload.timeout"), Some(&"30".to_string()));
-        assert_eq!(sub.get("workload.verbose"), Some(&"true".to_string()));
+        input.insert("db".into(), serde_yaml::from_str("{host: h, port: 5}").unwrap());
+        let w = sub_playbook_workload(&HashMap::new(), &input, id).unwrap();
+        assert_eq!(w.get("timeout"), Some(&serde_json::json!("30")));
+        assert_eq!(w.get("verbose"), Some(&serde_json::json!("true")));
+        assert_eq!(w.get("db"), Some(&serde_json::json!({"host": "h", "port": 5})));
     }
 
     #[test]
-    fn prepare_sub_playbook_vars_passes_through_when_both_empty() {
-        let parent: HashMap<String, String> = [("workload.region".into(), "us-east-1".into())].into();
-        let sub = prepare_sub_playbook_vars(&parent, &HashMap::new(), &HashMap::new(), |t| Ok(t.to_string())).unwrap();
-        // No input or args; parent vars come through unchanged.
-        assert_eq!(sub.len(), 1);
-        assert_eq!(sub.get("workload.region"), Some(&"us-east-1".to_string()));
+    fn sub_playbook_workload_is_empty_without_input_or_args() {
+        assert!(sub_playbook_workload(&HashMap::new(), &HashMap::new(), id)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
-    fn prepare_sub_playbook_vars_render_error_propagates() {
-        let parent: HashMap<String, String> = HashMap::new();
+    fn sub_playbook_workload_render_error_propagates() {
         let mut input = HashMap::new();
         input.insert("bad".into(), serde_yaml::Value::String("{{nope}}".into()));
-        let result = prepare_sub_playbook_vars(&parent, &HashMap::new(), &input, |_| {
-            Err(anyhow::anyhow!("render exploded"))
-        });
+        let result = sub_playbook_workload(&HashMap::new(), &input, |_| Err(anyhow::anyhow!("render exploded")));
         assert!(result.unwrap_err().to_string().contains("render exploded"));
     }
 
@@ -2779,6 +2978,7 @@ mod tests {
         let vars = empty_vars();
         let bridge = bridge_ctx(&vars);
         let tool = Tool::Shell {
+            command: None,
             cmds: CmdsList::Single("echo bridged".into()),
         };
         let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
@@ -2796,6 +2996,7 @@ mod tests {
         let vars = empty_vars();
         let bridge = bridge_ctx(&vars);
         let tool = Tool::Shell {
+            command: None,
             cmds: CmdsList::Multiple(vec!["echo first".into(), "echo second".into(), "echo third".into()]),
         };
         let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
@@ -2807,6 +3008,7 @@ mod tests {
         let vars = empty_vars();
         let bridge = bridge_ctx(&vars);
         let tool = Tool::Shell {
+            command: None,
             cmds: CmdsList::Single("exit 7".into()),
         };
         let err = dispatch_via_registry(&tool, &bridge).await.unwrap_err();
@@ -2822,17 +3024,185 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_shell_single_with_newlines_runs_each_line_independently() {
-        // CLI semantic: CmdsList::Single splits on newlines into
-        // separate bash invocations.  This means `cd /tmp` on one
-        // line doesn't change the cwd of the next line.
+    async fn dispatch_shell_multiline_command_is_one_process() {
+        // noetl/tools#126: `command` is ONE process. A variable set on
+        // line 1 is visible on line 2, and the step result is the whole
+        // script's stdout. (Before, the CLI split on newlines and ran each
+        // line in its own bash, so `$X` was empty on line 2.)
         let vars = empty_vars();
         let bridge = bridge_ctx(&vars);
         let tool = Tool::Shell {
-            cmds: CmdsList::Single("echo first_line\necho second_line".into()),
+            command: Some("X=from_line_one\necho \"x=$X\"".into()),
+            cmds: CmdsList::default(),
         };
         let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
-        assert_eq!(outcome.result, Some("second_line".into()));
+        assert_eq!(outcome.result, Some("x=from_line_one".into()));
+    }
+
+    #[tokio::test]
+    async fn dispatch_shell_multiline_command_shares_cwd_and_pid() {
+        // One process: `cd` on line 1 holds on line 2, and `$$` is the same
+        // shell on every line.
+        let vars = empty_vars();
+        let bridge = bridge_ctx(&vars);
+        let tool = Tool::Shell {
+            command: Some("cd /\nA=$$\npwd\n[ \"$A\" = \"$$\" ] && echo same_shell".into()),
+            cmds: CmdsList::default(),
+        };
+        let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
+        assert_eq!(outcome.result, Some("/\nsame_shell".into()));
+    }
+
+    #[tokio::test]
+    async fn dispatch_shell_multiline_cmds_string_is_one_process() {
+        // A `cmds:` string follows the same contract as `command:`.
+        let vars = empty_vars();
+        let bridge = bridge_ctx(&vars);
+        let tool = Tool::Shell {
+            command: None,
+            cmds: CmdsList::Single("X=from_line_one\necho \"x=$X\"".into()),
+        };
+        let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
+        assert_eq!(outcome.result, Some("x=from_line_one".into()));
+    }
+
+    #[tokio::test]
+    async fn dispatch_shell_cmds_list_runs_separate_processes() {
+        // A `cmds:` list stays one process per entry: state does not carry.
+        let vars = empty_vars();
+        let bridge = bridge_ctx(&vars);
+        let tool = Tool::Shell {
+            command: None,
+            cmds: CmdsList::Multiple(vec!["X=from_entry_one".into(), "echo \"x=[$X]\"".into()]),
+        };
+        let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
+        assert_eq!(outcome.result, Some("x=[]".into()));
+    }
+
+    #[tokio::test]
+    async fn dispatch_shell_command_and_cmds_together_errors() {
+        let vars = empty_vars();
+        let bridge = bridge_ctx(&vars);
+        let tool = Tool::Shell {
+            command: Some("echo a".into()),
+            cmds: CmdsList::Multiple(vec!["echo b".into()]),
+        };
+        let err = dispatch_via_registry(&tool, &bridge).await.unwrap_err();
+        assert!(err.to_string().contains("not both"), "{err}");
+    }
+
+    // ---- noetl/tools#127 — one retry engine ---------------------------
+
+    /// Records the `ToolConfig.retry` it is called with, and fails with a
+    /// retryable error when `fail` is set.
+    struct RecordingTool {
+        seen: Arc<std::sync::Mutex<Vec<Option<serde_json::Value>>>>,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolsRegistryTool for RecordingTool {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+
+        async fn execute(
+            &self,
+            config: &ToolConfig,
+            _ctx: &ToolsExecutionContext,
+        ) -> std::result::Result<ToolResult, ToolError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(config.retry.as_ref().map(|r| serde_json::to_value(r).unwrap()));
+            if self.fail {
+                Err(ToolError::Http("connection reset".into()))
+            } else {
+                Ok(ToolResult::success(serde_json::json!("ok")))
+            }
+        }
+    }
+
+    fn retry_policy(v: serde_json::Value) -> RetryConfig {
+        serde_json::from_value(v).expect("a valid retry block")
+    }
+
+    fn recording_config() -> ToolConfig {
+        ToolConfig {
+            kind: "recording".into(),
+            config: serde_json::json!({}),
+            timeout: None,
+            retry: None,
+            auth: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn run_registered_passes_the_retry_block_as_tool_config_retry() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ctx = ToolsExecutionContext::default();
+        let policy = retry_policy(serde_json::json!({"max_retries": 2, "initial_delay_ms": 7}));
+        let tool = || RecordingTool {
+            seen: seen.clone(),
+            fail: false,
+        };
+        run_registered(tool(), recording_config(), Some(&policy), &ctx)
+            .await
+            .unwrap();
+        run_registered(tool(), recording_config(), None, &ctx).await.unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "a success runs once");
+        let passed = seen[0].as_ref().expect("retry reached ToolConfig.retry");
+        assert_eq!(passed["max_retries"], 2);
+        assert_eq!(passed["initial_delay_ms"], 7);
+        assert!(seen[1].is_none(), "no retry block: ToolConfig.retry stays None");
+    }
+
+    #[tokio::test]
+    async fn retryable_failure_is_never_retried_by_the_bridge_itself() {
+        // The retry engine is noetl-tools' (tools#127, in ToolRegistry::execute,
+        // shipped in noetl-tools 5+). The bridge adds no loop of its own: a
+        // retryable failure runs exactly `max_retries + 1` times (a second loop
+        // would make it `(max_retries + 1)^2`), and exactly once without a
+        // retry block.
+        let ctx = ToolsExecutionContext::default();
+        let policy = retry_policy(serde_json::json!({"max_retries": 2, "initial_delay_ms": 1, "max_delay_ms": 1}));
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let failing = RecordingTool {
+            seen: seen.clone(),
+            fail: true,
+        };
+        let err = run_registered(failing, recording_config(), Some(&policy), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Http(_)), "{err}");
+        let runs = seen.lock().unwrap().len();
+        assert_eq!(runs, 3, "ran {runs} times for max_retries 2");
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let failing = RecordingTool {
+            seen: seen.clone(),
+            fail: true,
+        };
+        run_registered(failing, recording_config(), None, &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dispatch_with_retry_runs_shell_with_a_retry_block() {
+        let vars = empty_vars();
+        let bridge = bridge_ctx(&vars);
+        let policy = retry_policy(serde_json::json!({"max_retries": 1, "initial_delay_ms": 1}));
+        let tool = Tool::Shell {
+            command: None,
+            cmds: CmdsList::Multiple(vec!["echo one".into(), "echo two".into()]),
+        };
+        let outcome = dispatch_with_retry(&tool, &bridge, Some(&policy)).await.unwrap();
+        assert_eq!(outcome.result, Some("two".into()));
     }
 
     #[tokio::test]

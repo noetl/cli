@@ -8,7 +8,7 @@
 
 use anyhow::Result;
 
-use crate::playbook::{Playbook, RuntimeCapabilities};
+use crate::playbook::{Executor, RuntimeCapabilities};
 
 /// Outcome of validating a playbook against runtime capabilities.
 ///
@@ -40,18 +40,23 @@ pub enum ValidationError {
     MissingFeature { feature: String, supported: Vec<String> },
 }
 
-/// Validate that the given playbook's `executor.requires` set is
-/// satisfied by the supplied runtime capabilities.  Returns a
+/// Validate that a playbook's `executor.requires` set is satisfied by the
+/// supplied runtime capabilities.  `executor` is the playbook's CLI-only
+/// `executor:` block (the playbook grammar itself has none).  Returns a
 /// [`ValidationReport`] describing every mismatch; the caller decides
 /// whether to bail on the first error or report them all.
-pub fn validate_capabilities(playbook: &Playbook, runtime: &RuntimeCapabilities) -> Result<ValidationReport> {
+pub fn validate_capabilities(
+    playbook_name: &str,
+    executor: Option<&Executor>,
+    runtime: &RuntimeCapabilities,
+) -> Result<ValidationReport> {
     let mut report = ValidationReport {
-        playbook_name: playbook.metadata.name.clone(),
+        playbook_name: playbook_name.to_string(),
         errors: Vec::new(),
         warnings: Vec::new(),
     };
 
-    let executor = match &playbook.executor {
+    let executor = match executor {
         Some(e) => e,
         // No executor block — playbook makes no demands; runtime is fine.
         None => return Ok(report),
@@ -111,73 +116,66 @@ pub fn validate_capabilities(playbook: &Playbook, runtime: &RuntimeCapabilities)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::playbook::{Executor, ExecutorRequires, Metadata, Playbook};
+    use crate::playbook::{Executor, ExecutorRequires};
 
-    fn pb(executor: Option<Executor>) -> Playbook {
-        Playbook {
-            api_version: "noetl.io/v2".to_string(),
-            kind: "Playbook".to_string(),
-            metadata: Metadata {
-                name: "test".to_string(),
-                path: None,
-            },
-            executor,
-            workload: None,
-            keychain: None,
-            workbook: None,
-            workflow: Vec::new(),
-        }
+    fn check(executor: Option<Executor>, runtime: &RuntimeCapabilities) -> ValidationReport {
+        validate_capabilities("test", executor.as_ref(), runtime).unwrap()
     }
 
     #[test]
     fn no_executor_block_is_ok() {
-        let playbook = pb(None);
         let runtime = RuntimeCapabilities::local();
-        let report = validate_capabilities(&playbook, &runtime).unwrap();
+        let report = check(None, &runtime);
         assert!(report.is_ok());
     }
 
     #[test]
     fn distributed_profile_fails_against_local_runtime() {
-        let playbook = pb(Some(Executor {
-            profile: "distributed".to_string(),
-            version: "".to_string(),
-            requires: None,
-            spec: None,
-        }));
         let runtime = RuntimeCapabilities::local();
-        let report = validate_capabilities(&playbook, &runtime).unwrap();
+        let report = check(
+            Some(Executor {
+                profile: "distributed".to_string(),
+                version: "".to_string(),
+                requires: None,
+                spec: None,
+            }),
+            &runtime,
+        );
         assert!(!report.is_ok());
         assert!(matches!(report.errors[0], ValidationError::IncompatibleProfile { .. }));
     }
 
     #[test]
     fn missing_tool_is_an_error() {
-        let playbook = pb(Some(Executor {
-            profile: "local".to_string(),
-            version: "noetl-runtime/1".to_string(),
-            requires: Some(ExecutorRequires {
-                tools: vec!["nonexistent".to_string()],
-                features: Vec::new(),
-            }),
-            spec: None,
-        }));
         let runtime = RuntimeCapabilities::local();
-        let report = validate_capabilities(&playbook, &runtime).unwrap();
+        let report = check(
+            Some(Executor {
+                profile: "local".to_string(),
+                version: "noetl-runtime/1".to_string(),
+                requires: Some(ExecutorRequires {
+                    tools: vec!["nonexistent".to_string()],
+                    features: Vec::new(),
+                }),
+                spec: None,
+            }),
+            &runtime,
+        );
         assert!(!report.is_ok());
         assert!(matches!(report.errors[0], ValidationError::MissingTool { .. }));
     }
 
     #[test]
     fn auto_profile_is_compatible_with_local() {
-        let playbook = pb(Some(Executor {
-            profile: "auto".to_string(),
-            version: "".to_string(),
-            requires: None,
-            spec: None,
-        }));
         let runtime = RuntimeCapabilities::local();
-        let report = validate_capabilities(&playbook, &runtime).unwrap();
+        let report = check(
+            Some(Executor {
+                profile: "auto".to_string(),
+                version: "".to_string(),
+                requires: None,
+                spec: None,
+            }),
+            &runtime,
+        );
         assert!(report.is_ok());
     }
 }

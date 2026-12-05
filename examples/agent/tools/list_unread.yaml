@@ -9,6 +9,7 @@ workload:
   account: ""
 workflow:
   - step: start
+    tool: { kind: noop }
     next:
       - step: list
   - step: list

@@ -125,3 +125,139 @@ async fn http_sends_data_markers_literally() {
     assert_eq!(body["data"], LITERAL);
     assert_eq!(body["plain"], "S3CRET");
 }
+
+/// Review r9 #3: a structured `body:` (object, array, scalar), as the server
+/// and worker accept it, is sent as JSON with each string leaf rendered once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_sends_structured_bodies_as_json() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })))
+        .mount(&server)
+        .await;
+
+    let file = write_playbook(
+        "http_structured",
+        r#"  - step: show
+    tool:
+      kind: http
+      method: POST
+      url: "{{ workload.endpoint }}/object"
+      body: { data: "{{ workload.a }}", plain: "{{ workload.secret }}", n: 3, nested: { list: ["{{ workload.secret }}", true] } }
+    next: [ { step: arr } ]
+  - step: arr
+    tool:
+      kind: http
+      method: POST
+      url: "{{ workload.endpoint }}/array"
+      body: ["{{ workload.secret }}", 1, null]
+    next: [ { step: scalar } ]
+  - step: scalar
+    tool:
+      kind: http
+      method: POST
+      url: "{{ workload.endpoint }}/scalar"
+      body: 42
+"#,
+    );
+    let vars = [("endpoint".to_string(), server.uri())].into_iter().collect();
+    run(&file, vars);
+
+    let requests = server.received_requests().await.unwrap();
+    let body_of = |p: &str| -> serde_json::Value {
+        let req = requests
+            .iter()
+            .find(|r| r.url.path() == p)
+            .unwrap_or_else(|| panic!("no request to {p}"));
+        serde_json::from_slice(&req.body).unwrap()
+    };
+    assert_eq!(
+        body_of("/object"),
+        serde_json::json!({ "data": LITERAL, "plain": "S3CRET", "n": 3, "nested": { "list": ["S3CRET", true] } })
+    );
+    assert_eq!(body_of("/array"), serde_json::json!(["S3CRET", 1, null]));
+    assert_eq!(body_of("/scalar"), serde_json::json!(42));
+}
+
+/// Review r10 #3: a structured body renders like the server's command builder
+/// (core `TemplateRenderer::render_value`): object keys are rendered, and a
+/// string leaf is typed after rendering (number, boolean, null, a JSON
+/// container), so `{"{{ field }}": "{{ count }}"}` is `{"total": 3}`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_structured_body_renders_keys_and_typed_leaves_like_the_server() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })))
+        .mount(&server)
+        .await;
+    let dir = std::env::temp_dir().join(format!("noetl-single-render-typed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("typed.yaml");
+    std::fs::write(
+        &file,
+        r#"apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: typed }
+workload: { field: total, count: 3, flag: "true", off: "False", none: "null", ratio: "2.5", obj: '{"k": [1, 2]}', list: '[1, "x"]' }
+workflow:
+  - step: start
+    tool:
+      kind: http
+      method: POST
+      url: "{{ workload.endpoint }}/typed"
+      headers: { "X-{{ field }}": "{{ count }}" }
+      body:
+        "{{ field }}": "{{ count }}"
+        ok: "{{ workload.flag }}"
+        off: "{{ workload.off }}"
+        nothing: "{{ workload.none }}"
+        ratio: "{{ workload.ratio }}"
+        obj: "{{ workload.obj }}"
+        nested: { list: ["{{ workload.count }}", "{{ workload.list }}", false, null], "{{ workload.field }}_n": 1 }
+        text: "n={{ workload.count }}"
+"#,
+    )
+    .unwrap();
+    let vars = [("endpoint".to_string(), server.uri())].into_iter().collect();
+    run(&file, vars);
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let req = &requests[0];
+    assert_eq!(req.headers.get("x-total").unwrap().to_str().unwrap(), "3");
+    let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "total": 3,
+            "ok": true,
+            "off": false,
+            "nothing": null,
+            "ratio": 2.5,
+            "obj": {"k": [1, 2]},
+            "nested": {"list": [3, [1, "x"], false, null], "total_n": 1},
+            "text": "n=3",
+        })
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A structured body adds no dialect finding: `run --strict` still accepts it.
+#[test]
+fn a_structured_body_passes_strict() {
+    let file = write_playbook(
+        "http_structured_strict",
+        r#"  - step: show
+    tool: { kind: http, method: POST, url: "http://127.0.0.1:9/x", body: { k: [1, "v"] } }
+"#,
+    );
+    let pb =
+        noetl::dsl::load_local(&std::fs::read_to_string(&file).unwrap()).unwrap_or_else(|r| panic!("{:?}", r.errors));
+    // The harness's `start` step has no `tool:` (its own finding); nothing on `show`.
+    let show: Vec<_> = pb
+        .warnings
+        .iter()
+        .filter(|w| w.path.starts_with("workflow[1]"))
+        .collect();
+    assert!(show.is_empty(), "{show:?}");
+}

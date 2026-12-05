@@ -1,11 +1,14 @@
-//! The local runtime stops ignoring things silently (plan issue #6, PR 1).
+//! The local runtime stops ignoring things silently (plan issue #6, PR 1;
+//! updated for the shared core parser, PR 4).
 //!
 //! - A bare `next: name` (and `next: [a, b]`) routes, as on the server.
-//! - A `next:` the server rejects too is a load-time error naming the step.
-//! - `loop`, step `set`, arc `set`, router-arc `args`, `case`, step `vars` and
-//!   server-valid but odd router shapes each print one `warning[dialect]:`
-//!   line naming the step, suppressed by quiet (`--json`), and refused before
-//!   any step runs in strict mode (`--strict` or `NOETL_LOCAL_STRICT=1`).
+//! - A `next:` the grammar does not accept is a load-time error naming the step.
+//! - Constructs the server ignores or rejects (router-arc `args`, `case`, step
+//!   `vars`) each print one `warning[dialect]:` line naming the step,
+//!   suppressed by quiet (`--json`), and refused before any step runs in strict
+//!   mode (`--strict` or `NOETL_LOCAL_STRICT=1`).  `loop` and step / arc `set`
+//!   are no longer findings: the local runtime runs them with server semantics
+//!   (tests/dialect_parity_local.rs).
 //!
 //! Warnings are asserted on the real binary's stderr; routing and errors run
 //! in-process.
@@ -135,24 +138,12 @@ fn each_warning_fires_once_with_its_step_name() {
 
     let lines = dialect_lines(&stderr);
     let expected = [
-        ("start", "step `set` is ignored by the local runtime"),
-        (
-            "start",
-            "`args` on the router arc 'looped' works locally, but the server ignores args on router arcs",
-        ),
-        (
-            "start",
-            "`set` on the router arc 'looped' is ignored by the local runtime (the server applies it)",
-        ),
-        (
-            "looped",
-            "`loop` is not executed by the local runtime yet; the step runs once",
-        ),
+        ("start", "next.arcs[0].args is ignored. Use 'set:' on the arc"),
         ("looped", "step `vars` is ignored by the server; use `set`"),
         (
             "looped",
             "`case:` is rejected by the server and is deprecated in the local runtime; it will be removed \
-             in 9.0.0 (the next major release, after at least two 8.x minor releases of warnings)",
+             in 10.0.0 (the next major release, after at least two 9.x minor releases of warnings)",
         ),
     ];
     assert_eq!(lines.len(), expected.len(), "dialect lines:\n{}", lines.join("\n"));
@@ -198,8 +189,8 @@ fn strict_env_refuses_before_any_step_runs() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
     assert!(stderr.contains("error[dialect]:"), "{stderr}");
-    assert!(stderr.contains("refuses 6 construct(s)"), "{stderr}");
-    assert!(stderr.contains("step 'looped': `loop` is not executed"), "{stderr}");
+    assert!(stderr.contains("refuses 3 construct(s)"), "{stderr}");
+    assert!(stderr.contains("step 'looped': `case:` is rejected"), "{stderr}");
     assert!(
         !dir.join("STARTED").exists(),
         "the first step ran before the strict check"
@@ -222,6 +213,318 @@ fn strict_flag_refuses_before_any_step_runs() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Step `spec.timeout` / `spec.on_error`: one finding each, not one from the
+/// core parser plus one from the CLI (review r5 #5); `--strict` refuses two.
+#[test]
+fn step_timeout_and_on_error_are_reported_once_each() {
+    let dir = scratch("spec-once");
+    let mut yaml = header("dialect_spec_once", &dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str("    spec:\n      timeout: 30\n      on_error: continue\n");
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+
+    let out = noetl_run(&dir, &pb, &[], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run failed:\n{stderr}");
+    let lines = dialect_lines(&stderr);
+    assert_eq!(lines.len(), 2, "dialect lines:\n{}", lines.join("\n"));
+    for field in ["timeout", "on_error"] {
+        let n = lines.iter().filter(|l| l.contains(&format!("spec.{field}"))).count();
+        assert_eq!(n, 1, "spec.{field} reported {n} times:\n{stderr}");
+    }
+
+    std::fs::remove_file(dir.join("STARTED")).ok();
+    let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
+    assert!(stderr.contains("refuses 2 construct(s)"), "{stderr}");
+    assert!(!dir.join("STARTED").exists(), "a step ran before the strict check");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A root `keychain:` is one `local_runtime` finding (the local runtime has
+/// no keychain resolver), and `--strict` refuses it before any step runs
+/// (review r5 #1).
+#[test]
+fn a_root_keychain_is_one_local_runtime_finding() {
+    let dir = scratch("keychain");
+    let mut yaml = header("dialect_keychain", &dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str("keychain:\n  - name: api\n    map: {token: API_TOKEN}\n");
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, &yaml).unwrap();
+
+    let out = noetl_run(&dir, &pb, &[], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run failed:\n{stderr}");
+    let lines = dialect_lines(&stderr);
+    assert_eq!(lines.len(), 1, "dialect lines:\n{}", lines.join("\n"));
+    assert!(
+        lines[0].contains("`keychain:` (1 entry) is not implemented by the local runtime")
+            && lines[0].contains("{{ keychain.<name>.<field> }}"),
+        "{}",
+        lines[0]
+    );
+
+    std::fs::remove_file(dir.join("STARTED")).ok();
+    let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
+    assert!(
+        stderr.contains("error[dialect]:") && stderr.contains("keychain"),
+        "{stderr}"
+    );
+    assert!(!dir.join("STARTED").exists(), "a step ran before the strict check");
+
+    // An empty `keychain: []` is nothing to report.
+    std::fs::write(
+        &pb,
+        yaml.split("keychain:").next().unwrap().to_string() + "keychain: []\n",
+    )
+    .unwrap();
+    let out = noetl_run(&dir, &pb, &[], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(dialect_lines(&stderr).is_empty(), "{stderr}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `steps.<name>` and `<step>.data` are server context aliases the local
+/// runtime does not bind: each reference is one `local_runtime` finding, and
+/// `--strict` refuses them (review r5 #2).  Locally bound spellings are quiet.
+#[test]
+fn server_result_aliases_the_local_runtime_lacks_are_findings() {
+    let dir = scratch("aliases");
+    let mut yaml = header("dialect_aliases", &dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str(
+        r#"    next: use
+  - step: use
+    tool:
+      kind: shell
+      cmds:
+        - echo "{{ steps.start.status }} {{ start.data.id }} {{ start.result }} {{ 'steps.x' }}"
+    next:
+      - step: done
+        when: "{{ steps.start.status == 'ok' or start.data }}"
+  - step: done
+    tool: {kind: noop}
+"#,
+    );
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+
+    let out = noetl_run(&dir, &pb, &[], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run failed:\n{stderr}");
+    let lines = dialect_lines(&stderr);
+    // Once per step and reference: `steps.start.status`, `start.data.id`
+    // (cmds), `start.data` (the `when`).
+    assert_eq!(lines.len(), 3, "dialect lines:\n{}", lines.join("\n"));
+    assert!(lines.iter().all(|l| l.contains("step 'use': ")), "{stderr}");
+    assert!(
+        lines.iter().any(
+            |l| l.contains("`steps.start.status`: the server's `steps.<name>` alias")
+                && l.contains("Use `start.status` locally")
+        ),
+        "{stderr}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("`start.data.id`: the server's `<step>.data` alias") && l.contains("`start.id`")),
+        "{stderr}"
+    );
+
+    std::fs::remove_file(dir.join("STARTED")).ok();
+    let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
+    assert!(stderr.contains("refuses 3 construct(s)"), "{stderr}");
+    assert!(!dir.join("STARTED").exists(), "a step ran before the strict check");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Review r12 #3: the alias safeguard also covers templated mapping keys
+/// (both runtimes render them) and quoted bracket references, both quote
+/// kinds.  Each is a finding; `--strict` refuses before any step runs.
+#[test]
+fn aliases_in_mapping_keys_and_bracket_form_are_findings() {
+    let dir = scratch("aliases-keys");
+    let mut yaml = header("dialect_aliases_keys", &dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str(
+        r#"    next: use
+  - step: use
+    tool:
+      kind: rhai
+      code: "1"
+      args:
+        "{{ start.data.id }}": value
+        plain: "{{ steps[\"start\"].status }} {{ start['data'].id }} {{ start['result'] }}"
+    next: done
+  - step: done
+    tool: {kind: noop}
+"#,
+    );
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+
+    let out = noetl_run(&dir, &pb, &[], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run failed:\n{stderr}");
+    let lines = dialect_lines(&stderr);
+    // `start.data.id` (the key; once per step, so not again for the bracket
+    // spelling) and `steps.start.status`; `start['result']` is bound locally.
+    assert_eq!(lines.len(), 2, "dialect lines:\n{}", lines.join("\n"));
+    assert!(lines.iter().any(|l| l.contains("`start.data.id`")), "{stderr}");
+    assert!(lines.iter().any(|l| l.contains("`steps.start.status`")), "{stderr}");
+
+    std::fs::remove_file(dir.join("STARTED")).ok();
+    let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
+    assert!(stderr.contains("refuses 2 construct(s)"), "{stderr}");
+    assert!(!dir.join("STARTED").exists(), "a step ran before the strict check");
+
+    // Only the key, in an HTTP body (strict only: nothing is sent).
+    let yaml = std::fs::read_to_string(&pb).unwrap();
+    let plain = yaml.lines().find(|l| l.trim_start().starts_with("plain:")).unwrap();
+    let http = yaml.replace(plain, "        plain: x").replace(
+        "      kind: rhai\n      code: \"1\"\n      args:\n",
+        "      kind: http\n      method: POST\n      url: http://127.0.0.1:9/x\n      body:\n",
+    );
+    assert!(http.contains("kind: http"));
+    std::fs::write(&pb, http).unwrap();
+    let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
+    assert!(stderr.contains("refuses 1 construct(s)"), "{stderr}");
+    assert!(stderr.contains("`start.data.id`"), "{stderr}");
+    assert!(!dir.join("STARTED").exists(), "a step ran before the strict check");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Owner decision P12c: a guard naming what the server binds but the local
+/// runtime does not still evaluates as empty (false) locally, but is one
+/// `local_runtime` finding, and `--strict` refuses it before any step runs.
+/// A locally bound name is quiet.
+#[test]
+fn guards_naming_server_only_names_are_findings() {
+    let cases = [
+        ("bare-step", "{{ start }}", Some("`start`")),
+        ("event", "{{ event.name == 'loop.done' }}", Some("`event.name`")),
+        ("metadata", "{{ execution_id }}", Some("`execution_id`")),
+        ("whole-ctx", "{{ ctx }}", Some("`ctx`")),
+        ("whole-workload", "{{ not workload }}", Some("`workload`")),
+        ("deep-path", "{{ start.a.b.c.d.e }}", Some("`start.a.b.c.d.e`")),
+        ("bound", "{{ workload.items and out }}", None),
+    ];
+    for (name, guard, want) in cases {
+        let dir = scratch(&format!("guard-{name}"));
+        let mut yaml = header(&format!("dialect_guard_{}", name.replace('-', "_")), &dir);
+        yaml.push_str("  - step: start\n");
+        yaml.push_str(&touch("STARTED"));
+        yaml.push_str(&format!(
+            "    next:\n      - step: done\n        when: \"{guard}\"\n  - step: done\n    tool: {{kind: noop}}\n"
+        ));
+        let pb = dir.join("playbook.yaml");
+        std::fs::write(&pb, yaml).unwrap();
+
+        let out = noetl_run(&dir, &pb, &[], &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{name}: run failed:\n{stderr}");
+        let lines = dialect_lines(&stderr);
+        let Some(want) = want else {
+            assert!(lines.is_empty(), "{name}: {stderr}");
+            let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+            assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+            std::fs::remove_dir_all(&dir).ok();
+            continue;
+        };
+        assert_eq!(lines.len(), 1, "{name}: {stderr}");
+        assert!(
+            lines[0].contains(&format!(
+                "step 'start': guard references {want}, which the server binds but the local runtime does not; \
+                 it evaluates as empty (false) locally"
+            )),
+            "{name}: {stderr}"
+        );
+
+        std::fs::remove_file(dir.join("STARTED")).ok();
+        let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{name}: strict run succeeded:\n{stderr}");
+        assert!(stderr.contains("refuses 1 construct(s)"), "{name}: {stderr}");
+        assert!(
+            !dir.join("STARTED").exists(),
+            "{name}: a step ran before the strict check"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// Review r10 #2: a guard mixing `{{ }}` with text is rendered and checked
+/// for truthiness as on the server (`{{ workload.flag }} == 'off'` renders
+/// `on == 'off'`, true), and is one `local_runtime` finding, refused by
+/// `--strict`.  A whole `{{ expression }}` is quiet.
+#[test]
+fn mixed_template_guards_follow_the_server_and_are_findings() {
+    let dir = scratch("mixed-guard");
+    let mut yaml = header("dialect_mixed_guard", &dir).replace("workload:\n", "workload:\n  flag: \"on\"\n");
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str(
+        r#"    next:
+      spec: {mode: exclusive}
+      arcs:
+        - {step: mixed, when: "{{ workload.flag }} == 'off'"}
+        - {step: whole}
+  - step: mixed
+"#,
+    );
+    yaml.push_str(&touch("MIXED"));
+    yaml.push_str("    next:\n      - step: whole\n        when: \"{{ workload.flag == 'off' }}\"\n  - step: whole\n");
+    yaml.push_str(&touch("WHOLE"));
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+
+    let out = noetl_run(&dir, &pb, &[], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run failed:\n{stderr}");
+    assert!(
+        dir.join("MIXED").exists(),
+        "the server takes the mixed arc (truthy text):\n{stderr}"
+    );
+    assert!(
+        !dir.join("WHOLE").exists(),
+        "`{{{{ flag == 'off' }}}}` is false:\n{stderr}"
+    );
+    let lines = dialect_lines(&stderr);
+    assert_eq!(lines.len(), 1, "dialect lines:\n{}", lines.join("\n"));
+    assert!(
+        lines[0].contains("step 'start': ") && lines[0].contains("mixed template guard `{{ workload.flag }} == 'off'`"),
+        "{stderr}"
+    );
+
+    for marker in ["STARTED", "MIXED"] {
+        std::fs::remove_file(dir.join(marker)).ok();
+    }
+    let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
+    assert!(
+        stderr.contains("error[dialect]:") && stderr.contains("mixed template guard"),
+        "{stderr}"
+    );
+    assert!(!dir.join("STARTED").exists(), "a step ran before the strict check");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn strict_builder_refuses_in_process_even_when_quiet() {
     let dir = scratch("strict-builder");
@@ -233,7 +536,7 @@ fn strict_builder_refuses_in_process_even_when_quiet() {
         .expect_err("strict mode refuses the playbook");
     let msg = format!("{err:#}");
     assert!(msg.contains("error[dialect]:"), "{msg}");
-    assert!(msg.contains("step 'start': step `set` is ignored"), "{msg}");
+    assert!(msg.contains("step 'start': next.arcs[0].args is ignored"), "{msg}");
     assert!(!dir.join("STARTED").exists());
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -243,7 +546,7 @@ fn sub_playbook_findings_are_reported_against_the_child() {
     let dir = scratch("child");
     let child = dir.join("child.yaml");
     let mut child_yaml = header("dialect_child", &dir);
-    child_yaml.push_str("  - step: start\n    loop:\n      in: \"{{ workload.items }}\"\n      iterator: it\n");
+    child_yaml.push_str("  - step: start\n    vars:\n      v: x\n");
     child_yaml.push_str(&touch("CHILD"));
     std::fs::write(&child, child_yaml).unwrap();
 
@@ -261,7 +564,7 @@ fn sub_playbook_findings_are_reported_against_the_child() {
     let lines = dialect_lines(&stderr);
     assert_eq!(lines.len(), 1, "{stderr}");
     assert!(lines[0].contains(&child.display().to_string()), "{}", lines[0]);
-    assert!(lines[0].contains("step 'start': `loop`"), "{}", lines[0]);
+    assert!(lines[0].contains("step 'start': step `vars`"), "{}", lines[0]);
     assert!(dir.join("CHILD").exists());
 
     // Strict mode reaches the child too.
@@ -338,14 +641,36 @@ async fn a_list_of_bare_names_runs_every_one() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Pins today's local fan-out semantics for a diamond
-/// (`start -> [left, right]`, `left -> right`): targets run one after another
-/// in the same context, and `right`, reached twice, runs twice.  The server
-/// runs the branches in parallel and runs `right` once.  Matching that is
-/// runtime parity, plan issue #6 PR 4 (shared core); when it lands, this test
-/// changes to expect `right` once.
+/// A shell step that appends to `<out>/<name>_HITS`, after checking that
+/// each of `after`'s markers exists (so it fails if it runs too early).
+fn join_body(name: &str, after: &[&str]) -> String {
+    let checks: String = after
+        .iter()
+        .map(|m| format!("test -f \"{{{{ workload.out }}}}/{m}\"\n          "))
+        .collect();
+    format!(
+        r#"    tool:
+      kind: shell
+      cmds:
+        - |
+          set -eu
+          {checks}echo hit >> "{{{{ workload.out }}}}/{name}_HITS"
+"#
+    )
+}
+
+fn hits(dir: &Path, name: &str) -> usize {
+    std::fs::read_to_string(dir.join(format!("{name}_HITS")))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+/// A diamond (`start -> [left, right]`, `left -> right`): `right` has two
+/// forward upstreams, so it is a join.  The server's reduce barrier runs it
+/// once, after both upstreams; so does the local runtime (Codex r4 finding 6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_fan_out_runs_a_diamond_join_twice() {
+async fn local_fan_out_runs_a_diamond_join_once_after_its_upstreams() {
     let dir = scratch("diamond");
     let mut yaml = header("dialect_diamond", &dir);
     yaml.push_str("  - step: start\n");
@@ -353,23 +678,132 @@ async fn local_fan_out_runs_a_diamond_join_twice() {
     yaml.push_str("    next: [left, right]\n  - step: left\n");
     yaml.push_str(&touch("LEFT"));
     yaml.push_str("    next: right\n  - step: right\n");
-    yaml.push_str(
-        r#"    tool:
-      kind: shell
-      cmds:
-        - echo hit >> "{{ workload.out }}/RIGHT_HITS"
-"#,
-    );
+    yaml.push_str(&join_body("RIGHT", &["STARTED", "LEFT"]));
     let pb = dir.join("playbook.yaml");
     std::fs::write(&pb, yaml).unwrap();
 
     let outcome = run_ok(pb);
     let steps: Vec<&str> = outcome.executed_steps.iter().map(String::as_str).collect();
-    // `executed_steps` records each step's first run only, so the repeat
-    // shows in the marker file, not here.
     assert_eq!(steps, vec!["start", "left", "right"]);
-    let hits = std::fs::read_to_string(dir.join("RIGHT_HITS")).unwrap();
-    assert_eq!(hits.lines().count(), 2, "right ran {hits:?}");
+    assert_eq!(hits(&dir, "RIGHT"), 1, "right must run exactly once");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `executor.spec.final_step` naming a step that already ran (here the
+/// diamond's join, run while the fan-out drained) does not run it again;
+/// a final step the graph never reached still runs after quiescence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn final_step_does_not_rerun_a_step_that_already_ran() {
+    for (final_step, right_hits, tail_hits) in [("right", 1, 0), ("tail", 1, 1)] {
+        let dir = scratch("final-step");
+        let mut yaml = header("dialect_final_step", &dir).replace(
+            "  version: noetl-runtime/1\n",
+            &format!("  version: noetl-runtime/1\n  spec: {{final_step: {final_step}}}\n"),
+        );
+        yaml.push_str("  - step: start\n");
+        yaml.push_str(&touch("STARTED"));
+        yaml.push_str("    next: [left, right]\n  - step: left\n");
+        yaml.push_str(&touch("LEFT"));
+        yaml.push_str("    next: right\n  - step: right\n");
+        yaml.push_str(&join_body("RIGHT", &["LEFT"]));
+        yaml.push_str("  - step: tail\n");
+        yaml.push_str(&join_body("TAIL", &["RIGHT_HITS"]));
+        assert!(yaml.contains("final_step"), "{yaml}");
+        let pb = dir.join("playbook.yaml");
+        std::fs::write(&pb, yaml).unwrap();
+
+        run_ok(pb);
+        assert_eq!(hits(&dir, "RIGHT"), right_hits, "final_step {final_step}: right");
+        assert_eq!(hits(&dir, "TAIL"), tail_hits, "final_step {final_step}: tail");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// A loop back-edge into a join (`check -> right`) re-runs it, like the
+/// server's loop re-entry; the fan-in arrivals still run it only once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loop_back_edge_re_arms_the_join_for_the_next_pass() {
+    let dir = scratch("join-loop");
+    let mut yaml = header("dialect_join_loop", &dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str("    next: [left, right]\n  - step: left\n");
+    yaml.push_str(&touch("LEFT"));
+    yaml.push_str("    next: right\n  - step: right\n");
+    yaml.push_str(&join_body("RIGHT", &["LEFT"]));
+    yaml.push_str(
+        r#"    next: check
+  - step: check
+    tool:
+      kind: shell
+      cmds:
+        - wc -l < "{{ workload.out }}/RIGHT_HITS" | tr -d ' '
+    next:
+      spec: {mode: exclusive}
+      arcs:
+        - step: right
+          when: "{{ check.result == '1' }}"
+        - step: done
+  - step: done
+"#,
+    );
+    yaml.push_str(&touch("DONE"));
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+
+    let outcome = run_ok(pb);
+    assert_eq!(hits(&dir, "RIGHT"), 2, "one fan-in run plus one loop pass");
+    let steps: Vec<&str> = outcome.executed_steps.iter().map(String::as_str).collect();
+    assert_eq!(steps, vec!["start", "left", "right", "check", "done"]);
+    assert!(dir.join("DONE").exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Fan-in across nested fan-outs (`start -> [a, b]`, `a -> [c, d]`,
+/// `c, d, b -> join`, `join -> tail`): `join` runs once, after all three
+/// upstreams, sees every upstream's result, and its successor runs once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nested_fan_in_runs_the_join_once_with_every_upstream_result() {
+    let dir = scratch("fan-in");
+    let mut yaml = header("dialect_fan_in", &dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str("    next: [a, b]\n  - step: a\n");
+    yaml.push_str(&touch("A"));
+    yaml.push_str("    next: [c, d]\n  - step: c\n");
+    yaml.push_str(&touch("C"));
+    yaml.push_str("    next: join\n  - step: d\n");
+    yaml.push_str(&touch("D"));
+    yaml.push_str("    next: join\n  - step: b\n");
+    yaml.push_str(&touch("B"));
+    yaml.push_str("    next: join\n  - step: join\n");
+    yaml.push_str(
+        r#"    tool:
+      kind: shell
+      cmds:
+        - |
+          set -eu
+          test -f "{{ workload.out }}/B"
+          test -f "{{ workload.out }}/C"
+          test -f "{{ workload.out }}/D"
+          echo "{{ b.result }}/{{ c.result }}/{{ d.result }}" > "{{ workload.out }}/SEEN"
+          echo hit >> "{{ workload.out }}/JOIN_HITS"
+"#,
+    );
+    yaml.push_str("    next: tail\n  - step: tail\n");
+    yaml.push_str(&join_body("TAIL", &["SEEN"]));
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+
+    let outcome = run_ok(pb);
+    let steps: Vec<&str> = outcome.executed_steps.iter().map(String::as_str).collect();
+    assert_eq!(steps, vec!["start", "a", "c", "d", "b", "join", "tail"]);
+    assert_eq!(hits(&dir, "JOIN"), 1, "join must run exactly once");
+    assert_eq!(hits(&dir, "TAIL"), 1, "the join's successor must run once");
+    let seen = std::fs::read_to_string(dir.join("SEEN")).unwrap();
+    for marker in ["B", "C", "D"] {
+        assert!(seen.contains(marker), "join saw {seen:?}, missing {marker}");
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -380,23 +814,42 @@ fn server_valid_router_shapes_warn_by_default_and_fail_under_strict() {
     for (case, next, needle) in [
         (
             "router-without-arcs",
-            "    next:\n      step: done\n",
+            // `{step: done}` (no `arcs`) is refused since core 0.2.1; a
+            // router with only a `spec` is still server-valid.
+            "    next:\n      spec: {mode: exclusive}\n",
             "router map with no `arcs`",
         ),
         (
             "non-map-arc-args",
             "    next:\n      arcs:\n        - step: done\n          args: [1]\n",
-            "`args` on the router arc 'done' is not a map",
+            // Since the shared core (PR 4) these are the server's own warnings.
+            "next.arcs[0].args is ignored",
         ),
         (
             "unknown-arc-key",
             "    next:\n      arcs:\n        - step: done\n          condition: x\n",
-            "unknown key `next.arcs[0].condition`",
+            "unknown key 'workflow[0].next.arcs[0].condition'",
         ),
         (
             "misspelled-target-when",
             "    next:\n      - step: done\n        whem: \"{{ false }}\"\n",
-            "unknown key `next[0].whem`",
+            "unknown key 'workflow[0].next[0].whem'",
+        ),
+        // Review r9 #2: the same keys in a mixed legacy `{when, then}` list.
+        (
+            "legacy-list-target-whem",
+            "    next:\n      - when: \"{{ false }}\"\n        then: [done]\n      - step: done\n        whem: \"{{ false }}\"\n",
+            "unknown key 'workflow[0].next[1].whem'",
+        ),
+        (
+            "legacy-then-entry-whne",
+            "    next:\n      - when: \"{{ true }}\"\n        whne: x\n        then: [done]\n",
+            "unknown key 'workflow[0].next[0].whne'",
+        ),
+        (
+            "legacy-then-target-whem",
+            "    next:\n      - when: \"{{ true }}\"\n        then: [{step: done, whem: x}]\n",
+            "unknown key 'workflow[0].next[0].then[0].whem'",
         ),
     ] {
         let dir = scratch(case);
@@ -464,7 +917,10 @@ async fn malformed_next_is_a_load_time_error_naming_the_step() {
             .expect_err("malformed next must not load");
         let msg = format!("{err:#}");
         assert!(msg.contains("step 'start'"), "{case}: {msg}");
-        assert!(msg.contains("cannot route"), "{case}: {msg}");
+        assert!(
+            msg.contains("is not a form the playbook grammar accepts"),
+            "{case}: {msg}"
+        );
         assert!(
             !dir.join("STARTED").exists(),
             "{case}: a step ran before the load-time error"

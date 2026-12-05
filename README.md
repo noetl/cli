@@ -81,11 +81,12 @@ workflow:
   - step: start
     tool:
       kind: shell
-      cmds:
-        - "echo 'Hello from NoETL!'"
+      command: "echo 'Hello from NoETL!'"
     next:
       - step: end
   - step: end
+    tool:
+      kind: noop
 ```
 
 Run it:
@@ -98,7 +99,7 @@ noetl run hello.yaml
 
 - **Local Playbook Execution** - Run workflows without server infrastructure
 - **HTTP Actions** - Make REST API calls with automatic pagination
-- **Conditional Flow** - Dynamic routing with case/when/then/else
+- **Conditional Flow** - `next` arcs with `when`, step `set`, loops and tool pipelines, as on the server
 - **Playbook Composition** - Call sub-playbooks for modularity
 - **Legacy Server/Worker Cleanup** - Stop processes left by the old Python server/worker (the server and worker themselves are `noetl-control-plane` / `noetl-worker`)
 - **Database Management** - Initialize and validate schemas
@@ -122,49 +123,84 @@ noetl run playbook.yaml --set env=prod --set version=v2.5.5
 # Verbose output
 noetl run playbook.yaml --verbose
 
-# Refuse playbooks that use constructs the local runtime ignores (see below)
+# Refuse playbooks with dialect warnings (see below)
 noetl run playbook.yaml --strict
 ```
 
-#### Dialect warnings (local runtime)
+#### One playbook language
 
-The local runtime and the server do not yet accept exactly the same playbook
-dialect. Rather than drop a field without a word, the local runtime checks
-each playbook (and every sub-playbook it loads) after parsing it and before
-any step runs. It prints one line per occurrence to stderr, naming the file
-and the step:
+`noetl run --runtime local` and the server read the same playbook language.
+The CLI parses and validates every playbook (and every sub-playbook it loads)
+with the server's own parser, the `noetl-orchestrate-core` crate, before any
+step runs. The local runtime then executes it with the server's semantics:
+
+| Construct | Local runtime |
+|---|---|
+| `workload:` keys | Visible as `k`, `workload.k` and `ctx.k`, as on the server. An override (`--set k=v` or `--set workload.k=v`, a sub-playbook's `input`) replaces the default under all three |
+| `next:` as a step name, a list of names, a list of `{step, when?, args?}` targets, or a router `{spec: {mode}, arcs: [{step, when?, set?}]}` | Routed as on the server. A router uses `spec.mode`, otherwise the step's `spec.next_mode`, otherwise `exclusive`. Target `args` are merged into the context as plain keys (`k`, and `ctx.k`; there is no `args.k`) |
+| step `set:` and arc `set:` | Applied. `ctx.x`, `iter.x` and `step.x` write `x`, and any other key is written as-is. Step `set` sees the step result as `output` |
+| `loop:` (sequential) | Runs every item, binding `<iterator>`, `iter.<iterator>`, `iter._index`/`_index` and `iter._total`/`_total`. The step result is the list of iteration results |
+| `loop.spec.mode: parallel` | Runs sequentially, with a warning |
+| `loop.spec.mode: cursor` | Refused at load time (needs the distributed runtime) |
+| a tool pipeline (`tool: [ {name, kind, ...}, ... ]`) | Tasks run in order. Each label's result is visible to later tasks, and the step result is `{label: result}`. Task `set` is scoped to the step |
+| tool `eval:`, tool `spec.policy` | Refused at load time (worker flow control) |
+| `kind: shell` `command:` | One process, as on the worker ([noetl/tools#126](https://github.com/noetl/tools/pull/126)). A multi-line `command` runs as one script, so a variable, `cd` or function from one line is visible on the next |
+| `kind: shell` `cmds:` (CLI spelling) | A string is one process, like `command:`. A list runs one process per entry, in order, and stops at the first failure. Setting both `command` and `cmds` is a load-time error |
+| tool `retry:` (on a tool or a pipeline task) | Parsed when the playbook loads, and a malformed block is a load-time error. It is handed to noetl-tools as `ToolConfig.retry` and applied by the noetl-tools retry engine ([noetl/tools#127](https://github.com/noetl/tools/pull/127)), the same one the worker uses. The CLI has no retry loop of its own. Ignored with a warning on `kind: playbook` and `kind: agent`, because a retry would start a second child execution |
+| unknown keys | A warning naming the key path |
+| a tool key the local tool does not read (`kind: shell` with `commmand:`, a worker-only field) | A `local_runtime` warning naming the key path and the keys the local tool reads. The server passes every tool key through to the worker, so only the local runtime can tell |
+| root `keychain:` (non-empty) | Not implemented locally: one `local_runtime` warning, and `--strict` refuses it. Nothing is fetched, so `{{ keychain.<name>.<field> }}` stays unresolved text. Pass the values in through `workload:` / `--set`, or run distributed |
+| step `spec.timeout`, `spec.on_error` | Not applied (the server ignores them too): one `local_runtime` warning each |
+
+**Shell migration note.** Up to CLI 8.0.x, the CLI split a multi-line `command:`
+or `cmds:` string on newlines and ran each line as its own process, stopping
+at the first failing line. That string now runs as one `bash` script, which is
+what the worker does. Two things change:
+
+- State carries over between lines (variables, `cd`, functions).
+- A failing line no longer stops the step by itself. The step fails only if
+  the script's last command fails.
+
+To stop at the first failure, put `set -e` at the top of the script, or use a
+`cmds:` list, where each entry is its own process.
+
+What the server rejects but the local runtime still runs prints a
+`warning[dialect]:` line to stderr, naming the file and the step:
 
 ```
-warning[dialect]: ./flow.yaml: step 'fetch': `loop` is not executed by the local runtime yet; the step runs once
+warning[dialect]: ./flow.yaml: step 'route': `case:` is rejected by the server and is deprecated in the local runtime; it will be removed in 10.0.0 (the next major release, after at least two 9.x minor releases of warnings). Use step `when:` and `next[].when:`
 ```
 
-| Construct | Message | What happens locally |
-|---|---|---|
-| `loop:` on a step | `loop` is not executed by the local runtime yet; the step runs once | Step runs once |
-| step `set:` | step `set` is ignored by the local runtime | Ignored (the server applies it) |
-| `set:` on a router arc (`next: {arcs: [{step, set}]}`) | `set` on the router arc '…' is ignored by the local runtime (the server applies it) | Ignored (the server applies it) |
-| `set:` on a list entry (`next: [{step, set}]`) | `set` on the next list entry '…' is ignored by the local runtime and by the server; … use the router form | Ignored, and the server ignores it too: move it to a router arc |
-| `args:` map on a router arc | `args` on the router arc '…' works locally, but the server ignores args on router arcs; use set or canonical next targets | Applied |
-| `args:` on a router arc that is not a map | `args` on the router arc '…' is not a map, so it is ignored by the local runtime and by the server | Ignored |
-| router `next:` map with no `arcs` | `next` is a router map with no `arcs`, so the step routes nowhere | Routes nowhere (same on the server) |
-| unknown key in a `next:` router or list target (e.g. `next.arcs[0].condition`, `next[0].whem`) | unknown key `…` is ignored by the local runtime and by the server | Ignored (a misspelled `when` makes the transition unconditional) |
-| `case:` | `case:` is rejected by the server and is deprecated in the local runtime; it will be removed in 9.0.0 (the next major release, after at least two 8.x minor releases of warnings). Use step `when:` and `next[].when:` | Still runs (deprecated) |
-| step `vars:` | step `vars` is ignored by the server; use `set`. The local runtime still applies `vars` through the 8.x deprecation window; that stops in 9.0.0 (the next major release, after at least two 8.x minor releases of warnings), after which `vars` is ignored like on the server | Still applied through 8.x; ignored from 9.0.0, as on the server |
+| Construct | Status | Locally | Write instead |
+|---|---|---|---|
+| `case:` | deprecated | still routes | step `when:` and `next: {arcs: [{step, when}]}` |
+| step `vars:` | deprecated | still applied through 9.x; ignored from 10.0.0, as on the server | step `set:` |
+| no step named `start` | deprecated | starts at `executor.spec.entry_step`, else `workflow[0]` | a `start` step |
+| a step without `tool:` | deprecated | runs as `kind: noop` | `tool: {kind: noop}` |
+| `next: [{when, then: [...]}]` | deprecated | runs as the equivalent router | `next: {arcs: [{step, when}]}` |
+| step `input:` | deprecated | an alias of step `args:`; still binds `input.<key>` through 9.x | step `args:` |
+| `provider`, `auth`, `sink` tool kinds, root `executor:` | CLI-only, not deprecated | supported | — (`noetl dsl validate --runtime distributed` reports the three kinds as errors, and root `executor:` as an unknown-key warning, an error under `--strict`) |
 
-A key counts when it is present, even with an empty value (`case: ~` is
-still reported, because the server rejects it).
+**Deprecation timeline.** The deprecated constructs keep working, with the
+warning, through 9.x. They will be removed in 10.0.0 (the next major release,
+after at least two 9.x minor releases of warnings), in a separate,
+owner-approved change. Unknown keys stay warnings until then.
 
-- The dialect warnings are suppressed in quiet mode (`--json`, and
-  `noetl.run()` from the Python wheel). `noetl run` still prints its one
-  `runtime: …` provenance line to stderr.
-- `--strict`, or `NOETL_LOCAL_STRICT=1`, turns every one of these into an
-  `error[dialect]:` that refuses the playbook before its first step runs.
-  Strict mode applies to sub-playbooks too.
-- A `next:` value the server rejects too (a number, an arc without `step`, a
-  non-string `when`, `arcs: ~`, an arc `set` that is not a map, a list mixing
-  names and `{step:}` targets, ...) is always a load-time error naming the
-  step. So is a `next` target that names no step in the playbook; it is
-  caught before any step runs.
+- Warnings are suppressed in quiet mode (`--json`, and `noetl.run()` from the
+  Python wheel). `noetl run` still prints its one `runtime: …` provenance
+  line to stderr, so a stale context can never silently send a run elsewhere.
+- `--strict`, or `NOETL_LOCAL_STRICT=1`, turns every warning into an
+  `error[dialect]:` that refuses the playbook before its first step runs,
+  sub-playbooks included.
+- `noetl provider plan|drift|orphans|adopt` load the playbook with the same
+  loader and report the same warnings (silenced by `--json`); `--strict` or
+  `NOETL_LOCAL_STRICT=1` refuses them before any provider call.
+- Entry step precedence: `--target` > a step named `start` >
+  `executor.spec.entry_step` > `workflow[0]`.
+- A `next:` value the grammar does not accept is a load-time error naming
+  the step. So is a `next` target that names no step in the playbook.
+- A key counts when it is present, even with an empty value (`case: ~` is
+  still reported, because the server rejects it).
 - Inside a `case:` (deprecated and local-only; the server rejects it), an
   unknown key follows the same rule as everywhere else: it is ignored, with a
   `warning[dialect]:` naming the step and its path (e.g. `case[0].els` beside
@@ -187,20 +223,121 @@ still reported, because the server rejects it).
   rejects every `case:` block: rewrite the whole block in the canonical
   server syntax (step `when:` and `next: {arcs: [{step, when}]}` for the
   routing, the pipeline as a step `tool:` task list or its own steps).
-  The JSON schema matches: the case entry is a `oneOf` over `when` / `rhai` /
-  `when_rhai`, every case route requires its classifying key, every case list
-  has `minItems: 1`, `args` is an object, and the objects stay open because
-  unknown keys only warn.
+  The JSON schema has no `case:`: it describes the shared grammar, which
+  does not include it.
 - A `case:` routes the step once: the first matching entry runs its `then:`,
   and an unmatched entry with an `else:` runs that `else:` (later entries are
   then not evaluated). Either way the step's own `next:` does not also run; it
   runs only when no entry matched and none took an `else:`.
-- A bare `next: step_name` routes to that step, and `next: [a, b]` goes to
-  both, as on the server. Locally, though, fan-out (a list of names, or an
-  inclusive list of targets or arcs) runs the targets one after another in
-  the same context, and it does not de-duplicate: a step reached twice, as in
-  a diamond (`start -> [left, right]`, `left -> right`), runs twice. The
-  server runs the branches in parallel and runs such a step once.
+
+#### Checking playbooks: `noetl dsl validate`
+
+```bash
+noetl dsl validate playbooks/                          # what `noetl run` (local) accepts
+noetl dsl validate --runtime distributed flow.yaml     # what the server accepts
+noetl dsl validate --json --strict a.yaml b.yaml       # JSON verdicts, warnings as errors
+```
+
+Directories are walked for `*.yaml` / `*.yml` files whose `kind` is
+`Playbook`. The command exits non-zero when any file is invalid.
+
+#### Schema
+
+`noetl schema` prints the JSON Schema of the shared grammar, generated from
+the same core crate. Its `$id` is `https://noetl.ai/schema/v2/playbook.schema.json`.
+The legacy URL `https://noetl.io/schema/playbook.schema.json` serves the same
+file. A top-level `$schema:` key (for example, naming either URL) is a known
+key of the shared grammar and is accepted without a warning.
+`schema/playbook.schema.json` in this repository is that output, and
+`tests/schema_guard.rs` keeps it in sync.
+
+#### Known differences
+
+- Templates are rendered by the CLI's own `{{ ... }}` renderer, not
+  minijinja. Filters and expressions beyond plain lookups, comparisons and
+  `in` may render differently. Parity is planned as a follow-up.
+- Plain lookups resolve only names the local runtime binds: workload keys
+  (`k`, `workload.k`, `ctx.k`), `set` / target-`args` keys, loop bindings and
+  step results as `<step>.result` and `<step>.<field>`. A name it does not
+  bind is left as literal text, not an error, except in a `when:` guard:
+  there `{{ name }}` / `{{ a.b }}` that nothing binds is undefined and renders
+  empty, so the guard is false, as on the server. A guard naming something
+  the server binds and the local runtime does not (a bare `{{ <step> }}`,
+  `event.*`, `execution_id` / `catalog_id` / `path` / `version`, the whole
+  `ctx` / `workload`, or a path more than four levels below its key) is also
+  false locally, and is a `local_runtime` warning (`--strict` refuses it).
+  The server's result aliases
+  `steps.<name>` and `<step>.data` are **not** bound locally: each reference
+  is a `local_runtime` warning, and `--strict` refuses it. Write
+  `<step>.result` / `<step>.<field>` instead, or run distributed.
+- `when:` conditions understand `==`, `!=`, `in`, `not in`, `not`, `and`,
+  `or`, parentheses and a truthy check. A relational operator (`<`, `>`,
+  `<=`, `>=`) is not evaluated locally: the run stops with an error naming
+  the condition, rather than taking the branch silently (`n > 5`, `n>5`,
+  `{{ n>=5 }}` alike; a rendered value that is markup, such as `<b>x</b>`,
+  is still read as text). Write the condition
+  with `==` / `!=` / `in`, or run the playbook with `--runtime distributed`.
+  A variable's value is always compared as data: a value holding quotes or
+  `or` / `and` cannot change the condition. A value that contains both a
+  single and a double quote stops the run with an error naming the variable.
+- `kind: duckdb` opens the database named by `db_path:`, locally and on the
+  worker. Without `db_path:` the two differ: locally the step persists to
+  `.noetl/state.duckdb` next to the playbook, while the worker uses an
+  in-memory database (nothing survives the step). The CLI-only spelling
+  `db:` is not a worker field: locally it names the file, the worker ignores
+  it and runs in memory. Each such tool is one `local_runtime` warning
+  (`--strict` refuses it); set `db_path:` explicitly to get the same
+  behaviour in both.
+- Fan-out branches run one after another, not in parallel. Each branch gets
+  its own copy of the context, as on the server, so target `args`, arc `set`
+  and a branch's step `set` never reach a sibling.
+- A join (a step with more than one forward upstream `next` arc, as in a
+  diamond `start -> [left, right]`, `left -> right`) runs once, after all the
+  fan-out's branches, like the server's reduce barrier. It sees every
+  upstream's result and runs on the variables of the branch whose upstream
+  finished last. A loop back-edge into a step does not make it a join and
+  re-runs it, as on the server. `executor.spec.final_step` runs after the
+  graph only if that step has not run already.
+- A fan-in join inside a loop (two branches of one fan-out meet again in the
+  same pass, with the fan-out and the join on one cycle) is refused before
+  any step runs, by `noetl run` and `noetl dsl validate --runtime local`.
+  The error names the join and the cycle. Every arc into such a join is a
+  loop back-edge, so the server's reduce barrier does not gate it and its
+  behaviour there depends on timing; locally it would run once per arrival.
+  Move the join out of the loop, or make the fan-out exclusive.
+- Deprecated `case:` routes are not joined: a step reached through `case:`
+  `then:` / `else:` routes runs once per route that reaches it, and the
+  fan-in and loop checks above do not look at `case:` routes. `case:` is
+  rejected by the server, warns locally (`--strict` refuses it) and will be
+  removed in 10.0.0; rewrite it with step `when:` plus a `next:` router to get
+  join semantics.
+
+When a step's `when:` is false, the step is skipped (no tool, no `set`) and
+its own `next` is followed, taking the first matching transition only, as on
+the server.
+
+Step `args:` follows the worker. The worker copies the step `args` map into
+the config of every tool that sets no `args` / `input` of its own, and each
+tool reads that field in its own way. The one exception is `kind: container`:
+there `args` is the command line (argv), so the worker never injects it. Step
+`args` is not a template variable on the worker either (`{{ args.k }}` does
+not resolve), and the same holds locally.
+
+| Tool kind | What step `args:` does (worker and local) |
+|---|---|
+| `playbook` | becomes the child's input (its workload) |
+| `mcp` | becomes the call's `arguments` |
+| `rhai` | becomes the script's `args` (values as strings) |
+| `agent` | becomes `input`: the remote agent's input for `framework: remote`; a non-empty one on another framework is the agent tool's configuration error |
+| `shell`, `http`, `duckdb`, `provider`, `auth`, `sink` | passed to the tool, which has no `args` field, so nothing reads it (`warning[dialect]`) |
+| a tool pipeline | passed to `task_sequence`, which reads each task's own `input:`, not this field (`warning[dialect]`) |
+| `container` | never injected (`args` is argv); `warning[dialect]` (the local runtime does not run containers) |
+| any tool with its own `args` / `input` | the tool's own value wins; `warning[dialect]` |
+
+Step-level `input:` (CLI-only) is a deprecated alias of step `args:` and is
+removed in 10.0.0. Until then it is handed to the tool like step `args` (when
+the step has no `args`), it still binds `input.<key>` template variables, and
+each use prints a `warning[dialect]`.
 
 ### Running the NoETL Server and Worker
 

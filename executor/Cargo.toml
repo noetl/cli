@@ -1,13 +1,65 @@
 [package]
 name = "noetl-executor"
+# 0.19.0 — plan issue #6 ("one playbook language"), built on noetl-tools 6.
+# Stacked on 0.18.0 (noetl/cli#126, which merges first and holds that number);
+# this branch's earlier 0.17.0 / 0.18.0 drafts were never published and are
+# folded in here.  Breaking, so a 0.x MINOR:
+# - The CLI parses and validates playbooks with the server's
+#   `noetl-orchestrate-core` crate, so this crate's own playbook document model
+#   is removed: `Playbook`, `Step`, `StepSpec`, `NextMode`, `NextFormat`,
+#   `NextArc`, `NextRouterSpec`, `LoopConfig`, the policy / output / loop
+#   document types and `playbook_json_schema`.  What stays is what the local
+#   runtime still needs: the typed tool configs (`Tool`, `CmdsList`,
+#   `AuthConfig`, `SinkTarget`, `SinkFormat`), the legacy `case:` types
+#   (deprecated, transition window), the CLI-only `executor:` block
+#   (`Executor`, `ExecutorSpec`, `ExecutorRequires`) and `RuntimeCapabilities`,
+#   which gains the per-runtime tool kind lists.
+#   `capabilities::validate_capabilities` takes the playbook name and its
+#   `executor:` block instead of the removed `Playbook`.
+# - The legacy `case:` types keep 0.18.0's typed, strict reading (and their
+#   optional `json-schema` derives); the CLI no longer publishes them: its
+#   schema is the server crate's, which rejects `case:`.
+# - `kind: shell` follows the noetl/tools#126 contract: `command` is ONE process
+#   (a multi-line value is one script) and `Tool::Shell` gains a separate
+#   `command: Option<String>` field (noetl/cli#122 had aliased `command` onto
+#   `cmds`).  Nothing is split on newlines: a `cmds` string is one process too,
+#   a `cmds` list one process per entry, and both together are an error
+#   (`tools_bridge::shell_processes`, new).  `to_tools_config` emits `cmds`
+#   lists as lists instead of joining them.
+# - One retry engine (noetl/tools#127): `tools_bridge::dispatch_with_retry(tool,
+#   bridge, retry)` hands a tool's `retry:` block to noetl-tools as
+#   `ToolConfig.retry`, and every bridged kind runs through
+#   `ToolRegistry::execute` (where noetl-tools applies the retry) instead of
+#   calling the tool's `execute` directly.  `dispatch_via_registry` is
+#   `dispatch_with_retry(.., None)`.  Re-exports
+#   `noetl_tools::registry::RetryConfig`.
+# - `Tool::DuckDb` takes the server grammar (review r10 #1): a new
+#   `command: Option<String>` field (canonical; `query` is its alias, both is
+#   an error), `db_path` as an alias of `db`, and `params:
+#   Vec<serde_json::Value>` (was `Vec<String>`).  A step with no SQL is an
+#   error (`tools_bridge::duckdb_sql`, new), no longer an empty success.
+#   `template::{typed_value, render_value}` (new) render a structure the way
+#   the server's core renderer does.
+# - `condition::evaluate_condition` substitutes only whole identifier tokens
+#   outside quoted literals (it used a substring `replace`, which rewrote the
+#   `a` in `and` once workload keys are bound bare, as on the server), and
+#   returns an error for a relational operator (`<`, `>`, `<=`, `>=`), which it
+#   used to read as an always-true truthy check.  Same signature.
+#   `condition::evaluate_guard` (new) renders a guard once; a guard mixing
+#   `{{ }}` with text is rendered whole and its text checked for truthiness,
+#   as on the server (review r10 #2; `condition::is_mixed_template_guard`).
+# - `tools_bridge::prepare_sub_playbook_vars` is replaced by
+#   `sub_playbook_workload(args, input, render)`, which returns the child's
+#   workload overrides (bare keys, nested maps kept as JSON) instead of a copy of
+#   the parent's variables with only `workload.<k>` set; the CLI child merges
+#   them over its defaults and binds `k`, `workload.k` and `ctx.k` alike.
 # 0.18.0 — `playbook::ThenBlock::Single` is now the typed `SingleThen` (with
 # `OneOrMany`), and case routes are strict (case `then:` list fix, noetl/cli#126);
 # unknown keys on case wrappers, non-string ones included, are ignored (the CLI
 # warns), never a parse error.
 # Changed public types on a non-#[non_exhaustive] enum: a 0.x MINOR.
-# 0.17.0 — built against noetl-tools 6 (noetl/cli#128).  The crate re-exports
-# noetl-tools types (ExecutionContext, ToolResult), so a dependency major is a
-# 0.x MINOR.
+# 0.17.0 — built against noetl-tools 6 (noetl/cli#128); no source change.
+#   Breaking because this crate re-exports noetl-tools types.
 # 0.16.0 — `playbook::NextFormat` gains the `Steps(Vec<String>)` variant (bare
 # `next: name` and `next: [a, b]`, which used to be dropped) and
 # `NextFormat::parse`, which returns an error instead of `None` for a `next:` it
@@ -95,7 +147,7 @@ name = "noetl-executor"
 # replaces _prev/_results injection with explicit set:/input: forward-
 # only data binding.  Bumped from noetl-tools "2.21" → "3" so both the
 # CLI and noetl-worker resolve to the same major version.
-version = "0.18.0"
+version = "0.19.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
@@ -121,10 +173,9 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
 
-# JSON Schema generation for the playbook document model (noetl/ai-meta#201).
-# Optional: only the CLI's `noetl schema` needs it, so the crate stays lean for
-# the worker, which depends on this crate but never generates a schema.
-# schemars 1.x emits draft 2020-12, matching the reference schema this replaces.
+# JsonSchema derives on the tool types.  Optional and unused by the CLI since
+# 0.19.0 (`noetl schema` prints the core crate's schema); kept so downstream
+# users of the feature do not break.
 schemars = { version = "1", optional = true }
 
 # Error handling.
@@ -179,7 +230,7 @@ bytes = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 [features]
-# Derive JsonSchema on the playbook document model.
+# Derive JsonSchema on the tool types.
 json-schema = ["dep:schemars"]
 # DuckDB integration — passthrough to `noetl-tools/duckdb-integration`.
 # noetl-tools >= 3.20.0 gates the DuckDB C++ engine (libduckdb-sys) behind a

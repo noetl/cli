@@ -89,7 +89,19 @@ duckdb-integration = ["dep:duckdb", "noetl-tools/duckdb-integration"]
 # dev uses the path; `cargo publish` resolves against the crates.io
 # version constraint.  R-1.2 PR-1 set the executor's `publish = true`
 # so this dependency can be satisfied from crates.io.
-noetl-executor = { path = "executor", version = "0.18", features = ["json-schema"] }
+noetl-executor = { path = "executor", version = "0.19" }
+
+# The playbook grammar, parser and validator the server runs (plan issue #6,
+# "one playbook language"): the CLI parses and validates every local playbook
+# with this crate, so the local runtime and the server cannot drift apart.
+# `json-schema` for `noetl schema`.  Pure Rust (minijinja, sha2, chrono without
+# default features, serde_yaml), no C dependencies, so it builds for every PyO3
+# wheel target.
+#
+# Exact pin on the crates.io release that introduced `parse::parse_playbook_with`
+# (noetl/server feat/core-shared-parser).  Bump deliberately: the schema guard
+# test fails if the generated schema drifts from the committed one.
+noetl-orchestrate-core = { version = "=0.2.1", features = ["json-schema"] }
 
 # noetl/ai-meta#90 Phase 6 — the `noetl subscribe` local-mode listener
 # reuses the same source clients (`build_source`), header-directive engine,
@@ -164,9 +176,10 @@ arrow-schema = "53"
 
 [dev-dependencies]
 tempfile = "3"
-# Validates real playbook fixtures against the committed schema
-# (tests/schema_guard.rs).  No default features: no remote `$ref` fetching.
-jsonschema = { version = "0.30", default-features = false }
 # Mock Anthropic Messages API for the `kind: agent` end-to-end test
 # (tests/agent_local.rs).  Same major as noetl-tools uses for its tool tests.
 wiremock = "0.6"
+# tests/local_tool_keys.rs: the shared-tool key lists in `dsl` are checked
+# against the executor `Tool` model's schema (test builds only).
+noetl-executor = { path = "executor", version = "0.19", features = ["json-schema"] }
+schemars = "1"

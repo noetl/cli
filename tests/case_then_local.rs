@@ -10,7 +10,7 @@
 //!   the step and the case.  That holds at every depth of `then:` and
 //!   `else:`.
 //! - An unknown key (on the case entry or in any route) follows the
-//!   playbook-wide policy (owner decision: warnings until 9.0.0): a
+//!   playbook-wide policy (owner decision: warnings until 10.0.0): a
 //!   `warning[dialect]:` naming its path, an error before any step runs under
 //!   `--strict` / `NOETL_LOCAL_STRICT=1`.
 //!
@@ -140,19 +140,20 @@ async fn a_then_list_routes_to_its_target() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// The shell `command` alias (noetl/cli#122) is a YAML rewrite before the
-/// typed parse; a case then-list in the same playbook still routes.
+/// A case then-list in a playbook whose shell tool uses `command:` (one
+/// script, one process: noetl/tools#126) still routes.  (noetl/cli#126 tested
+/// the old `command` alias rewrite here; this branch has no rewrite.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_then_list_routes_in_a_playbook_using_the_shell_command_alias() {
     let dir = scratch("list-command-alias");
     let pb = playbook_with_then(&dir, "case_then_alias", "          - step: done\n");
     let yaml = std::fs::read_to_string(&pb).unwrap();
-    let aliased = yaml.replacen("      cmds:\n", "      command:\n", 1);
+    let aliased = yaml.replacen("      cmds:\n        - |\n", "      command: |\n", 1);
     assert_ne!(yaml, aliased);
     std::fs::write(&pb, aliased).unwrap();
     let outcome = run_ok(pb);
     assert_eq!(outcome.executed_steps, steps(&["start", "done"]));
-    assert!(dir.join("STARTED").exists(), "the aliased `command` did not run");
+    assert!(dir.join("STARTED").exists(), "the `command` script did not run");
     assert!(dir.join("DONE").exists(), "the then-list was dropped");
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -431,7 +432,7 @@ const TYPOS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Owner decision (unknown keys warn until 9.0.0), review r3: a typo beside
+/// Owner decision (unknown keys warn until 10.0.0), review r3: a typo beside
 /// a valid `step` (`then: [{step: done, whne: ...}]`) is ignored by the
 /// local parser, so the route is unconditional; it is a `warning[dialect]:`
 /// naming the step and the path, and the playbook runs.
@@ -482,11 +483,12 @@ async fn a_then_route_without_when_is_refused_before_any_side_effect() {
     let dir = scratch("then-without-when");
     let pb = playbook_with_bad_then(&dir, "\n          - then:\n              - step: done\n");
     let msg = run_err(pb.clone());
-    assert!(msg.contains("Failed to parse playbook YAML"), "{msg}");
-    assert!(msg.contains("workflow[1].case[1] (step 'route')"), "{msg}");
+    assert!(msg.contains("the playbook does not load"), "{msg}");
+    assert!(msg.contains("step 'route'"), "{msg}");
+    assert!(msg.contains("workflow[1].case[1]"), "{msg}");
     assert!(msg.contains("then[0]: missing field `when`"), "{msg}");
-    // Read from the text (no compatibility rewrite applied), so serde_yaml's
-    // position survives the merge with the shell `command` alias shim.
+    // The loader reads the case from a `serde_yaml::Value` (no spans) and
+    // takes serde_yaml's position from the text.
     assert!(
         msg.contains(" line ") && msg.contains(" column "),
         "no line/column in: {msg}"
@@ -655,10 +657,12 @@ async fn malformed_then_is_a_parse_error_at_its_path() {
         let dir = scratch(case);
         let pb = playbook_with_bad_then(&dir, then_yaml);
         let msg = run_err(pb.clone());
-        assert!(msg.contains("Failed to parse playbook YAML"), "{case}: {msg}");
+        // The shared loader (plan issue #6) names the file, the document
+        // path and the step.
+        assert!(msg.contains("the playbook does not load"), "{case}: {msg}");
         assert!(msg.contains(&pb.display().to_string()), "{case}: {msg}");
         assert!(msg.contains("workflow[1].case[1]"), "{case}: no path in: {msg}");
-        assert!(msg.contains("(step 'route')"), "{case}: no step name in: {msg}");
+        assert!(msg.contains("step 'route'"), "{case}: no step name in: {msg}");
         assert!(msg.contains(needle), "{case}: missing `{needle}` in: {msg}");
         assert!(
             !dir.join("STARTED").exists(),
@@ -927,22 +931,22 @@ async fn else_on_a_later_entry_routes_once_and_an_earlier_else_ends_evaluation()
     }
 }
 
-/// Review r7: the shell `command` alias is a rewrite of the YAML value, and a
-/// `serde_yaml::Value` has no source spans.  A malformed case in a playbook
-/// that also uses the alias still reports its line and column (and path and
-/// step), and nothing runs.
+/// Review r7 (noetl/cli#126): a malformed case in a playbook whose shell tool
+/// uses `command:` still reports its line and column (and path and step), and
+/// nothing runs.  The loader works on a `serde_yaml::Value`, which has no
+/// source spans, so the location is read back from the text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_malformed_case_keeps_its_line_and_column_beside_the_command_alias() {
     let dir = scratch("alias-location");
     let pb = playbook_with_bad_then(&dir, "\n          - then:\n              - step: done\n");
     let yaml = std::fs::read_to_string(&pb).unwrap();
-    let aliased = yaml.replacen("      cmds:\n", "      command:\n", 1);
-    assert_ne!(yaml, aliased, "the fixture must use the `command` alias");
+    let aliased = yaml.replacen("      cmds:\n        - |\n", "      command: |\n", 1);
+    assert_ne!(yaml, aliased, "the fixture must use `command:`");
     std::fs::write(&pb, aliased).unwrap();
 
     let msg = run_err(pb.clone());
-    assert!(msg.contains("Failed to parse playbook YAML"), "{msg}");
-    assert!(msg.contains("workflow[1].case[1] (step 'route')"), "{msg}");
+    assert!(msg.contains("the playbook does not load"), "{msg}");
+    assert!(msg.contains("step 'route': workflow[1].case[1]"), "{msg}");
     assert!(msg.contains("then[0]: missing field `when`"), "{msg}");
     assert!(
         msg.contains(" line ") && msg.contains(" column "),

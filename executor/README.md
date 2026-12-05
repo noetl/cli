@@ -14,7 +14,7 @@ produces more abstraction than it removes.
 
 Both binaries call into `noetl-executor` for the **same**:
 
-- YAML playbook types (`playbook`)
+- Tool spec types (`playbook`)
 - Template rendering (`template`)
 - Condition evaluation (`condition`)
 - Capability validation (`capabilities`)
@@ -36,13 +36,13 @@ But each binary keeps its own:
 
 | Module | Purpose |
 |---|---|
-| `playbook` | Pydantic-like YAML types: `Playbook`, `Step`, `Tool`, `NextFormat`, `RuntimeCapabilities`. |
+| `playbook` | YAML types the local runtime executes on top of the core model: `Tool` (incl. the CLI-only `provider` / `auth` / `sink`), the root `executor:` block, legacy `case:` types (deprecated), `RuntimeCapabilities`.  The playbook document itself is parsed by the server's `noetl-orchestrate-core` crate since 0.17.0. |
 | `template` | `render_template`, `render_template_with_result`, `get_json_path`, `json_to_rhai`, `rhai_to_json_string`. |
 | `condition` | `evaluate_condition` (simple `{{ a == b }}` / `'in'` / truthy) and `evaluate_rhai_condition` (full Rhai expression eval). |
 | `capabilities` | `validate_capabilities` returning `ValidationReport` + `ValidationError`.  Pure function — returns the report rather than `bail!`ing so each binary can format errors its own way. |
 | `runtime` | `ExecutionContext` (executor-side variant with async `step_results` + `Arc<dyn CredentialResolver>`); `CredentialResolver` trait. |
 | `events` | `ExecutorEvent` (mirrors the Python `noetl.runtime.events.report_event` envelope), `EventSink` trait, `NoopSink`, `EventEmitter`. |
-| `tools_bridge` | Adapter layer between the CLI's YAML-parsed `Tool` enum and the `noetl-tools` registry.  Wires `Tool::Rhai` / `Tool::Shell` / `Tool::Http` / `Tool::DuckDb` through the registry; `Tool::Playbook` / `Tool::Auth` / `Tool::Sink` stay inline per § H.10 with pure helpers (`prepare_sub_playbook_vars`, `resolve_auth_to_bearer`, `auth_context_updates`, `format_sink_payload`, `json_to_csv`). |
+| `tools_bridge` | Adapter layer between the CLI's YAML-parsed `Tool` enum and the `noetl-tools` registry.  Wires `Tool::Rhai` / `Tool::Shell` / `Tool::Http` / `Tool::DuckDb` through the registry; `Tool::Playbook` / `Tool::Auth` / `Tool::Sink` stay inline per § H.10 with pure helpers (`sub_playbook_workload`, `resolve_auth_to_bearer`, `auth_context_updates`, `format_sink_payload`, `json_to_csv`). |
 | `worker::source` | Worker-only — `Command` envelope + `CommandSource` trait.  CLI's tree walker does NOT consume this. |
 
 ## R-1.1 PR landing history

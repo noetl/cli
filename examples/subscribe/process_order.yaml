@@ -15,6 +15,7 @@ workload:
 workflow:
   - step: start
     desc: "Process one order received from the subscription"
+    tool: { kind: noop }
     next:
       - step: log_order
   - step: log_order
