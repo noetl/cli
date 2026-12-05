@@ -3253,6 +3253,7 @@ dependencies = [
  "nix 0.29.0",
  "noetl-events",
  "noetl-executor",
+ "noetl-orchestrate-core",
  "noetl-tools",
  "rand 0.8.8",
  "ratatui",
@@ -3351,7 +3352,7 @@ dependencies = [
 
 [[package]]
 name = "noetl-executor"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3378,6 +3379,24 @@ name = "noetl-locator"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fcdc9657471e917de19608a327a65eafb0d4bef5df5271c991c85982a5ccdf07"
+
+[[package]]
+name = "noetl-orchestrate-core"
+version = "0.2.0"
+source = "git+https://github.com/noetl/server?rev=e6f2889d6cb7ef649f3556df8c5029e8f03e1250#e6f2889d6cb7ef649f3556df8c5029e8f03e1250"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "hex",
+ "minijinja",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tracing",
+]
 
 [[package]]
 name = "noetl-tools"

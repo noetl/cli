@@ -1,11 +1,14 @@
-//! Guards for the generated playbook JSON Schema (noetl/ai-meta#201).
+//! Guards for the playbook JSON Schema (noetl/ai-meta#201, plan issue #6).
 //!
-//! A schema nothing checks against is the dead-code trap in another costume: it
-//! keeps being published, keeps looking authoritative, and silently stops
-//! describing the model it was generated from. These tests are the forcing
-//! function.
+//! Since plan issue #6 the schema is not derived from a CLI-side model any
+//! more: `noetl schema` prints the shared core crate's schema
+//! (`noetl_orchestrate_core::dsl::playbook_schema`), the same grammar the
+//! server validates against. These tests keep the committed artifact equal to
+//! it, so the CLI's published schema cannot drift from the server's grammar.
 
 use std::path::PathBuf;
+
+use noetl_orchestrate_core::playbook::ToolKindGates;
 
 fn committed() -> serde_json::Value {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("schema/playbook.schema.json");
@@ -13,33 +16,38 @@ fn committed() -> serde_json::Value {
     serde_json::from_str(&text).expect("committed schema is valid JSON")
 }
 
-/// The committed artifact must equal what the model generates right now.
+/// The committed artifact must equal the crate's schema.
 ///
-/// If this fails the model changed and the schema was not regenerated:
-///     cargo run -- schema --output schema/playbook.schema.json
+/// If this fails the core crate changed (a new rev / version) and the schema
+/// was not regenerated:
+///     cargo run --bin noetl -- schema --output schema/playbook.schema.json
 #[test]
-fn committed_schema_is_not_stale() {
-    let generated = noetl_executor::playbook::playbook_json_schema();
+fn committed_schema_is_the_core_crates_schema() {
+    let core = noetl_orchestrate_core::dsl::playbook_schema(ToolKindGates::ALL_ON);
     assert_eq!(
         committed(),
-        generated,
-        "schema/playbook.schema.json is STALE — the playbook model changed \
-         without regenerating it. Run:\n    \
-         cargo run -- schema --output schema/playbook.schema.json"
+        core,
+        "schema/playbook.schema.json differs from noetl-orchestrate-core's schema. Run:\n    \
+         cargo run --bin noetl -- schema --output schema/playbook.schema.json"
+    );
+    assert_eq!(noetl::dsl::playbook_schema(), core, "`noetl schema` prints the core schema");
+}
+
+#[test]
+fn schema_id_is_the_v2_url() {
+    let s = committed();
+    assert_eq!(s["$id"], "https://noetl.ai/schema/v2/playbook.schema.json");
+    assert_eq!(s["$id"], noetl_orchestrate_core::dsl::SCHEMA_ID);
+    assert_eq!(
+        s["$schema"], "https://json-schema.org/draft/2020-12/schema",
+        "draft must stay 2020-12: editors and the previous schema assume it"
     );
 }
 
-/// Shape contract with the schema this replaces (the retired Python
-/// `_generate_schema` output).
 #[test]
-fn schema_matches_the_reference_shape() {
+fn schema_has_the_playbook_contract() {
     let s = committed();
-    assert_eq!(
-        s["$schema"], "https://json-schema.org/draft/2020-12/schema",
-        "draft must stay 2020-12 — editors and the reference schema assume it"
-    );
     assert_eq!(s["type"], "object");
-
     let mut required: Vec<&str> = s["required"]
         .as_array()
         .expect("required is an array")
@@ -47,192 +55,39 @@ fn schema_matches_the_reference_shape() {
         .map(|v| v.as_str().unwrap())
         .collect();
     required.sort();
-    assert_eq!(
-        required,
-        vec!["apiVersion", "kind", "metadata", "workflow"],
-        "the required set is a compatibility contract with the previous schema"
-    );
+    assert_eq!(required, vec!["apiVersion", "kind", "metadata", "workflow"]);
 
-    let mut props: Vec<&str> = s["properties"]
-        .as_object()
-        .expect("properties is an object")
-        .keys()
-        .map(|k| k.as_str())
-        .collect();
-    props.sort();
-    assert_eq!(
-        props,
-        vec![
-            "apiVersion",
-            "executor",
-            "keychain",
-            "kind",
-            "metadata",
-            "workbook",
-            "workflow",
-            "workload"
-        ],
-        "root property set must match the reference schema"
-    );
-
-    assert!(
-        s.get("additionalProperties").is_none(),
-        "the schema must stay PERMISSIVE: the parser ignores unknown keys, so a \
-         schema that rejected them would fail playbooks that run fine"
-    );
-}
-
-/// The schema must actually constrain. A guard never shown to fail is
-/// indistinguishable from a guard that cannot fail.
-#[test]
-fn schema_constrains_rather_than_rubber_stamps() {
-    let s = committed();
-    let defs = &s["$defs"];
-
-    for (ty, key) in [("ToolSpec", "kind"), ("Step", "step"), ("LoopConfig", "iterator")] {
-        assert!(
-            defs[ty]["required"]
-                .as_array()
-                .map(|a| a.iter().any(|v| v == key))
-                .unwrap_or(false),
-            "{ty} must require `{key}`, or that part of a playbook is unconstrained"
-        );
-    }
-    assert_eq!(
-        defs["CursorSpec"]["required"].as_array().map(|a| a.len()),
-        Some(3),
-        "CursorSpec must require kind/auth/claim"
-    );
-
-    let lm = &defs["LoopMode"];
-    assert!(
-        lm.get("oneOf").is_some() || lm.get("enum").is_some(),
-        "LoopMode must be a closed enumeration, or `mode: sideways` would validate"
-    );
-}
-
-/// A case `then:` is a list of routes or a `{next: ...}` map, nothing else.
-/// The old schema had an unconstrained first branch, so `then: done` (a scalar)
-/// validated, matching what the parser used to accept and then ignore.
-#[test]
-fn case_then_admits_only_a_list_or_a_next_map() {
-    let s = committed();
-    let defs = &s["$defs"];
-    let branches = defs["ThenBlock"]["anyOf"].as_array().expect("ThenBlock is an anyOf");
-    assert_eq!(branches.len(), 2, "ThenBlock: {}", defs["ThenBlock"]);
-
-    // Every branch is typed: none admits a string, number, bool or null.
-    assert_eq!(branches[0]["type"], "array", "the list form comes first");
-    assert_eq!(branches[0]["items"]["$ref"], "#/$defs/CaseRoute");
-    assert_eq!(branches[1]["$ref"], "#/$defs/SingleThen");
-    for b in branches {
-        assert!(
-            b.get("type").is_some() || b.get("$ref").is_some(),
-            "an untyped ThenBlock branch admits a scalar `then:`: {b}"
-        );
-    }
-
-    let single = &defs["SingleThen"];
-    assert_eq!(single["type"], "object", "a scalar must not match the map form");
-    assert_eq!(single["required"], serde_json::json!(["next"]));
-    assert_eq!(
-        single["additionalProperties"], false,
-        "typos in `then:` must not validate"
-    );
-    let mut props: Vec<&str> = single["properties"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(|k| k.as_str())
-        .collect();
-    props.sort();
-    assert_eq!(props, vec!["next", "pipe"]);
-}
-
-/// Case blocks are deprecated and local-only (the server rejects `case:`), so
-/// the "unknown keys are warnings" policy does not apply inside them: every
-/// route under a case `then:` / `else:` is closed (`additionalProperties:
-/// false`) and every list there is non-empty (`minItems: 1`), matching what the
-/// local runtime refuses when the playbook loads.
-#[test]
-fn case_routes_are_closed_and_non_empty_all_the_way_down() {
-    let s = committed();
-    let defs = &s["$defs"];
-
-    // Every list a case can hold: then-list, `then: {next: [...]}`, else, and
-    // the nested legacy `then` / `next` lists.
-    let lists = [
-        ("ThenBlock list branch", &defs["ThenBlock"]["anyOf"][0]),
-        ("SingleThen.next list branch", &defs["CaseNext"]["anyOf"][0]),
-        ("case else", &defs["CaseCondition"]["properties"]["else"]),
-        (
-            "nested conditional then",
-            &defs["CaseConditionalRoute"]["properties"]["then"],
-        ),
-        ("nested next", &defs["CaseNextRoute"]["properties"]["next"]),
-    ];
-    for (what, list) in lists {
-        assert_eq!(list["items"]["$ref"], "#/$defs/CaseRoute", "{what}: {list}");
-        assert_eq!(list["minItems"], 1, "{what} must not accept an empty list: {list}");
-    }
-    assert_eq!(defs["CaseNext"]["anyOf"][1]["$ref"], "#/$defs/CaseRoute");
-
-    // A route is one of three closed objects, never a bare step name.
-    let variants = defs["CaseRoute"]["anyOf"].as_array().expect("CaseRoute is an anyOf");
-    let refs: Vec<&str> = variants.iter().map(|v| v["$ref"].as_str().unwrap()).collect();
-    assert_eq!(
-        refs,
-        vec![
-            "#/$defs/CaseStepRoute",
-            "#/$defs/CaseConditionalRoute",
-            "#/$defs/CaseNextRoute"
-        ]
-    );
-    for (name, required) in [
-        ("CaseStepRoute", serde_json::json!(["step"])),
-        ("CaseConditionalRoute", serde_json::json!(["when", "then"])),
-        ("CaseNextRoute", serde_json::json!(["next"])),
-        ("SingleThen", serde_json::json!(["next"])),
-    ] {
-        let def = &defs[name];
-        assert_eq!(def["type"], "object", "{name}");
-        assert_eq!(def["additionalProperties"], false, "{name}: a typo must not validate");
-        assert_eq!(def["required"], required, "{name}");
-    }
-
-    // The permissive `NextStep` model (a step's own `next:` stays lenient) is
-    // not what the schema offers for case routes.
-    assert!(
-        defs.get("NextStep").is_none(),
-        "case routes must use the strict CaseRoute"
-    );
-}
-
-/// A numeric DSL field must accept a template expression, because real
-/// playbooks write `lease_seconds: '{{ frame_lease_seconds }}'`. Typing these
-/// as plain numbers broke both parsing and validation before `TemplatableF64`.
-#[test]
-fn numeric_fields_accept_templates() {
-    let s = committed();
-    // The field is `anyOf[$ref TemplatableF64, null]`, so follow the ref rather
-    // than inspecting the wrapper — checking the wrapper passes for the wrong
-    // reason and would keep passing if the target lost its string branch.
-    let field = &s["$defs"]["FramePolicy"]["properties"]["lease_seconds"];
-    let refs: Vec<&str> = field["anyOf"]
+    let step_required: Vec<&str> = s["$defs"]["Step"]["required"]
         .as_array()
-        .expect("lease_seconds is an anyOf")
+        .expect("Step.required")
         .iter()
-        .filter_map(|b| b.get("$ref").and_then(|r| r.as_str()))
+        .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(
-        refs,
-        vec!["#/$defs/TemplatableF64"],
-        "lease_seconds must resolve through TemplatableF64"
-    );
+    assert!(step_required.contains(&"step") && step_required.contains(&"tool"), "{step_required:?}");
 
-    let target = serde_json::to_string(&s["$defs"]["TemplatableF64"]).unwrap();
-    assert!(
-        target.contains("\"type\":\"number\"") && target.contains("\"type\":\"string\""),
-        "TemplatableF64 must accept BOTH a number and a template string; got {target}"
-    );
+    // The local runtime runs `mcp` and `agent`, so the CLI's schema has the
+    // gated kinds open.
+    let kinds = serde_json::to_string(&s["$defs"]["ToolKind"]).unwrap();
+    for k in ["\"mcp\"", "\"agent\"", "\"shell\"", "\"noop\""] {
+        assert!(kinds.contains(k), "ToolKind must list {k}: {kinds}");
+    }
+}
+
+/// A `$schema:` reference to the v2 URL or the legacy URL is accepted, with no
+/// unknown-key warning.
+#[test]
+fn a_schema_reference_is_accepted() {
+    for url in [
+        "https://noetl.ai/schema/v2/playbook.schema.json",
+        "https://noetl.io/schema/playbook.schema.json",
+    ] {
+        let doc = format!(
+            "$schema: {url}\napiVersion: noetl.io/v2\nkind: Playbook\nmetadata: {{name: t}}\nworkflow:\n  - step: start\n    tool: {{kind: noop}}\n"
+        );
+        let pb = noetl::dsl::load_local(&doc).unwrap_or_else(|e| panic!("{url}: {e}"));
+        assert!(pb.warnings.is_empty(), "{url}: {:?}", pb.warnings);
+        let (errors, warnings) =
+            noetl::dsl::validate::validate_str(&doc, noetl::dsl::validate::Runtime::Distributed, true);
+        assert!(errors.is_empty() && warnings.is_empty(), "{url}: {errors:?} {warnings:?}");
+    }
 }

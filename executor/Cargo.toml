@@ -1,5 +1,18 @@
 [package]
 name = "noetl-executor"
+# 0.17.0 — plan issue #6 ("one playbook language"): the CLI parses and validates
+# playbooks with the server's `noetl-orchestrate-core` crate, so this crate's own
+# playbook document model is removed: `Playbook`, `Step`, `StepSpec`, `NextMode`,
+# `NextFormat`, `NextArc`, `NextRouterSpec`, `LoopConfig`, the policy / output /
+# loop document types and `playbook_json_schema`.  What stays is what the local
+# runtime still needs: the typed tool configs (`Tool`, `CmdsList`, `AuthConfig`,
+# `SinkTarget`, `SinkFormat`), the legacy `case:` types (deprecated, transition
+# window), the CLI-only `executor:` block (`Executor`, `ExecutorSpec`,
+# `ExecutorRequires`) and `RuntimeCapabilities`, which gains the per-runtime tool
+# kind lists.  `Tool::Shell` accepts the server's `command` as an alias of `cmds`.
+# `capabilities::validate_capabilities` takes the playbook name and its
+# `executor:` block instead of the removed `Playbook`.  Removing public types is
+# breaking, so a 0.x MINOR.
 # 0.16.0 — `playbook::NextFormat` gains the `Steps(Vec<String>)` variant (bare
 # `next: name` and `next: [a, b]`, which used to be dropped) and
 # `NextFormat::parse`, which returns an error instead of `None` for a `next:` it
@@ -87,7 +100,7 @@ name = "noetl-executor"
 # replaces _prev/_results injection with explicit set:/input: forward-
 # only data binding.  Bumped from noetl-tools "2.21" → "3" so both the
 # CLI and noetl-worker resolve to the same major version.
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"

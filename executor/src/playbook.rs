@@ -48,20 +48,21 @@ pub struct RuntimeCapabilities {
 
 impl RuntimeCapabilities {
     /// Local runtime capabilities.
+    ///
+    /// `tools` is the exact list of tool kinds the local runtime executes (one
+    /// per [`Tool`] arm, plus `noop`).  The CLI compares it with the server's
+    /// vocabulary to tell local-only kinds (`auth`, `sink`, `provider`) from
+    /// shared ones.
     pub fn local() -> Self {
         Self {
             runtime: "local".to_string(),
             version: "noetl-runtime/1".to_string(),
-            tools: vec![
-                "shell".to_string(),
-                "http".to_string(),
-                "duckdb".to_string(),
-                "rhai".to_string(),
-                "playbook".to_string(),
-                "auth".to_string(),
-                "sink".to_string(),
-                "agent".to_string(),
-            ],
+            tools: [
+                "shell", "http", "playbook", "duckdb", "auth", "sink", "rhai", "provider", "agent", "mcp", "noop",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
             features: vec![
                 "case_v1".to_string(),
                 "case_v2".to_string(), // Rhai conditions
@@ -771,7 +772,9 @@ pub enum WhenCondition {
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Tool {
     Shell {
-        #[serde(default)]
+        /// `cmds:` (CLI spelling) or `command:` (the server's `ToolSpec`
+        /// field): one command or a list.
+        #[serde(default, alias = "command")]
         cmds: CmdsList,
     },
     Http {

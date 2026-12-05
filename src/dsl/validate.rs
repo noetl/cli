@@ -1,0 +1,266 @@
+//! `noetl dsl validate`: parse and validate playbooks with the shared core.
+//!
+//! - `--runtime local` (default): exactly what `noetl run --runtime local`
+//!   loads ([`super::load_local`]), including the transition shim and the local
+//!   runtime's limits.
+//! - `--runtime distributed`: the server's verdict. The document is parsed by
+//!   `noetl_orchestrate_core::parse::parse_playbook_with` unchanged, under the
+//!   process-wide tool-kind gates (`NOETL_TOOL_KIND_MCP`,
+//!   `NOETL_TOOL_KIND_AGENT`), exactly as the server parses it at execute time.
+//!   CLI-only kinds and `case:` are therefore errors; the CLI adds a clearer
+//!   message in front of the core's own for CLI-only kinds.
+//!
+//! Directories are walked recursively; only YAML documents whose top-level
+//! `kind` is `Playbook` are validated from a directory, so a tree with other
+//! manifests can be checked in one go. Files named explicitly are always
+//! validated.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use noetl_orchestrate_core::parse::{parse_playbook_with, playbook_warnings, ParseOptions};
+use serde_yaml::Value;
+
+use super::{load_local, local_only_kinds, Finding};
+
+/// Which runtime's verdict to compute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Runtime {
+    /// The local runtime (`noetl run --runtime local`).
+    Local,
+    /// The server (`noetl run --runtime distributed`).
+    Distributed,
+}
+
+/// The verdict for one file.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Verdict {
+    pub file: String,
+    pub runtime: Runtime,
+    pub valid: bool,
+    pub errors: Vec<String>,
+    pub warnings: Vec<Finding>,
+}
+
+/// Validate one document for `runtime`. `strict` turns warnings into errors.
+pub fn validate_str(content: &str, runtime: Runtime, strict: bool) -> (Vec<String>, Vec<Finding>) {
+    let (mut errors, warnings) = match runtime {
+        Runtime::Local => match load_local(content) {
+            Ok(pb) => (Vec::new(), pb.warnings),
+            Err(rej) => (rej.errors, rej.warnings),
+        },
+        Runtime::Distributed => validate_distributed(content),
+    };
+    if strict && !warnings.is_empty() {
+        errors.push(format!(
+            "strict mode refuses {} warning(s): {}",
+            warnings.len(),
+            warnings.iter().map(|w| w.to_string()).collect::<Vec<_>>().join("; ")
+        ));
+    }
+    (errors, warnings)
+}
+
+/// The server's verdict on a document: errors and warnings.
+pub fn validate_distributed(content: &str) -> (Vec<String>, Vec<Finding>) {
+    let raw: Value = match serde_yaml::from_str(content) {
+        Ok(v) => v,
+        Err(e) => return (vec![format!("Parse error: {e}")], Vec::new()),
+    };
+    let mut errors = cli_only_kind_errors(&raw);
+    let warnings: Vec<Finding>;
+    match parse_playbook_with(content, &ParseOptions::default()) {
+        Ok(parsed) => {
+            warnings = parsed
+                .warnings
+                .into_iter()
+                .filter(|w| super::keep_warning(&raw, w))
+                .map(Finding::from)
+                .collect();
+        }
+        Err(e) => {
+            errors.push(e.to_string());
+            warnings = playbook_warnings(&raw)
+                .into_iter()
+                .filter(|w| super::keep_warning(&raw, w))
+                .map(Finding::from)
+                .collect();
+        }
+    }
+    (errors, warnings)
+}
+
+/// `kind 'provider' runs only on the local CLI runtime; the server rejects it`,
+/// one per step (or pipeline task) using a CLI-only kind.
+fn cli_only_kind_errors(raw: &Value) -> Vec<String> {
+    let local_only = local_only_kinds();
+    let mut out = Vec::new();
+    let Some(Value::Sequence(steps)) = raw.get("workflow") else {
+        return out;
+    };
+    for (i, step) in steps.iter().enumerate() {
+        let label = super::step_label(step, i);
+        let mut check = |spec: &Value, at: String| {
+            if let Some(kind) = spec.get("kind").and_then(Value::as_str) {
+                if local_only.iter().any(|k| k == kind) {
+                    out.push(format!(
+                        "step '{label}': {at}: kind '{kind}' runs only on the local CLI runtime; the server rejects it"
+                    ));
+                }
+            }
+        };
+        match step.get("tool") {
+            Some(t @ Value::Mapping(_)) => check(t, format!("workflow[{i}].tool")),
+            Some(Value::Sequence(items)) => {
+                for (j, item) in items.iter().enumerate() {
+                    let at = format!("workflow[{i}].tool[{j}]");
+                    if item.get("kind").is_some() {
+                        check(item, at);
+                    } else if let Some(m) = item.as_mapping() {
+                        for v in m.values() {
+                            check(v, at.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Expand the command-line paths: files as given, directories walked for
+/// `*.yaml` / `*.yml` files that are playbooks.
+pub fn expand_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            walk(p, &mut out)?;
+        } else {
+            out.push(p.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    entries.sort();
+    for p in entries {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if name.starts_with('.') || name == "target" || name == "node_modules" {
+            continue;
+        }
+        if p.is_dir() {
+            walk(&p, out)?;
+        } else if matches!(p.extension().and_then(|e| e.to_str()), Some("yaml" | "yml")) && is_playbook_file(&p) {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+fn is_playbook_file(p: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(p) else {
+        return false;
+    };
+    // Multi-document files are not playbooks the parser takes as a whole.
+    serde_yaml::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| v.get("kind").and_then(Value::as_str).map(|k| k == "Playbook"))
+        .unwrap_or(false)
+}
+
+/// Validate every file and print the verdicts. Errors (non-zero exit) when any
+/// file is invalid.
+pub fn run(paths: &[PathBuf], runtime: Runtime, json: bool, strict: bool) -> Result<()> {
+    let strict = strict || crate::local_dialect::strict_from_env();
+    let files = expand_paths(paths)?;
+    if files.is_empty() {
+        anyhow::bail!("no playbook files found in {}", describe_paths(paths));
+    }
+    let mut verdicts = Vec::with_capacity(files.len());
+    for f in &files {
+        let (errors, warnings) = match std::fs::read_to_string(f) {
+            Ok(text) => validate_str(&text, runtime, strict),
+            Err(e) => (vec![format!("cannot read file: {e}")], Vec::new()),
+        };
+        verdicts.push(Verdict {
+            file: f.display().to_string(),
+            runtime,
+            valid: errors.is_empty(),
+            errors,
+            warnings,
+        });
+    }
+    let invalid = verdicts.iter().filter(|v| !v.valid).count();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&verdicts)?);
+    } else {
+        for v in &verdicts {
+            println!("{} {}", if v.valid { "ok  " } else { "FAIL" }, v.file);
+            for e in &v.errors {
+                for (i, line) in e.lines().enumerate() {
+                    println!("{}{}", if i == 0 { "  error: " } else { "    " }, line);
+                }
+            }
+            for w in &v.warnings {
+                println!("  {} {}", crate::local_dialect::WARNING_PREFIX, w);
+            }
+        }
+        println!(
+            "{} file(s), runtime {}: {} valid, {} invalid",
+            verdicts.len(),
+            match runtime {
+                Runtime::Local => "local",
+                Runtime::Distributed => "distributed",
+            },
+            verdicts.len() - invalid,
+            invalid
+        );
+    }
+    if invalid > 0 {
+        anyhow::bail!("{invalid} of {} playbook(s) failed validation", verdicts.len());
+    }
+    Ok(())
+}
+
+fn describe_paths(paths: &[PathBuf]) -> String {
+    paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEAD: &str = "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: {name: t}\n";
+
+    #[test]
+    fn case_is_a_warning_locally_and_an_error_on_the_server() {
+        let doc = format!(
+            "{HEAD}workflow:\n  - step: start\n    tool: {{kind: noop}}\n    case:\n      - when: '{{{{ true }}}}'\n        then: [{{step: start}}]\n"
+        );
+        let (le, lw) = validate_str(&doc, Runtime::Local, false);
+        assert!(le.is_empty(), "{le:?}");
+        assert_eq!(lw.len(), 1);
+        let (de, _) = validate_str(&doc, Runtime::Distributed, false);
+        assert!(de.iter().any(|e| e.contains("'case' blocks are not allowed")), "{de:?}");
+        let (se, _) = validate_str(&doc, Runtime::Local, true);
+        assert!(!se.is_empty(), "strict refuses the warning");
+    }
+
+    #[test]
+    fn provider_is_local_only() {
+        let doc = format!(
+            "{HEAD}workflow:\n  - step: start\n    tool: {{kind: provider, provider: gcp, action: noop}}\n"
+        );
+        let (le, _) = validate_str(&doc, Runtime::Local, false);
+        assert!(le.is_empty(), "{le:?}");
+        let (de, _) = validate_str(&doc, Runtime::Distributed, false);
+        assert!(
+            de[0].contains("kind 'provider' runs only on the local CLI runtime; the server rejects it"),
+            "{de:?}"
+        );
+    }
+}

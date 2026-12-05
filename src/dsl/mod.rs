@@ -1,0 +1,1026 @@
+//! One playbook language (plan issue #6): the CLI parses and validates every
+//! playbook with the server's own parser, `noetl_orchestrate_core::parse`.
+//!
+//! Every local load goes through [`load_local`]: `noetl run --runtime local`,
+//! sub-playbooks (`kind: playbook`), agent tool playbooks, `noetl serve` and
+//! `noetl subscribe` (they all run [`crate::playbook_runner::PlaybookRunner`]).
+//! `noetl dsl validate` uses the same function for `--runtime local` and
+//! [`validate_distributed`] for `--runtime distributed`.
+//!
+//! ## What happens to a document
+//!
+//! 1. **Transition shim** ([`load_local`] steps 1-4). A few constructs the
+//!    server rejects still run locally during the deprecation window, or are
+//!    CLI-only by design. The shim takes them out of the document before the
+//!    core parse and keeps them in side tables, each with a
+//!    `warning[dialect]` (see [`Finding`]):
+//!    - `case:` blocks (deprecated; removal no earlier than 6.7.0) go to
+//!      [`LocalPlaybook::cases`] and run exactly as before;
+//!    - the top-level `executor:` block (CLI-only: `profile`, `requires`,
+//!      `spec.entry_step`, `spec.final_step`) goes to
+//!      [`LocalPlaybook::executor`];
+//!    - step-level `input:` (CLI-only) goes to [`LocalPlaybook::step_input`];
+//!    - a step without `tool:` is treated as `kind: noop` (deprecated);
+//!    - a workflow without a step named `start` gets a synthetic noop `start`
+//!      that routes to the entry step, only so the core validator accepts the
+//!      document. It is removed again after the parse and never runs; the
+//!      entry step is still chosen by `--target` > `start` >
+//!      `executor.spec.entry_step` > `workflow[0]` (deprecated);
+//!    - local-only tool kinds (`provider`, `auth`, `sink`) are not deprecated:
+//!      they stay CLI-only. The core sees a `noop` placeholder; the full
+//!      config is kept in [`LocalPlaybook::tools`].
+//!    Step `vars:` is left in the document: the core parses and ignores it
+//!    (server semantics) and the local runtime still applies it during the
+//!    window.
+//! 2. **Local tool configs.** Each step's `tool:` (one tool or a pipeline) is
+//!    decoded from the raw YAML into the strongly typed local
+//!    [`noetl_executor::playbook::Tool`], so error messages stay as precise as
+//!    before and kinds the local runtime cannot run are refused, all at once,
+//!    before anything runs.
+//! 3. **Core parse.** Everything else is parsed and validated by
+//!    `noetl_orchestrate_core::parse::parse_playbook_with`, with the `mcp` and
+//!    `agent` gates open (the local runtime runs both). Core warnings
+//!    (unknown keys, ignored fields) become [`Finding`]s too.
+//! 4. **Local runtime limits.** What the local runtime cannot run with server
+//!    semantics is refused at load time (`loop.spec.mode: cursor`, tool
+//!    `eval:`, tool `spec.policy`); what it runs differently is a finding
+//!    (`parallel` loops run sequentially, step `spec.timeout` / `on_error`).
+//!
+//! `--strict` / `NOETL_LOCAL_STRICT=1` turns every finding into an error
+//! (the runner and `noetl dsl validate` apply it).
+
+pub mod validate;
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+use noetl_executor::playbook::{CaseCondition, Executor, RuntimeCapabilities, Tool};
+use noetl_orchestrate_core::parse::{parse_playbook_with, ParseError, ParseOptions, ParseWarning};
+use noetl_orchestrate_core::playbook::{LoopMode, Playbook as CorePlaybook, ToolKind, ToolKindGates};
+use serde_yaml::{Mapping, Value};
+
+pub use noetl_orchestrate_core as core;
+
+/// Rule id of a shim finding about a deprecated construct.
+pub const RULE_DEPRECATED: &str = "deprecated";
+/// Rule id of a finding about something the local runtime runs differently.
+pub const RULE_LOCAL_RUNTIME: &str = "local_runtime";
+/// Rule id of a finding about a CLI-only construct the server ignores.
+pub const RULE_CLI_ONLY: &str = "cli_only";
+
+/// Where the deprecation window ends, for messages.
+pub const REMOVAL_NOT_BEFORE: &str = "6.7.0";
+
+/// Tool kinds the local runtime runs but the server does not accept: the
+/// local runtime's kind list ([`RuntimeCapabilities::local`]) minus the core
+/// vocabulary ([`ToolKind::ALL`]).
+pub fn local_only_kinds() -> Vec<String> {
+    let server: HashSet<String> = ToolKind::ALL.iter().map(|k| k.to_string()).collect();
+    RuntimeCapabilities::local()
+        .tools
+        .into_iter()
+        .filter(|k| !server.contains(k))
+        .collect()
+}
+
+/// A non-fatal finding: printed as `warning[dialect]:`, refused in strict mode.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Finding {
+    /// [`RULE_DEPRECATED`], [`RULE_LOCAL_RUNTIME`], [`RULE_CLI_ONLY`], or a core
+    /// rule (`unknown_key`, `ignored_field`).
+    pub rule: &'static str,
+    /// The step the finding is on, when it is inside `workflow:`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    /// Dotted path, e.g. `workflow[2].case`.
+    pub path: String,
+    /// Human-readable explanation.
+    pub message: String,
+}
+
+impl fmt::Display for Finding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.step {
+            // Core messages already start with `Step '<name>':`.
+            Some(step) if !self.message.starts_with("Step '") => write!(f, "step '{}': {}", step, self.message),
+            _ => write!(f, "{}", self.message),
+        }
+    }
+}
+
+impl From<ParseWarning> for Finding {
+    fn from(w: ParseWarning) -> Self {
+        Finding {
+            rule: w.rule,
+            step: w.step,
+            path: w.path,
+            message: w.message,
+        }
+    }
+}
+
+/// Why a playbook cannot be loaded: every error found, plus the findings
+/// collected before the first fatal one.
+#[derive(Debug, Clone, Default)]
+pub struct Rejection {
+    pub errors: Vec<String>,
+    pub warnings: Vec<Finding>,
+}
+
+impl fmt::Display for Rejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.errors.as_slice() {
+            [one] => write!(f, "{one}"),
+            many => {
+                write!(f, "{} problems:", many.len())?;
+                for e in many {
+                    write!(f, "\n  {e}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for Rejection {}
+
+/// One task of a local tool pipeline (`tool: [...]`).
+#[derive(Debug)]
+pub struct PipelineTask {
+    /// The task label: `name:` in the flat shape, the map key in the nested one.
+    pub label: String,
+    pub tool: Tool,
+    /// The task's `set:` block (forward data flow to later tasks).
+    pub set: Option<Mapping>,
+}
+
+/// A step's tool as the local runtime runs it.
+#[derive(Debug)]
+pub enum LocalStepTool {
+    Single(Tool),
+    Pipeline(Vec<PipelineTask>),
+}
+
+/// A playbook parsed by the shared core, plus what only the local runtime uses.
+#[derive(Debug)]
+pub struct LocalPlaybook {
+    /// The core model: structure, routing, loops, `set`, `vars`. The synthetic
+    /// `start` step (see the module docs) is NOT in here.
+    pub core: CorePlaybook,
+    /// Typed local tool config per step name.
+    pub tools: HashMap<String, LocalStepTool>,
+    /// Deprecated `case:` blocks per step name.
+    pub cases: HashMap<String, Vec<CaseCondition>>,
+    /// CLI-only step-level `input:` per step name.
+    pub step_input: HashMap<String, Mapping>,
+    /// CLI-only top-level `executor:` block.
+    pub executor: Option<Executor>,
+    /// Every finding, in document order (shim first, then core, then runtime).
+    pub warnings: Vec<Finding>,
+}
+
+impl LocalPlaybook {
+    /// The step to start at: `--target` > a step named `start` >
+    /// `executor.spec.entry_step` > `workflow[0]`.
+    pub fn entry_step(&self, target: Option<&str>) -> Option<String> {
+        if let Some(t) = target {
+            return Some(t.to_string());
+        }
+        if self.core.has_start_step() {
+            return Some("start".to_string());
+        }
+        if let Some(entry) = self.entry_step_override() {
+            return Some(entry);
+        }
+        self.core.workflow.first().map(|s| s.step.clone())
+    }
+
+    fn entry_step_override(&self) -> Option<String> {
+        self.executor
+            .as_ref()
+            .and_then(|e| e.spec.as_ref())
+            .and_then(|s| s.entry_step.clone())
+    }
+
+    /// `executor.spec.final_step`, if set.
+    pub fn final_step(&self) -> Option<String> {
+        self.executor
+            .as_ref()
+            .and_then(|e| e.spec.as_ref())
+            .and_then(|s| s.final_step.clone())
+    }
+}
+
+/// The playbook JSON Schema `noetl schema` prints: the core crate's schema
+/// (`noetl_orchestrate_core::dsl::playbook_schema`), `$id`
+/// <https://noetl.ai/schema/v2/playbook.schema.json>, with every gated tool
+/// kind open, because the local runtime runs `mcp` and `agent`. The legacy URL
+/// <https://noetl.io/schema/playbook.schema.json> serves the same file.
+///
+/// CLI-only kinds (`provider`, `auth`, `sink`) are not in it: the schema
+/// describes the grammar the server and the CLI share.
+pub fn playbook_schema() -> serde_json::Value {
+    noetl_orchestrate_core::dsl::playbook_schema(ToolKindGates::ALL_ON)
+}
+
+/// Schema URLs a playbook may reference with a top-level `$schema:` key.
+pub const SCHEMA_URLS: &[&str] = &[
+    "https://noetl.ai/schema/v2/playbook.schema.json",
+    "https://noetl.io/schema/playbook.schema.json",
+];
+
+/// Drop the core's unknown-key warning for a top-level `$schema:` that points
+/// at one of [`SCHEMA_URLS`] (an editor hint, not grammar).
+pub(crate) fn keep_warning(raw: &Value, w: &ParseWarning) -> bool {
+    !(w.rule == noetl_orchestrate_core::parse::RULE_UNKNOWN_KEY
+        && w.path == "$schema"
+        && raw
+            .get("$schema")
+            .and_then(Value::as_str)
+            .is_some_and(|u| SCHEMA_URLS.contains(&u)))
+}
+
+/// Parse options for local runs: the core grammar with the `mcp` and `agent`
+/// gates open, because the local runtime runs both kinds.
+pub fn local_parse_options() -> ParseOptions {
+    ParseOptions::default().with_gates(ToolKindGates::ALL_ON)
+}
+
+fn step_label(step: &Value, idx: usize) -> String {
+    step.get("step")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("workflow[{idx}]"))
+}
+
+fn step_name(step: &Value) -> Option<String> {
+    step.get("step").and_then(Value::as_str).map(str::to_string)
+}
+
+fn key(s: &str) -> Value {
+    Value::String(s.to_string())
+}
+
+fn noop_tool() -> Value {
+    let mut m = Mapping::new();
+    m.insert(key("kind"), key("noop"));
+    Value::Mapping(m)
+}
+
+/// A short description of a YAML value for error messages.
+pub(crate) fn describe_yaml(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => format!("the boolean {b}"),
+        Value::Number(n) => format!("the number {n}"),
+        Value::String(s) => format!("the string {s:?}"),
+        Value::Sequence(_) => "a list".to_string(),
+        Value::Mapping(_) => "a map".to_string(),
+        Value::Tagged(t) => format!("a value tagged {}", t.tag),
+    }
+}
+
+/// The key exists (any value, including `null`).
+fn has_key(v: &Value, k: &str) -> bool {
+    v.as_mapping().is_some_and(|m| m.contains_key(k))
+}
+
+/// Load a playbook for the local runtime. See the module docs for the steps.
+pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
+    let mut rejection = Rejection::default();
+    let raw: Value = serde_yaml::from_str(content).map_err(|e| Rejection {
+        errors: vec![format!("Parse error: {e}")],
+        warnings: Vec::new(),
+    })?;
+
+    let mut doc = raw.clone();
+    let mut changed = false;
+    let mut warnings: Vec<Finding> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut cases = HashMap::new();
+    let mut step_input = HashMap::new();
+    let mut tools: HashMap<String, LocalStepTool> = HashMap::new();
+    let mut unsupported: Vec<(String, String)> = Vec::new();
+    let local_only = local_only_kinds();
+
+    // ---- executor: (CLI-only) -------------------------------------------
+    let mut executor: Option<Executor> = None;
+    if let Some(root) = doc.as_mapping_mut() {
+        if let Some(ex) = root.remove("executor") {
+            changed = true;
+            if !ex.is_null() {
+                match serde_yaml::from_value::<Executor>(ex) {
+                    Ok(e) => executor = Some(e),
+                    Err(e) => errors.push(format!("executor: {e}")),
+                }
+            }
+        }
+    }
+
+    // ---- workflow steps --------------------------------------------------
+    let mut step_names: Vec<String> = Vec::new();
+    if let Some(Value::Sequence(steps)) = doc.get_mut("workflow") {
+        for (i, step) in steps.iter_mut().enumerate() {
+            let label = step_label(step, i);
+            let name = step_name(step);
+            if let Some(n) = &name {
+                step_names.push(n.clone());
+            }
+            let path = format!("workflow[{i}]");
+            let Some(map) = step.as_mapping_mut() else { continue };
+
+            // case: (deprecated; detected by key presence)
+            if let Some(case_val) = map.remove("case") {
+                changed = true;
+                warnings.push(Finding {
+                    rule: RULE_DEPRECATED,
+                    step: Some(label.clone()),
+                    path: format!("{path}.case"),
+                    message: crate::local_dialect::DialectWarning {
+                        step: label.clone(),
+                        issue: crate::local_dialect::DialectIssue::Case,
+                    }
+                    .message(),
+                });
+                if !case_val.is_null() {
+                    match serde_path_to_error::deserialize::<_, Vec<CaseCondition>>(case_val) {
+                        Ok(c) => {
+                            cases.insert(label.clone(), c);
+                        }
+                        Err(e) => {
+                            let at = e.path().to_string();
+                            let at = if at == "." { String::new() } else { at };
+                            errors.push(format!("step '{label}': {path}.case{at}: {}", e.into_inner()));
+                        }
+                    }
+                }
+            }
+
+            // input: (CLI-only, step level)
+            if let Some(input) = map.remove("input") {
+                changed = true;
+                match input {
+                    Value::Null => {}
+                    Value::Mapping(m) => {
+                        warnings.push(Finding {
+                            rule: RULE_CLI_ONLY,
+                            step: Some(label.clone()),
+                            path: format!("{path}.input"),
+                            message: "step-level `input` is applied by the local runtime only; the server ignores \
+                                      it. Put inputs on the tool (`tool: {input: ...}`) or write variables with `set`"
+                                .to_string(),
+                        });
+                        step_input.insert(label.clone(), m);
+                    }
+                    other => errors.push(format!(
+                        "step '{label}': {path}.input must be a map, got {}",
+                        describe_yaml(&other)
+                    )),
+                }
+            }
+
+            // tool: missing -> noop (deprecated)
+            let tool_missing = matches!(map.get("tool"), None | Some(Value::Null));
+            if tool_missing {
+                changed = true;
+                map.insert(key("tool"), noop_tool());
+                warnings.push(Finding {
+                    rule: RULE_DEPRECATED,
+                    step: Some(label.clone()),
+                    path: format!("{path}.tool"),
+                    message: format!(
+                        "a step without `tool:` runs as `kind: noop` locally, but the server rejects it; add \
+                         `tool: {{kind: noop}}`. Deprecated: refused no earlier than {REMOVAL_NOT_BEFORE}"
+                    ),
+                });
+            }
+
+            // next: shape check with a precise message (the core's untagged
+            // enum would only say "did not match any variant").
+            if let Some(next) = map.get("next") {
+                if let Err(why) = check_next_shape(next) {
+                    errors.push(format!(
+                        "step '{label}': `next:` is not a form the playbook grammar accepts: {why}"
+                    ));
+                }
+            }
+
+            // tool decode (single or pipeline), local-only kinds -> noop placeholder
+            let tool_val = map.get_mut("tool").expect("tool was inserted above");
+            match decode_step_tool(&label, &path, tool_val, &local_only, &mut changed) {
+                Ok((t, mut bad)) => {
+                    unsupported.append(&mut bad);
+                    tools.insert(label.clone(), t);
+                }
+                Err(mut es) => errors.append(&mut es),
+            }
+        }
+    }
+
+    // ---- start step --------------------------------------------------------
+    let has_start = step_names.iter().any(|n| n == "start");
+    let mut synthetic_start = false;
+    if !has_start && !step_names.is_empty() {
+        let entry = executor
+            .as_ref()
+            .and_then(|e| e.spec.as_ref())
+            .and_then(|s| s.entry_step.clone())
+            .filter(|e| step_names.contains(e))
+            .unwrap_or_else(|| step_names[0].clone());
+        warnings.push(Finding {
+            rule: RULE_DEPRECATED,
+            step: None,
+            path: "workflow".to_string(),
+            message: format!(
+                "the workflow has no step named `start`; the server rejects it. The local runtime starts at \
+                 '{entry}' (--target > `start` > executor.spec.entry_step > workflow[0]). Rename the entry step \
+                 to `start`. Deprecated: refused no earlier than {REMOVAL_NOT_BEFORE}"
+            ),
+        });
+        if let Some(Value::Sequence(steps)) = doc.get_mut("workflow") {
+            let mut s = Mapping::new();
+            s.insert(key("step"), key("start"));
+            s.insert(key("tool"), noop_tool());
+            s.insert(key("next"), key(&entry));
+            steps.push(Value::Mapping(s));
+            synthetic_start = true;
+            changed = true;
+        }
+    } else if has_start {
+        if let Some(entry) = executor
+            .as_ref()
+            .and_then(|e| e.spec.as_ref())
+            .and_then(|s| s.entry_step.as_deref())
+        {
+            if entry != "start" {
+                warnings.push(Finding {
+                    rule: RULE_LOCAL_RUNTIME,
+                    step: None,
+                    path: "executor.spec.entry_step".to_string(),
+                    message: format!(
+                        "executor.spec.entry_step '{entry}' is ignored: the workflow has a `start` step, and `start` \
+                         is the entry (use --target to start elsewhere)"
+                    ),
+                });
+            }
+        }
+    }
+
+    if !unsupported.is_empty() {
+        let lines: Vec<String> = unsupported
+            .iter()
+            .map(|(step, kind)| format!("  step `{step}`: kind `{kind}`"))
+            .collect();
+        errors.push(format!(
+            "uses tool kinds the local runtime cannot run:\n{}\n  Local tool kinds: {}.\n  Run it on a cluster \
+             instead (noetl run <file> --runtime distributed)",
+            lines.join("\n"),
+            RuntimeCapabilities::local().tools.join(", ")
+        ));
+    }
+
+    if !errors.is_empty() {
+        rejection.errors = errors;
+        rejection.warnings = warnings;
+        return Err(rejection);
+    }
+
+    // ---- core parse --------------------------------------------------------
+    let text: std::borrow::Cow<str> = if changed {
+        match serde_yaml::to_string(&doc) {
+            Ok(t) => t.into(),
+            Err(e) => {
+                rejection.errors = vec![format!("internal: cannot re-serialize the playbook: {e}")];
+                rejection.warnings = warnings;
+                return Err(rejection);
+            }
+        }
+    } else {
+        content.into()
+    };
+    let parsed = match parse_playbook_with(&text, &local_parse_options()) {
+        Ok(p) => p,
+        Err(e) => {
+            let mut msg = e.to_string();
+            if changed && matches!(e, ParseError::Parse(_)) && msg.contains(" line ") {
+                msg.push_str(" (line numbers refer to the document after the local transition shim)");
+            }
+            rejection.errors = vec![msg];
+            rejection.warnings = warnings;
+            return Err(rejection);
+        }
+    };
+    let mut core = parsed.playbook;
+    for w in parsed.warnings.into_iter().filter(|w| keep_warning(&raw, w)) {
+        // Step `vars`: same finding, but the local runtime still applies it.
+        if w.rule == noetl_orchestrate_core::parse::RULE_IGNORED_FIELD && w.path.ends_with(".vars") {
+            let label = w.step.clone().unwrap_or_default();
+            warnings.push(Finding {
+                rule: RULE_DEPRECATED,
+                step: w.step.clone(),
+                path: w.path.clone(),
+                message: format!(
+                    "{}; removal no earlier than {REMOVAL_NOT_BEFORE}",
+                    crate::local_dialect::DialectWarning {
+                        step: label,
+                        issue: crate::local_dialect::DialectIssue::Vars,
+                    }
+                    .message()
+                ),
+            });
+            continue;
+        }
+        warnings.push(w.into());
+    }
+    if synthetic_start {
+        core.workflow.retain(|s| s.step != "start");
+    }
+
+    // ---- local runtime limits ------------------------------------------------
+    let mut errors = Vec::new();
+    for (i, step) in core.workflow.iter().enumerate() {
+        let path = format!("workflow[{i}]");
+        if let Some(lp) = &step.r#loop {
+            match lp.mode() {
+                LoopMode::Cursor => errors.push(format!(
+                    "step '{}': {path}.loop: `mode: cursor` needs the distributed runtime (it claims work rows from \
+                     a database); the local runtime cannot run it",
+                    step.step
+                )),
+                LoopMode::Parallel => warnings.push(Finding {
+                    rule: RULE_LOCAL_RUNTIME,
+                    step: Some(step.step.clone()),
+                    path: format!("{path}.loop.spec.mode"),
+                    message: "`mode: parallel` runs sequentially locally (in order; `max_in_flight` is ignored)"
+                        .to_string(),
+                }),
+                LoopMode::Sequential => {}
+            }
+        }
+        if let Some(spec) = &step.spec {
+            for (field, set) in [("timeout", spec.timeout.is_some()), ("on_error", spec.on_error.is_some())] {
+                if set {
+                    warnings.push(Finding {
+                        rule: RULE_LOCAL_RUNTIME,
+                        step: Some(step.step.clone()),
+                        path: format!("{path}.spec.{field}"),
+                        message: format!("step `spec.{field}` is not applied by the local runtime"),
+                    });
+                }
+            }
+        }
+    }
+    if !errors.is_empty() {
+        rejection.errors = errors;
+        rejection.warnings = warnings;
+        return Err(rejection);
+    }
+
+    Ok(LocalPlaybook {
+        core,
+        tools,
+        cases,
+        step_input,
+        executor,
+        warnings,
+    })
+}
+
+/// Decode a step's `tool:` into the local typed config.
+///
+/// Returns the tool and the `(step, kind)` pairs whose kind the local runtime
+/// cannot run. Local-only kinds are replaced in `tool_val` with a `noop`
+/// placeholder so the core parse accepts the document (it keeps the config in
+/// the returned [`LocalStepTool`]).
+fn decode_step_tool(
+    label: &str,
+    path: &str,
+    tool_val: &mut Value,
+    local_only: &[String],
+    changed: &mut bool,
+) -> Result<(LocalStepTool, Vec<(String, String)>), Vec<String>> {
+    let mut errors = Vec::new();
+    let mut unsupported = Vec::new();
+    match tool_val {
+        Value::Mapping(_) => {
+            refuse_flow_control(label, &format!("{path}.tool"), tool_val, &mut errors);
+            let kind = kind_of(tool_val);
+            let tool = decode_tool(label, &format!("{path}.tool"), tool_val, &mut errors);
+            if let Some(Tool::Unsupported) = &tool {
+                if kind != "noop" {
+                    unsupported.push((label.to_string(), kind.clone()));
+                }
+            }
+            if let Some(Tool::Mcp {
+                endpoint: None,
+                server: Some(server),
+                ..
+            }) = &tool
+            {
+                if server.starts_with("mcp/") && !mcp_endpoint_env_set(server) {
+                    unsupported.push((label.to_string(), format!("mcp` with catalog server `{server}")));
+                }
+            }
+            if local_only.contains(&kind) {
+                *tool_val = noop_tool();
+                *changed = true;
+            }
+            if !errors.is_empty() {
+                return Err(errors);
+            }
+            Ok((LocalStepTool::Single(tool.unwrap_or(Tool::Unsupported)), unsupported))
+        }
+        Value::Sequence(items) => {
+            let mut tasks = Vec::with_capacity(items.len());
+            for (j, item) in items.iter_mut().enumerate() {
+                let ipath = format!("{path}.tool[{j}]");
+                // Flat shape: `{name: label, kind: ..., ...}`; nested shape:
+                // `{label: {kind: ..., ...}}` (a single key).
+                let (task_label, spec): (String, &mut Value) = if has_key(item, "kind") {
+                    let l = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    (l, item)
+                } else {
+                    match item.as_mapping_mut() {
+                        Some(m) if m.len() == 1 => {
+                            let (k, v) = m.iter_mut().next().expect("one entry");
+                            (k.as_str().unwrap_or_default().to_string(), v)
+                        }
+                        _ => {
+                            errors.push(format!(
+                                "step '{label}': {ipath}: a pipeline task is `{{name: <label>, kind: ...}}` or \
+                                 `{{<label>: {{kind: ...}}}}`, got {}",
+                                describe_yaml(item)
+                            ));
+                            continue;
+                        }
+                    }
+                };
+                if task_label.is_empty() {
+                    errors.push(format!(
+                        "step '{label}': {ipath}: a pipeline task needs a label (`name:`), so later tasks can read \
+                         its result"
+                    ));
+                }
+                refuse_flow_control(label, &ipath, spec, &mut errors);
+                let set = match spec.get("set") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Mapping(m)) => Some(m.clone()),
+                    Some(other) => {
+                        errors.push(format!(
+                            "step '{label}': {ipath}.set must be a map, got {}",
+                            describe_yaml(other)
+                        ));
+                        None
+                    }
+                };
+                let kind = kind_of(spec);
+                let tool = decode_tool(label, &ipath, spec, &mut errors);
+                if let Some(Tool::Unsupported) = &tool {
+                    if kind != "noop" {
+                        unsupported.push((format!("{label}.{task_label}"), kind.clone()));
+                    }
+                }
+                if local_only.contains(&kind) {
+                    let mut placeholder = Mapping::new();
+                    placeholder.insert(key("kind"), key("noop"));
+                    if has_key(spec, "name") {
+                        placeholder.insert(key("name"), key(&task_label));
+                    }
+                    *spec = Value::Mapping(placeholder);
+                    *changed = true;
+                }
+                if let Some(tool) = tool {
+                    tasks.push(PipelineTask {
+                        label: task_label,
+                        tool,
+                        set,
+                    });
+                }
+            }
+            if !errors.is_empty() {
+                return Err(errors);
+            }
+            Ok((LocalStepTool::Pipeline(tasks), unsupported))
+        }
+        other => Err(vec![format!(
+            "step '{label}': {path}.tool must be a tool map or a pipeline list, got {}",
+            describe_yaml(other)
+        )]),
+    }
+}
+
+fn kind_of(spec: &Value) -> String {
+    spec.get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("<missing>")
+        .to_string()
+}
+
+fn decode_tool(label: &str, path: &str, spec: &Value, errors: &mut Vec<String>) -> Option<Tool> {
+    match serde_path_to_error::deserialize::<_, Tool>(spec.clone()) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            let at = e.path().to_string();
+            let at = if at == "." { String::new() } else { format!(".{at}") };
+            errors.push(format!("step '{label}': {path}{at}: {}", e.into_inner()));
+            None
+        }
+    }
+}
+
+/// Tool-level `eval:` and `spec.policy` drive the worker's flow control
+/// (retry, jump, break, fail on an outcome). The local runtime does not
+/// implement them, and skipping them would run something else than the
+/// server, so they are refused when the playbook loads.
+fn refuse_flow_control(label: &str, path: &str, spec: &Value, errors: &mut Vec<String>) {
+    if matches!(spec.get("eval"), Some(v) if !v.is_null()) {
+        errors.push(format!(
+            "step '{label}': {path}.eval: tool `eval:` flow control (continue / retry / break / jump / fail) is not \
+             supported by the local runtime; run it with --runtime distributed"
+        ));
+    }
+    if matches!(spec.get("spec").and_then(|s| s.get("policy")), Some(v) if !v.is_null()) {
+        errors.push(format!(
+            "step '{label}': {path}.spec.policy: tool policy rules are not supported by the local runtime; run it \
+             with --runtime distributed"
+        ));
+    }
+}
+
+/// Is an endpoint for this MCP server name set in the environment (the same
+/// lookup noetl-tools' `McpTool` performs)?
+fn mcp_endpoint_env_set(server: &str) -> bool {
+    let slug: String = server
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    [format!("NOETL_MCP_{slug}_ENDPOINT"), "NOETL_MCP_URL".to_string()]
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+}
+
+/// Check the shape of a `next:` value against the forms the core accepts,
+/// with a message that says what is wrong:
+/// - a step name;
+/// - a list of step names;
+/// - a list of `{step, when?, args?}` targets;
+/// - the router map `{spec: {mode}, arcs: [{step, when?, set?}]}`.
+pub(crate) fn check_next_shape(value: &Value) -> Result<(), String> {
+    let when_ok = |v: Option<&Value>, at: &str| -> Result<(), String> {
+        match v {
+            None | Some(Value::Null) | Some(Value::String(_)) => Ok(()),
+            Some(other) => Err(format!("{at}.when must be a string expression, got {}", describe_yaml(other))),
+        }
+    };
+    let map_ok = |v: Option<&Value>, at: &str| -> Result<(), String> {
+        match v {
+            None | Some(Value::Null) | Some(Value::Mapping(_)) => Ok(()),
+            Some(other) => Err(format!("{at} must be a map, got {}", describe_yaml(other))),
+        }
+    };
+    let step_ok = |v: &Value, at: &str| -> Result<(), String> {
+        match v.get("step") {
+            Some(Value::String(s)) if !s.trim().is_empty() => Ok(()),
+            Some(other) => Err(format!("{at}.step must be a step name, got {}", describe_yaml(other))),
+            None => {
+                if has_key(v, "then") || has_key(v, "next") {
+                    Err(format!(
+                        "{at} is a legacy `{{when, then}}` / `{{next}}` entry, which the playbook grammar does not \
+                         have; write `next: {{arcs: [{{step: <name>, when: ...}}]}}`"
+                    ))
+                } else {
+                    Err(format!("{at} has no `step`"))
+                }
+            }
+        }
+    };
+    match value {
+        Value::Null => Ok(()),
+        Value::String(s) if s.trim().is_empty() => Err("a step name cannot be empty".to_string()),
+        Value::String(_) => Ok(()),
+        Value::Sequence(items) => {
+            let names = items.iter().filter(|i| matches!(i, Value::String(_))).count();
+            if names > 0 && names < items.len() {
+                return Err("a list may hold step names or `{step: ...}` targets, not both".to_string());
+            }
+            if names > 0 {
+                if items.iter().any(|i| i.as_str().is_some_and(|s| s.trim().is_empty())) {
+                    return Err("a step name cannot be empty".to_string());
+                }
+                return Ok(());
+            }
+            for (i, item) in items.iter().enumerate() {
+                let at = format!("next[{i}]");
+                if !matches!(item, Value::Mapping(_)) {
+                    return Err(format!(
+                        "{at} must be a step name or a `{{step: <name>, when: ...}}` map, got {}",
+                        describe_yaml(item)
+                    ));
+                }
+                step_ok(item, &at)?;
+                when_ok(item.get("when"), &at)?;
+                map_ok(item.get("args"), &format!("{at}.args"))?;
+            }
+            Ok(())
+        }
+        Value::Mapping(map) => {
+            match map.get("spec") {
+                None | Some(Value::Null) => {}
+                Some(Value::Mapping(spec)) => match spec.get("mode") {
+                    None | Some(Value::Null) | Some(Value::String(_)) => {}
+                    Some(other) => return Err(format!("`spec.mode` must be a string, got {}", describe_yaml(other))),
+                },
+                Some(other) => return Err(format!("`spec` must be a map, got {}", describe_yaml(other))),
+            }
+            let arcs = match map.get("arcs") {
+                Some(Value::Sequence(a)) => a,
+                Some(other) => return Err(format!("`arcs` must be a list, got {}", describe_yaml(other))),
+                None => {
+                    let keys: Vec<String> = map.keys().filter_map(|k| k.as_str().map(str::to_string)).collect();
+                    return Err(format!(
+                        "a map must be the router form `{{spec: ..., arcs: [...]}}`; it has no `arcs` (keys: {}). \
+                         For one target write `next: <step>` or `next: [{{step: <step>}}]`",
+                        keys.join(", ")
+                    ));
+                }
+            };
+            for (i, arc) in arcs.iter().enumerate() {
+                let at = format!("arcs[{i}]");
+                if !matches!(arc, Value::Mapping(_)) {
+                    return Err(format!(
+                        "{at} must be a map `{{step: <name>, when: ...}}`, got {}",
+                        describe_yaml(arc)
+                    ));
+                }
+                step_ok(arc, &at)?;
+                when_ok(arc.get("when"), &at)?;
+                map_ok(arc.get("set"), &format!("{at}.set"))?;
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "expected a step name, a list, or a `{{spec, arcs}}` router map, got {}",
+            describe_yaml(other)
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEAD: &str = "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: {name: t}\n";
+
+    fn load(body: &str) -> Result<LocalPlaybook, Rejection> {
+        load_local(&format!("{HEAD}{body}"))
+    }
+
+    fn rules(pb: &LocalPlaybook) -> Vec<(&'static str, String)> {
+        pb.warnings.iter().map(|w| (w.rule, w.path.clone())).collect()
+    }
+
+    #[test]
+    fn canonical_playbook_loads_without_findings() {
+        let pb = load(
+            "workflow:\n  - step: start\n    tool: {kind: shell, cmds: [echo hi]}\n    next: done\n  - step: done\n    tool: {kind: noop}\n",
+        )
+        .unwrap();
+        assert!(pb.warnings.is_empty(), "{:?}", pb.warnings);
+        assert_eq!(pb.entry_step(None).as_deref(), Some("start"));
+        assert!(matches!(pb.tools["start"], LocalStepTool::Single(Tool::Shell { .. })));
+    }
+
+    #[test]
+    fn missing_start_is_synthesized_for_validation_only() {
+        let pb = load(
+            "executor: {spec: {entry_step: b}}\nworkflow:\n  - step: a\n    tool: {kind: noop}\n  - step: b\n    tool: {kind: noop}\n",
+        )
+        .unwrap();
+        assert_eq!(pb.core.workflow.len(), 2, "the synthetic start is removed");
+        assert_eq!(pb.entry_step(None).as_deref(), Some("b"));
+        assert_eq!(pb.entry_step(Some("a")).as_deref(), Some("a"));
+        assert_eq!(rules(&pb), vec![(RULE_DEPRECATED, "workflow".to_string())]);
+    }
+
+    #[test]
+    fn shim_lifts_case_tool_input_and_local_only_kinds() {
+        let pb = load(
+            r#"workflow:
+  - step: start
+    input: {a: 1}
+    case:
+      - when: "{{ true }}"
+        then: [{step: s}]
+    next: s
+  - step: s
+    tool: {kind: sink, target: {type: file, path: out.json}}
+"#,
+        )
+        .unwrap();
+        assert!(pb.cases.contains_key("start"));
+        assert!(pb.step_input.contains_key("start"));
+        assert!(matches!(pb.tools["start"], LocalStepTool::Single(Tool::Unsupported)));
+        assert!(matches!(pb.tools["s"], LocalStepTool::Single(Tool::Sink { .. })));
+        let got: Vec<&str> = pb.warnings.iter().map(|w| w.path.as_str()).collect();
+        assert_eq!(got, vec!["workflow[0].case", "workflow[0].input", "workflow[0].tool"]);
+    }
+
+    #[test]
+    fn unsupported_kinds_and_flow_control_are_refused_together() {
+        let err = load(
+            "workflow:\n  - step: start\n    tool: {kind: python, code: x}\n  - step: b\n    tool: {kind: shell, cmds: [x], eval: [{expr: '{{ x }}', do: retry}]}\n",
+        )
+        .unwrap_err();
+        let all = err.to_string();
+        assert!(all.contains("step `start`: kind `python`"), "{all}");
+        assert!(all.contains("eval"), "{all}");
+    }
+
+    #[test]
+    fn cursor_is_refused_and_parallel_warns() {
+        let err = load(
+            "workflow:\n  - step: start\n    loop: {iterator: r, cursor: {claim: 'select 1'}, spec: {mode: cursor}}\n    tool: {kind: noop}\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("mode: cursor"), "{err}");
+        let pb = load(
+            "workflow:\n  - step: start\n    loop: {in: '{{ workload.items }}', iterator: r, spec: {mode: parallel}}\n    tool: {kind: noop}\n",
+        )
+        .unwrap();
+        assert_eq!(rules(&pb), vec![(RULE_LOCAL_RUNTIME, "workflow[0].loop.spec.mode".to_string())]);
+    }
+
+    #[test]
+    fn core_warnings_come_through_and_vars_keeps_the_local_message() {
+        let pb = load(
+            "workflow:\n  - step: start\n    retries: 3\n    vars: {x: '{{ result.a }}'}\n    tool: {kind: noop}\n",
+        )
+        .unwrap();
+        let got = rules(&pb);
+        assert!(got.contains(&("unknown_key", "workflow[0].retries".to_string())), "{got:?}");
+        let vars = pb.warnings.iter().find(|w| w.path == "workflow[0].vars").unwrap();
+        assert_eq!(vars.rule, RULE_DEPRECATED);
+        assert!(vars.message.contains("still applies"), "{}", vars.message);
+    }
+
+    #[test]
+    fn next_shapes_get_precise_errors() {
+        for (next, needle) in [
+            ("42", "the number 42"),
+            ("[a, {step: b}]", "not both"),
+            ("[{when: x, then: [{step: a}]}]", "legacy"),
+            ("{step: a}", "no `arcs`"),
+            ("{arcs: [{step: a, when: 1}]}", "arcs[0].when"),
+        ] {
+            let err = load(&format!(
+                "workflow:\n  - step: start\n    tool: {{kind: noop}}\n    next: {next}\n  - step: a\n    tool: {{kind: noop}}\n"
+            ))
+            .unwrap_err();
+            assert!(err.to_string().contains(needle), "{next}: {err}");
+        }
+    }
+
+    #[test]
+    fn pipeline_tasks_keep_labels_order_and_set() {
+        let pb = load(
+            r#"workflow:
+  - step: start
+    tool:
+      - name: first
+        kind: shell
+        cmds: [echo 1]
+        set: {x: "{{ output }}"}
+      - second:
+          kind: auth
+          provider: gcp
+"#,
+        )
+        .unwrap();
+        match &pb.tools["start"] {
+            LocalStepTool::Pipeline(tasks) => {
+                let labels: Vec<&str> = tasks.iter().map(|t| t.label.as_str()).collect();
+                assert_eq!(labels, vec!["first", "second"]);
+                assert!(tasks[0].set.is_some());
+                assert!(matches!(tasks[1].tool, Tool::Auth { .. }));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn local_only_kinds_are_derived_from_the_capability_lists() {
+        let mut k = local_only_kinds();
+        k.sort();
+        assert_eq!(k, vec!["auth", "provider", "sink"]);
+    }
+}

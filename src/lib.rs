@@ -19,6 +19,7 @@
 mod buffer_cli;
 mod config;
 mod credential_cli;
+pub mod dsl;
 mod instance;
 pub mod local_buffer;
 pub mod local_dialect;
@@ -693,13 +694,17 @@ enum Commands {
     Push(buffer_cli::PushArgs),
     /// Print the JSON Schema for a playbook document
     ///
-    /// Generated from the Rust playbook model in `noetl-executor`, so it
-    /// cannot drift from what the parser accepts. Draft 2020-12. Point an
-    /// editor at the written file for completion and inline documentation
-    /// while authoring playbooks.
+    /// The schema of the shared playbook grammar, from the server's
+    /// `noetl-orchestrate-core` crate (the same parser `noetl run` and the
+    /// server use), with the `mcp` / `agent` kinds open. Draft 2020-12,
+    /// $id https://noetl.ai/schema/v2/playbook.schema.json (the legacy URL
+    /// https://noetl.io/schema/playbook.schema.json serves the same file).
+    /// Point an editor at the written file for completion and inline
+    /// documentation while authoring playbooks.
     ///
-    /// Permissive by design: it describes and completes, it does not reject
-    /// unknown keys, because the parser does not either.
+    /// Permissive like the parser: unknown keys are not rejected (the parser
+    /// warns about them; see `noetl dsl validate`). CLI-only tool kinds
+    /// (provider, auth, sink) are not in it.
     ///
     /// EXAMPLES:
     ///     noetl schema
@@ -3284,7 +3289,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             },
         },
         Some(Commands::Schema { output }) => {
-            let schema = noetl_executor::playbook::playbook_json_schema();
+            let schema = dsl::playbook_schema();
             let text = serde_json::to_string_pretty(&schema)? + "\n";
             match output {
                 Some(path) => {
