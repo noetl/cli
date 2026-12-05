@@ -3183,12 +3183,7 @@ fn bind_data_into(
 /// keys (flattened pipeline results, the `<step>.data` alias), without the
 /// result-ownership bookkeeping. A guard's step-result layer rebinds from
 /// this so `<step>.data` survives the overlay (noetl/cli#131 and #132).
-fn bind_result_into(
-    vars: &mut HashMap<String, String>,
-    step_name: &str,
-    result: &str,
-    step_names: &HashSet<String>,
-) {
+fn bind_result_into(vars: &mut HashMap<String, String>, step_name: &str, result: &str, step_names: &HashSet<String>) {
     let object = result_object(result).map(|o| flatten_task_sequence_data(&o));
     if let Some(serde_json::Value::Object(map)) = &object {
         for (k, v) in map {
