@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.1.0](https://github.com/noetl/cli/compare/v9.0.0...v9.1.0) (2026-12-05)
+
+### Features
+
+* **instance:** --reach and --endpoint on register/serve, for a push receiver served elsewhere ([d2e0abd](https://github.com/noetl/cli/commit/d2e0abdea5eb4d7a44863897ee743f8529bc6f59)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **instance:** `noetl instance enroll` and push delivery in `serve` ([2eaed40](https://github.com/noetl/cli/commit/2eaed404cd105650660d20932bfda8fc458c77d8)), closes [noetl/ai-meta#544](https://github.com/noetl/ai-meta/issues/544)
+* **local:** bind the server's steps.<name> and <name>.data result aliases ([fd7752a](https://github.com/noetl/cli/commit/fd7752a6a9cd184d4aec76984c9d79b8e615f925)), closes [#2](https://github.com/noetl/cli/issues/2) [#131](https://github.com/noetl/cli/issues/131)
+
+### Bug Fixes
+
+* **local:** bind absorbed fan-out results, drop stale aliases, keep a steps-named step's fields ([05cc8af](https://github.com/noetl/cli/commit/05cc8af253cf452ce767ad01d9f7f43926ba6b5d)), closes [#137](https://github.com/noetl/cli/issues/137)
+* **local:** bracket-form alias findings, clean rebinding, steps-named step ([e01f079](https://github.com/noetl/cli/commit/e01f0798187de5a78018b65f8d52c1b188c59099)), closes [#137](https://github.com/noetl/cli/issues/137)
+* **local:** drop a re-run step's stale flattened fields on rebind ([301ec94](https://github.com/noetl/cli/commit/301ec94e3803e2cd84b293280214c6fcfee52aa7))
+* **local:** flatten task-sequence results, report steps.<name> as the server envelope ([3bfe495](https://github.com/noetl/cli/commit/3bfe49566915fcdac99cd9d2b5c0cb2baa027857)), closes [noetl/cli#131](https://github.com/noetl/cli/issues/131)
+* **local:** keep a steps-named step's steps.result across a step named result ([2bc3901](https://github.com/noetl/cli/commit/2bc390185ff8a9094f3847fae6b89a0d495ccf05))
+* **local:** report and resolve step names colliding with a result alias ([f2a7cf3](https://github.com/noetl/cli/commit/f2a7cf3ec98df576cfbb640e2ceaecbc24fb18f6)), closes [#2](https://github.com/noetl/cli/issues/2)
+* **local:** track step-result key ownership instead of value equality ([9b9a1f6](https://github.com/noetl/cli/commit/9b9a1f60fc4355a13ea38338c514e55764f42db2))
+
 ## [9.0.0](https://github.com/noetl/cli/compare/v8.0.1...v9.0.0) (2026-12-05)
 
 ### ⚠ BREAKING CHANGES
