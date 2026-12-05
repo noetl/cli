@@ -123,7 +123,7 @@ fn case_then_admits_only_a_list_or_a_next_map() {
 
     // Every branch is typed: none admits a string, number, bool or null.
     assert_eq!(branches[0]["type"], "array", "the list form comes first");
-    assert_eq!(branches[0]["items"]["$ref"], "#/$defs/NextStep");
+    assert_eq!(branches[0]["items"]["$ref"], "#/$defs/CaseRoute");
     assert_eq!(branches[1]["$ref"], "#/$defs/SingleThen");
     for b in branches {
         assert!(
@@ -147,11 +147,65 @@ fn case_then_admits_only_a_list_or_a_next_map() {
         .collect();
     props.sort();
     assert_eq!(props, vec!["next", "pipe"]);
+}
 
-    // A route is an object, never a bare step name.
-    for v in defs["NextStep"]["anyOf"].as_array().expect("NextStep is an anyOf") {
-        assert_eq!(v["type"], "object", "NextStep variant: {v}");
+/// Case blocks are deprecated and local-only (the server rejects `case:`), so
+/// the "unknown keys are warnings" policy does not apply inside them: every
+/// route under a case `then:` / `else:` is closed (`additionalProperties:
+/// false`) and every list there is non-empty (`minItems: 1`), matching what the
+/// local runtime refuses when the playbook loads.
+#[test]
+fn case_routes_are_closed_and_non_empty_all_the_way_down() {
+    let s = committed();
+    let defs = &s["$defs"];
+
+    // Every list a case can hold: then-list, `then: {next: [...]}`, else, and
+    // the nested legacy `then` / `next` lists.
+    let lists = [
+        ("ThenBlock list branch", &defs["ThenBlock"]["anyOf"][0]),
+        ("SingleThen.next list branch", &defs["CaseNext"]["anyOf"][0]),
+        ("case else", &defs["CaseCondition"]["properties"]["else"]),
+        (
+            "nested conditional then",
+            &defs["CaseConditionalRoute"]["properties"]["then"],
+        ),
+        ("nested next", &defs["CaseNextRoute"]["properties"]["next"]),
+    ];
+    for (what, list) in lists {
+        assert_eq!(list["items"]["$ref"], "#/$defs/CaseRoute", "{what}: {list}");
+        assert_eq!(list["minItems"], 1, "{what} must not accept an empty list: {list}");
     }
+    assert_eq!(defs["CaseNext"]["anyOf"][1]["$ref"], "#/$defs/CaseRoute");
+
+    // A route is one of three closed objects, never a bare step name.
+    let variants = defs["CaseRoute"]["anyOf"].as_array().expect("CaseRoute is an anyOf");
+    let refs: Vec<&str> = variants.iter().map(|v| v["$ref"].as_str().unwrap()).collect();
+    assert_eq!(
+        refs,
+        vec![
+            "#/$defs/CaseStepRoute",
+            "#/$defs/CaseConditionalRoute",
+            "#/$defs/CaseNextRoute"
+        ]
+    );
+    for (name, required) in [
+        ("CaseStepRoute", serde_json::json!(["step"])),
+        ("CaseConditionalRoute", serde_json::json!(["when", "then"])),
+        ("CaseNextRoute", serde_json::json!(["next"])),
+        ("SingleThen", serde_json::json!(["next"])),
+    ] {
+        let def = &defs[name];
+        assert_eq!(def["type"], "object", "{name}");
+        assert_eq!(def["additionalProperties"], false, "{name}: a typo must not validate");
+        assert_eq!(def["required"], required, "{name}");
+    }
+
+    // The permissive `NextStep` model (a step's own `next:` stays lenient) is
+    // not what the schema offers for case routes.
+    assert!(
+        defs.get("NextStep").is_none(),
+        "case routes must use the strict CaseRoute"
+    );
 }
 
 /// A numeric DSL field must accept a template expression, because real

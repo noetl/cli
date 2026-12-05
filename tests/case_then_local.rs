@@ -6,7 +6,9 @@
 //! - `then: {next: ...}` keeps working, with one route or a list.
 //! - A scalar, an unknown key, a missing `next`, an empty list or `pipe` is
 //!   refused when the playbook loads, before any step runs, naming the step
-//!   and the case.
+//!   and the case.  That holds at every depth of `then:` and `else:`: case
+//!   blocks are deprecated and local-only, so they are strict (unknown keys
+//!   are errors there, unlike the warnings elsewhere).
 //!
 //! `case:` itself stays deprecated (the dialect warning from the previous
 //! change); these tests run quiet unless they assert on stderr.
@@ -275,7 +277,7 @@ async fn empty_routes_and_pipe_are_refused_naming_step_and_case() {
         let msg = run_err(pb.clone());
         assert!(msg.contains(&pb.display().to_string()), "{case}: {msg}");
         assert!(
-            msg.contains("case `then:` block(s) the local runtime cannot run"),
+            msg.contains("problem(s) in case `then:`/`else:` blocks the local runtime cannot run"),
             "{case}: {msg}"
         );
         for needle in needles {
@@ -289,17 +291,144 @@ async fn empty_routes_and_pipe_are_refused_naming_step_and_case() {
     }
 }
 
+/// The count is of problems, not blocks: one `then:` with an empty `next`
+/// and a `pipe` is two problems in one block.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_bad_then_is_listed_not_just_the_first() {
+async fn every_problem_is_listed_and_counted_not_just_the_first() {
     let dir = scratch("all");
     let pb = playbook_with_bad_then(&dir, "\n          next: []\n          pipe: x\n");
     let msg = run_err(pb);
-    assert!(msg.contains("2 case `then:` block(s)"), "{msg}");
+    assert!(msg.contains(": 2 problem(s) in case"), "{msg}");
     assert!(
         msg.contains("case[1].then.next:") && msg.contains("case[1].then.pipe:"),
         "{msg}"
     );
     std::fs::remove_dir_all(&dir).ok();
+
+    // Three problems across two routes of one block and its `else`.
+    let dir = scratch("all-nested");
+    let pb = playbook_with_bad_then(
+        &dir,
+        "\n          - next: []\n          - when: \"{{ true }}\"\n            then: []\n        else: []\n",
+    );
+    let msg = run_err(pb);
+    assert!(msg.contains(": 3 problem(s) in case"), "{msg}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Regression (review of plan issue #5): `then: [{step: done, whne: ...}]`
+/// used to drop the misspelt `when`, leaving an unconditional route that ran
+/// `done`.  A typo beside a valid `step` is a parse error, at any depth and in
+/// `else:` too, before any step runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_typo_beside_a_valid_step_is_refused_before_any_side_effect() {
+    for (case, then_yaml, needle) in [
+        (
+            "whne",
+            "\n          - step: done\n            whne: \"{{ false }}\"\n",
+            "then[0]: unknown field `whne`",
+        ),
+        (
+            "whne-next-map",
+            "\n          next:\n            step: done\n            whne: \"{{ false }}\"\n",
+            "then.next: unknown field `whne`",
+        ),
+        (
+            "whne-nested",
+            "\n          - next:\n              - step: done\n                whne: \"{{ false }}\"\n",
+            "then[0].next[0]: unknown field `whne`",
+        ),
+        (
+            "whne-else",
+            "\n          - step: done\n        else:\n          - step: done\n            whne: x\n",
+            "else[0]: unknown field `whne`",
+        ),
+        (
+            "then-without-when",
+            "\n          - then:\n              - step: done\n",
+            "then[0]: missing field `when`",
+        ),
+    ] {
+        let dir = scratch(case);
+        let pb = playbook_with_bad_then(&dir, then_yaml);
+        let msg = run_err(pb.clone());
+        assert!(msg.contains("Failed to parse playbook YAML"), "{case}: {msg}");
+        assert!(msg.contains(&pb.display().to_string()), "{case}: {msg}");
+        assert!(msg.contains("workflow[1].case[1]"), "{case}: no path in: {msg}");
+        assert!(msg.contains("(step 'route')"), "{case}: no step name in: {msg}");
+        assert!(msg.contains(needle), "{case}: missing `{needle}` in: {msg}");
+        assert!(!dir.join("STARTED").exists(), "{case}: a step ran before the error");
+        assert!(!dir.join("DONE").exists(), "{case}: the typo'd route ran");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// Empty lists nested under a case route nowhere just like a top-level
+/// `then: []`; each is refused before any step runs, with its full path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nested_empty_routes_are_refused_before_any_side_effect() {
+    for (case, then_yaml, needle) in [
+        (
+            "list-next-empty",
+            "\n          - next: []\n",
+            "step 'route': case[1].then[0].next: an empty list routes nowhere",
+        ),
+        (
+            "list-conditional-empty",
+            "\n          - when: \"{{ true }}\"\n            then: []\n",
+            "step 'route': case[1].then[0].then: an empty list routes nowhere",
+        ),
+        (
+            "map-deeply-nested",
+            "\n          next:\n            - next:\n                - when: \"{{ true }}\"\n                  then: []\n",
+            "step 'route': case[1].then.next[0].next[0].then: an empty list routes nowhere",
+        ),
+        (
+            "map-one-route-next-empty",
+            "\n          next:\n            next: []\n",
+            "step 'route': case[1].then.next.next: an empty list routes nowhere",
+        ),
+        (
+            "else-empty",
+            "\n          - step: done\n        else: []\n",
+            "step 'route': case[1].else: an empty list routes nowhere",
+        ),
+        (
+            "else-nested-empty",
+            "\n          - step: done\n        else:\n          - next: []\n",
+            "step 'route': case[1].else[0].next: an empty list routes nowhere",
+        ),
+    ] {
+        let dir = scratch(case);
+        let pb = playbook_with_bad_then(&dir, then_yaml);
+        let msg = run_err(pb);
+        assert!(msg.contains(": 1 problem(s) in case"), "{case}: {msg}");
+        assert!(msg.contains(needle), "{case}: missing `{needle}` in: {msg}");
+        assert!(!dir.join("STARTED").exists(), "{case}: a step ran before the error");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// The strict reading still accepts every valid nested shape.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn valid_nested_case_routes_still_route() {
+    for (case, then_yaml) in [
+        ("nested-next", "          - next:\n              - step: done\n"),
+        (
+            "nested-conditional",
+            "          - when: \"{{ true }}\"\n            then:\n              - step: done\n",
+        ),
+        (
+            "step-with-args",
+            "          - step: done\n            when: \"{{ true }}\"\n            args:\n              k: v\n",
+        ),
+    ] {
+        let dir = scratch(case);
+        let pb = playbook_with_then(&dir, "case_then_nested", then_yaml);
+        let outcome = run_ok(pb);
+        assert_eq!(outcome.executed_steps, steps(&["start", "done"]), "{case}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

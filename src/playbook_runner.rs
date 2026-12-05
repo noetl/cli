@@ -157,8 +157,8 @@ impl PlaybookRunner {
     /// 1. every step's `next:` must be a form the runner can route (a value it
     ///    cannot interpret used to be dropped, ending the branch silently),
     ///    and every target it names must be a step of this playbook;
-    /// 2. every case `then:` must route somewhere and must not ask for `pipe`
-    ///    ([`case_then_errors`]);
+    /// 2. every case `then:` / `else:` route, at every depth, must route
+    ///    somewhere and must not ask for `pipe` ([`case_then_errors`]);
     /// 3. dialect findings ([`crate::local_dialect::check`]) are printed as
     ///    `warning[dialect]:` lines (unless `quiet`), or refused in strict mode.
     fn check_dialect(&self, playbook: &Playbook, content: &str) -> Result<()> {
@@ -168,7 +168,7 @@ impl PlaybookRunner {
         if !then_errors.is_empty() {
             let lines: Vec<String> = then_errors.iter().map(|e| format!("  {e}")).collect();
             anyhow::bail!(
-                "{}: {} case `then:` block(s) the local runtime cannot run:\n{}",
+                "{}: {} problem(s) in case `then:`/`else:` blocks the local runtime cannot run:\n{}",
                 self.playbook_path.display(),
                 then_errors.len(),
                 lines.join("\n")
@@ -1967,39 +1967,68 @@ fn step_name_at(content: &str, at: &serde_path_to_error::Path) -> Option<String>
     }
 }
 
-/// Case `then:` blocks the local runtime cannot run, one message per problem,
-/// each naming the step and case index.
+/// Problems in case `then:` / `else:` blocks the local runtime cannot run, one
+/// message per problem (not per block), each naming the step, the case index
+/// and the path of the route inside it.
 ///
-/// The types already refuse scalars, unknown keys and a missing `next`; what
-/// they cannot express is checked here, before any step runs:
-/// - an empty list (`then: []`, `then: {next: []}`) matched the case and then
-///   routed nowhere, and because a matched case suppresses the step's own
+/// The strict reading of case routes already refuses scalars, unknown keys and
+/// missing required keys; what types cannot express is checked here, before
+/// any step runs, at every depth:
+/// - an empty list (`then: []`, `then: {next: []}`, `then: [{next: []}]`,
+///   `then: [{when: c, then: []}]`, `else: []`) is inert: a matched case
+///   routed nowhere and, because a matched case suppresses the step's own
 ///   `next:`, the branch ended silently;
+/// - a legacy `{then: [...]}` route without `when` never runs (the strict
+///   reading requires `when`; this is the backstop);
 /// - `pipe` needs the distributed runtime, and skipping it while reporting the
 ///   run as `ok` would hide work that never happened.
 pub(crate) fn case_then_errors(playbook: &Playbook) -> Vec<String> {
+    const EMPTY: &str = "an empty list routes nowhere; list at least one route";
+
+    fn route(route: &NextStep, at: &str, errors: &mut Vec<String>) {
+        match route {
+            NextStep::Canonical { .. } => {}
+            NextStep::Conditional { when, then } => {
+                if when.is_none() {
+                    errors.push(format!("{at}: a `then:` route without `when` never runs"));
+                }
+                routes(then, &format!("{at}.then"), errors);
+            }
+            NextStep::NextAction { next } => routes(next, &format!("{at}.next"), errors),
+        }
+    }
+
+    fn routes(list: &[NextStep], at: &str, errors: &mut Vec<String>) {
+        if list.is_empty() {
+            errors.push(format!("{at}: {EMPTY}"));
+        }
+        for (i, r) in list.iter().enumerate() {
+            route(r, &format!("{at}[{i}]"), errors);
+        }
+    }
+
     let mut errors = Vec::new();
     for step in &playbook.workflow {
         for (i, case) in step.case.iter().flatten().enumerate() {
-            let at = format!("step '{}': case[{i}].then", step.step);
+            let at = format!("step '{}': case[{i}]", step.step);
             match &case.then {
-                ThenBlock::List(routes) if routes.is_empty() => {
-                    errors.push(format!("{at}: an empty list routes nowhere; list at least one route"));
-                }
-                ThenBlock::List(_) => {}
+                ThenBlock::List(list) => routes(list, &format!("{at}.then"), &mut errors),
                 ThenBlock::Single(single) => {
-                    if single.next.as_slice().is_empty() {
-                        errors.push(format!(
-                            "{at}.next: an empty list routes nowhere; list at least one route"
-                        ));
+                    let at_next = format!("{at}.then.next");
+                    match &single.next {
+                        noetl_executor::playbook::OneOrMany::Many(list) => routes(list, &at_next, &mut errors),
+                        noetl_executor::playbook::OneOrMany::One(one) => route(one, &at_next, &mut errors),
                     }
                     if single.pipe.is_some() {
                         errors.push(format!(
-                            "{at}.pipe: `pipe` needs the distributed runtime (noetl run --runtime distributed); \
+                            "{at}.then.pipe: `pipe` needs the distributed runtime (noetl run --runtime distributed); \
                              the local runtime cannot run it"
                         ));
                     }
                 }
+            }
+            if let Some(else_steps) = &case.else_steps {
+                routes(else_steps, &format!("{at}.else"), &mut errors);
             }
         }
     }
@@ -2008,7 +2037,7 @@ pub(crate) fn case_then_errors(playbook: &Playbook) -> Vec<String> {
 
 /// Fail when any workflow step uses a tool kind the local runtime cannot run.
 ///
-/// The [`Tool`] enum decides:a step whose tool deserialized to
+/// The [`Tool`] enum decides: a step whose tool deserialized to
 /// [`Tool::Unsupported`] (`#[serde(other)]`) has a kind no local arm handles.
 /// Its kind name is read back from the raw document, by step index, because
 /// `serde(other)` drops it. Every offending step is listed, not just the first,
