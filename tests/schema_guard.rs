@@ -223,6 +223,22 @@ fn accepted_case_forms_validate() {
             "unknown-key-on-route",
             serde_json::json!({"when": "{{ true }}", "then": [{"step": "done", "whne": "x"}]}),
         ),
+        // Review r5: the higher-priority key wins; the lower one is ignored
+        // by the parser (and warned about), so these still validate.
+        (
+            "step-route-with-ignored-next",
+            serde_json::json!({"when": "{{ true }}", "then": [{"step": "done", "next": "anything"}]}),
+        ),
+        (
+            "conditional-route-with-ignored-next",
+            serde_json::json!({"when": "{{ true }}", "then": [
+                {"when": "x", "then": [{"step": "done"}], "next": 1}
+            ]}),
+        ),
+        (
+            "unknown-key-on-next-route",
+            serde_json::json!({"when": "{{ true }}", "then": [{"next": [{"step": "done"}], "nxet": 1}]}),
+        ),
     ];
     for (name, case) in accepted {
         let doc = playbook_with_case(case);
@@ -295,6 +311,48 @@ fn rejected_case_forms_do_not_validate() {
             "args-not-a-map",
             serde_json::json!({"when": "{{ true }}", "then": [{"step": "done", "args": [1]}]}),
         ),
+        // Review r5: routes dispatch by key presence like the parser (`step`,
+        // then `then`, then `next`); a valid lower-priority key beside an
+        // invalid higher-priority one must not rescue the route.
+        (
+            "mixed-invalid-step-valid-next",
+            serde_json::json!({"when": "{{ true }}", "then": [{"step": 1, "next": [{"step": "done"}]}]}),
+        ),
+        (
+            "mixed-invalid-args-valid-next",
+            serde_json::json!({"when": "{{ true }}", "then": [
+                {"step": "done", "args": [1], "next": [{"step": "done"}]}
+            ]}),
+        ),
+        (
+            "mixed-then-without-when-valid-next",
+            serde_json::json!({"when": "{{ true }}", "then": [
+                {"then": [{"step": "done"}], "next": [{"step": "done"}]}
+            ]}),
+        ),
+        (
+            "mixed-invalid-step-valid-conditional",
+            serde_json::json!({"when": "{{ true }}", "then": [
+                {"step": null, "when": "x", "then": [{"step": "done"}]}
+            ]}),
+        ),
+        // Review r5: conditions count by presence, whatever the value.
+        (
+            "when-plus-rhai-null",
+            serde_json::json!({"when": "{{ true }}", "rhai": null, "then": [{"step": "done"}]}),
+        ),
+        (
+            "when-null-plus-rhai",
+            serde_json::json!({"when": null, "rhai": "true", "then": [{"step": "done"}]}),
+        ),
+        (
+            "rhai-plus-when_rhai-number",
+            serde_json::json!({"rhai": "true", "when_rhai": 1, "then": [{"step": "done"}]}),
+        ),
+        (
+            "when-plus-when_rhai-null",
+            serde_json::json!({"when": "{{ true }}", "when_rhai": null, "then": [{"step": "done"}]}),
+        ),
     ];
     for (name, case) in rejected {
         let doc = playbook_with_case(case);
@@ -357,6 +415,18 @@ fn case_routes_are_typed_open_and_non_empty_all_the_way_down() {
         );
     }
 
+    // Review r5: the `anyOf` dispatches like the parser (`step`, then `then`,
+    // then `next`, by key presence), so lower branches exclude higher keys.
+    assert!(defs["CaseStepRoute"].get("not").is_none());
+    assert_eq!(
+        defs["CaseConditionalRoute"]["not"],
+        serde_json::json!({"required": ["step"]})
+    );
+    assert_eq!(
+        defs["CaseNextRoute"]["not"],
+        serde_json::json!({"anyOf": [{"required": ["step"]}, {"required": ["then"]}]})
+    );
+
     // `args` is parsed as a map, so the schema must not accept `args: [1]` or
     // `args: x` (review r2).  Null is the same as leaving it out.
     let args = &defs["CaseStepRoute"]["properties"]["args"];
@@ -404,6 +474,15 @@ fn case_entry_matches_the_runtime() {
             assert_eq!(required.len(), 1, "{b}");
             let key = required[0].as_str().unwrap();
             assert_eq!(b["properties"][key]["type"], "string", "{b}");
+            // Review r5: the other two keys are excluded by presence.
+            let excluded: Vec<&str> = b["not"]["anyOf"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{key} branch must exclude the other conditions: {b}"))
+                .iter()
+                .map(|n| n["required"][0].as_str().unwrap())
+                .collect();
+            assert_eq!(excluded.len(), 2, "{b}");
+            assert!(!excluded.contains(&key), "{b}");
             key
         })
         .collect();

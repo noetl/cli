@@ -58,6 +58,20 @@
       "oneOf": [
         {
           "description": "Simple template string condition (Jinja2-style).",
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "rhai"
+                ]
+              },
+              {
+                "required": [
+                  "when_rhai"
+                ]
+              }
+            ]
+          },
           "properties": {
             "when": {
               "type": "string"
@@ -70,6 +84,20 @@
         },
         {
           "description": "Rhai expression for complex conditions.",
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "when"
+                ]
+              },
+              {
+                "required": [
+                  "when_rhai"
+                ]
+              }
+            ]
+          },
           "properties": {
             "rhai": {
               "type": "string"
@@ -82,6 +110,20 @@
         },
         {
           "description": "Alias of `rhai`.",
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "when"
+                ]
+              },
+              {
+                "required": [
+                  "rhai"
+                ]
+              }
+            ]
+          },
           "properties": {
             "when_rhai": {
               "type": "string"
@@ -116,6 +158,11 @@
     },
     "CaseConditionalRoute": {
       "description": "Schema of a legacy conditional route inside a case block.",
+      "not": {
+        "required": [
+          "step"
+        ]
+      },
       "properties": {
         "then": {
           "description": "Routes taken when `when` is true (at least one).",
@@ -155,6 +202,20 @@
     },
     "CaseNextRoute": {
       "description": "Schema of a legacy `{next: [...]}` route inside a case block.",
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "step"
+            ]
+          },
+          {
+            "required": [
+              "then"
+            ]
+          }
+        ]
+      },
       "properties": {
         "next": {
           "description": "The routes (at least one).",

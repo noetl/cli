@@ -579,9 +579,38 @@ pub enum CaseRoute {
     Next(CaseNextRoute),
 }
 
+/// Review r5: the schema dispatches a route like the parser does
+/// ([`case_route_keys`]: `step`, then `then`, then `next`, by key presence).
+/// `CaseRoute` is an `anyOf`, so each lower-priority branch must refuse a map
+/// that holds a higher-priority key, whatever its value; otherwise
+/// `{step: 1, next: [...]}` would validate through the `next` branch while the
+/// parser reads it as a step route and refuses it.  Unknown keys stay open.
+#[cfg(feature = "json-schema")]
+fn exclude_keys(schema: &mut schemars::Schema, keys: &[&str]) {
+    let any: Vec<serde_json::Value> = keys.iter().map(|k| serde_json::json!({ "required": [k] })).collect();
+    let not = match any.as_slice() {
+        [one] => one.clone(),
+        _ => serde_json::json!({ "anyOf": any }),
+    };
+    schema.insert("not".to_string(), not);
+}
+
+/// A `{then: ...}` route is only read as such without `step`.
+#[cfg(feature = "json-schema")]
+fn case_conditional_route_dispatch(schema: &mut schemars::Schema) {
+    exclude_keys(schema, &["step"]);
+}
+
+/// A `{next: ...}` route is only read as such without `step` or `then`.
+#[cfg(feature = "json-schema")]
+fn case_next_route_dispatch(schema: &mut schemars::Schema) {
+    exclude_keys(schema, &["step", "then"]);
+}
+
 /// Schema of a legacy conditional route inside a case block.
 #[cfg(feature = "json-schema")]
 #[derive(schemars::JsonSchema)]
+#[schemars(transform = case_conditional_route_dispatch)]
 #[allow(dead_code)]
 pub struct CaseConditionalRoute {
     /// The condition; without it the routes below would never run.
@@ -594,6 +623,7 @@ pub struct CaseConditionalRoute {
 /// Schema of a legacy `{next: [...]}` route inside a case block.
 #[cfg(feature = "json-schema")]
 #[derive(schemars::JsonSchema)]
+#[schemars(transform = case_next_route_dispatch)]
 #[allow(dead_code)]
 pub struct CaseNextRoute {
     /// The routes (at least one).
@@ -882,8 +912,10 @@ impl TryFrom<serde_yaml::Value> for CaseCondition {
 }
 
 /// Schema of a case entry's condition: exactly one of `when`, `rhai` or
-/// `when_rhai` (an alias of `rhai`), the rule the parser applies.  `oneOf`,
-/// so an entry with two conditions does not validate.
+/// `when_rhai` (an alias of `rhai`), the rule the parser applies.  The parser
+/// counts conditions by key PRESENCE, so each branch also refuses the other two
+/// keys whatever their value (review r5): with `oneOf` alone,
+/// `{when: "{{ x }}", rhai: null}` matched exactly one branch and validated.
 #[cfg(feature = "json-schema")]
 struct CaseWhenSchema;
 
@@ -898,12 +930,19 @@ impl schemars::JsonSchema for CaseWhenSchema {
     }
 
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        const KEYS: [&str; 3] = ["when", "rhai", "when_rhai"];
         let branch = |key: &str, description: &str| {
+            let others: Vec<serde_json::Value> = KEYS
+                .iter()
+                .filter(|k| **k != key)
+                .map(|k| serde_json::json!({ "required": [k] }))
+                .collect();
             serde_json::json!({
                 "type": "object",
                 "description": description,
                 "properties": { key: { "type": "string" } },
                 "required": [key],
+                "not": { "anyOf": others },
             })
         };
         schemars::json_schema!({
@@ -2205,6 +2244,55 @@ mod then_block_tests {
             panic!("a sequence must be List")
         };
         assert!(matches!(&routes[0], NextStep::Canonical { step, .. } if step == "a"));
+    }
+
+    /// Review r5: a route holding a higher-priority key is read by that key,
+    /// so an invalid `step` / `args` / `then` is refused even when a valid
+    /// lower-priority `next` sits beside it.  The schema fixtures in
+    /// `tests/schema_guard.rs` refuse the same three shapes.
+    #[test]
+    fn mixed_route_shapes_are_read_by_the_highest_priority_key() {
+        for (yaml, needle) in [
+            ("[{step: 1, next: [{step: done}]}]", "then[0]"),
+            ("[{step: a, args: [1], next: [{step: done}]}]", "then[0]"),
+            (
+                "[{then: [{step: a}], next: [{step: done}]}]",
+                "then[0]: missing field `when`",
+            ),
+        ] {
+            let err = then(yaml).err().unwrap_or_else(|| panic!("{yaml} should not parse"));
+            assert!(err.to_string().contains(needle), "{yaml}: {err}");
+        }
+    }
+
+    /// Review r5: conditions are counted by key presence, so a second
+    /// condition is refused whatever its value (`rhai: ~` included).  The
+    /// schema fixtures refuse the same entries.
+    #[test]
+    fn a_second_condition_is_refused_whatever_its_value() {
+        for (yaml, needle) in [
+            (
+                "when: '{{ true }}'\nrhai: ~\nthen: [{step: a}]\n",
+                "`when` and `rhai` together",
+            ),
+            (
+                "when: ~\nrhai: 'true'\nthen: [{step: a}]\n",
+                "`when` and `rhai` together",
+            ),
+            (
+                "rhai: 'true'\nwhen_rhai: 1\nthen: [{step: a}]\n",
+                "`rhai` and `when_rhai` together",
+            ),
+            (
+                "when: '{{ true }}'\nwhen_rhai: ~\nthen: [{step: a}]\n",
+                "`when` and `when_rhai` together",
+            ),
+        ] {
+            let err = serde_yaml::from_str::<CaseCondition>(yaml)
+                .err()
+                .unwrap_or_else(|| panic!("{yaml} should not parse"));
+            assert!(err.to_string().contains(needle), "{yaml}: {err}");
+        }
     }
 
     #[test]
