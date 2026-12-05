@@ -23,7 +23,7 @@ members = ["events", "executor", "arrow-cache", "arrow-flight-client"]
 
 [package]
 name = "noetl"
-version = "6.4.7"
+version = "7.0.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/noetl"

@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [7.0.0](https://github.com/noetl/cli/compare/v6.4.7...v7.0.0) (2026-12-05)
+
+### ⚠ BREAKING CHANGES
+
+* **cli:** retire Python server/worker start; safe stop; bundle Rust server/worker binaries in releases
+
+### Bug Fixes
+
+* **cli:** exact per-component PID identity, rechecked before each signal; retirement message before config load; docs ([7098337](https://github.com/noetl/cli/commit/70983379a5bc214562c227db43815d3d6361caec))
+* **cli:** hide deprecated noetl k8s and point deploy docs at kind/GKE manifests ([ffbb573](https://github.com/noetl/cli/commit/ffbb573f71fc155345f3acd8d9209ed48ce15a93)), closes [#4](https://github.com/noetl/cli/issues/4)
+* **cli:** retire Python server/worker start; safe stop; bundle Rust server/worker binaries in releases ([28c5684](https://github.com/noetl/cli/commit/28c5684a7504949e42c670413a9ab4969285d4e2))
+
 ## [6.4.7](https://github.com/noetl/cli/compare/v6.4.6...v6.4.7) (2026-12-05)
 
 ### Bug Fixes
