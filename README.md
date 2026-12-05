@@ -266,7 +266,9 @@ key of the shared grammar and is accepted without a warning.
 - `when:` conditions understand `==`, `!=`, `in`, `not in`, `not`, `and`,
   `or`, parentheses and a truthy check. A relational operator (`<`, `>`,
   `<=`, `>=`) is not evaluated locally: the run stops with an error naming
-  the condition, rather than taking the branch silently. Write the condition
+  the condition, rather than taking the branch silently (`n > 5`, `n>5`,
+  `{{ n>=5 }}` alike; a rendered value that is markup, such as `<b>x</b>`,
+  is still read as text). Write the condition
   with `==` / `!=` / `in`, or run the playbook with `--runtime distributed`.
   A variable's value is always compared as data: a value holding quotes or
   `or` / `and` cannot change the condition. A value that contains both a

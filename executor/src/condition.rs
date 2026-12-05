@@ -223,10 +223,30 @@ fn substitute_variables(expr: &str, variables: &HashMap<String, String>) -> std:
 /// through to the truthy test and was always true.
 ///
 /// In a `{{ ... }}` expression (`templated`) every unquoted `<` / `>` is an
-/// operator, `{{ n>5 }}` included (review r5 #3).  Raw text that is not a
-/// template (for example a rendered `<html>` value) is markup unless the
-/// operator stands as its own word, with whitespace on both sides.
+/// operator, `{{ n>5 }}` included (review r5 #3).
+///
+/// Raw text that is not a template may be a rendered value that is markup
+/// (`<html>`, `<b>x</b>`), so there an operator is recognised in two shapes
+/// only (review r8 #1):
+///
+/// - spaced: an unquoted `<`, `>`, `<=` or `>=` with whitespace on both sides,
+///   anywhere in the text (`n > 5`, `a == 'x' and n >= 1`);
+/// - compact: a whole clause (after splitting on top-level `and` / `or`, and
+///   removing a leading `not` and wrapping parentheses) that is exactly
+///   `<operand><op><operand>`, where an operand is an identifier
+///   (`[A-Za-z_][A-Za-z0-9_.]*`), a number (`-?digits[.digits]`) or a quoted
+///   literal: `n>5`, `n>=5`, `a<b`, `x.y<='z'`.
+///
+/// Markup never has that compact shape: a tag starts with `<` (no left
+/// operand) and closes with `>` (`<html>`), and `x<br>` or `a<b>c` leave text
+/// after the right operand.  A rendered value that is literally `a<b` is
+/// refused; that is loud, never a silently-true branch.
 fn relational_operator(expr: &str, templated: bool) -> Option<&'static str> {
+    if !templated {
+        if let Some(op) = compact_relational_clause(expr) {
+            return Some(op);
+        }
+    }
     let mut quote: Option<char> = None;
     for (i, c) in expr.char_indices() {
         if let Some(q) = quote {
@@ -255,6 +275,56 @@ fn relational_operator(expr: &str, templated: bool) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// The operator of the first clause of raw text that is exactly
+/// `<operand><op><operand>` (see [`relational_operator`]).
+fn compact_relational_clause(expr: &str) -> Option<&'static str> {
+    let expr = expr.trim();
+    if let Some(inner) = unwrap_parens(expr) {
+        return compact_relational_clause(inner);
+    }
+    for sep in ["or", "and"] {
+        let parts = split_top_level(expr, sep);
+        if parts.len() > 1 {
+            return parts.iter().find_map(|part| compact_relational_clause(part));
+        }
+    }
+    if let Some(rest) = strip_unary_not(expr) {
+        return compact_relational_clause(rest);
+    }
+    let rest = expr[operand_len(expr)?..].trim_start();
+    let op = ["<=", ">=", "<", ">"].into_iter().find(|op| rest.starts_with(op))?;
+    let rest = rest[op.len()..].trim_start();
+    rest[operand_len(rest)?..].trim().is_empty().then_some(op)
+}
+
+/// Byte length of the identifier, number or quoted literal that starts `s`.
+fn operand_len(s: &str) -> Option<usize> {
+    let first = s.chars().next()?;
+    if first == '\'' || first == '"' {
+        return s[1..].find(first).map(|end| end + 2);
+    }
+    if first.is_ascii_alphabetic() || first == '_' {
+        return Some(
+            s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                .unwrap_or(s.len()),
+        );
+    }
+    let digits = |t: &str| t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+    let sign = usize::from(first == '-');
+    let int = digits(&s[sign..]);
+    if int == 0 {
+        return None;
+    }
+    let mut len = sign + int;
+    if s[len..].starts_with('.') {
+        let frac = digits(&s[len + 1..]);
+        if frac > 0 {
+            len += 1 + frac;
+        }
+    }
+    Some(len)
 }
 
 /// A substituted value as one quoted literal, delimited by the quote kind the
@@ -949,7 +1019,63 @@ mod tests {
         assert!(evaluate_condition(r#"{{ "<b>" in "<b>x</b>" }}"#, &v).unwrap());
         // Raw, non-template text keeps the markup tolerance.
         assert!(evaluate_condition("<html>", &v).unwrap());
-        assert!(evaluate_condition("a<b", &v).unwrap());
+    }
+
+    /// Review r8 #1: raw (non-`{{ }}`) compact comparisons are refused like
+    /// the spaced ones: a clause that is exactly `<operand><op><operand>`.
+    #[test]
+    fn raw_compact_relational_operators_are_refused() {
+        let v = vars(&[("n", "3"), ("a", "x"), ("b", "y")]);
+        for (expr, op) in [
+            ("n>5", ">"),
+            ("n>=5", ">="),
+            ("n<5", "<"),
+            ("n<=5", "<="),
+            ("a<b", "<"),
+            ("n >5", ">"),
+            ("n< 5", "<"),
+            ("n>-1", ">"),
+            ("n>1.5", ">"),
+            ("workload.n>=5", ">="),
+            ("'a'<'b'", "<"),
+            ("(n>5)", ">"),
+            ("not n>5", ">"),
+            ("n == '3' and n>1", ">"),
+            ("n == 'x' or (n<1)", "<"),
+        ] {
+            let err = evaluate_condition(expr, &v).unwrap_err().to_string();
+            assert!(err.contains(&format!("relational operator `{op}`")), "{expr}: {err}");
+            assert!(err.contains("--runtime distributed"), "{expr}: {err}");
+        }
+    }
+
+    /// Review r8 #1: raw rendered markup and quoted operators stay data.
+    #[test]
+    fn raw_markup_and_quoted_operators_are_not_relational() {
+        let v = vars(&[("n", "3")]);
+        for expr in [
+            "<html>",
+            "<b>x</b>",
+            "x<br>",
+            "a<b>c",
+            "<p>or</p>",
+            "<div class='a'>",
+            "'n>5'",
+            r#""a<b""#,
+            "n == 'a<b'",
+            r#""<b>" in "<b>x</b>""#,
+            "n<",
+            ">5",
+        ] {
+            assert!(
+                compact_relational_clause(expr).is_none(),
+                "{expr} must not be read as a comparison"
+            );
+            assert!(evaluate_condition(expr, &v).is_ok(), "{expr}");
+        }
+        assert!(evaluate_condition("<b>x</b>", &v).unwrap());
+        assert!(!evaluate_condition("n == 'a<b'", &v).unwrap());
+        assert!(evaluate_condition(r#""<b>" in "<b>x</b>""#, &v).unwrap());
     }
 
     /// Review r5 #4: a substituted value is data.  Quotes inside it cannot

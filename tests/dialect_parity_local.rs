@@ -284,6 +284,71 @@ async fn router_exclusive_takes_the_first_match_and_inclusive_takes_all() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Review r8 #1: a raw compact comparison (`when: n>5`, no `{{ }}`, no
+/// spaces) stops the run in a step guard and in a transition, like the
+/// spaced and templated forms, instead of being read as a truthy string.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_compact_relational_when_is_refused_in_guards_and_transitions() {
+    let echo = |n: &str| format!("  - step: {n}\n    tool: {{ kind: shell, cmds: [echo {n}] }}\n");
+    for (cond, op) in [("n>5", ">"), ("n>=5", ">="), ("n<5", "<"), ("n<=5", "<=")] {
+        let dir = scratch("raw-rel-guard");
+        let pb = write(
+            &dir,
+            &format!(
+                "workload:\n  n: 3\nworkflow:\n  - step: start\n    when: \"{cond}\"\n    tool: {{ kind: shell, cmds: [echo s] }}\n    next: b\n{}",
+                echo("b")
+            ),
+        );
+        let msg = run_err(pb);
+        assert!(msg.contains(&format!("relational operator `{op}`")), "{cond}: {msg}");
+        std::fs::remove_dir_all(&dir).ok();
+
+        let dir = scratch("raw-rel-arc");
+        let pb = write(
+            &dir,
+            &format!(
+                "workload:\n  n: 3\nworkflow:\n  - step: start\n    tool: {{ kind: shell, cmds: [echo s] }}\n    next:\n      arcs:\n        - step: b\n          when: \"{cond}\"\n        - step: c\n{}{}",
+                echo("b"),
+                echo("c")
+            ),
+        );
+        let msg = run_err(pb);
+        assert!(msg.contains(&format!("relational operator `{op}`")), "{cond}: {msg}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// Review r8 #1: a rendered markup value and a quoted operator are data, not
+/// comparisons, in a guard and in a transition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rendered_markup_and_quoted_operators_in_when_still_route() {
+    let dir = scratch("raw-markup");
+    let pb = write(
+        &dir,
+        r#"workload:
+  html: "<b>x</b>"
+  n: 3
+workflow:
+  - step: start
+    when: "{{ workload.html }}"
+    tool: { kind: shell, cmds: [echo s] }
+    next:
+      arcs:
+        - step: never
+          when: "n == 'a<b'"
+        - step: b
+          when: "{{ workload.html }}"
+  - step: never
+    tool: { kind: shell, cmds: [echo never] }
+  - step: b
+    tool: { kind: shell, cmds: [echo b] }
+"#,
+    );
+    let o = run_ok(pb);
+    assert_eq!(o.executed_steps, vec!["start", "b"]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn target_list_follows_step_next_mode_and_merges_args() {
     let dir = scratch("targets");
