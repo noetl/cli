@@ -715,6 +715,50 @@ enum Commands {
         #[arg(long, short)]
         output: Option<String>,
     },
+    /// Check playbooks against the shared playbook grammar
+    #[command(verbatim_doc_comment)]
+    Dsl {
+        #[command(subcommand)]
+        command: DslCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum DslCommand {
+    /// Validate playbooks without running them
+    ///
+    /// Parses each file with the server's parser (`noetl-orchestrate-core`)
+    /// and reports errors and `warning[dialect]` findings. Directories are
+    /// walked for `*.yaml` / `*.yml` files whose `kind` is `Playbook`.
+    ///
+    /// --runtime local        what `noetl run` (local) accepts: the server
+    ///                        grammar plus the transition shim (`case:`,
+    ///                        step `vars`, no `start` step, a step without a
+    ///                        tool) and the CLI-only kinds provider/auth/sink
+    /// --runtime distributed  what the server accepts: shim constructs and
+    ///                        CLI-only kinds are errors
+    ///
+    /// Exits non-zero when any file is invalid. --strict (or
+    /// NOETL_LOCAL_STRICT=1) turns warnings into errors.
+    ///
+    /// EXAMPLES:
+    ///     noetl dsl validate playbooks/
+    ///     noetl dsl validate --runtime distributed --json flow.yaml
+    #[command(verbatim_doc_comment)]
+    Validate {
+        /// Playbook files or directories
+        #[arg(required = true)]
+        files: Vec<std::path::PathBuf>,
+        /// Which runtime's rules to apply
+        #[arg(long, value_enum, default_value = "local")]
+        runtime: dsl::validate::Runtime,
+        /// Print one JSON verdict per file
+        #[arg(long)]
+        json: bool,
+        /// Treat warnings as errors
+        #[arg(long)]
+        strict: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3299,6 +3343,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 None => print!("{text}"),
             }
         }
+        Some(Commands::Dsl { command }) => match command {
+            DslCommand::Validate {
+                files,
+                runtime,
+                json,
+                strict,
+            } => dsl::validate::run(&files, runtime, json, strict)?,
+        },
         Some(Commands::Provider { command }) => {
             provider_cli::run(&client, command).await?;
         }

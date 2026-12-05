@@ -1,0 +1,582 @@
+//! The local runtime follows the server dialect (plan issue #6, PR 4).
+//!
+//! Playbooks are parsed and validated by the server's own parser
+//! (`noetl-orchestrate-core`), and the local runtime runs loops, `set`,
+//! every `next` form and tool pipelines with the server's semantics.  What it
+//! cannot run that way is refused at load time; what the server rejects but
+//! the local runtime keeps for a transition window is a `warning[dialect]`.
+//!
+//! In-process runs check behaviour; the real binary checks stderr findings,
+//! strict mode and `noetl dsl validate`.
+
+use noetl::PlaybookRunner;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "noetl-parity-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+const HEAD: &str = "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata:\n  name: parity\n  path: tests/parity\n";
+
+fn write(dir: &Path, body: &str) -> PathBuf {
+    let path = dir.join("playbook.yaml");
+    std::fs::write(&path, format!("{HEAD}{body}")).unwrap();
+    path
+}
+
+fn run_ok(path: PathBuf) -> noetl::RunOutcome {
+    PlaybookRunner::new(path).with_quiet(true).run().expect("playbook runs")
+}
+
+fn run_target(path: PathBuf, target: &str) -> noetl::RunOutcome {
+    PlaybookRunner::new(path)
+        .with_quiet(true)
+        .with_target(Some(target.to_string()))
+        .run()
+        .expect("playbook runs")
+}
+
+fn run_err(path: PathBuf) -> String {
+    format!(
+        "{:#}",
+        PlaybookRunner::new(path)
+            .with_quiet(true)
+            .run()
+            .expect_err("playbook must not run")
+    )
+}
+
+fn result<'a>(o: &'a noetl::RunOutcome, step: &str) -> &'a str {
+    o.step_results
+        .get(step)
+        .map(|s| s.trim())
+        .unwrap_or_else(|| panic!("no result for {step}: {:?}", o.step_results))
+}
+
+fn noetl(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_noetl"))
+        .args(args)
+        .env("HOME", dir)
+        .env("NOETL_LOCAL_DIR", dir.join("local"))
+        .env_remove("NOETL_LOCAL_STRICT")
+        .env_remove("NOETL_TOOL_KIND_MCP")
+        .env_remove("NOETL_TOOL_KIND_AGENT")
+        .output()
+        .expect("noetl binary runs")
+}
+
+fn dialect_lines(stderr: &str) -> Vec<&str> {
+    stderr.lines().filter(|l| l.starts_with("warning[dialect]:")).collect()
+}
+
+// --------------------------------------------------------------------------
+// Loops
+// --------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sequential_loop_runs_every_item_and_downstream_sees_the_list() {
+    let dir = scratch("loop");
+    let pb = write(
+        &dir,
+        r#"workload:
+  items: [a, b, c]
+workflow:
+  - step: start
+    loop:
+      in: "{{ workload.items }}"
+      iterator: item
+    tool:
+      kind: shell
+      cmds:
+        - echo "{{ item }}-{{ iter._index }}/{{ _total }}"
+    next: after
+  - step: after
+    tool:
+      kind: shell
+      cmds:
+        - echo '{{ start.result }}'
+"#,
+    );
+    let o = run_ok(pb);
+    assert_eq!(o.executed_steps, vec!["start", "after"]);
+    let list: serde_json::Value = serde_json::from_str(result(&o, "start")).unwrap();
+    assert_eq!(list, serde_json::json!(["a-0/3", "b-1/3", "c-2/3"]));
+    let seen: serde_json::Value = serde_json::from_str(result(&o, "after")).unwrap();
+    assert_eq!(seen, list, "the next step sees the aggregated list");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loop_items_that_are_objects_expose_their_fields() {
+    let dir = scratch("loop-obj");
+    let pb = write(
+        &dir,
+        r#"workflow:
+  - step: start
+    loop:
+      in: '{{ [{"id": 7}, {"id": 9}] }}'
+      iterator: row
+    tool:
+      kind: shell
+      cmds:
+        - echo "{{ row.id }}:{{ iter.row.id }}"
+"#,
+    );
+    let o = run_ok(pb);
+    let list: serde_json::Value = serde_json::from_str(result(&o, "start")).unwrap();
+    assert_eq!(list, serde_json::json!(["7:7", "9:9"]));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn parallel_loop_runs_sequentially_with_one_warning() {
+    let dir = scratch("parallel");
+    let pb = write(
+        &dir,
+        &format!(
+            r#"workload:
+  out: "{out}"
+workflow:
+  - step: start
+    loop:
+      in: "[1, 2, 3]"
+      iterator: n
+      spec: {{ mode: parallel, max_in_flight: 3 }}
+    tool:
+      kind: shell
+      cmds:
+        - echo "{{{{ n }}}}" >> "{{{{ workload.out }}}}/order.txt"
+"#,
+            out = dir.display()
+        ),
+    );
+    let out = noetl(&dir, &["run", "-r", "local", pb.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let lines = dialect_lines(&stderr);
+    assert_eq!(lines.len(), 1, "{stderr}");
+    assert!(lines[0].contains("runs sequentially locally"), "{}", lines[0]);
+    let order = std::fs::read_to_string(dir.join("order.txt")).unwrap();
+    assert_eq!(order.split_whitespace().collect::<Vec<_>>(), vec!["1", "2", "3"]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cursor_loop_is_refused_at_load_time() {
+    let dir = scratch("cursor");
+    let pb = write(
+        &dir,
+        "workflow:\n  - step: start\n    loop:\n      iterator: row\n      cursor: { kind: postgres, claim: 'select 1' }\n      spec: { mode: cursor }\n    tool: { kind: noop }\n",
+    );
+    let msg = run_err(pb);
+    assert!(msg.contains("`mode: cursor` needs the distributed runtime"), "{msg}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loop_over_an_undefined_variable_fails_loudly() {
+    let dir = scratch("loop-undef");
+    let pb = write(
+        &dir,
+        "workflow:\n  - step: start\n    loop:\n      in: '{{ workload.nope }}'\n      iterator: x\n    tool: { kind: noop }\n",
+    );
+    let msg = run_err(pb);
+    assert!(msg.contains("loop step 'start'") && msg.contains("workload.nope"), "{msg}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// --------------------------------------------------------------------------
+// next: every form
+// --------------------------------------------------------------------------
+
+fn noop_step(name: &str) -> String {
+    format!("  - step: {name}\n    tool: {{ kind: noop }}\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bare_next_and_a_list_of_names_route_like_the_server() {
+    let dir = scratch("names");
+    let pb = write(
+        &dir,
+        &format!(
+            "workflow:\n  - step: start\n    tool: {{ kind: noop }}\n    next: hub\n  - step: hub\n    tool: {{ kind: noop }}\n    next: [left, right]\n{}{}",
+            noop_step("left"),
+            noop_step("right")
+        ),
+    );
+    let o = run_ok(pb);
+    // noop steps produce no result, so they are not in executed_steps; the
+    // routing is checked through a shell marker below instead.
+    assert!(o.status == "ok");
+    std::fs::remove_dir_all(&dir).ok();
+
+    let dir = scratch("names-shell");
+    let echo = |n: &str| format!("  - step: {n}\n    tool: {{ kind: shell, cmds: [echo {n}] }}\n");
+    let pb = write(
+        &dir,
+        &format!(
+            "workflow:\n  - step: start\n    tool: {{ kind: shell, cmds: [echo s] }}\n    next: hub\n  - step: hub\n    tool: {{ kind: shell, cmds: [echo h] }}\n    next: [left, right]\n{}{}",
+            echo("left"),
+            echo("right")
+        ),
+    );
+    let o = run_ok(pb);
+    assert_eq!(o.executed_steps, vec!["start", "hub", "left", "right"]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn router_playbook(dir: &Path, mode: &str) -> PathBuf {
+    let echo = |n: &str| format!("  - step: {n}\n    tool: {{ kind: shell, cmds: [echo {n}] }}\n");
+    write(
+        dir,
+        &format!(
+            r#"workflow:
+  - step: start
+    tool: {{ kind: shell, cmds: [echo s] }}
+    next:
+      spec: {{ mode: {mode} }}
+      arcs:
+        - step: never
+          when: "{{{{ 1 == 2 }}}}"
+        - step: a
+          when: "{{{{ 1 == 1 }}}}"
+        - step: b
+{a}{b}{never}"#,
+            a = echo("a"),
+            b = echo("b"),
+            never = echo("never")
+        ),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn router_exclusive_takes_the_first_match_and_inclusive_takes_all() {
+    let dir = scratch("router");
+    let o = run_ok(router_playbook(&dir, "exclusive"));
+    assert_eq!(o.executed_steps, vec!["start", "a"]);
+    let o = run_ok(router_playbook(&dir, "inclusive"));
+    assert_eq!(o.executed_steps, vec!["start", "a", "b"]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn target_list_follows_step_next_mode_and_merges_args() {
+    let dir = scratch("targets");
+    let pb = write(
+        &dir,
+        r#"workflow:
+  - step: start
+    spec: { next_mode: inclusive }
+    tool: { kind: shell, cmds: [echo s] }
+    next:
+      - step: a
+        args: { greeting: hi }
+      - step: b
+  - step: a
+    tool: { kind: shell, cmds: ["echo {{ greeting }}-{{ args.greeting }}"] }
+  - step: b
+    tool: { kind: shell, cmds: [echo b] }
+"#,
+    );
+    let o = run_ok(pb);
+    assert_eq!(o.executed_steps, vec!["start", "a", "b"]);
+    assert_eq!(result(&o, "a"), "hi-hi");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// --------------------------------------------------------------------------
+// set
+// --------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_set_and_arc_set_use_the_server_scope_rules() {
+    let dir = scratch("set");
+    let pb = write(
+        &dir,
+        r#"workflow:
+  - step: start
+    tool:
+      kind: shell
+      cmds:
+        - |
+          echo '{"n": 5}'
+    set:
+      ctx.total: "{{ output.n }}"
+      plain: "{{ result.n }}x"
+      other.k: kept
+    next:
+      arcs:
+        - step: report
+          set:
+            iter.flag: "{{ total }}-arc"
+  - step: report
+    tool:
+      kind: shell
+      cmds:
+        - echo "{{ total }} {{ ctx.total }} {{ plain }} {{ other.k }} {{ flag }} {{ start.n }}"
+"#,
+    );
+    let o = run_ok(pb);
+    assert_eq!(result(&o, "report"), "5 5 5x kept 5-arc 5");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// --------------------------------------------------------------------------
+// Tool pipelines
+// --------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pipeline_runs_in_order_with_forward_data_by_label() {
+    let dir = scratch("pipeline");
+    let pb = write(
+        &dir,
+        r#"workflow:
+  - step: start
+    tool:
+      - name: first
+        kind: shell
+        cmds:
+          - |
+            echo '{"v": 1}'
+        set:
+          carried: "{{ output.v }}"
+      - second:
+          kind: shell
+          command: echo "got {{ first.v }}"
+      - name: third
+        kind: shell
+        cmds: ["echo {{ carried }}"]
+    next: after
+  - step: after
+    tool: { kind: shell, cmds: ["echo [{{ carried }}] {{ start.second }}"] }
+"#,
+    );
+    let o = run_ok(pb);
+    let r: serde_json::Value = serde_json::from_str(result(&o, "start")).unwrap();
+    assert_eq!(r, serde_json::json!({"first": {"v": 1}, "second": "got 1", "third": 1}));
+    assert_eq!(
+        result(&o, "after"),
+        "[{{ carried }}] got 1",
+        "task `set` does not outlive the step; the step result exposes each label"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_eval_is_refused_not_skipped() {
+    let dir = scratch("eval");
+    let pb = write(
+        &dir,
+        r#"workflow:
+  - step: start
+    tool:
+      - name: a
+        kind: shell
+        cmds: [echo a]
+        eval:
+          - expr: "{{ outcome.status == 'error' }}"
+            do: retry
+"#,
+    );
+    let msg = run_err(pb);
+    assert!(msg.contains("tool `eval:` flow control") && msg.contains("not supported by the local runtime"), "{msg}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// --------------------------------------------------------------------------
+// Transition shim
+// --------------------------------------------------------------------------
+
+#[test]
+fn case_still_routes_with_a_deprecation_warning() {
+    let dir = scratch("case");
+    let pb = write(
+        &dir,
+        r#"workflow:
+  - step: start
+    tool: { kind: shell, cmds: [echo s] }
+    case:
+      - when: "{{ 1 == 1 }}"
+        then:
+          - step: done
+  - step: done
+    tool: { kind: shell, cmds: [echo d] }
+"#,
+    );
+    let out = noetl(&dir, &["run", "-r", "local", "--json", pb.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let outcome: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(outcome["executed_steps"], serde_json::json!(["start", "done"]));
+
+    let out = noetl(&dir, &["run", "-r", "local", pb.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let lines = dialect_lines(&stderr);
+    assert_eq!(lines.len(), 1, "{stderr}");
+    assert!(lines[0].contains("step 'start': `case:` is rejected by the server"), "{}", lines[0]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn no_start(dir: &Path, entry: Option<&str>) -> PathBuf {
+    let executor = entry
+        .map(|e| format!("executor:\n  spec:\n    entry_step: {e}\n"))
+        .unwrap_or_default();
+    let echo = |n: &str| format!("  - step: {n}\n    tool: {{ kind: shell, cmds: [echo {n}] }}\n");
+    write(dir, &format!("{executor}workflow:\n{}{}", echo("a"), echo("b")))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entry_precedence_is_target_then_start_then_entry_step_then_first() {
+    let dir = scratch("entry");
+    // No start, no entry_step: workflow[0].
+    assert_eq!(run_ok(no_start(&dir, None)).executed_steps, vec!["a"]);
+    // entry_step.
+    assert_eq!(run_ok(no_start(&dir, Some("b"))).executed_steps, vec!["b"]);
+    // --target beats everything.
+    assert_eq!(run_target(no_start(&dir, Some("b")), "a").executed_steps, vec!["a"]);
+    // A real `start` beats entry_step.
+    let pb = write(
+        &dir,
+        "executor:\n  spec:\n    entry_step: b\nworkflow:\n  - step: b\n    tool: { kind: shell, cmds: [echo b] }\n  - step: start\n    tool: { kind: shell, cmds: [echo s] }\n",
+    );
+    assert_eq!(run_ok(pb).executed_steps, vec!["start"]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn missing_start_and_missing_tool_warn() {
+    let dir = scratch("shim-warn");
+    let pb = write(
+        &dir,
+        "workflow:\n  - step: first\n    tool: { kind: shell, cmds: [echo f] }\n    next: bare\n  - step: bare\n",
+    );
+    let out = noetl(&dir, &["run", "-r", "local", pb.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let lines = dialect_lines(&stderr);
+    assert_eq!(lines.len(), 2, "{stderr}");
+    assert!(lines.iter().any(|l| l.contains("no step named `start`") && l.contains("'first'")), "{stderr}");
+    assert!(lines.iter().any(|l| l.contains("step 'bare': a step without `tool:`")), "{stderr}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn unknown_keys_warn_and_strict_refuses_before_any_step() {
+    let dir = scratch("unknown");
+    let pb = write(
+        &dir,
+        &format!(
+            "workflow:\n  - step: start\n    retries: 3\n    tool: {{ kind: shell, cmds: ['touch \"{}/RAN\"'] }}\n",
+            dir.display()
+        ),
+    );
+    let out = noetl(&dir, &["run", "-r", "local", pb.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let lines = dialect_lines(&stderr);
+    assert_eq!(lines.len(), 1, "{stderr}");
+    assert!(lines[0].contains("step 'start': unknown key 'workflow[0].retries'"), "{}", lines[0]);
+    std::fs::remove_file(dir.join("RAN")).unwrap();
+
+    let out = noetl(&dir, &["run", "-r", "local", "--strict", pb.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("error[dialect]:") && stderr.contains("retries"), "{stderr}");
+    assert!(!dir.join("RAN").exists(), "a step ran under --strict");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// --------------------------------------------------------------------------
+// noetl dsl validate
+// --------------------------------------------------------------------------
+
+#[test]
+fn dsl_validate_local_vs_distributed_verdicts() {
+    let dir = scratch("validate");
+    let clean = dir.join("clean.yaml");
+    std::fs::write(
+        &clean,
+        format!("{HEAD}workflow:\n  - step: start\n    tool: {{ kind: shell, command: echo hi }}\n"),
+    )
+    .unwrap();
+    let case = dir.join("case.yaml");
+    std::fs::write(
+        &case,
+        format!(
+            "{HEAD}workflow:\n  - step: start\n    tool: {{ kind: noop }}\n    case:\n      - when: '{{{{ true }}}}'\n        then: [{{ step: start }}]\n"
+        ),
+    )
+    .unwrap();
+    let provider = dir.join("provider.yaml");
+    std::fs::write(
+        &provider,
+        format!("{HEAD}workflow:\n  - step: start\n    tool: {{ kind: provider, provider: gcp, action: noop }}\n"),
+    )
+    .unwrap();
+    let files = [clean.to_str().unwrap(), case.to_str().unwrap(), provider.to_str().unwrap()];
+
+    // Local: all three load (case with a warning).
+    let mut args = vec!["dsl", "validate", "--runtime", "local", "--json"];
+    args.extend(files);
+    let out = noetl(&dir, &args);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v.as_array().unwrap().iter().all(|f| f["valid"] == true), "{v:#}");
+    assert_eq!(v[1]["warnings"].as_array().unwrap().len(), 1);
+
+    // Local strict: the case warning becomes an error.
+    let mut args = vec!["dsl", "validate", "--strict"];
+    args.extend(files);
+    assert!(!noetl(&dir, &args).status.success());
+
+    // Distributed: the server's verdict. Clean passes, case and provider fail.
+    let mut args = vec!["dsl", "validate", "--runtime", "distributed", "--json"];
+    args.extend(files);
+    let out = noetl(&dir, &args);
+    assert!(!out.status.success(), "case and provider are invalid on the server");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v[0]["valid"], true, "{v:#}");
+    assert_eq!(v[1]["valid"], false);
+    assert!(v[1]["errors"][0].as_str().unwrap().contains("'case' blocks are not allowed"), "{v:#}");
+    assert_eq!(v[2]["valid"], false);
+    assert!(
+        v[2]["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("kind 'provider' runs only on the local CLI runtime; the server rejects it"),
+        "{v:#}"
+    );
+
+    // Human output names each file and ends with a summary.
+    let mut args = vec!["dsl", "validate", "--runtime", "distributed"];
+    args.extend(files);
+    let text = String::from_utf8_lossy(&noetl(&dir, &args).stdout).to_string();
+    assert!(text.contains("ok   ") && text.contains("FAIL ") && text.contains("1 valid, 2 invalid"), "{text}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn dsl_validate_walks_directories_for_playbooks_only() {
+    let dir = scratch("validate-dir");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(
+        dir.join("sub/pb.yaml"),
+        format!("{HEAD}workflow:\n  - step: start\n    tool: {{ kind: noop }}\n"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("sub/deploy.yaml"), "apiVersion: apps/v1\nkind: Deployment\n").unwrap();
+    let out = noetl(&dir, &["dsl", "validate", "--json", dir.join("sub").to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 1, "{v:#}");
+    std::fs::remove_dir_all(&dir).ok();
+}
