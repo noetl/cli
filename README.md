@@ -269,7 +269,9 @@ key of the shared grammar and is accepted without a warning.
   which the local runtime does not produce: every `steps.<name>` reference
   is a `local_runtime` warning (`--strict` refuses it). A step named `steps`
   keeps its own fields as `steps.<field>` locally, where the server's
-  `steps` namespace wins, so it is a `local_runtime` warning too. A name it
+  `steps` namespace wins, so it is a `local_runtime` warning too, as is a
+  step named `<other>.data` (or `steps.<x>`): locally its own fields win
+  over `<other>`'s `data` alias in any completion order. A name it
   does not
   bind is left as literal text, not an error, except in a `when:` guard:
   there `{{ name }}` / `{{ a.b }}` that nothing binds is undefined and renders

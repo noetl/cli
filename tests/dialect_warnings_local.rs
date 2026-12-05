@@ -519,6 +519,77 @@ fn bracket_form_result_aliases_are_findings() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Review r7 #2: steps `a` and `a.data` both bind `a.data.x` (`a`'s result
+/// alias, `a.data`'s own field).  The explicit step wins whichever completes
+/// first (sequential in both orders, and a fan-out), and the name is one
+/// `local_runtime` finding naming both steps, for `run` and `dsl validate
+/// --runtime local`; `--strict` refuses it.
+#[test]
+fn a_step_named_like_a_data_alias_is_deterministic_and_a_finding() {
+    let a = "  - step: a\n    tool: {kind: noop, result: {x: alias, y: alias}}\n";
+    let a_data = "  - step: a.data\n    tool: {kind: noop, result: {x: step}}\n";
+    let echo = r#"    tool:
+      kind: shell
+      cmds:
+        - echo "{{ a.data.x }} {{ a.x }}" > "{{ workload.out }}/ECHO"
+"#;
+    let orders = [
+        format!("  - step: start\n    tool: {{kind: noop}}\n    next: a\n{a}    next: a.data\n{a_data}    next: use\n  - step: use\n{echo}"),
+        format!("  - step: start\n    tool: {{kind: noop}}\n    next: a.data\n{a_data}    next: a\n{a}    next: use\n  - step: use\n{echo}"),
+        format!("  - step: start\n    tool: {{kind: noop}}\n    next: [a, a.data]\n{a}    next: use\n{a_data}    next: use\n  - step: use\n{echo}"),
+    ];
+    for (i, body) in orders.iter().enumerate() {
+        let dir = scratch(&format!("data-collision-{i}"));
+        let mut yaml = header(&format!("dialect_data_collision_{i}"), &dir);
+        yaml.push_str(body);
+        let pb = dir.join("playbook.yaml");
+        std::fs::write(&pb, yaml).unwrap();
+
+        let out = noetl_run(&dir, &pb, &[], &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{i}: run failed:\n{stderr}");
+        let echoed = std::fs::read_to_string(dir.join("ECHO")).expect("the use step ran");
+        assert_eq!(echoed.trim(), "step alias", "{i}");
+        let lines = dialect_lines(&stderr);
+        assert_eq!(lines.len(), 1, "{i}: {stderr}");
+        assert!(
+            lines[0].contains("step 'a.data'") && lines[0].contains("collides with step `a`'s result alias `a.data`"),
+            "{i}: {stderr}"
+        );
+
+        std::fs::remove_file(dir.join("ECHO")).ok();
+        let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{i}: strict run succeeded:\n{stderr}");
+        assert!(stderr.contains("refuses 1 construct(s)"), "{i}: {stderr}");
+        assert!(!dir.join("ECHO").exists(), "{i}: a step ran before the strict check");
+
+        let pb_s = pb.to_str().unwrap();
+        let val = noetl_validate(&dir, &["--json", pb_s]);
+        assert!(val.status.success(), "{}", String::from_utf8_lossy(&val.stderr));
+        let v: serde_json::Value = serde_json::from_slice(&val.stdout).unwrap();
+        let found: Vec<&serde_json::Value> = v[0]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["rule"] == "local_runtime")
+            .collect();
+        assert_eq!(found.len(), 1, "{i}: {v:#}");
+        assert!(
+            found[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("a step named `a.data` collides with step `a`'s result alias"),
+            "{i}: {v:#}"
+        );
+        let val = noetl_validate(&dir, &["--strict", pb_s]);
+        let val_out = String::from_utf8_lossy(&val.stdout);
+        assert!(!val.status.success(), "{i}: validate --strict accepted it:\n{val_out}");
+        assert!(val_out.contains("strict mode refuses 1 warning(s)"), "{i}: {val_out}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 /// `noetl dsl validate --runtime local`, isolated like [`noetl_run`].
 fn noetl_validate(dir: &Path, extra: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_noetl"))

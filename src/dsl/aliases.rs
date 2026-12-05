@@ -90,6 +90,47 @@ pub(super) fn steps_named_step_findings(workflow: &[Value]) -> Vec<Finding> {
         .collect()
 }
 
+/// A step whose name collides with another step's result alias: `<other>.data`
+/// (or `<other>.data.<x>`, any depth), or a name in the server's `steps.<x>`
+/// namespace.  The server resolves `a.data.x` to step `a`'s `data`, the
+/// local runtime to step `a.data`'s own field `x` (its explicit binding wins
+/// over the alias, review r7 #2).  One `local_runtime` finding per such step,
+/// at its name, naming both steps.
+pub(super) fn colliding_name_findings(workflow: &[Value], step_names: &HashSet<String>) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for (i, step) in workflow.iter().enumerate() {
+        let Some(name) = step.get("step").and_then(Value::as_str) else {
+            continue;
+        };
+        let message = if let Some(rest) = name.strip_prefix("steps.") {
+            format!(
+                "a step named `{name}` collides with the server's result namespace: the server resolves \
+                 `{name}.<x>` to step `{rest}`'s result envelope (`steps.<step>`), the local runtime to step \
+                 `{name}`'s own field `<x>`. Rename the step, or run it with `--runtime distributed`"
+            )
+        } else {
+            // The nearest such step (`a.data` for `a.data.data`).
+            let owner = name.rmatch_indices(".data").map(|(at, _)| &name[..at]).find(|owner| {
+                let after = &name[owner.len() + ".data".len()..];
+                (after.is_empty() || after.starts_with('.')) && step_names.contains(*owner)
+            });
+            let Some(owner) = owner else { continue };
+            format!(
+                "a step named `{name}` collides with step `{owner}`'s result alias `{owner}.data`: the server \
+                 resolves `{name}.<x>` to step `{owner}`'s result, the local runtime to step `{name}`'s own \
+                 field `<x>`. Rename the step, or run it with `--runtime distributed`"
+            )
+        };
+        out.push(Finding {
+            rule: RULE_LOCAL_RUNTIME,
+            step: Some(name.to_string()),
+            path: format!("workflow[{i}].step"),
+            message,
+        });
+    }
+    out
+}
+
 /// Whether a dotted reference is a server result alias: `steps.<x>...` or
 /// `<known-step>.data...`.
 fn is_result_alias(reference: &str, step_names: &HashSet<String>) -> bool {
@@ -235,6 +276,39 @@ mod tests {
         assert_eq!(got[0].path, "workflow[1].step");
         assert_eq!(got[0].step.as_deref(), Some("steps"));
         assert!(got[0].message.contains("ambiguous"), "{got:#?}");
+    }
+
+    /// Review r7 #2: a step named `<other>.data` (at any depth) or
+    /// `steps.<x>` is one finding naming both steps; other dotted names are
+    /// quiet.
+    #[test]
+    fn steps_colliding_with_a_result_alias_are_reported() {
+        let yaml = "- step: a\n- step: a.data\n- step: a.data.data\n- step: a.datax\n- step: b.data\n- step: a.x\n- step: steps.a\n";
+        let steps: Vec<Value> = serde_yaml::from_str(yaml).unwrap();
+        let names: HashSet<String> = steps.iter().map(|s| s["step"].as_str().unwrap().to_string()).collect();
+        let got = colliding_name_findings(&steps, &names);
+        let at: Vec<(&str, &str)> = got
+            .iter()
+            .map(|f| (f.path.as_str(), f.step.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            at,
+            vec![
+                ("workflow[1].step", "a.data"),
+                ("workflow[2].step", "a.data.data"),
+                ("workflow[6].step", "steps.a"),
+            ],
+            "{got:#?}"
+        );
+        assert!(got.iter().all(|f| f.rule == RULE_LOCAL_RUNTIME), "{got:#?}");
+        assert!(
+            got[0]
+                .message
+                .contains("named `a.data` collides with step `a`'s result alias `a.data`"),
+            "{got:#?}"
+        );
+        assert!(got[1].message.contains("with step `a.data`'s result alias"), "{got:#?}");
+        assert!(got[2].message.contains("step `a`'s result envelope"), "{got:#?}");
     }
 
     #[test]

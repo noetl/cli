@@ -7,7 +7,7 @@ use std::fs;
 #[cfg(not(feature = "duckdb-integration"))]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::dsl::{self, LocalPlaybook, LocalStepTool};
 use noetl_orchestrate_core::playbook::{NextSpec, Step};
@@ -743,6 +743,7 @@ impl PlaybookRunner {
         // `ctx` shim (the whole context), as `{{ ctx.k }}`.  All three come
         // from the same value, so they can never disagree (Codex r4 #4).
         let mut context = ExecutionContext::new();
+        context.step_names = Arc::new(playbook.core.workflow.iter().map(|s| s.step.clone()).collect());
         for (k, v) in &self.inherited {
             context.set_variable(k.clone(), v.clone());
         }
@@ -3136,6 +3137,10 @@ struct ExecutionContext {
     /// other binding has written the key since: what a re-run of the step
     /// drops, whatever value a later binding gave the key (review r6).
     result_owner: HashMap<String, String>,
+    /// The playbook's step names: a step named `<other>.data` (or below it)
+    /// owns the keys under its name, which `<other>`'s `data` binding then
+    /// leaves alone (review r7 #2).
+    step_names: Arc<HashSet<String>>,
 }
 
 impl ExecutionContext {
@@ -3148,6 +3153,36 @@ impl ExecutionContext {
             completions: 0,
             collections: HashMap::new(),
             result_owner: HashMap::new(),
+            step_names: Arc::default(),
+        }
+    }
+
+    /// Whether `key` (below `<step>.data`) belongs to another step named
+    /// `<step>.data` or `<step>.data.<x>`: the explicit step's binding wins
+    /// over `<step>`'s `data` alias, whatever order the two complete or merge
+    /// in (review r7 #2; the DSL reports the collision).
+    fn shadowed(&self, step: &str, key: &str) -> bool {
+        let data = format!("{step}.data");
+        self.step_names.iter().any(|other| {
+            (*other == data || other.starts_with(&format!("{data}."))) && key.starts_with(&format!("{other}."))
+        })
+    }
+
+    /// Bind `<step>.data` (the synthetic alias or a real `data` field) like
+    /// [`Self::bind`], skipping the keys another step owns
+    /// ([`Self::shadowed`]).
+    fn bind_data(&mut self, step: &str, key: &str, value: &serde_json::Value, depth: usize) {
+        if self.shadowed(step, key) {
+            return;
+        }
+        self.put(key.to_string(), json_to_text(value));
+        if depth >= BIND_DEPTH {
+            return;
+        }
+        if let serde_json::Value::Object(map) = value {
+            for (k, v) in map {
+                self.bind_data(step, &format!("{key}.{k}"), v, depth + 1);
+            }
         }
     }
 
@@ -3162,6 +3197,7 @@ impl ExecutionContext {
             completions: self.completions,
             collections: self.collections.clone(),
             result_owner: self.result_owner.clone(),
+            step_names: Arc::clone(&self.step_names),
         }
     }
 
@@ -3369,21 +3405,40 @@ impl ExecutionContext {
     /// binding has written it since (`result_owner`, not value equality), so
     /// a changing-shape re-run leaves no stale field and a key something else
     /// rebound since is kept, even rebound to the same value.
+    ///
+    /// A step named `<step>.data` (or `<step>.data.<x>`) owns the keys below
+    /// its name: `<step>`'s `data` binding neither writes nor drops them, so
+    /// that step's own fields win in any completion or merge order (review r7
+    /// #2; the DSL reports the collision as a `local_runtime` finding).
     fn bind_result(&mut self, step_name: &str, result: &str) {
         let object = result_object(result).map(|o| flatten_task_sequence_data(&o));
         self.unbind_previous_result(step_name);
-        self.unbind_tree(&format!("{step_name}.data"));
+        let data = format!("{step_name}.data");
+        let below = format!("{data}.");
+        let stale: Vec<String> = self
+            .variables
+            .keys()
+            .filter(|k| (**k == data || k.starts_with(&below)) && !self.shadowed(step_name, k))
+            .cloned()
+            .collect();
+        for k in stale {
+            self.variables.remove(&k);
+        }
         if let Some(serde_json::Value::Object(map)) = &object {
             for (k, v) in map {
                 if k == "result" {
                     continue;
                 }
                 let key = format!("{step_name}.{k}");
+                if k == "data" {
+                    self.bind_data(step_name, &key, v, 0);
+                    continue;
+                }
                 self.put(key.clone(), json_to_text(v));
-                self.bind_children(&key, v, if k == "data" { 0 } else { 1 });
+                self.bind_children(&key, v, 1);
             }
             if !map.contains_key("data") {
-                self.bind(&format!("{step_name}.data"), object.as_ref().expect("an object"));
+                self.bind_data(step_name, &data, object.as_ref().expect("an object"), 0);
             }
             for (k, v) in map {
                 if k == "result" || k == "data" {
@@ -3417,12 +3472,6 @@ impl ExecutionContext {
         for key in owned {
             self.variables.remove(&key);
         }
-    }
-
-    /// Remove `key` and every `key.<...>` below it.
-    fn unbind_tree(&mut self, key: &str) {
-        let prefix = format!("{key}.");
-        self.variables.retain(|k, _| k != key && !k.starts_with(&prefix));
     }
 
     /// Prepare a join's context: keep this (the arriving branch's) variables,
@@ -4077,6 +4126,46 @@ workflow:
         assert_eq!(bound(&b, "a.x"), None, "sibling isolation");
         for key in ["a.x", "a.data.x"] {
             assert_eq!(bound(&parent, key).as_deref(), Some("1"), "{key}");
+        }
+    }
+
+    /// Review r7 #2: with steps `a` and `a.data`, the keys below `a.data.`
+    /// are step `a.data`'s, whichever of the two completes (or is merged)
+    /// first; `a`'s alias keeps the bare `a.data`.
+    #[test]
+    fn a_step_named_data_alias_wins_in_any_order() {
+        let names: Arc<HashSet<String>> = Arc::new(["a", "a.data"].map(String::from).into());
+        let a = ("a", r#"{"x":"alias","y":"alias"}"#);
+        let a_data = ("a.data", r#"{"x":"step"}"#);
+        let expect = |ctx: &ExecutionContext, how: &str| {
+            assert_eq!(bound(ctx, "a.data.x").as_deref(), Some("step"), "{how}");
+            assert_eq!(bound(ctx, "a.data.y"), None, "{how}");
+            assert_eq!(bound(ctx, "a.data.result").as_deref(), Some(a_data.1), "{how}");
+            assert_eq!(bound(ctx, "a.data.data.x").as_deref(), Some("step"), "{how}");
+            assert_eq!(bound(ctx, "a.data").as_deref(), Some(a.1), "{how}");
+            assert_eq!(bound(ctx, "a.x").as_deref(), Some("alias"), "{how}");
+        };
+        for (first, second) in [(a, a_data), (a_data, a)] {
+            let how = format!("{} then {}", first.0, second.0);
+            let mut ctx = ExecutionContext::new();
+            ctx.step_names = Arc::clone(&names);
+            ctx.set_step_result(first.0.into(), first.1.into());
+            ctx.set_step_result(second.0.into(), second.1.into());
+            expect(&ctx, &how);
+            // A re-run of either keeps the other's keys.
+            ctx.set_step_result(first.0.into(), first.1.into());
+            expect(&ctx, &format!("{how}, {} again", first.0));
+
+            // Merged from fan-out branches, in either completion order.
+            let mut parent = ExecutionContext::new();
+            parent.step_names = Arc::clone(&names);
+            let snapshot = parent.fork();
+            for (name, result) in [first, second] {
+                let mut branch = snapshot.fork();
+                branch.set_step_result(name.into(), result.into());
+                parent.absorb_outcome(&snapshot, branch);
+            }
+            expect(&parent, &format!("merged, {how}"));
         }
     }
 
