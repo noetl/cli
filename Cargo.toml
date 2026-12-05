@@ -122,6 +122,8 @@ dirs = "5.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
+# Path of a playbook parse error (`workflow[3].case[0]`); already in the tree via axum.
+serde_path_to_error = "0.1"
 base64 = "0.22"
 anyhow = "1.0"
 ratatui = "0.30"

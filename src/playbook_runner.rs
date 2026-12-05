@@ -157,10 +157,23 @@ impl PlaybookRunner {
     /// 1. every step's `next:` must be a form the runner can route (a value it
     ///    cannot interpret used to be dropped, ending the branch silently),
     ///    and every target it names must be a step of this playbook;
-    /// 2. dialect findings ([`crate::local_dialect::check`]) are printed as
+    /// 2. every case `then:` / `else:` route, at every depth, must route
+    ///    somewhere and must not ask for `pipe` ([`case_then_errors`]);
+    /// 3. dialect findings ([`crate::local_dialect::check`]) are printed as
     ///    `warning[dialect]:` lines (unless `quiet`), or refused in strict mode.
     fn check_dialect(&self, playbook: &Playbook, content: &str) -> Result<()> {
         use crate::local_dialect;
+
+        let then_errors = case_then_errors(playbook);
+        if !then_errors.is_empty() {
+            let lines: Vec<String> = then_errors.iter().map(|e| format!("  {e}")).collect();
+            anyhow::bail!(
+                "{}: {} problem(s) in case `then:`/`else:` blocks the local runtime cannot run:\n{}",
+                self.playbook_path.display(),
+                then_errors.len(),
+                lines.join("\n")
+            );
+        }
 
         let step_names: std::collections::HashSet<&str> = playbook.workflow.iter().map(|s| s.step.as_str()).collect();
         for step in &playbook.workflow {
@@ -298,7 +311,7 @@ impl PlaybookRunner {
         // Load and parse playbook
         let content = fs::read_to_string(&self.playbook_path).context("Failed to read playbook file")?;
 
-        let playbook: Playbook = serde_yaml::from_str(&content).context("Failed to parse playbook YAML")?;
+        let playbook = parse_playbook(&content, &self.playbook_path)?;
 
         // Unroutable `next:` is an error; constructs this runtime ignores (or
         // the server rejects) are warnings, or errors in strict mode.  Runs for
@@ -589,29 +602,22 @@ impl PlaybookRunner {
                         eprintln!("   ✓ Condition matched: {}", condition_display);
                     }
 
-                    // Execute then steps (potentially in parallel if multiple)
-                    // Handle both list and single-object formats for then block
-                    match &case.then {
-                        ThenBlock::List(steps) => {
-                            self.execute_next_steps(playbook, steps, context)?;
-                        }
-                        ThenBlock::Single(value) => {
-                            // For single object format, try to extract next steps
-                            // This handles the dict format: then: { next: ... }
-                            if let Some(next_val) = value.get("next") {
-                                if let Ok(steps) = serde_yaml::from_value::<Vec<NextStep>>(next_val.clone()) {
-                                    self.execute_next_steps(playbook, &steps, context)?;
-                                } else if let Ok(step) = serde_yaml::from_value::<NextStep>(next_val.clone()) {
-                                    self.execute_next_steps(playbook, &[step], context)?;
-                                }
+                    // Route the matched case.  The shape was checked when the
+                    // playbook loaded (typed `ThenBlock`, then
+                    // `case_then_errors`): non-empty, no `pipe`.
+                    let routes = match &case.then {
+                        ThenBlock::List(steps) => steps.as_slice(),
+                        ThenBlock::Single(single) => {
+                            if single.pipe.is_some() {
+                                anyhow::bail!(
+                                    "step '{}': case `then: {{pipe: ...}}` needs the distributed runtime",
+                                    step_name
+                                );
                             }
-                            // Handle pipe: blocks - pass to distributed executor
-                            // For local CLI, we skip pipeline execution (requires distributed runtime)
-                            if value.get("pipe").is_some() && self.verbose {
-                                eprintln!("   ⚠ Pipeline blocks require distributed runtime, skipping");
-                            }
+                            single.next.as_slice()
                         }
-                    }
+                    };
+                    self.execute_next_steps(playbook, routes, context)?;
                     break;
                 } else if let Some(else_steps) = &case.else_steps {
                     if self.verbose {
@@ -1922,6 +1928,112 @@ const NOOP_KINDS: &[&str] = &["noop"];
 /// For the error message only. The check itself asks the [`Tool`] enum, so this
 /// list cannot make a kind pass or fail.
 const LOCAL_KINDS_FOR_MESSAGE: &str = "shell, http, playbook, duckdb, auth, sink, rhai, provider, agent, mcp, noop";
+
+/// Deserialize a playbook, naming WHERE a parse error is.
+///
+/// serde_yaml alone reports a line and column; wrapping it with
+/// `serde_path_to_error` adds the document path (`workflow[3].case[0]`) and,
+/// when the path is inside a step, that step's name read back from the raw
+/// document (the typed step never got built).
+fn parse_playbook(content: &str, path: &Path) -> Result<Playbook> {
+    let deserializer = serde_yaml::Deserializer::from_str(content);
+    serde_path_to_error::deserialize(deserializer).map_err(|err| {
+        let at = err.path().to_string();
+        let step = step_name_at(content, err.path());
+        let inner = err.into_inner();
+        let location = match (at.as_str(), step) {
+            (".", _) => String::new(),
+            (at, Some(step)) => format!(" at {at} (step '{step}')"),
+            (at, None) => format!(" at {at}"),
+        };
+        anyhow::anyhow!(inner).context(format!("Failed to parse playbook YAML {}{}", path.display(), location))
+    })
+}
+
+/// The `step:` name of the workflow entry a parse-error path points into.
+fn step_name_at(content: &str, at: &serde_path_to_error::Path) -> Option<String> {
+    use serde_path_to_error::Segment;
+    let mut segments = at.iter();
+    match (segments.next(), segments.next()) {
+        (Some(Segment::Map { key }), Some(Segment::Seq { index })) if key == "workflow" => {
+            let raw: serde_yaml::Value = serde_yaml::from_str(content).ok()?;
+            raw.get("workflow")?
+                .get(*index)?
+                .get("step")?
+                .as_str()
+                .map(str::to_string)
+        }
+        _ => None,
+    }
+}
+
+/// Problems in case `then:` / `else:` blocks the local runtime cannot run, one
+/// message per problem (not per block), each naming the step, the case index
+/// and the path of the route inside it.
+///
+/// The strict reading of case routes already refuses scalars, unknown keys and
+/// missing required keys; what types cannot express is checked here, before
+/// any step runs, at every depth:
+/// - an empty list (`then: []`, `then: {next: []}`, `then: [{next: []}]`,
+///   `then: [{when: c, then: []}]`, `else: []`) is inert: a matched case
+///   routed nowhere and, because a matched case suppresses the step's own
+///   `next:`, the branch ended silently;
+/// - a legacy `{then: [...]}` route without `when` never runs (the strict
+///   reading requires `when`; this is the backstop);
+/// - `pipe` needs the distributed runtime, and skipping it while reporting the
+///   run as `ok` would hide work that never happened.
+pub(crate) fn case_then_errors(playbook: &Playbook) -> Vec<String> {
+    const EMPTY: &str = "an empty list routes nowhere; list at least one route";
+
+    fn route(route: &NextStep, at: &str, errors: &mut Vec<String>) {
+        match route {
+            NextStep::Canonical { .. } => {}
+            NextStep::Conditional { when, then } => {
+                if when.is_none() {
+                    errors.push(format!("{at}: a `then:` route without `when` never runs"));
+                }
+                routes(then, &format!("{at}.then"), errors);
+            }
+            NextStep::NextAction { next } => routes(next, &format!("{at}.next"), errors),
+        }
+    }
+
+    fn routes(list: &[NextStep], at: &str, errors: &mut Vec<String>) {
+        if list.is_empty() {
+            errors.push(format!("{at}: {EMPTY}"));
+        }
+        for (i, r) in list.iter().enumerate() {
+            route(r, &format!("{at}[{i}]"), errors);
+        }
+    }
+
+    let mut errors = Vec::new();
+    for step in &playbook.workflow {
+        for (i, case) in step.case.iter().flatten().enumerate() {
+            let at = format!("step '{}': case[{i}]", step.step);
+            match &case.then {
+                ThenBlock::List(list) => routes(list, &format!("{at}.then"), &mut errors),
+                ThenBlock::Single(single) => {
+                    let at_next = format!("{at}.then.next");
+                    match &single.next {
+                        noetl_executor::playbook::OneOrMany::Many(list) => routes(list, &at_next, &mut errors),
+                        noetl_executor::playbook::OneOrMany::One(one) => route(one, &at_next, &mut errors),
+                    }
+                    if single.pipe.is_some() {
+                        errors.push(format!(
+                            "{at}.then.pipe: `pipe` needs the distributed runtime (noetl run --runtime distributed); \
+                             the local runtime cannot run it"
+                        ));
+                    }
+                }
+            }
+            if let Some(else_steps) = &case.else_steps {
+                routes(else_steps, &format!("{at}.else"), &mut errors);
+            }
+        }
+    }
+    errors
+}
 
 /// Fail when any workflow step uses a tool kind the local runtime cannot run.
 ///
