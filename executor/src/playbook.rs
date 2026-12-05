@@ -508,7 +508,7 @@ impl<T> OneOrMany<T> {
 // `else:` is read by SHAPE: a missing required key, a scalar where a route
 // belongs, a wrong type or two conditions on one entry is a parse error that
 // names its path.  Unknown keys follow the playbook-wide policy (owner
-// decision: warnings until 7.0.0): the parser ignores them, and the CLI's
+// decision: warnings until a future major release): the parser ignores them, and the CLI's
 // dialect check reports each one with its path as a `warning[dialect]:`, an
 // error under `--strict` / `NOETL_LOCAL_STRICT=1`.  The key sets are public
 // ([`CASE_ENTRY_KEYS`] and friends) so that check and this parser agree.
@@ -2184,7 +2184,7 @@ mod then_block_tests {
         assert!(err.to_string().contains("else[0]: a route must be a map"), "{err}");
     }
 
-    /// Owner decision (unknown keys warn until 7.0.0): `els:` beside `when` /
+    /// Owner decision (unknown keys warn until a future major release): `els:` beside `when` /
     /// `then` parses and is ignored here; the CLI's dialect check reports it.
     /// Shape errors on the entry are still refused.
     #[test]

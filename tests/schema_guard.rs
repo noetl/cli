@@ -363,7 +363,7 @@ fn rejected_case_forms_do_not_validate() {
 /// Every list under a case `then:` / `else:` is non-empty (`minItems: 1`) and
 /// every route requires the key that classifies it, matching what the local
 /// runtime refuses when the playbook loads.  Unknown keys follow the
-/// playbook-wide policy (owner decision: warnings until 7.0.0, errors only
+/// playbook-wide policy (owner decision: warnings until a future major release, errors only
 /// under `--strict`), so the case objects stay OPEN, like the rest of the
 /// schema: a schema that rejected them would fail playbooks that run.
 #[test]

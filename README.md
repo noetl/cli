@@ -100,8 +100,7 @@ noetl run hello.yaml
 - **HTTP Actions** - Make REST API calls with automatic pagination
 - **Conditional Flow** - Dynamic routing with case/when/then/else
 - **Playbook Composition** - Call sub-playbooks for modularity
-- **Server/Worker Management** - Start/stop distributed services
-- **Kubernetes Operations** - Deploy to K8s clusters
+- **Legacy Server/Worker Cleanup** - Stop processes left by the old Python server/worker (the server and worker themselves are `noetl-control-plane` / `noetl-worker`)
 - **Database Management** - Initialize and validate schemas
 
 ## Usage
@@ -149,7 +148,7 @@ warning[dialect]: ./flow.yaml: step 'fetch': `loop` is not executed by the local
 | `args:` on a router arc that is not a map | `args` on the router arc '…' is not a map, so it is ignored by the local runtime and by the server | Ignored |
 | router `next:` map with no `arcs` | `next` is a router map with no `arcs`, so the step routes nowhere | Routes nowhere (same on the server) |
 | unknown key in a `next:` router or list target (e.g. `next.arcs[0].condition`, `next[0].whem`) | unknown key `…` is ignored by the local runtime and by the server | Ignored (a misspelled `when` makes the transition unconditional) |
-| `case:` | `case:` is rejected by the server and is deprecated in the local runtime; it will be removed in 7.0.0. Use step `when:` and `next[].when:` | Still runs (deprecated) |
+| `case:` | `case:` is rejected by the server and is deprecated in the local runtime; it will be removed in a future major release. Use step `when:` and `next[].when:` | Still runs (deprecated) |
 | step `vars:` | step `vars` is ignored by the server; use `set` | Still applied during the deprecation window |
 
 A key counts when it is present, even with an empty value (`case: ~` is
@@ -192,34 +191,61 @@ still reported, because the server rejects it).
   a diamond (`start -> [left, right]`, `left -> right`), runs twice. The
   server runs the branches in parallel and runs such a step once.
 
-### Server Management
+### Running the NoETL Server and Worker
 
-Start NoETL server:
-```bash
-noetl server start
-noetl server start --init-db  # Initialize database on startup
-```
+The NoETL server and worker are the Rust binaries **`noetl-control-plane`**
+(from [noetl/server](https://github.com/noetl/server)) and **`noetl-worker`**
+(from [noetl/worker](https://github.com/noetl/worker)). The `noetl` CLI does not
+start them: `noetl server start` and `noetl worker start` were removed together
+with the old Python server/worker. They now exit with an error that explains
+what to run instead.
 
-Stop NoETL server:
+Ways to get them running:
+
+- **Run the binaries directly.** CLI release archives and the `.deb` include
+  `noetl-control-plane` and `noetl-worker` next to `noetl`/`ntl` when noetl/server
+  and noetl/worker publish a prebuilt binary for that platform (see
+  [CLI Tarball Contract](#cli-tarball-contract); their releases don't attach
+  binaries yet). You can also build them with noetl/ops:
+  ```bash
+  # from a noetl/ops checkout
+  scripts/local-build/noetl-local-build.sh --repos server,worker
+  ```
+- **Deploy to a local kind cluster** with the noetl/ops playbook
+  `automation/development/noetl.yaml` (kind only; it refuses GKE and other
+  managed-Kubernetes contexts).
+- **Deploy to GKE** with the noetl/ops Rust-stack manifests in
+  `ci/manifests/noetl/` (the `*-prod.yaml` files), described in
+  `automation/gcp_gke/README.md`.
+
+Both binaries need `NOETL_COMMAND_BUS`, `NOETL_EVENT_BUS` and the EHDB addresses
+in their environment. There are no defaults; see the noetl/ops deployment for a
+working configuration. To initialize the database schema (what the old
+`noetl server start --init-db` did), run `noetl db init` against the running
+server. It calls `POST /api/db/init`.
+
+#### Cleaning up after the legacy Python server/worker
+
+`noetl server stop` and `noetl worker stop` stay available to stop processes that
+an older CLI started from PID files in `~/.noetl`. They only signal a process
+that is exactly the requested component: for `server stop`, its executable (or
+argv[0]) is `noetl-control-plane` or `noetl-server`, or it runs
+`python -m noetl.server`; for `worker stop`, `noetl-worker` or
+`python -m noetl.worker`. A worker never satisfies `server stop`, and the name
+appearing elsewhere in the command line (such as a log file path) does not count.
+If the PID now belongs to something else, they refuse to signal it and delete the
+stale PID file. The identity is checked again right before SIGTERM and SIGKILL.
+These commands do not read `~/.noetl/config.yaml`.
+
 ```bash
 noetl server stop
 noetl server stop --force  # Force stop without confirmation
-```
-
-### Worker Management
-
-Start NoETL worker:
-```bash
-noetl worker start
-noetl worker start --max-workers 4
-```
-
-Stop NoETL worker:
-```bash
-noetl worker stop  # Interactive selection if multiple workers
-noetl worker stop --name my-worker
+noetl worker stop          # Interactive selection if multiple PID files
 noetl worker stop --name my-worker --force
 ```
+
+When no `--name` is given, `noetl worker stop` uses `WORKER_POOL_NAME` (or the
+legacy `NOETL_WORKER_POOL_NAME`) to pick the PID file if one matches.
 
 ### Database Management
 
@@ -246,35 +272,14 @@ The build command:
 - Saves the tag to `.noetl_last_build_tag.txt` for deployment use
 - Streams build output to console
 
-### Kubernetes Management
+### Kubernetes Deployment
 
-Deploy NoETL to kind cluster:
-```bash
-noetl k8s deploy
-```
+The CLI no longer deploys NoETL to Kubernetes. The old `noetl k8s` commands are
+deprecated and hidden from `--help`. They built a CLI-only image and expected
+manifests that are not in this repository. Use noetl/ops instead:
 
-Remove NoETL from cluster:
-```bash
-noetl k8s remove
-```
-
-Rebuild and redeploy:
-```bash
-noetl k8s redeploy
-noetl k8s redeploy --no-cache  # Rebuild without cache
-```
-
-Full reset (schema reset + redeploy + test setup):
-```bash
-noetl k8s reset
-noetl k8s reset --no-cache  # Reset with clean build
-```
-
-The k8s commands:
-- `deploy`: Applies Kubernetes manifests to kind cluster
-- `remove`: Deletes NoETL resources from cluster
-- `redeploy`: Builds image, loads to kind, and deploys
-- `reset`: Full workflow - resets database schema, redeploys, runs test setup
+- kind: `automation/development/noetl.yaml`
+- GKE: `ci/manifests/noetl/*-prod.yaml` (see `automation/gcp_gke/README.md`)
 
 ### Configuration and Contexts
 
@@ -478,7 +483,7 @@ noetl execute rerun 522107710393811426 --json
 
 Get execution status:
 ```bash
-noetl execute status 522107710393811426 --json
+noetl status 522107710393811426 --json
 ```
 
 #### Credentials
@@ -547,7 +552,7 @@ noetl execute rerun <execution_id>
 
 Get Execution Status:
 ```bash
-noetl execute status <execution_id>
+noetl status <execution_id>
 ```
 
 List Resources:
@@ -615,21 +620,15 @@ RUN cargo build --release
 COPY --from=rust-builder /build/target/release/noetl /usr/local/bin/noetl
 ```
 
-The Kubernetes manifests use the Rust CLI for server and worker management:
-
-**Server deployment:**
-```yaml
-command: ["noetl"]
-args: ["server", "start"]
-```
-
-**Worker deployment:**
-```yaml
-command: ["noetl"]
-args: ["worker", "start"]
-```
-
-This provides a unified binary for both local development and containerized deployments.
+The `noetl` CLI is not the server or worker entrypoint in Kubernetes. The server
+and worker deployments run the Rust binaries `noetl-control-plane` and
+`noetl-worker` directly. Their manifests and environment (`NOETL_COMMAND_BUS`,
+`NOETL_EVENT_BUS`, EHDB addresses) live in noetl/ops. On GKE they are the
+Rust-stack manifests `ci/manifests/noetl/*-prod.yaml`. On kind
+(`ci/manifests/kind/noetl`), deploy with `automation/development/noetl.yaml`. That
+playbook builds the server and worker images natively on the host, loads them
+into the cluster as `localhost/...` images and points the deployments at those
+tags; it does not pull them from a registry.
 
 ## Command Reference
 
@@ -638,11 +637,12 @@ Common operations with the `noetl` CLI:
 | Operation | Command |
 |-----------|---------|
 | Build Docker image | `noetl build` |
-| Deploy to K8s | `noetl k8s deploy` |
-| Redeploy to K8s | `noetl k8s redeploy` |
-| Reset K8s deployment | `noetl k8s reset` |
-| Start server | `noetl server start` |
-| Start worker | `noetl worker start` |
+| Deploy to kind | noetl/ops `automation/development/noetl.yaml` |
+| Deploy to GKE | noetl/ops `ci/manifests/noetl/*-prod.yaml` (see `automation/gcp_gke/README.md`) |
+| Start server | `noetl-control-plane` (or deploy with noetl/ops, as above) |
+| Start worker | `noetl-worker` (or deploy with noetl/ops, as above) |
+| Initialize DB schema | `noetl db init` (against a running server) |
+| Execution status | `noetl status <execution_id>` |
 
 ## Release and Distribution Channels
 
@@ -694,6 +694,25 @@ Each CLI release must ship archives containing both binaries:
 
 - `noetl`
 - `ntl`
+
+When noetl/server and noetl/worker publish a prebuilt binary for the same target,
+the release also bundles `noetl-control-plane` and `noetl-worker` in the archive
+and in the `.deb` (`/usr/bin`). They are downloaded from those repos' GitHub
+releases by `ci/fetch-companion-binaries.sh` and are not compiled in this
+workflow. The workflow defaults to their latest releases; to pin, set the repo
+variables `NOETL_SERVER_RELEASE` / `NOETL_WORKER_RELEASE` (e.g. `2.3.4`). If no
+binary is published for a target, the job logs a warning and ships the archive
+without it. Every packaging step ends with a summary line, also written to the
+job summary, such as
+`Companion binaries (linux-x86_64): bundled=[none] missing=[noetl-control-plane,noetl-worker]`.
+
+**Dependency:** this only bundles anything once noetl/server and noetl/worker
+attach per-target binaries (for example
+`noetl-control-plane-x86_64-unknown-linux-gnu.tar.gz`) to their GitHub releases.
+Until they do, archives and the `.deb` contain only `noetl` and `ntl`, and the
+summary line reports both companions as missing. The Apple Silicon archives
+built on the Mac Studio by noetl/ops `scripts/local-build/noetl-publish-mac.sh`
+don't use this script and contain only `noetl` and `ntl` for now.
 
 Verification examples:
 

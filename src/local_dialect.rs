@@ -31,6 +31,10 @@ pub const ERROR_PREFIX: &str = "error[dialect]:";
 /// Environment variable that turns every dialect warning into an error.
 pub const STRICT_ENV: &str = "NOETL_LOCAL_STRICT";
 
+/// When `case:` goes away. The removal release is an owner decision; CLI 7.0.0
+/// and 8.0.0 shipped with `case:` still working, so no version is promised.
+pub const CASE_REMOVAL: &str = "will be removed in a future major release";
+
 /// What the local runtime does differently from what the playbook says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialectIssue {
@@ -104,9 +108,10 @@ impl DialectWarning {
                 "unknown key `{path}` is ignored by the local runtime (a misspelt `when` makes the route \
                  unconditional, a misspelt `else` never runs)"
             ),
-            DialectIssue::Case => "`case:` is rejected by the server and is deprecated in the local runtime; it will \
-                                   be removed in 7.0.0. Use step `when:` and `next[].when:`"
-                .to_string(),
+            DialectIssue::Case => format!(
+                "`case:` is rejected by the server and is deprecated in the local runtime; it {CASE_REMOVAL}. Use \
+                 step `when:` and `next[].when:`"
+            ),
             DialectIssue::Vars => "step `vars` is ignored by the server; use `set` (the local runtime still applies \
                                    `vars` during the deprecation window)"
                 .to_string(),
@@ -546,7 +551,7 @@ workflow:
         );
     }
 
-    /// Owner decision (unknown keys warn until 7.0.0): every key a case
+    /// Owner decision (unknown keys warn until a future major release): every key a case
     /// entry or route does not define is a finding with its full path, at
     /// every depth, and nothing else is.
     #[test]

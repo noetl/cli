@@ -14,6 +14,16 @@ on:
 permissions:
   contents: write
 
+env:
+  # noetl/server and noetl/worker releases whose prebuilt `noetl-control-plane`
+  # / `noetl-worker` binaries are bundled next to `noetl` / `ntl` in the release
+  # archives and the .deb (ci/fetch-companion-binaries.sh).  Default: latest.
+  # Pin with the repo variables NOETL_SERVER_RELEASE / NOETL_WORKER_RELEASE
+  # (e.g. 2.3.4) or by editing these defaults.  Nothing is compiled for them
+  # here; a binary not published for a target is skipped with a warning.
+  NOETL_SERVER_RELEASE: ${{ vars.NOETL_SERVER_RELEASE || 'latest' }}
+  NOETL_WORKER_RELEASE: ${{ vars.NOETL_WORKER_RELEASE || 'latest' }}
+
 jobs:
   verify-version:
     runs-on: ubuntu-latest
@@ -342,13 +352,23 @@ jobs:
         run: cargo build --release --bins --features duckdb-integration
       - name: Package tarball
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           VERSION="${{ needs.verify-version.outputs.version }}"
+          STAGE="$(mktemp -d)"
+          cp target/release/noetl target/release/ntl "${STAGE}/"
+          # noetl-control-plane / noetl-worker: prebuilt binaries downloaded
+          # from the noetl/server and noetl/worker releases (no build here).
+          bash ci/fetch-companion-binaries.sh "${STAGE}" \
+            "${{ matrix.artifact_os }}" "${{ matrix.artifact_arch }}"
           mkdir -p dist
-          tar -C target/release -czf \
+          (cd "${STAGE}" && ls -1) > /tmp/archive-files.txt
+          echo "Archive contents:"; cat /tmp/archive-files.txt
+          tar -C "${STAGE}" -czf \
             "dist/noetl-v${VERSION}-${{ matrix.artifact_os }}-${{ matrix.artifact_arch }}.tar.gz" \
-            noetl ntl
+            -T /tmp/archive-files.txt
       - uses: actions/upload-artifact@v4
         with:
           name: bins-${{ matrix.artifact_os }}-${{ matrix.artifact_arch }}
@@ -382,6 +402,8 @@ jobs:
         run: cargo build --release --bins --features duckdb-integration
       - name: Build deb package (${{ matrix.deb_arch }})
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           VERSION="${{ needs.verify-version.outputs.version }}"
@@ -390,6 +412,10 @@ jobs:
           mkdir -p "${PKG_ROOT}/DEBIAN" "${PKG_ROOT}/usr/bin"
           cp target/release/noetl "${PKG_ROOT}/usr/bin/noetl"
           cp target/release/ntl "${PKG_ROOT}/usr/bin/ntl"
+          # noetl-control-plane / noetl-worker: prebuilt binaries downloaded
+          # from the noetl/server and noetl/worker releases (no build here).
+          bash ci/fetch-companion-binaries.sh "${PKG_ROOT}/usr/bin" linux "${ARCH}"
+          ls -l "${PKG_ROOT}/usr/bin"
           cat > "${PKG_ROOT}/DEBIAN/control" <<EOF
           Package: noetl
           Version: ${VERSION}-1

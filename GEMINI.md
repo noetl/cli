@@ -13,12 +13,13 @@ noetl run <playbook_path> [--set key=value]
 # Pass variables
 noetl run playbook.yaml --set env=prod --set version=v2.5.5
 
-# Server management
-noetl server start [--init-db]
+# Server / worker: the Rust binaries `noetl-control-plane` and `noetl-worker`
+# (not started by this CLI; `noetl server start` / `noetl worker start` were
+# removed). Deploy them with noetl/ops: kind -> automation/development/noetl.yaml
+# (kind only); GKE -> ci/manifests/noetl/*-prod.yaml (see automation/gcp_gke/README.md).
+# The old `noetl k8s` commands are deprecated and hidden; do not use them.
+# `stop` only cleans up processes left by the old Python server/worker:
 noetl server stop [--force]
-
-# Worker management
-noetl worker start [--max-workers 4]
 noetl worker stop [--name <name>] [--force]
 
 # Database operations
@@ -27,12 +28,6 @@ noetl db validate
 
 # Build Docker images
 noetl build [--no-cache]
-
-# Kubernetes deployment
-noetl k8s deploy
-noetl k8s redeploy [--no-cache]
-noetl k8s reset [--no-cache]
-noetl k8s remove
 
 # Context management
 noetl context add <name> --server-url <url> [--set-current]

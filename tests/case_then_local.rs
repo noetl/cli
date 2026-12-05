@@ -10,7 +10,7 @@
 //!   the step and the case.  That holds at every depth of `then:` and
 //!   `else:`.
 //! - An unknown key (on the case entry or in any route) follows the
-//!   playbook-wide policy (owner decision: warnings until 7.0.0): a
+//!   playbook-wide policy (owner decision: warnings until a future major release): a
 //!   `warning[dialect]:` naming its path, an error before any step runs under
 //!   `--strict` / `NOETL_LOCAL_STRICT=1`.
 //!
@@ -410,7 +410,7 @@ const TYPOS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Owner decision (unknown keys warn until 7.0.0), review r3: a typo beside
+/// Owner decision (unknown keys warn until a future major release), review r3: a typo beside
 /// a valid `step` (`then: [{step: done, whne: ...}]`) is ignored by the
 /// local parser, so the route is unconditional; it is a `warning[dialect]:`
 /// naming the step and the path, and the playbook runs.
