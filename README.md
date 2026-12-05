@@ -176,7 +176,7 @@ warning[dialect]: ./flow.yaml: step 'route': `case:` is rejected by the server a
 | no step named `start` | deprecated | starts at `executor.spec.entry_step`, else `workflow[0]` | a `start` step |
 | a step without `tool:` | deprecated | runs as `kind: noop` | `tool: {kind: noop}` |
 | `next: [{when, then: [...]}]` | deprecated | runs as the equivalent router | `next: {arcs: [{step, when}]}` |
-| `provider`, `auth`, `sink` tool kinds, step `input:`, root `executor:` | CLI-only, not deprecated | supported | — (`noetl dsl validate --runtime distributed` reports them as errors) |
+| `provider`, `auth`, `sink` tool kinds, step `input:`, root `executor:` | CLI-only, not deprecated | supported | — (`noetl dsl validate --runtime distributed` reports the three kinds as errors, and step `input:` / root `executor:` as unknown-key warnings, errors under `--strict`) |
 
 **Deprecation timeline.** The deprecated constructs keep working, with the
 warning, through 8.x. They will be removed in 9.0.0 (the next major release,
