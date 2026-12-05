@@ -658,6 +658,22 @@ fn server_valid_router_shapes_warn_by_default_and_fail_under_strict() {
             "    next:\n      - step: done\n        whem: \"{{ false }}\"\n",
             "unknown key 'workflow[0].next[0].whem'",
         ),
+        // Review r9 #2: the same keys in a mixed legacy `{when, then}` list.
+        (
+            "legacy-list-target-whem",
+            "    next:\n      - when: \"{{ false }}\"\n        then: [done]\n      - step: done\n        whem: \"{{ false }}\"\n",
+            "unknown key 'workflow[0].next[1].whem'",
+        ),
+        (
+            "legacy-then-entry-whne",
+            "    next:\n      - when: \"{{ true }}\"\n        whne: x\n        then: [done]\n",
+            "unknown key 'workflow[0].next[0].whne'",
+        ),
+        (
+            "legacy-then-target-whem",
+            "    next:\n      - when: \"{{ true }}\"\n        then: [{step: done, whem: x}]\n",
+            "unknown key 'workflow[0].next[0].then[0].whem'",
+        ),
     ] {
         let dir = scratch(case);
         let mut yaml = header("dialect_server_valid_router", &dir);

@@ -717,7 +717,10 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                 .and_then(|s| s.get("next_mode"))
                 .and_then(Value::as_str)
                 .is_some_and(|m| m.eq_ignore_ascii_case("inclusive"));
-            match map.get("next").and_then(|n| legacy_next_to_router(n, inclusive)) {
+            match map
+                .get("next")
+                .and_then(|n| legacy_next_to_router(n, inclusive, &label, &path, &mut warnings))
+            {
                 Some(Ok(router)) => {
                     changed = true;
                     map.insert(key("next"), router);
@@ -1819,13 +1822,69 @@ fn mcp_endpoint_env_set(server: &str) -> bool {
 /// same way.  Shapes that do not translate exactly (`then` targets with their
 /// own `when` or `args`, `{next: ...}` entries, `args` on a plain entry) are an
 /// error rather than a guess.
-fn legacy_next_to_router(next: &Value, inclusive: bool) -> Option<Result<Value, String>> {
+///
+/// Every entry's keys are checked before the rewrite drops them (review r9
+/// #2), with the core's rules for a canonical list target: a complex or
+/// custom-tagged key directly on an entry or a `then` target is a hard error
+/// (owner decision, the one exception to warn-only unknown keys); any other
+/// key the entry does not use is an `unknown_key` finding (an error under
+/// `--strict`), and `set` on a plain entry is an `ignored_field` finding, as
+/// in a canonical list.
+fn legacy_next_to_router(
+    next: &Value,
+    inclusive: bool,
+    label: &str,
+    path: &str,
+    out: &mut Vec<Finding>,
+) -> Option<Result<Value, String>> {
     let Value::Sequence(items) = next else {
         return None;
     };
     if !items.iter().any(|i| has_key(i, "then") && i.get("step").is_none()) {
         return None;
     }
+    // `target`: a list target (`{step, ...}`), where `set` is an ignored field.
+    let mut check_keys = |m: &Mapping, known: &[&str], at: &str, target: bool| -> Result<(), String> {
+        for k in m.keys() {
+            let name = match k {
+                Value::String(s) if known.contains(&s.as_str()) => continue,
+                Value::String(s) if s == "set" && target => {
+                    out.push(Finding {
+                        rule: noetl_orchestrate_core::parse::RULE_IGNORED_FIELD,
+                        step: Some(label.to_string()),
+                        path: format!("{path}.{at}.set"),
+                        message: format!(
+                            "Step '{label}': 'set' on a next list entry ({at}.set) is ignored. Use the router \
+                             form: next: {{ arcs: [ {{ step, when, set }} ] }}."
+                        ),
+                    });
+                    continue;
+                }
+                Value::String(s) => s.clone(),
+                Value::Sequence(_) | Value::Mapping(_) | Value::Tagged(_) => {
+                    return Err(format!(
+                        "{at}: the key `{}` is a complex or custom-tagged key, which the server refuses directly \
+                         on a `next` target; use a plain string key",
+                        crate::local_dialect::flow(k)
+                    ));
+                }
+                scalar => crate::local_dialect::flow(scalar),
+            };
+            let full = format!("{path}.{at}.{name}");
+            out.push(Finding {
+                rule: noetl_orchestrate_core::parse::RULE_UNKNOWN_KEY,
+                step: Some(label.to_string()),
+                path: full.clone(),
+                message: format!(
+                    "Step '{label}': unknown key '{full}' is ignored (not part of the {} grammar). Known keys \
+                     here: {}",
+                    noetl_orchestrate_core::dsl::API_VERSION,
+                    known.join(", ")
+                ),
+            });
+        }
+        Ok(())
+    };
     let arc = |step: &Value, when: Option<&Value>| {
         let mut m = Mapping::new();
         m.insert(key("step"), step.clone());
@@ -1843,6 +1902,16 @@ fn legacy_next_to_router(next: &Value, inclusive: bool) -> Option<Result<Value, 
                 describe_yaml(item)
             )));
         };
+        let checked = if entry.get("step").is_some() {
+            check_keys(entry, &["step", "when", "args"], &at, true)
+        } else if entry.get("next").is_some() {
+            Ok(())
+        } else {
+            check_keys(entry, &["when", "then"], &at, false)
+        };
+        if let Err(why) = checked {
+            return Some(Err(why));
+        }
         if let Some(step) = entry.get("step") {
             if entry.get("args").is_some_and(|a| !a.is_null()) {
                 return Some(Err(format!(
@@ -1878,9 +1947,22 @@ fn legacy_next_to_router(next: &Value, inclusive: bool) -> Option<Result<Value, 
             }
         };
         for (j, t) in targets.into_iter().enumerate() {
+            if let Value::Mapping(m) = t {
+                if m.get("step").is_some() && m.get("when").is_none() && m.get("args").is_none() {
+                    if let Err(why) = check_keys(m, &["step"], &format!("{at}.then[{j}]"), true) {
+                        return Some(Err(why));
+                    }
+                }
+            }
             let step = match t {
                 Value::String(_) => t,
-                Value::Mapping(m) if m.len() == 1 && m.get("step").is_some_and(Value::is_string) => &m["step"],
+                Value::Mapping(m)
+                    if m.get("step").is_some_and(Value::is_string)
+                        && m.get("when").is_none()
+                        && m.get("args").is_none() =>
+                {
+                    &m["step"]
+                }
                 _ => {
                     return Some(Err(format!(
                         "{at}.then[{j}]: only plain `{{step: <name>}}` targets can be run as router arcs; write \
@@ -2321,6 +2403,44 @@ mod tests {
         assert_eq!(pb.warnings[0].rule, RULE_DEPRECATED);
     }
 
+    /// Review r9 #2: the legacy rewrite drops keys it does not use, so each is
+    /// reported first, with the core's rule and wording for a list target.
+    #[test]
+    fn legacy_when_then_reports_the_keys_it_drops() {
+        let pb = load(
+            "workflow:\n  - step: start\n    tool: {kind: noop}\n    next:\n      - when: x\n        whne: y\n        then: [{step: a, whem: z}, b]\n      - step: c\n        whem: w\n        set: {k: 1}\n        7: q\n  - step: a\n    tool: {kind: noop}\n  - step: b\n    tool: {kind: noop}\n  - step: c\n    tool: {kind: noop}\n",
+        )
+        .unwrap_or_else(|r| panic!("{:?}", r.errors));
+        let got = rules(&pb);
+        assert_eq!(
+            got,
+            vec![
+                ("unknown_key", "workflow[0].next[0].whne".to_string()),
+                ("unknown_key", "workflow[0].next[0].then[0].whem".to_string()),
+                ("unknown_key", "workflow[0].next[1].whem".to_string()),
+                ("ignored_field", "workflow[0].next[1].set".to_string()),
+                ("unknown_key", "workflow[0].next[1].7".to_string()),
+                (RULE_DEPRECATED, "workflow[0].next".to_string()),
+            ],
+            "{:?}",
+            pb.warnings
+        );
+        let w = &pb.warnings[0];
+        assert!(
+            w.message.starts_with(
+                "Step 'start': unknown key 'workflow[0].next[0].whne' is ignored (not part of the noetl.io/v2 grammar)"
+            ),
+            "{}",
+            w.message
+        );
+        // The routes are the same as without the stray keys.
+        let Some(noetl_orchestrate_core::playbook::NextSpec::Router(router)) = &pb.core.workflow[0].next else {
+            panic!("{:?}", pb.core.workflow[0].next);
+        };
+        let arcs: Vec<&str> = router.arcs.iter().map(|a| a.step.as_str()).collect();
+        assert_eq!(arcs, vec!["a", "b", "c"]);
+    }
+
     #[test]
     fn next_shapes_get_precise_errors() {
         for (next, needle) in [
@@ -2332,6 +2452,20 @@ mod tests {
                 "only plain `{step: <name>}` targets",
             ),
             ("[{then: [{step: a}]}]", "without a `when` string"),
+            // Review r9 #2: complex / custom-tagged keys on legacy entries and
+            // `then` targets stay the hard error they are on canonical targets.
+            (
+                "[{when: x, then: [a], ? [k]: 1}]",
+                "next[0]: the key `[k]` is a complex",
+            ),
+            (
+                "[{when: x, then: [a]}, {step: a, !custom k: 1}]",
+                "next[1]: the key `!custom k`",
+            ),
+            (
+                "[{when: x, then: [{step: a, ? {m: 1}: 1}]}]",
+                "next[0].then[0]: the key `{m: 1}`",
+            ),
             ("{arcs: [{step: a, when: 1}]}", "arcs[0].when"),
         ] {
             let err = load(&format!(

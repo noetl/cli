@@ -365,7 +365,7 @@ fn unknown_key_names(map: &serde_yaml::Mapping, known: &[&str]) -> Vec<String> {
 }
 
 /// One-line YAML flow rendering of a (key) value.
-fn flow(v: &Value) -> String {
+pub(crate) fn flow(v: &Value) -> String {
     match v {
         Value::Sequence(items) => format!("[{}]", items.iter().map(flow).collect::<Vec<_>>().join(", ")),
         Value::Mapping(map) => format!(
