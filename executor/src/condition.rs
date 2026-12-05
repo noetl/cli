@@ -42,6 +42,9 @@ pub fn evaluate_condition(condition: &str, variables: &HashMap<String, String>) 
 ///   `{{ x | lower }}`, `{{ step.result }}`): the value is the result, checked
 ///   for truthiness only.  It is never read as an expression, so a value that
 ///   names another variable (`a: b`) is the string `b`, truthy (review r9 #1).
+/// - One whole `{{ name }}` / `{{ a.b }}` that nothing binds: undefined, which
+///   the server (minijinja chainable undefined) renders as `""`, so FALSE
+///   (review r11 #1).  Raw text without `{{ }}` is not affected.
 /// - One whole `{{ expression }}` the renderer leaves alone
 ///   (`{{ a == 'x' }}`): evaluated with identifiers substituted once.
 /// - Template tokens mixed with text (`{{ a }} == 'x'`,
@@ -49,8 +52,9 @@ pub fn evaluate_condition(condition: &str, variables: &HashMap<String, String>) 
 ///   rendered and the TEXT is checked for truthiness; the text outside the
 ///   tokens is never evaluated as an expression (review r10 #2).  So with
 ///   `a: b`, `{{ a }} == 'false'` renders `b == 'false'`, which is true.  A
-///   token the renderer resolves is its value; any other token is evaluated
-///   as an expression and renders `true` / `false`.  The CLI reports such a
+///   token the renderer resolves is its value, an unbound name renders `""`,
+///   any other token is evaluated as an expression and renders `true` /
+///   `false`.  The CLI reports such a
 ///   guard as a `local_runtime` finding (`--strict` refuses it).
 pub fn evaluate_guard(
     guard: &str,
@@ -67,11 +71,50 @@ pub fn evaluate_guard(
                 .expect("identity wrap never refuses");
         return if count == 1 {
             Ok(is_truthy_text(&value))
+        } else if is_undefined_path(trimmed, variables, step_results) {
+            Ok(false)
         } else {
             evaluate_condition(trimmed, variables)
         };
     }
     Ok(is_truthy_text(&render_mixed_guard(trimmed, variables, step_results)?))
+}
+
+/// A `{{ name }}` / `{{ a.b.c }}` token naming a plain identifier path that
+/// nothing in the local context binds.  The server renders it with
+/// minijinja's chainable undefined, i.e. `""` (falsy), so it is never read as
+/// an expression: as bare text, `missing` would be truthy (review r11 #1).
+/// The literals `true` / `false` / `none` (either case) are not names.
+fn is_undefined_path(
+    token: &str,
+    variables: &HashMap<String, String>,
+    step_results: &HashMap<String, String>,
+) -> bool {
+    let Some(inner) = token
+        .trim()
+        .strip_prefix("{{")
+        .and_then(|t| t.strip_suffix("}}"))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    let is_path = !inner.is_empty()
+        && inner.split('.').enumerate().all(|(i, seg)| {
+            let mut chars = seg.chars();
+            match chars.next() {
+                Some(c) if c.is_ascii_alphabetic() || c == '_' || (i > 0 && c.is_ascii_digit()) => {
+                    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+                }
+                _ => false,
+            }
+        });
+    if !is_path || matches!(inner, "true" | "True" | "false" | "False" | "none" | "None") {
+        return false;
+    }
+    let bound_result = inner
+        .strip_suffix(".result")
+        .is_some_and(|step| step_results.contains_key(step));
+    !variables.contains_key(inner) && !bound_result
 }
 
 /// A guard with template tokens AND other text (`{{ a }} == 'x'`,
@@ -104,7 +147,8 @@ fn render_mixed_guard(
                 .expect("identity wrap never refuses");
         if count == 1 {
             out.push_str(&value);
-        } else {
+        } else if !is_undefined_path(token, variables, step_results) {
+            // (An undefined name renders as "" on the server: review r11 #1.)
             out.push_str(if evaluate_condition(token, variables)? {
                 "true"
             } else {
@@ -1272,6 +1316,45 @@ mod tests {
         for guard in ["{{ a }}", "  {{ a == 'b' }} ", "a == 'b'"] {
             assert!(!is_mixed_template_guard(guard), "{guard}");
         }
+    }
+
+    /// Review r11 #1 (owner decision): an unbound name in a guard is undefined,
+    /// which the server renders as `""`: false, whole token or mixed.
+    #[test]
+    fn unbound_guard_names_are_undefined_like_the_server() {
+        let v = vars(&[("t", "yes"), ("f", "false"), ("o.k", "1")]);
+        let results = vars(&[("prev", "done")]);
+        for guard in [
+            "{{ missing }}",
+            "{{missing}}",
+            "{{ missing.x }}",
+            "{{ o.k.deeper }}",
+            "{{ nope.result }}",
+            "{{ _x.y_1.0 }}",
+        ] {
+            assert!(!evaluate_guard(guard, &v, &results).unwrap(), "{guard}");
+        }
+        // Mixed: the undefined token renders "".
+        assert!(!evaluate_guard("{{ missing }}{{ missing.x }}", &v, &results).unwrap());
+        assert!(!evaluate_guard(" {{ missing }} {{ f }} ", &v, &results).unwrap());
+        assert!(evaluate_guard("{{ missing }}{{ t }}", &v, &results).unwrap());
+        assert!(evaluate_guard("{{ missing }} == ''", &v, &results).unwrap(), "text stays");
+        // Bound values are unchanged, truthy and falsy.
+        assert!(evaluate_guard("{{ t }}", &v, &results).unwrap());
+        assert!(!evaluate_guard("{{ f }}", &v, &results).unwrap());
+        assert!(evaluate_guard("{{t}}", &v, &results).unwrap());
+        assert!(evaluate_guard("{{ o.k }}", &v, &results).unwrap());
+        assert!(evaluate_guard("{{ prev.result }}", &v, &results).unwrap());
+        // Literals are not names.
+        assert!(evaluate_guard("{{ true }}", &v, &results).unwrap());
+        assert!(evaluate_guard("{{ True }}", &v, &results).unwrap());
+        assert!(!evaluate_guard("{{ false }}", &v, &results).unwrap());
+        assert!(!evaluate_guard("{{ none }}", &v, &results).unwrap());
+        // Expressions keep their rules; raw (non-template) text too.
+        assert!(!evaluate_guard("{{ missing == 'x' }}", &v, &results).unwrap());
+        assert!(evaluate_guard("{{ 1 == 1 }}", &v, &results).unwrap());
+        assert!(evaluate_guard("missing", &v, &results).unwrap(), "raw bare identifier: as before");
+        assert!(!evaluate_guard("f", &v, &results).unwrap());
     }
 
     #[test]

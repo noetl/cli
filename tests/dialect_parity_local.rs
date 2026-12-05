@@ -614,6 +614,58 @@ async fn a_false_step_when_follows_the_skipped_steps_next() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Review r11 #1 (owner decision): an unbound name in a guard is undefined,
+/// rendered `""` by the server, so the guard is false, in a step `when` and in
+/// a transition `when`.  That matches the server, so there is no finding and
+/// `--strict` runs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unbound_guard_is_false_like_the_server() {
+    let dir = scratch("unbound-guard");
+    let pb = write(
+        &dir,
+        &format!(
+            r#"workload:
+  flag: go
+workflow:
+  - step: start
+    tool: {{ kind: shell, cmds: [echo s] }}
+    next:
+      - step: never
+        when: "{{{{ missing }}}}"
+      - step: gated
+  - step: gated
+    when: "{{{{ missing.x }}}}"
+    tool: {{ kind: shell, cmds: [echo g] }}
+    next: after
+  - step: after
+    when: "{{{{ flag }}}}"
+    tool: {{ kind: shell, cmds: ["touch {ran}"] }}
+  - step: never
+    tool: {{ kind: shell, cmds: [echo never] }}
+"#,
+            ran = dir.join("RAN").display()
+        ),
+    );
+    let o = run_ok(pb.clone());
+    assert_eq!(o.executed_steps, vec!["start", "after"]);
+    std::fs::remove_file(dir.join("RAN")).unwrap();
+
+    let out = noetl(&dir, &["run", "-r", "local", "--strict", pb.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(dialect_lines(&stderr).is_empty(), "{stderr}");
+    assert!(dir.join("RAN").exists(), "--strict ran the playbook");
+
+    // A mixed guard's undefined token renders "" too (the guard itself is a
+    // mixed-guard finding, so this runs without --strict).
+    let pb = write(
+        &dir,
+        "workflow:\n  - step: start\n    tool: { kind: shell, cmds: [echo s] }\n    next:\n      - step: never\n        when: \"{{ missing }} {{ missing.x }}\"\n      - step: other\n  - step: never\n    tool: { kind: shell, cmds: [echo n] }\n  - step: other\n    tool: { kind: shell, cmds: [echo o] }\n",
+    );
+    assert_eq!(run_ok(pb).executed_steps, vec!["start", "other"]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // --------------------------------------------------------------------------
 // Step `args` (review r1 BLOCKER): the tool's input, as on the server
 // --------------------------------------------------------------------------
