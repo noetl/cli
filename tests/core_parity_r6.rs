@@ -137,3 +137,78 @@ fn next_shapes_match_the_core_including_tagged_strings() {
     let (ok, out) = validate(d, &pb, &[]);
     assert!(ok, "validate refused it:\n{out}");
 }
+
+/// r6 #3: `executor.spec.final_step` and an effective `entry_step` must name
+/// steps of the workflow; run refuses before any step, validate reports the
+/// same error.
+#[test]
+fn executor_step_references_are_checked_before_any_step() {
+    for (name, spec, wf_first, needle) in [
+        (
+            "bad-final",
+            "{final_step: nope}",
+            "start",
+            "executor.spec.final_step 'nope' is not a step of this workflow",
+        ),
+        (
+            "bad-entry-no-start",
+            "{entry_step: nope}",
+            "first",
+            "executor.spec.entry_step 'nope' is not a step of this workflow",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let pb = write(
+            d,
+            name,
+            &format!(
+                "executor: {{profile: local, spec: {spec}}}\nworkflow:\n  - step: {wf_first}\n{}",
+                touch(d, "RAN")
+            ),
+        );
+        let (ok, err) = run(d, &pb, &[]);
+        assert!(!ok, "{name}: run accepted it:\n{err}");
+        assert!(err.contains(needle), "{name}: run:\n{err}");
+        assert!(!d.join("RAN").exists(), "{name}: a step ran before the refusal");
+
+        let (ok, out) = validate(d, &pb, &[]);
+        assert!(!ok, "{name}: validate accepted it:\n{out}");
+        assert!(out.contains("FAIL") && out.contains(needle), "{name}: validate:\n{out}");
+    }
+
+    // With a `start` step, `entry_step` is not effective: a finding, not an
+    // error, and the run starts at `start`.
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let pb = write(
+        d,
+        "entry-ignored",
+        &format!(
+            "executor: {{profile: local, spec: {{entry_step: nope}}}}\nworkflow:\n  - step: start\n{}",
+            touch(d, "RAN")
+        ),
+    );
+    let (ok, err) = run(d, &pb, &[]);
+    assert!(ok, "run refused it:\n{err}");
+    assert!(err.contains("executor.spec.entry_step 'nope' is ignored"), "{err}");
+    assert!(d.join("RAN").exists());
+
+    // A valid final_step and entry_step still run.
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let pb = write(
+        d,
+        "good-refs",
+        &format!(
+            "executor: {{profile: local, spec: {{entry_step: a, final_step: fin}}}}\nworkflow:\n  - step: a\n{}  - step: fin\n{}",
+            touch(d, "A"),
+            touch(d, "FIN")
+        ),
+    );
+    let (ok, err) = run(d, &pb, &[]);
+    assert!(ok, "run refused it:\n{err}");
+    assert!(d.join("A").exists() && d.join("FIN").exists(), "{err}");
+    let (ok, out) = validate(d, &pb, &[]);
+    assert!(ok, "validate refused it:\n{out}");
+}

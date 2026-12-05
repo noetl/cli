@@ -628,15 +628,36 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
         }
     }
 
-    // ---- start step --------------------------------------------------------
+    // ---- executor step references ------------------------------------------
+    // `entry_step` and `final_step` must name steps of this workflow, checked
+    // before any step runs, so `run` refuses up front (not after the graph
+    // ran) and `dsl validate --runtime local` reports the same error (review
+    // r6 #3). `entry_step` is only effective without a `start` step (with
+    // one, it is ignored with a finding below), so only then is it checked.
     let has_start = step_names.iter().any(|n| n == "start");
+    if let Some(spec) = executor.as_ref().and_then(|e| e.spec.as_ref()) {
+        let entry = spec.entry_step.as_ref().filter(|_| !has_start);
+        for (field, value) in [("entry_step", entry), ("final_step", spec.final_step.as_ref())] {
+            if let Some(name) = value {
+                if !step_names.iter().any(|n| n == name) {
+                    errors.push(format!(
+                        "executor.spec.{field} '{name}' is not a step of this workflow (steps: {})",
+                        step_names.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+
+    // ---- start step --------------------------------------------------------
     let mut synthetic_start = false;
     if !has_start && !step_names.is_empty() {
         let entry = executor
             .as_ref()
             .and_then(|e| e.spec.as_ref())
             .and_then(|s| s.entry_step.clone())
-            .filter(|e| step_names.contains(e))
+            // Same resolution as `LocalPlaybook::entry_step`; an override
+            // that names no step is refused above.
             .unwrap_or_else(|| step_names[0].clone());
         warnings.push(Finding {
             rule: RULE_DEPRECATED,
