@@ -1345,7 +1345,15 @@ pub fn local_tool_keys(kind: &str) -> Option<&'static [&'static str]> {
 pub fn local_auth_keys(kind: &str) -> Option<&'static [&'static str]> {
     Some(match kind {
         "http" => &["provider", "source", "type", "scopes", "credential", "header"],
-        "agent" | "mcp" | "provider" => &["type", "credential", "token", "username", "password", "header", "scopes"],
+        "agent" | "mcp" | "provider" => &[
+            "type",
+            "credential",
+            "token",
+            "username",
+            "password",
+            "header",
+            "scopes",
+        ],
         _ => return None,
     })
 }
@@ -1355,10 +1363,7 @@ pub fn local_auth_keys(kind: &str) -> Option<&'static [&'static str]> {
 /// `--strict`. A non-map `auth` (an `mcp` credential alias) or a malformed
 /// one is left to the tool's own decode.
 fn unknown_nested_tool_keys(label: &str, path: &str, spec: &Value, kind: &str, out: &mut Vec<Finding>) {
-    let (Some(auth), Some(fields)) = (
-        spec.get("auth").and_then(Value::as_mapping),
-        local_auth_keys(kind),
-    ) else {
+    let (Some(auth), Some(fields)) = (spec.get("auth").and_then(Value::as_mapping), local_auth_keys(kind)) else {
         return;
     };
     for k in auth.keys() {

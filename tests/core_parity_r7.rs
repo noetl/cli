@@ -117,11 +117,17 @@ fn a_missing_workbook_action_is_the_core_error() {
         let pb = write(d, name, &body);
         let (ok, err) = run(d, &pb, &[]);
         assert!(!ok, "{name}");
-        assert!(err.contains(&core), "{name}: run does not give the core error {core:?}:\n{err}");
+        assert!(
+            err.contains(&core),
+            "{name}: run does not give the core error {core:?}:\n{err}"
+        );
         assert!(!err.contains("kind `workbook`"), "{name}:\n{err}");
         let (ok, out) = validate(d, &pb, &[]);
         assert!(!ok, "{name}");
-        assert!(out.contains(&core), "{name}: validate does not give the core error {core:?}:\n{out}");
+        assert!(
+            out.contains(&core),
+            "{name}: validate does not give the core error {core:?}:\n{out}"
+        );
     }
 }
 
@@ -134,10 +140,22 @@ fn a_missing_workbook_action_is_the_core_error() {
 fn a_tagged_step_tool_is_the_core_error() {
     for (name, tool) in [
         ("tagged-kind", "{!custom kind: playbook, path: child.yaml}"),
-        ("tagged-retry", "{kind: shell, command: 'true', !custom retry: {max_retries: 2}}"),
-        ("tagged-retry-inner", "{kind: shell, command: 'true', retry: {!custom max_retries: 2}}"),
-        ("tagged-auth-inner", "{kind: http, url: 'http://127.0.0.1:9', auth: {!custom type: bearer}}"),
-        ("tagged-pipeline-kind", "[{name: a, !custom kind: shell, command: 'true'}]"),
+        (
+            "tagged-retry",
+            "{kind: shell, command: 'true', !custom retry: {max_retries: 2}}",
+        ),
+        (
+            "tagged-retry-inner",
+            "{kind: shell, command: 'true', retry: {!custom max_retries: 2}}",
+        ),
+        (
+            "tagged-auth-inner",
+            "{kind: http, url: 'http://127.0.0.1:9', auth: {!custom type: bearer}}",
+        ),
+        (
+            "tagged-pipeline-kind",
+            "[{name: a, !custom kind: shell, command: 'true'}]",
+        ),
         ("tagged-pipeline-label", "[{!custom a: {kind: shell, command: 'true'}}]"),
         ("tagged-workbook-ref", "{kind: workbook, !custom name: w}"),
     ] {
@@ -155,11 +173,17 @@ fn a_tagged_step_tool_is_the_core_error() {
         let pb = write(d, name, &body);
         let (ok, err) = run(d, &pb, &[]);
         assert!(!ok, "{name}: run accepted it:\n{err}");
-        assert!(err.contains(&core), "{name}: run does not give the core error {core:?}:\n{err}");
+        assert!(
+            err.contains(&core),
+            "{name}: run does not give the core error {core:?}:\n{err}"
+        );
         assert!(!marker.exists(), "{name}");
         let (ok, out) = validate(d, &pb, &[]);
         assert!(!ok, "{name}: validate accepted it:\n{out}");
-        assert!(out.contains(&core), "{name}: validate does not give the core error {core:?}:\n{out}");
+        assert!(
+            out.contains(&core),
+            "{name}: validate does not give the core error {core:?}:\n{out}"
+        );
     }
 }
 
@@ -309,7 +333,10 @@ fn unknown_keys_in_a_nested_auth_block_warn_and_strict_refuses() {
             .map_err(|r| r.to_string())
             .expect("a warning, not an error");
         assert!(
-            local.warnings.iter().any(|w| w.path == at && w.rule == noetl::dsl::RULE_LOCAL_RUNTIME),
+            local
+                .warnings
+                .iter()
+                .any(|w| w.path == at && w.rule == noetl::dsl::RULE_LOCAL_RUNTIME),
             "{name}: {:?}",
             local.warnings
         );
@@ -322,7 +349,10 @@ fn unknown_keys_in_a_nested_auth_block_warn_and_strict_refuses() {
         let (ok, out) = validate(d, &pb, &["--strict"]);
         assert!(!ok && out.contains(at), "{name}: --strict refuses:\n{out}");
         let (ok, err) = run(d, &pb, &["--strict"]);
-        assert!(!ok && err.contains(at), "{name}: run --strict refuses before running:\n{err}");
+        assert!(
+            !ok && err.contains(at),
+            "{name}: run --strict refuses before running:\n{err}"
+        );
     }
 }
 
