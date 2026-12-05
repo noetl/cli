@@ -704,6 +704,22 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
             }
         }
     }
+    // Root `keychain:` (review r5 #1): canonical, but the local runtime has no
+    // keychain resolver, so a silent ignore would leave its templates as text.
+    if let Some(n) = core.keychain.as_ref().map(Vec::len).filter(|n| *n > 0) {
+        warnings.push(Finding {
+            rule: RULE_LOCAL_RUNTIME,
+            step: None,
+            path: "keychain".to_string(),
+            message: format!(
+                "`keychain:` ({n} entr{}) is not implemented by the local runtime: nothing is fetched, and \
+                 templates such as `{{{{ keychain.<name>.<field> }}}}` stay unresolved text. Pass the values in \
+                 through `workload:` / `--set`, or run it with `--runtime distributed`",
+                if n == 1 { "y" } else { "ies" }
+            ),
+        });
+    }
+
     if !errors.is_empty() {
         rejection.errors = errors;
         rejection.warnings = warnings;

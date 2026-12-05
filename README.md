@@ -149,6 +149,8 @@ step runs. The local runtime then executes it with the server's semantics:
 | tool `retry:` (on a tool or a pipeline task) | Parsed when the playbook loads, and a malformed block is a load-time error. It is handed to noetl-tools as `ToolConfig.retry` and applied by the noetl-tools retry engine ([noetl/tools#127](https://github.com/noetl/tools/pull/127)), the same one the worker uses. The CLI has no retry loop of its own. Ignored with a warning on `kind: playbook` and `kind: agent`, because a retry would start a second child execution |
 | unknown keys | A warning naming the key path |
 | a tool key the local tool does not read (`kind: shell` with `commmand:`, a worker-only field) | A `local_runtime` warning naming the key path and the keys the local tool reads. The server passes every tool key through to the worker, so only the local runtime can tell |
+| root `keychain:` (non-empty) | Not implemented locally: one `local_runtime` warning, and `--strict` refuses it. Nothing is fetched, so `{{ keychain.<name>.<field> }}` stays unresolved text. Pass the values in through `workload:` / `--set`, or run distributed |
+| step `spec.timeout`, `spec.on_error` | Not applied (the server ignores them too): one `local_runtime` warning each |
 
 **Shell migration note.** Up to CLI 8.0.x, the CLI split a multi-line `command:`
 or `cmds:` string on newlines and ran each line as its own process, stopping

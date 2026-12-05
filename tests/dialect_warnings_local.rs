@@ -244,6 +244,53 @@ fn step_timeout_and_on_error_are_reported_once_each() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A root `keychain:` is one `local_runtime` finding (the local runtime has
+/// no keychain resolver), and `--strict` refuses it before any step runs
+/// (review r5 #1).
+#[test]
+fn a_root_keychain_is_one_local_runtime_finding() {
+    let dir = scratch("keychain");
+    let mut yaml = header("dialect_keychain", &dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str("keychain:\n  - name: api\n    map: {token: API_TOKEN}\n");
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, &yaml).unwrap();
+
+    let out = noetl_run(&dir, &pb, &[], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run failed:\n{stderr}");
+    let lines = dialect_lines(&stderr);
+    assert_eq!(lines.len(), 1, "dialect lines:\n{}", lines.join("\n"));
+    assert!(
+        lines[0].contains("`keychain:` (1 entry) is not implemented by the local runtime")
+            && lines[0].contains("{{ keychain.<name>.<field> }}"),
+        "{}",
+        lines[0]
+    );
+
+    std::fs::remove_file(dir.join("STARTED")).ok();
+    let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
+    assert!(
+        stderr.contains("error[dialect]:") && stderr.contains("keychain"),
+        "{stderr}"
+    );
+    assert!(!dir.join("STARTED").exists(), "a step ran before the strict check");
+
+    // An empty `keychain: []` is nothing to report.
+    std::fs::write(
+        &pb,
+        yaml.split("keychain:").next().unwrap().to_string() + "keychain: []\n",
+    )
+    .unwrap();
+    let out = noetl_run(&dir, &pb, &[], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(dialect_lines(&stderr).is_empty(), "{stderr}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn strict_builder_refuses_in_process_even_when_quiet() {
     let dir = scratch("strict-builder");
