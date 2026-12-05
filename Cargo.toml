@@ -98,11 +98,10 @@ noetl-executor = { path = "executor", version = "0.18" }
 # default features, serde_yaml), no C dependencies, so it builds for every PyO3
 # wheel target.
 #
-# Pinned to the noetl/server commit that introduced `parse::parse_playbook_with`
-# (branch feat/core-shared-parser).  Switch to the crates.io release
-# (`version = "=0.2.0"` alone) once the server release publishes it; the
-# version requirement already makes `cargo publish` resolve it from crates.io.
-noetl-orchestrate-core = { version = "=0.2.0", git = "https://github.com/noetl/server", rev = "fc6cbbff7a8b61410599fb53b24a72d6bbd5f4df", features = ["json-schema"] }
+# Exact pin on the crates.io release that introduced `parse::parse_playbook_with`
+# (noetl/server feat/core-shared-parser).  Bump deliberately: the schema guard
+# test fails if the generated schema drifts from the committed one.
+noetl-orchestrate-core = { version = "=0.2.0", features = ["json-schema"] }
 
 # noetl/ai-meta#90 Phase 6 — the `noetl subscribe` local-mode listener
 # reuses the same source clients (`build_source`), header-directive engine,
