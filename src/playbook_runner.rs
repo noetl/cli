@@ -1027,14 +1027,16 @@ impl PlaybookRunner {
             None => self.run_step_body(playbook, step, context)?,
             Some(lp) => self.run_loop(playbook, step, lp, context)?,
         };
+        // The server builds a fresh guard context for this completion: what
+        // the previous transition wrote no longer outranks it, and is gone
+        // (review r6 #2): a value it overlaid is the one later guards see
+        // again, a name it added is unbound.  Before the result is bound, so
+        // an overlay named like this step does not wipe its result.
+        context.restore_overlaid();
+        context.immediate.clear();
         if let Some(result_json) = &step_result {
             context.set_step_result(step_name.to_string(), result_json.clone());
         }
-        // The server builds a fresh guard context for this completion: what
-        // the previous transition wrote no longer outranks it, and a durable
-        // `set:` value it overlaid is the one later guards see again.
-        context.restore_durable();
-        context.immediate.clear();
         {
             let mut st = self.join_state();
             st.tick += 1;
@@ -1151,7 +1153,7 @@ impl PlaybookRunner {
             let mut keys: Vec<&String> = args.keys().collect();
             keys.sort();
             for key in keys {
-                context.save_durable(key);
+                context.save_overlaid(key);
                 context.bind(key, &args[key]);
                 context.bind(&format!("ctx.{key}"), &args[key]);
                 context.immediate.insert(key.clone());
@@ -3018,7 +3020,7 @@ fn apply_set(context: &mut ExecutionContext, rendered: &[(String, String)], dura
             _ => key.clone(),
         };
         if !durable {
-            context.save_durable(&bare);
+            context.save_overlaid(&bare);
         }
         // The value replaces the old one, descendants included.
         clear_root(&mut context.variables, &format!("ctx.{bare}"));
@@ -3312,11 +3314,11 @@ struct ExecutionContext {
     /// Cleared when the next step completes, where the server builds its
     /// context afresh.
     immediate: HashSet<String>,
-    /// The durable `set:` bindings a transition's target `args` or arc
-    /// `set:` overlaid, in overlay order: the name and what it and `ctx.<name>`
-    /// (descendants included) held before (noetl/cli#132 review r4 #2).
-    /// Restored when the target completes, where the server rebuilds its
-    /// context from the persisted values.
+    /// The bindings a transition's target `args` or arc `set:` overlaid, in
+    /// overlay order: the name and what it and `ctx.<name>` (descendants
+    /// included) held before, empty for a name it added (noetl/cli#132
+    /// review r4 #2, r6 #2).  Restored when the target completes, where the
+    /// server rebuilds its context without the transition's values.
     overlaid: Vec<(String, Vec<(String, String)>)>,
 }
 
@@ -3396,15 +3398,12 @@ impl ExecutionContext {
         self.variables.insert(key, value);
     }
 
-    /// Before a transition overlays `name`: remember the durable `set:`
-    /// bindings it would replace (`name`, `ctx.<name>`, descendants), once
-    /// per overlay window.
-    fn save_durable(&mut self, name: &str) {
-        let durable = self
-            .persisted
-            .iter()
-            .any(|p| under_root(name, p) || under_root(p, name));
-        if !durable || self.overlaid.iter().any(|(n, _)| n == name) {
+    /// Before a transition overlays `name`: remember the bindings it would
+    /// replace (`name`, `ctx.<name>`, descendants; none when it adds a new
+    /// name), once per overlay window.  Every transition overlay is
+    /// snapshotted, not only one over a durable `set:` value (review r6 #2).
+    fn save_overlaid(&mut self, name: &str) {
+        if self.overlaid.iter().any(|(n, _)| n == name) {
             return;
         }
         let ctx_name = format!("ctx.{name}");
@@ -3417,9 +3416,10 @@ impl ExecutionContext {
         self.overlaid.push((name.to_string(), saved));
     }
 
-    /// The target completed: put back the durable bindings its transition
-    /// overlaid, latest overlay first so an earlier, wider one wins.
-    fn restore_durable(&mut self) {
+    /// The target completed: put back what its transition overlaid (and drop
+    /// the names it added), latest overlay first so an earlier, wider one
+    /// wins.
+    fn restore_overlaid(&mut self) {
         while let Some((name, saved)) = self.overlaid.pop() {
             clear_root(&mut self.variables, &name);
             clear_root(&mut self.variables, &format!("ctx.{name}"));
@@ -4070,9 +4070,9 @@ workflow:
         assert!(!ctx.persisted.contains("fresh"), "an arc `set:` is not durable");
 
         // The target completed.
-        ctx.set_step_result("fresh".into(), r#"{"ok":true}"#.into());
-        ctx.restore_durable();
+        ctx.restore_overlaid();
         ctx.immediate.clear();
+        ctx.set_step_result("fresh".into(), r#"{"ok":true}"#.into());
         assert!(guard(&ctx, "{{ mode == 'persisted' and ctx.mode == 'persisted' }}"));
         assert!(guard(&ctx, "{{ cfg.a == 1 }}"));
         assert!(!guard(&ctx, "{{ cfg.b }}") && !guard(&ctx, "{{ cfg.c }}"));
@@ -4080,6 +4080,46 @@ workflow:
             guard(&ctx, "{{ fresh.ok }}"),
             "the step result wins over the arc `set:`"
         );
+    }
+
+    /// noetl/cli#132 review r6 #2: every transition overlay ends when the
+    /// target completes, not only one over a durable `set:` value: a name
+    /// the transition replaced (a workload key, a step result's field) holds
+    /// its old value again and a name it added is unbound.
+    #[test]
+    fn transition_overlays_end_when_the_target_completes() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let guard = |ctx: &ExecutionContext, g: &str| runner.evaluate_guard(g, ctx).unwrap();
+        let mut ctx = ExecutionContext::new();
+        ctx.bind("flag", &serde_json::json!(true));
+        ctx.bind("ctx.flag", &serde_json::json!(true));
+        ctx.bind("cfg", &serde_json::json!({"a": 1}));
+        let mut args = HashMap::new();
+        args.insert("flag".to_string(), serde_json::json!(false));
+        args.insert("added".to_string(), serde_json::json!("arg"));
+        let t = Transition {
+            step: "next".into(),
+            args: Some(args),
+            set: vec![
+                ("ctx.cfg".into(), r#"{"b":2}"#.into()),
+                ("ctx.fresh".into(), "arc".into()),
+            ],
+        };
+        runner.apply_transition(&t, &mut ctx);
+        assert!(guard(
+            &ctx,
+            "{{ not flag and not ctx.flag and added and cfg.b and fresh }}"
+        ));
+        assert!(!guard(&ctx, "{{ cfg.a }}"));
+
+        // The target completed (its result is bound after the restore).
+        ctx.restore_overlaid();
+        ctx.immediate.clear();
+        ctx.set_step_result("next".into(), r#"{"ok":true}"#.into());
+        assert!(guard(&ctx, "{{ flag and ctx.flag and cfg.a == 1 and next.ok }}"));
+        assert!(!guard(&ctx, "{{ cfg.b }}"));
+        assert!(!guard(&ctx, "{{ added }}") && !guard(&ctx, "{{ fresh }}"));
+        assert!(!ctx.variables.contains_key("ctx.added") && !ctx.variables.contains_key("ctx.fresh"));
     }
 
     /// noetl/cli#132 review r3 #2: a top-level array result (a loop step's)
