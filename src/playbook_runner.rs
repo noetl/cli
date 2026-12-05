@@ -298,7 +298,9 @@ impl PlaybookRunner {
         // Load and parse playbook
         let content = fs::read_to_string(&self.playbook_path).context("Failed to read playbook file")?;
 
-        let playbook: Playbook = serde_yaml::from_str(&content).context("Failed to parse playbook YAML")?;
+        let mut raw: serde_yaml::Value = serde_yaml::from_str(&content).context("Failed to parse playbook YAML")?;
+        crate::playbook_compat::normalize_shell_command_alias(&mut raw)?;
+        let playbook: Playbook = serde_yaml::from_value(raw).context("Failed to parse playbook YAML")?;
 
         // Unroutable `next:` is an error; constructs this runtime ignores (or
         // the server rejects) are warnings, or errors in strict mode.  Runs for
