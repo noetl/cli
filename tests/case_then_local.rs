@@ -4,9 +4,9 @@
 //!   variant, match the case, route nowhere and suppress the step's own
 //!   `next:`, ending the branch silently.
 //! - `then: {next: ...}` keeps working, with one route or a list.
-//! - A scalar, an unknown key, a missing `next`, an empty list or `pipe` is
-//!   refused when the playbook loads, before any step runs, naming the step
-//!   and the case.  That holds at every depth of `then:` and `else:`: case
+//! - A scalar, an unknown key (on the case entry too), a missing `next`, an
+//!   empty list or `pipe` (`pipe: ~` included) is refused when the playbook
+//!   loads, before any step runs, naming the step and the case.  That holds at every depth of `then:` and `else:`: case
 //!   blocks are deprecated and local-only, so they are strict (unknown keys
 //!   are errors there, unlike the warnings elsewhere).
 //!
@@ -264,6 +264,11 @@ async fn empty_routes_and_pipe_are_refused_naming_step_and_case() {
             &["step 'route': case[1].then.next: an empty list routes nowhere"][..],
         ),
         (
+            "null-pipe",
+            "\n          next:\n            - step: done\n          pipe: ~\n",
+            &["step 'route': case[1].then.pipe: `pipe` needs the distributed runtime"][..],
+        ),
+        (
             "pipe",
             "\n          next:\n            - step: done\n          pipe:\n            kind: x\n",
             &[
@@ -463,6 +468,48 @@ async fn malformed_then_is_a_parse_error_at_its_path() {
         );
         std::fs::remove_dir_all(&dir).ok();
     }
+}
+
+/// Review r2: an unknown key on the case entry itself (`els:` beside `when`
+/// / `then`) used to be dropped by the flattened reading, so the fallback
+/// silently never ran.  It is a load-time error naming the step, the case
+/// index and the key.
+const ELS: &str = "\n          - step: done\n        els:\n          - step: done\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_key_on_a_case_entry_is_refused_naming_step_case_and_key() {
+    let dir = scratch("els");
+    let pb = playbook_with_bad_then(&dir, ELS);
+    let msg = run_err(pb.clone());
+    assert!(msg.contains("Failed to parse playbook YAML"), "{msg}");
+    assert!(msg.contains(&pb.display().to_string()), "{msg}");
+    assert!(msg.contains("workflow[1].case[1] (step 'route')"), "{msg}");
+    assert!(msg.contains("case entry: unknown key `els`"), "{msg}");
+    assert!(!dir.join("STARTED").exists(), "a step ran before the parse error");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Quiet (`--json`) silences warnings, not this error.
+#[test]
+fn an_unknown_case_entry_key_is_refused_when_quiet_too() {
+    let dir = scratch("els-quiet");
+    let pb = playbook_with_bad_then(&dir, ELS);
+    let out = Command::new(env!("CARGO_BIN_EXE_noetl"))
+        .args(["run", "-r", "local", "--json"])
+        .arg(&pb)
+        .env("HOME", &dir)
+        .env("NOETL_LOCAL_DIR", dir.join("local"))
+        .env_remove("NOETL_LOCAL_STRICT")
+        .output()
+        .expect("noetl binary runs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a playbook with `els:` ran:\n{stderr}");
+    assert!(
+        stderr.contains("workflow[1].case[1] (step 'route')") && stderr.contains("unknown key `els`"),
+        "{stderr}"
+    );
+    assert!(!dir.join("STARTED").exists(), "a step ran before the parse error");
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// Sub-playbooks load through the same path: a bad `then:` in the child is

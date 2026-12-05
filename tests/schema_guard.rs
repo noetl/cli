@@ -200,6 +200,15 @@ fn case_routes_are_closed_and_non_empty_all_the_way_down() {
         assert_eq!(def["required"], required, "{name}");
     }
 
+    // `args` is parsed as a map, so the schema must not accept `args: [1]` or
+    // `args: x` (review r2).  Null is the same as leaving it out.
+    let args = &defs["CaseStepRoute"]["properties"]["args"];
+    assert_eq!(
+        args["type"],
+        serde_json::json!(["object", "null"]),
+        "CaseStepRoute.args must be object-or-null: {args}"
+    );
+
     // The permissive `NextStep` model (a step's own `next:` stays lenient) is
     // not what the schema offers for case routes.
     assert!(

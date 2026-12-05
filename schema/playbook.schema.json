@@ -80,7 +80,7 @@
           "type": "object"
         }
       ],
-      "description": "Condition that can be either a simple template string or Rhai code.",
+      "description": "One entry of a step's `case:` list: one condition (`when`, or `rhai` /\n`when_rhai`), `then:` and an optional `else:`; no other keys.",
       "properties": {
         "else": {
           "description": "Routes taken when `when` is false (a non-empty list), read as strictly\nas `then:`.",
@@ -182,8 +182,13 @@
       "description": "A case route read strictly: `{step, when?, args?}` and nothing else.",
       "properties": {
         "args": {
+          "additionalProperties": true,
           "default": null,
-          "description": "Arguments handed to the target step."
+          "description": "Arguments handed to the target step.",
+          "type": [
+            "object",
+            "null"
+          ]
         },
         "step": {
           "description": "The step to route to.",
@@ -870,7 +875,7 @@
           "description": "Where the matched case routes: one route or a non-empty list."
         },
         "pipe": {
-          "description": "A distributed-runtime pipeline.  The local runtime refuses it when the\nplaybook loads."
+          "description": "A distributed-runtime pipeline.  The local runtime refuses it when the\nplaybook loads, `pipe: ~` included."
         }
       },
       "required": [

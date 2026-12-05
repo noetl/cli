@@ -166,15 +166,18 @@ still reported, because the server rejects it).
   names and `{step:}` targets, ...) is always a load-time error naming the
   step. So is a `next` target that names no step in the playbook; it is
   caught before any step runs.
-- Inside a `case:` (deprecated and local-only; the server rejects it), the
-  `then:` and `else:` blocks are **strict**, unlike the rest of the playbook
-  where unknown keys only warn. An unknown key in a route at any depth (e.g.
-  `then: [{step: deploy, whne: ...}]`), a legacy `{then: [...]}` route without
-  `when`, an empty list (`then: []`, `then: {next: []}`, `then: [{next: []}]`,
-  `else: []`) or a `pipe` is a load-time error naming the step, the case index
-  and the path inside it, before any step runs. The JSON schema matches
+- A `case:` (deprecated and local-only; the server rejects it) is **strict**,
+  unlike the rest of the playbook where unknown keys only warn. An unknown key
+  on a case entry (e.g. `els:` beside `when` / `then`), two conditions on one
+  entry (`when` and `rhai`), an unknown key in a `then:` / `else:` route at any
+  depth (e.g. `then: [{step: deploy, whne: ...}]`), a legacy `{then: [...]}`
+  route without `when`, an empty list (`then: []`, `then: {next: []}`,
+  `then: [{next: []}]`, `else: []`) or a `pipe` (even `pipe: ~`) is a
+  load-time error naming the step, the case index and the key or path, before
+  any step runs, in quiet mode too. The JSON schema matches for the routes
   (`additionalProperties: false` and `minItems: 1` on every case route and
-  list).
+  list, `args` an object); the case entry itself stays open there because its
+  condition is a flattened `when` / `rhai` choice.
 - A bare `next: step_name` routes to that step, and `next: [a, b]` goes to
   both, as on the server. Locally, though, fan-out (a list of names, or an
   inclusive list of targets or arcs) runs the targets one after another in
