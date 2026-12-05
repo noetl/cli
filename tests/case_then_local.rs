@@ -4,11 +4,15 @@
 //!   variant, match the case, route nowhere and suppress the step's own
 //!   `next:`, ending the branch silently.
 //! - `then: {next: ...}` keeps working, with one route or a list.
-//! - A scalar, an unknown key (on the case entry too), a missing `next`, an
-//!   empty list or `pipe` (`pipe: ~` included) is refused when the playbook
-//!   loads, before any step runs, naming the step and the case.  That holds at every depth of `then:` and `else:`: case
-//!   blocks are deprecated and local-only, so they are strict (unknown keys
-//!   are errors there, unlike the warnings elsewhere).
+//! - A scalar, a wrong type, a missing `next` / `when`, an empty list, a
+//!   `pipe` (`pipe: ~` included) or a route to a step the playbook does not
+//!   have is refused when the playbook loads, before any step runs, naming
+//!   the step and the case.  That holds at every depth of `then:` and
+//!   `else:`.
+//! - An unknown key (on the case entry or in any route) follows the
+//!   playbook-wide policy (owner decision: warnings until 7.0.0): a
+//!   `warning[dialect]:` naming its path, an error before any step runs under
+//!   `--strict` / `NOETL_LOCAL_STRICT=1`.
 //!
 //! `case:` itself stays deprecated (the dialect warning from the previous
 //! change); these tests run quiet unless they assert on stderr.
@@ -90,6 +94,32 @@ fn run_err(path: PathBuf) -> String {
         .run()
         .expect_err("playbook must not load");
     format!("{err:#}")
+}
+
+fn run_strict_err(path: PathBuf) -> String {
+    let err = PlaybookRunner::new(path)
+        .with_quiet(true)
+        .with_strict(true)
+        .run()
+        .expect_err("strict mode must refuse the playbook");
+    format!("{err:#}")
+}
+
+/// Run the `noetl` binary (`run -r local <extra> <pb>`), never strict from
+/// the environment unless `strict_env`.
+fn run_bin(dir: &Path, pb: &Path, extra: &[&str], strict_env: bool) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_noetl"));
+    cmd.args(["run", "-r", "local"])
+        .args(extra)
+        .arg(pb)
+        .env("HOME", dir)
+        .env("NOETL_LOCAL_DIR", dir.join("local"));
+    if strict_env {
+        cmd.env("NOETL_LOCAL_STRICT", "1");
+    } else {
+        cmd.env_remove("NOETL_LOCAL_STRICT");
+    }
+    cmd.output().expect("noetl binary runs")
 }
 
 fn steps(names: &[&str]) -> Vec<String> {
@@ -321,51 +351,159 @@ async fn every_problem_is_listed_and_counted_not_just_the_first() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Regression (review of plan issue #5): `then: [{step: done, whne: ...}]`
-/// used to drop the misspelt `when`, leaving an unconditional route that ran
-/// `done`.  A typo beside a valid `step` is a parse error, at any depth and in
-/// `else:` too, before any step runs.
+/// Typos beside a valid `step`, at every depth and in `else:`.  Each is a
+/// `then_yaml` for [`playbook_with_bad_then`] and the path the dialect check
+/// reports.
+const TYPOS: &[(&str, &str, &str)] = &[
+    (
+        "whne",
+        "\n          - step: done\n            whne: \"{{ false }}\"\n",
+        "case[1].then[0].whne",
+    ),
+    (
+        "whne-next-map",
+        "\n          next:\n            step: done\n            whne: \"{{ false }}\"\n",
+        "case[1].then.next.whne",
+    ),
+    (
+        "whne-nested",
+        "\n          - next:\n              - step: done\n                whne: \"{{ false }}\"\n",
+        "case[1].then[0].next[0].whne",
+    ),
+    (
+        "whne-else",
+        "\n          - step: done\n        else:\n          - step: done\n            whne: x\n",
+        "case[1].else[0].whne",
+    ),
+    (
+        "then-map-extra",
+        "\n          next: [{step: done}]\n          foo: 1\n",
+        "case[1].then.foo",
+    ),
+];
+
+/// Owner decision (unknown keys warn until 7.0.0), review r3: a typo beside
+/// a valid `step` (`then: [{step: done, whne: ...}]`) is ignored by the
+/// local parser, so the route is unconditional; it is a `warning[dialect]:`
+/// naming the step and the path, and the playbook runs.
+#[test]
+fn a_typo_beside_a_valid_step_is_a_warning_naming_its_path() {
+    for (case, then_yaml, path) in TYPOS {
+        let dir = scratch(case);
+        let pb = playbook_with_bad_then(&dir, then_yaml);
+        let out = run_bin(&dir, &pb, &[], false);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{case}: run failed:\n{stderr}");
+        let line = stderr
+            .lines()
+            .find(|l| l.contains(&format!("unknown key `{path}`")))
+            .unwrap_or_else(|| panic!("{case}: no warning for `{path}` in:\n{stderr}"));
+        assert!(line.starts_with("warning[dialect]:"), "{case}: {line}");
+        assert!(line.contains("step 'route'"), "{case}: {line}");
+        assert!(line.contains("ignored by the local runtime"), "{case}: {line}");
+        assert!(dir.join("DONE").exists(), "{case}: the route did not run");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// The same typos are refused under `--strict` (and `NOETL_LOCAL_STRICT=1`)
+/// before any step runs, so the unconditional route never fires.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_typo_beside_a_valid_step_is_refused_before_any_side_effect() {
+async fn a_typo_beside_a_valid_step_is_refused_under_strict_before_any_side_effect() {
+    for (case, then_yaml, path) in TYPOS {
+        let dir = scratch(case);
+        let pb = playbook_with_bad_then(&dir, then_yaml);
+        let msg = run_strict_err(pb.clone());
+        assert!(msg.contains("error[dialect]:"), "{case}: {msg}");
+        assert!(msg.contains(&pb.display().to_string()), "{case}: {msg}");
+        assert!(
+            msg.contains(&format!("step 'route': unknown key `{path}`")),
+            "{case}: missing `{path}` in: {msg}"
+        );
+        assert!(!dir.join("STARTED").exists(), "{case}: a step ran before the error");
+        assert!(!dir.join("DONE").exists(), "{case}: the typo'd route ran");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// Shape errors are not dialect warnings: a legacy `{then: [...]}` route
+/// without `when` never runs, and is a parse error in every mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_then_route_without_when_is_refused_before_any_side_effect() {
+    let dir = scratch("then-without-when");
+    let pb = playbook_with_bad_then(&dir, "\n          - then:\n              - step: done\n");
+    let msg = run_err(pb.clone());
+    assert!(msg.contains("Failed to parse playbook YAML"), "{msg}");
+    assert!(msg.contains("workflow[1].case[1] (step 'route')"), "{msg}");
+    assert!(msg.contains("then[0]: missing field `when`"), "{msg}");
+    assert!(!dir.join("STARTED").exists(), "a step ran before the error");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Review r3: a case route to a step the playbook does not have used to pass
+/// loading, let earlier steps run (side effects included) and fail only when
+/// the case matched.  Every case target, at every depth and in `else:`, is
+/// checked against the workflow's step names before any step runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_case_route_to_an_unknown_step_is_refused_before_any_side_effect() {
     for (case, then_yaml, needle) in [
         (
-            "whne",
-            "\n          - step: done\n            whne: \"{{ false }}\"\n",
-            "then[0]: unknown field `whne`",
+            "list",
+            "\n          - step: typo\n",
+            "step 'route': case[1].then[0]: references unknown step 'typo'",
         ),
         (
-            "whne-next-map",
-            "\n          next:\n            step: done\n            whne: \"{{ false }}\"\n",
-            "then.next: unknown field `whne`",
+            "next-map-one",
+            "\n          next:\n            step: typo\n",
+            "step 'route': case[1].then.next: references unknown step 'typo'",
         ),
         (
-            "whne-nested",
-            "\n          - next:\n              - step: done\n                whne: \"{{ false }}\"\n",
-            "then[0].next[0]: unknown field `whne`",
+            "next-map-list",
+            "\n          next:\n            - step: done\n            - step: typo\n",
+            "step 'route': case[1].then.next[1]: references unknown step 'typo'",
         ),
         (
-            "whne-else",
-            "\n          - step: done\n        else:\n          - step: done\n            whne: x\n",
-            "else[0]: unknown field `whne`",
+            "nested-conditional",
+            "\n          - when: \"{{ true }}\"\n            then:\n              - next:\n                  - step: typo\n",
+            "step 'route': case[1].then[0].then[0].next[0]: references unknown step 'typo'",
         ),
         (
-            "then-without-when",
-            "\n          - then:\n              - step: done\n",
-            "then[0]: missing field `when`",
+            "else",
+            "\n          - step: done\n        else:\n          - step: typo\n",
+            "step 'route': case[1].else[0]: references unknown step 'typo'",
         ),
     ] {
         let dir = scratch(case);
         let pb = playbook_with_bad_then(&dir, then_yaml);
         let msg = run_err(pb.clone());
-        assert!(msg.contains("Failed to parse playbook YAML"), "{case}: {msg}");
         assert!(msg.contains(&pb.display().to_string()), "{case}: {msg}");
-        assert!(msg.contains("workflow[1].case[1]"), "{case}: no path in: {msg}");
-        assert!(msg.contains("(step 'route')"), "{case}: no step name in: {msg}");
+        assert!(msg.contains(": 1 problem(s) in case"), "{case}: {msg}");
         assert!(msg.contains(needle), "{case}: missing `{needle}` in: {msg}");
-        assert!(!dir.join("STARTED").exists(), "{case}: a step ran before the error");
-        assert!(!dir.join("DONE").exists(), "{case}: the typo'd route ran");
+        assert!(
+            !dir.join("STARTED").exists(),
+            "{case}: the earlier step ran before the unknown target was refused"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    // The unmatched case (case[0], `when: false`) is checked too: a typo
+    // there would otherwise surface only on the run where it matches.
+    let dir = scratch("unmatched-typo");
+    let mut yaml = header("case_then_unknown_unmatched", &dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str("    case:\n      - when: \"{{ false }}\"\n        then:\n          - step: typo\n");
+    yaml.push_str("    next: done\n  - step: done\n");
+    yaml.push_str(&touch("DONE"));
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+    let msg = run_err(pb);
+    assert!(
+        msg.contains("step 'start': case[0].then[0]: references unknown step 'typo'"),
+        "{msg}"
+    );
+    assert!(!dir.join("STARTED").exists(), "a step ran before the error");
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// Empty lists nested under a case route nowhere just like a top-level
@@ -440,11 +578,16 @@ async fn valid_nested_case_routes_still_route() {
 async fn malformed_then_is_a_parse_error_at_its_path() {
     for (case, then_yaml, needle) in [
         ("scalar", " done\n", "must be a list of routes or a `{next: ...}` map"),
-        ("unknown-key", "\n          foo: 1\n", "unknown field `foo`"),
+        ("unknown-key", "\n          foo: 1\n", "missing field `next`"),
         (
             "typo",
             "\n          nxt:\n            - step: done\n",
-            "unknown field `nxt`",
+            "missing field `next`",
+        ),
+        (
+            "two-conditions",
+            "\n          - step: done\n        rhai: \"true\"\n",
+            "`when` and `rhai` together",
         ),
         (
             "missing-next",
@@ -470,46 +613,60 @@ async fn malformed_then_is_a_parse_error_at_its_path() {
     }
 }
 
-/// Review r2: an unknown key on the case entry itself (`els:` beside `when`
-/// / `then`) used to be dropped by the flattened reading, so the fallback
-/// silently never ran.  It is a load-time error naming the step, the case
-/// index and the key.
+/// Review r2/r3: an unknown key on the case entry itself (`els:` beside
+/// `when` / `then`) used to be dropped without a word, so the fallback never
+/// ran.  It is a `warning[dialect]:` naming the step and `case[1].els`, and
+/// an error before any step runs under `--strict` / `NOETL_LOCAL_STRICT=1`.
 const ELS: &str = "\n          - step: done\n        els:\n          - step: done\n";
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unknown_key_on_a_case_entry_is_refused_naming_step_case_and_key() {
+#[test]
+fn an_unknown_key_on_a_case_entry_is_a_warning_naming_step_and_path() {
     let dir = scratch("els");
     let pb = playbook_with_bad_then(&dir, ELS);
-    let msg = run_err(pb.clone());
-    assert!(msg.contains("Failed to parse playbook YAML"), "{msg}");
-    assert!(msg.contains(&pb.display().to_string()), "{msg}");
-    assert!(msg.contains("workflow[1].case[1] (step 'route')"), "{msg}");
-    assert!(msg.contains("case entry: unknown key `els`"), "{msg}");
-    assert!(!dir.join("STARTED").exists(), "a step ran before the parse error");
+    let out = run_bin(&dir, &pb, &[], false);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run failed:\n{stderr}");
+    assert!(
+        stderr.lines().any(|l| l.starts_with("warning[dialect]:")
+            && l.contains(&pb.display().to_string())
+            && l.contains("step 'route': unknown key `case[1].els`")),
+        "{stderr}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Quiet (`--json`) silences warnings, not this error.
+/// Quiet (`--json`) silences the warning; strict refuses it, quiet or not,
+/// from the flag and from the environment.
 #[test]
-fn an_unknown_case_entry_key_is_refused_when_quiet_too() {
+fn an_unknown_case_entry_key_is_silent_when_quiet_and_refused_when_strict() {
     let dir = scratch("els-quiet");
     let pb = playbook_with_bad_then(&dir, ELS);
-    let out = Command::new(env!("CARGO_BIN_EXE_noetl"))
-        .args(["run", "-r", "local", "--json"])
-        .arg(&pb)
-        .env("HOME", &dir)
-        .env("NOETL_LOCAL_DIR", dir.join("local"))
-        .env_remove("NOETL_LOCAL_STRICT")
-        .output()
-        .expect("noetl binary runs");
+    let out = run_bin(&dir, &pb, &["--json"], false);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "a playbook with `els:` ran:\n{stderr}");
-    assert!(
-        stderr.contains("workflow[1].case[1] (step 'route')") && stderr.contains("unknown key `els`"),
-        "{stderr}"
-    );
-    assert!(!dir.join("STARTED").exists(), "a step ran before the parse error");
+    assert!(out.status.success(), "quiet run failed:\n{stderr}");
+    assert!(!stderr.contains("warning[dialect]"), "quiet run warned:\n{stderr}");
     std::fs::remove_dir_all(&dir).ok();
+
+    for (case, extra, env) in [
+        ("flag", &["--strict"][..], false),
+        ("flag-json", &["--strict", "--json"][..], false),
+        ("env-json", &["--json"][..], true),
+    ] {
+        let dir = scratch(&format!("els-strict-{case}"));
+        let pb = playbook_with_bad_then(&dir, ELS);
+        let out = run_bin(&dir, &pb, extra, env);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{case}: strict ran a playbook with `els:`:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("error[dialect]:") && stderr.contains("step 'route': unknown key `case[1].els`"),
+            "{case}: {stderr}"
+        );
+        assert!(!dir.join("STARTED").exists(), "{case}: a step ran before the error");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 /// Sub-playbooks load through the same path: a bad `then:` in the child is

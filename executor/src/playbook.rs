@@ -16,8 +16,8 @@
 //! - [`NextFormat`] + impl — v10 router AND legacy array routing
 //!   normalisation.
 //! - [`CaseCondition`], [`ThenBlock`], [`SingleThen`], [`OneOrMany`],
-//!   [`CaseStepRoute`], [`WhenCondition`] — conditional routing (strict
-//!   under `case:`).
+//!   [`CaseStepRoute`], [`WhenCondition`] — conditional routing (typed
+//!   under `case:`; unknown keys there are ignored and reported by the CLI).
 //! - [`SinkTarget`], [`SinkFormat`], [`AuthConfig`] — tool support
 //!   types.
 //!
@@ -503,22 +503,52 @@ impl<T> OneOrMany<T> {
     }
 }
 
-// `case:` is deprecated and local-only (the server rejects it outright), so
-// the server's "unknown keys are warnings" policy does not reach inside it.
-// The case entry itself (see [`CaseCondition`]) and everything under a case
-// `then:` / `else:` is STRICT: an unknown key, a
-// missing required key or a scalar where a route belongs is a parse error that
-// names its path, because a typo beside a valid `step` (`{step: deploy, whne:
-// ...}`) would otherwise drop the condition and route unconditionally.
+// `case:` is deprecated and local-only (the server rejects it outright).  The
+// case entry (see [`CaseCondition`]) and everything under a case `then:` /
+// `else:` is read by SHAPE: a missing required key, a scalar where a route
+// belongs, a wrong type or two conditions on one entry is a parse error that
+// names its path.  Unknown keys follow the playbook-wide policy (owner
+// decision: warnings until 7.0.0): the parser ignores them, and the CLI's
+// dialect check reports each one with its path as a `warning[dialect]:`, an
+// error under `--strict` / `NOETL_LOCAL_STRICT=1`.  The key sets are public
+// ([`CASE_ENTRY_KEYS`] and friends) so that check and this parser agree.
 //
 // The routes are stored as [`NextStep`], which the runner already executes,
-// but they are read through the strict shapes below instead of `NextStep`'s
+// but they are read through the shapes below instead of `NextStep`'s
 // permissive untagged `Deserialize`, which stays as it is for a step's own
-// `next:`.  The `Case*` types are the schema of that strict reading.
+// `next:`.  The `Case*` types are the schema of that reading.
 
-/// A case route read strictly: `{step, when?, args?}` and nothing else.
+/// Keys of a `case:` entry ([`CaseCondition`]).  Any other key is ignored and
+/// reported as a dialect warning.
+pub const CASE_ENTRY_KEYS: &[&str] = &["when", "rhai", "when_rhai", "then", "else"];
+/// Keys of the map form of a case `then:` ([`SingleThen`]).
+pub const CASE_THEN_MAP_KEYS: &[&str] = &["next", "pipe"];
+/// Keys of a case route with `step` ([`CaseStepRoute`]).
+pub const CASE_STEP_ROUTE_KEYS: &[&str] = &["step", "when", "args"];
+/// Keys of a legacy `{when, then: [...]}` case route (no `step`).
+pub const CASE_CONDITIONAL_ROUTE_KEYS: &[&str] = &["when", "then"];
+/// Keys of a legacy `{next: [...]}` case route (no `step`, no `then`).
+pub const CASE_NEXT_ROUTE_KEYS: &[&str] = &["next"];
+
+/// The key set that applies to a case route map.  A route is classified by
+/// key presence, `step` first, then `then`, then `next` (the order the parser
+/// uses); `None` when it has none of them, which the parser refuses.
+pub fn case_route_keys(route: &serde_yaml::Mapping) -> Option<&'static [&'static str]> {
+    let has = |key: &str| route.contains_key(serde_yaml::Value::from(key));
+    if has("step") {
+        Some(CASE_STEP_ROUTE_KEYS)
+    } else if has("then") {
+        Some(CASE_CONDITIONAL_ROUTE_KEYS)
+    } else if has("next") {
+        Some(CASE_NEXT_ROUTE_KEYS)
+    } else {
+        None
+    }
+}
+
+/// A case route: `{step, when?, args?}`.  Other keys are ignored (and
+/// reported by the CLI's dialect check).
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct CaseStepRoute {
     /// The step to route to.
@@ -552,7 +582,6 @@ pub enum CaseRoute {
 /// Schema of a legacy conditional route inside a case block.
 #[cfg(feature = "json-schema")]
 #[derive(schemars::JsonSchema)]
-#[schemars(deny_unknown_fields)]
 #[allow(dead_code)]
 pub struct CaseConditionalRoute {
     /// The condition; without it the routes below would never run.
@@ -565,7 +594,6 @@ pub struct CaseConditionalRoute {
 /// Schema of a legacy `{next: [...]}` route inside a case block.
 #[cfg(feature = "json-schema")]
 #[derive(schemars::JsonSchema)]
-#[schemars(deny_unknown_fields)]
 #[allow(dead_code)]
 pub struct CaseNextRoute {
     /// The routes (at least one).
@@ -585,19 +613,18 @@ pub enum CaseNext {
     One(CaseRoute),
 }
 
-/// Read one case route strictly.  `at` is its path inside the case
-/// (`then[0]`, `else[1].then[0]`, ...), used in every error.
+/// Read one case route by shape.  `at` is its path inside the case
+/// (`then[0]`, `else[1].then[0]`, ...), used in every error.  Unknown keys are
+/// ignored here; the CLI reports them (see [`case_route_keys`]).
 fn case_route(value: serde_yaml::Value, at: &str) -> Result<NextStep, String> {
     use serde_yaml::Value;
 
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Conditional {
         when: String,
         then: Value,
     }
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Next {
         next: Value,
     }
@@ -608,23 +635,23 @@ fn case_route(value: serde_yaml::Value, at: &str) -> Result<NextStep, String> {
             describe_yaml(&value)
         ));
     };
-    let has = |key: &str| map.contains_key(Value::from(key));
-    let strict = |e: serde_yaml::Error| format!("{at}: {e}");
-    if has("step") {
-        let r: CaseStepRoute = serde_yaml::from_value(value).map_err(strict)?;
+    let err = |e: serde_yaml::Error| format!("{at}: {e}");
+    let keys = case_route_keys(map);
+    if keys == Some(CASE_STEP_ROUTE_KEYS) {
+        let r: CaseStepRoute = serde_yaml::from_value(value).map_err(err)?;
         Ok(NextStep::Canonical {
             step: r.step,
             when_condition: r.when,
             args: r.args,
         })
-    } else if has("then") {
-        let r: Conditional = serde_yaml::from_value(value).map_err(strict)?;
+    } else if keys == Some(CASE_CONDITIONAL_ROUTE_KEYS) {
+        let r: Conditional = serde_yaml::from_value(value).map_err(err)?;
         Ok(NextStep::Conditional {
             when: Some(r.when),
             then: case_routes(r.then, &format!("{at}.then"))?,
         })
-    } else if has("next") {
-        let r: Next = serde_yaml::from_value(value).map_err(strict)?;
+    } else if keys == Some(CASE_NEXT_ROUTE_KEYS) {
+        let r: Next = serde_yaml::from_value(value).map_err(err)?;
         Ok(NextStep::NextAction {
             next: case_routes(r.next, &format!("{at}.next"))?,
         })
@@ -644,7 +671,7 @@ fn case_route(value: serde_yaml::Value, at: &str) -> Result<NextStep, String> {
     }
 }
 
-/// Read a list of case routes strictly (see [`case_route`]).
+/// Read a list of case routes (see [`case_route`]).
 fn case_routes(value: serde_yaml::Value, at: &str) -> Result<Vec<NextStep>, String> {
     match value {
         serde_yaml::Value::Sequence(items) => items
@@ -656,7 +683,7 @@ fn case_routes(value: serde_yaml::Value, at: &str) -> Result<Vec<NextStep>, Stri
     }
 }
 
-/// `else:` of a case, read strictly; `else: ~` is the same as no `else`.
+/// `else:` of a case, read like `then:`; `else: ~` is the same as no `else`.
 fn de_case_else<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<NextStep>>, D::Error> {
     match serde_yaml::Value::deserialize(deserializer)? {
         serde_yaml::Value::Null => Ok(None),
@@ -668,12 +695,11 @@ fn de_case_else<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Opt
 
 /// The map form of a case `then:` block: `then: {next: ...}`.
 ///
-/// `next` is required and unknown keys are refused, here and in every route
-/// below it, so a typo or a scalar fails when the playbook loads instead of
-/// matching the case and routing nowhere (or everywhere).
+/// `next` is required, here and in every route below it, so a scalar or a
+/// missing `next` fails when the playbook loads instead of matching the case
+/// and routing nowhere.  Unknown keys are ignored and reported by the CLI.
 #[derive(Debug)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "json-schema", schemars(deny_unknown_fields))]
 pub struct SingleThen {
     /// Where the matched case routes: one route or a non-empty list.
     #[cfg_attr(feature = "json-schema", schemars(with = "CaseNext"))]
@@ -708,7 +734,6 @@ impl<'de> Deserialize<'de> for ThenBlock {
         use serde_yaml::Value;
 
         #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
         struct Map {
             next: Value,
             // Key presence, not value: `pipe: ~` is `Some(Null)` and is
@@ -748,22 +773,22 @@ impl<'de> Deserialize<'de> for ThenBlock {
     }
 }
 
-// Read strictly, like the routes below it: any other key (`els:` beside
-// `when` / `then`) or two conditions at once is a load-time error naming the
-// key, because the derived reading (a flattened condition) dropped it and
-// changed the routing without a word.
-/// One entry of a step's `case:` list: one condition (`when`, or `rhai` /
-/// `when_rhai`), `then:` and an optional `else:`; no other keys.
-// Deserialized by hand (below), so the field attributes are schemars-only and
-// describe the same shape the derived reading had.
+// Two conditions at once is a load-time error: the derived reading (a
+// flattened untagged condition) silently picked one.  Any other key (`els:`
+// beside `when` / `then`) is ignored here and reported by the CLI's dialect
+// check, with its path, as a warning (an error under `--strict`).
+/// One entry of a step's `case:` list: exactly one condition (`when`, `rhai`
+/// or its alias `when_rhai`), `then:` and an optional `else:`.  Other keys
+/// are ignored, and the CLI reports them as dialect warnings.
+// Deserialized by hand (below), so the field attributes are schemars-only.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug)]
 pub struct CaseCondition {
-    #[cfg_attr(feature = "json-schema", schemars(flatten))]
+    #[cfg_attr(feature = "json-schema", schemars(flatten, with = "CaseWhenSchema"))]
     pub when: WhenCondition,
     pub then: ThenBlock,
-    /// Routes taken when `when` is false (a non-empty list), read as strictly
-    /// as `then:`.
+    /// Routes taken when the condition is false (a non-empty list), read like
+    /// `then:`.
     #[cfg_attr(
         feature = "json-schema",
         schemars(rename = "else", default, with = "Option<Vec<CaseRoute>>", length(min = 1))
@@ -795,7 +820,6 @@ impl TryFrom<serde_yaml::Value> for CaseCondition {
             else_steps: Option<Vec<NextStep>>,
         }
 
-        const KEYS: &[&str] = &["when", "rhai", "when_rhai", "then", "else"];
         const ALLOWED: &str = "`when` (or `rhai`), `then` and `else`";
 
         let Value::Mapping(map) = &value else {
@@ -804,36 +828,77 @@ impl TryFrom<serde_yaml::Value> for CaseCondition {
                 describe_yaml(&value)
             ));
         };
-        let unknown: Vec<String> = map
-            .keys()
-            .filter(|k| !k.as_str().is_some_and(|k| KEYS.contains(&k)))
-            .map(|k| k.as_str().map_or_else(|| describe_yaml(k), |s| format!("`{s}`")))
-            .collect();
-        if !unknown.is_empty() {
-            let (noun, list) = match unknown.as_slice() {
-                [one] => ("key", one.clone()),
-                many => ("keys", many.join(", ")),
-            };
-            return Err(format!(
-                "case entry: unknown {noun} {list}; a case entry takes {ALLOWED} \
-                 (case is strict: an unknown key would otherwise be dropped and change the routing)"
-            ));
-        }
+        // Unknown keys are not refused here: the CLI's dialect check reports
+        // them against `CASE_ENTRY_KEYS` (a warning, an error under strict).
         let conditions: Vec<&str> = ["when", "rhai", "when_rhai"]
             .into_iter()
             .filter(|k| map.contains_key(Value::from(*k)))
             .collect();
-        if conditions.len() > 1 {
-            return Err(format!(
-                "case entry: `{}` together; give exactly one condition",
-                conditions.join("` and `")
-            ));
+        match conditions.as_slice() {
+            [] => {
+                return Err(format!(
+                    "case entry: needs a condition: `when`, `rhai` or `when_rhai` (keys: {})",
+                    map.keys()
+                        .map(|k| k.as_str().map_or_else(|| describe_yaml(k), |s| format!("`{s}`")))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            }
+            [one] => {
+                if let Some(v) = map.get(Value::from(*one)).filter(|v| !v.is_string()) {
+                    return Err(format!(
+                        "case entry: `{one}` must be a string, got {}",
+                        describe_yaml(v)
+                    ));
+                }
+            }
+            many => {
+                return Err(format!(
+                    "case entry: `{}` together; give exactly one condition",
+                    many.join("` and `")
+                ))
+            }
         }
         let raw: Raw = serde_yaml::from_value(value).map_err(|e| e.to_string())?;
         Ok(CaseCondition {
             when: raw.when,
             then: raw.then,
             else_steps: raw.else_steps,
+        })
+    }
+}
+
+/// Schema of a case entry's condition: exactly one of `when`, `rhai` or
+/// `when_rhai` (an alias of `rhai`), the rule the parser applies.  `oneOf`,
+/// so an entry with two conditions does not validate.
+#[cfg(feature = "json-schema")]
+struct CaseWhenSchema;
+
+#[cfg(feature = "json-schema")]
+impl schemars::JsonSchema for CaseWhenSchema {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "CaseWhen".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let branch = |key: &str, description: &str| {
+            serde_json::json!({
+                "type": "object",
+                "description": description,
+                "properties": { key: { "type": "string" } },
+                "required": [key],
+            })
+        };
+        schemars::json_schema!({
+            "oneOf": [
+                branch("when", "Simple template string condition (Jinja2-style)."),
+                branch("rhai", "Rhai expression for complex conditions."),
+                branch("when_rhai", "Alias of `rhai`."),
+            ]
         })
     }
 }
@@ -1966,8 +2031,8 @@ mod then_block_tests {
             ),
             ("42", "got the number 42"),
             ("~", "got null"),
-            ("{foo: 1}", "unknown field `foo`"),
-            ("{next: [{step: a}], foo: 1}", "unknown field `foo`"),
+            ("{foo: 1}", "missing field `next`"),
+            ("{nxt: [{step: a}]}", "missing field `next`"),
             ("{}", "missing field `next`"),
             ("{pipe: {kind: x}}", "missing field `next`"),
             ("[{bogus: 1}]", "`then:` list"),
@@ -1978,31 +2043,45 @@ mod then_block_tests {
         }
     }
 
-    /// A typo beside a valid `step` used to be dropped by `NextStep`'s
-    /// permissive reading, leaving an unconditional route.
+    /// Unknown keys inside a case block are ignored by the parser (the CLI's
+    /// dialect check reports them, with their path, as warnings; errors
+    /// under strict).  The known keys beside them are still read.
     #[test]
-    fn a_typo_beside_a_valid_step_is_refused_at_every_depth() {
+    fn unknown_route_keys_are_ignored_at_every_depth() {
+        for yaml in [
+            "[{step: a, whne: '{{ false }}'}]",
+            "{next: {step: a, whne: x}}",
+            "{next: [{step: a}], foo: 1}",
+            "{next: [{step: a}, {step: b, wen: x}]}",
+            "[{next: [{step: a, whne: x}]}]",
+            "[{when: x, then: [{step: a, whne: y}]}]",
+            "[{when: x, then: [{step: a}], els: []}]",
+            "[{next: [{step: a}], pipe: x}]",
+        ] {
+            then(yaml).unwrap_or_else(|e| panic!("{yaml}: {e}"));
+        }
+        // The misspelt `when` is dropped, so the route is unconditional: that
+        // is what the warning says.
+        let ThenBlock::List(routes) = then("[{step: a, whne: x, when: y}]").unwrap() else {
+            panic!("a sequence must be List")
+        };
+        assert!(matches!(
+            &routes[0],
+            NextStep::Canonical { step, when_condition: Some(w), .. } if step == "a" && w == "y"
+        ));
+    }
+
+    /// Shape errors stay errors at every depth.
+    #[test]
+    fn malformed_routes_fail_to_parse_at_every_depth() {
         for (yaml, needle) in [
-            ("[{step: a, whne: '{{ false }}'}]", "then[0]: unknown field `whne`"),
-            ("{next: {step: a, whne: x}}", "then.next: unknown field `whne`"),
-            (
-                "{next: [{step: a}, {step: b, wen: x}]}",
-                "then.next[1]: unknown field `wen`",
-            ),
-            (
-                "[{next: [{step: a, whne: x}]}]",
-                "then[0].next[0]: unknown field `whne`",
-            ),
-            (
-                "[{when: x, then: [{step: a, whne: y}]}]",
-                "then[0].then[0]: unknown field `whne`",
-            ),
-            (
-                "[{when: x, then: [{step: a}], els: []}]",
-                "then[0]: unknown field `els`",
-            ),
-            ("[{next: [{step: a}], pipe: x}]", "then[0]: unknown field `pipe`"),
             ("[{then: [{step: a}]}]", "then[0]: missing field `when`"),
+            ("[{step: 1}]", "then[0]: invalid type"),
+            ("[{step: a, args: [1]}]", "then[0]: invalid type"),
+            (
+                "[{when: x, then: [{step: a, when: [1]}]}]",
+                "then[0].then[0]: invalid type",
+            ),
             (
                 "[{}]",
                 "then[0]: a route needs `step`, `when` + `then`, or `next`; got an empty map",
@@ -2034,35 +2113,57 @@ mod then_block_tests {
     }
 
     #[test]
-    fn else_is_read_as_strictly_as_then() {
+    fn else_is_read_like_then() {
         let ok: CaseCondition =
             serde_yaml::from_str("when: x\nthen: [{step: a}]\nelse: [{step: b, when: y}]\n").unwrap();
         assert!(matches!(ok.else_steps.as_deref(), Some([NextStep::Canonical { .. }])));
         let none: CaseCondition = serde_yaml::from_str("when: x\nthen: [{step: a}]\nelse: ~\n").unwrap();
         assert!(none.else_steps.is_none());
-        let err = serde_yaml::from_str::<CaseCondition>("when: x\nthen: [{step: a}]\nelse: [{step: b, whne: y}]\n")
-            .unwrap_err();
-        assert!(err.to_string().contains("else[0]: unknown field `whne`"), "{err}");
+        let typo: CaseCondition =
+            serde_yaml::from_str("when: x\nthen: [{step: a}]\nelse: [{step: b, whne: y}]\n").unwrap();
+        assert!(matches!(
+            typo.else_steps.as_deref(),
+            Some([NextStep::Canonical {
+                when_condition: None,
+                ..
+            }])
+        ));
+        let err = serde_yaml::from_str::<CaseCondition>("when: x\nthen: [{step: a}]\nelse: [done]\n").unwrap_err();
+        assert!(err.to_string().contains("else[0]: a route must be a map"), "{err}");
     }
 
-    /// Review r2: `els:` beside `when` / `then` was dropped by the flattened
-    /// reading, so the fallback silently never ran.
+    /// Owner decision (unknown keys warn until 7.0.0): `els:` beside `when` /
+    /// `then` parses and is ignored here; the CLI's dialect check reports it.
+    /// Shape errors on the entry are still refused.
     #[test]
-    fn unknown_keys_on_a_case_entry_are_refused() {
+    fn case_entry_unknown_keys_parse_and_shape_errors_do_not() {
+        for yaml in [
+            "when: x\nthen: [{step: a}]\nels: [{step: b}]\n",
+            "when: x\nthen: [{step: a}]\nfoo: 1\nbar: 2\n",
+            "when: x\nthen: [{step: a}]\nelse: [{step: b}]\n",
+            "rhai: 'true'\nthen: [{step: a}]\n",
+            "when_rhai: 'true'\nthen: [{step: a}]\n",
+        ] {
+            serde_yaml::from_str::<CaseCondition>(yaml).unwrap_or_else(|e| panic!("{yaml}: {e}"));
+        }
+        let alias: CaseCondition = serde_yaml::from_str("when_rhai: 'true'\nthen: [{step: a}]\n").unwrap();
+        assert!(matches!(alias.when, WhenCondition::Rhai { .. }));
+
         for (yaml, needle) in [
             (
-                "when: x\nthen: [{step: a}]\nels: [{step: b}]\n",
-                "case entry: unknown key `els`",
+                "whn: x\nthen: [{step: a}]\n",
+                "case entry: needs a condition: `when`, `rhai` or `when_rhai`",
             ),
-            (
-                "when: x\nthen: [{step: a}]\nfoo: 1\nbar: 2\n",
-                "unknown keys `foo`, `bar`",
-            ),
-            ("whn: x\nthen: [{step: a}]\n", "unknown key `whn`"),
             (
                 "when: x\nrhai: 'true'\nthen: [{step: a}]\n",
                 "`when` and `rhai` together",
             ),
+            (
+                "rhai: x\nwhen_rhai: 'true'\nthen: [{step: a}]\n",
+                "`rhai` and `when_rhai` together",
+            ),
+            ("when: x\n", "missing field `then`"),
+            ("when: [1]\nthen: [{step: a}]\n", "case entry"),
             ("- when: x\n", "case entry: must be a map"),
         ] {
             let err = serde_yaml::from_str::<CaseCondition>(yaml)
@@ -2070,13 +2171,27 @@ mod then_block_tests {
                 .unwrap_or_else(|| panic!("{yaml} should not parse"));
             assert!(err.to_string().contains(needle), "{yaml}: {err}");
         }
-        for yaml in [
-            "when: x\nthen: [{step: a}]\nelse: [{step: b}]\n",
-            "rhai: 'true'\nthen: [{step: a}]\n",
-            "when_rhai: 'true'\nthen: [{step: a}]\n",
-        ] {
-            serde_yaml::from_str::<CaseCondition>(yaml).unwrap_or_else(|e| panic!("{yaml}: {e}"));
-        }
+    }
+
+    /// The key sets the CLI warns against are the ones this parser reads.
+    #[test]
+    fn route_classification_matches_the_parser() {
+        let map = |yaml: &str| serde_yaml::from_str::<serde_yaml::Mapping>(yaml).unwrap();
+        assert_eq!(
+            case_route_keys(&map("{step: a, then: [], next: []}")),
+            Some(CASE_STEP_ROUTE_KEYS)
+        );
+        assert_eq!(
+            case_route_keys(&map("{when: x, then: [], next: []}")),
+            Some(CASE_CONDITIONAL_ROUTE_KEYS)
+        );
+        assert_eq!(case_route_keys(&map("{next: []}")), Some(CASE_NEXT_ROUTE_KEYS));
+        assert_eq!(case_route_keys(&map("{whne: x}")), None);
+        // A `{step, then}` route is a step route: its `then` is ignored.
+        let ThenBlock::List(routes) = then("[{step: a, then: [{step: b}]}]").unwrap() else {
+            panic!("a sequence must be List")
+        };
+        assert!(matches!(&routes[0], NextStep::Canonical { step, .. } if step == "a"));
     }
 
     #[test]

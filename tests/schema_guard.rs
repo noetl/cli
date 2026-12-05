@@ -135,10 +135,6 @@ fn case_then_admits_only_a_list_or_a_next_map() {
     let single = &defs["SingleThen"];
     assert_eq!(single["type"], "object", "a scalar must not match the map form");
     assert_eq!(single["required"], serde_json::json!(["next"]));
-    assert_eq!(
-        single["additionalProperties"], false,
-        "typos in `then:` must not validate"
-    );
     let mut props: Vec<&str> = single["properties"]
         .as_object()
         .unwrap()
@@ -149,13 +145,14 @@ fn case_then_admits_only_a_list_or_a_next_map() {
     assert_eq!(props, vec!["next", "pipe"]);
 }
 
-/// Case blocks are deprecated and local-only (the server rejects `case:`), so
-/// the "unknown keys are warnings" policy does not apply inside them: every
-/// route under a case `then:` / `else:` is closed (`additionalProperties:
-/// false`) and every list there is non-empty (`minItems: 1`), matching what the
-/// local runtime refuses when the playbook loads.
+/// Every list under a case `then:` / `else:` is non-empty (`minItems: 1`) and
+/// every route requires the key that classifies it, matching what the local
+/// runtime refuses when the playbook loads.  Unknown keys follow the
+/// playbook-wide policy (owner decision: warnings until 7.0.0, errors only
+/// under `--strict`), so the case objects stay OPEN, like the rest of the
+/// schema: a schema that rejected them would fail playbooks that run.
 #[test]
-fn case_routes_are_closed_and_non_empty_all_the_way_down() {
+fn case_routes_are_typed_open_and_non_empty_all_the_way_down() {
     let s = committed();
     let defs = &s["$defs"];
 
@@ -177,7 +174,7 @@ fn case_routes_are_closed_and_non_empty_all_the_way_down() {
     }
     assert_eq!(defs["CaseNext"]["anyOf"][1]["$ref"], "#/$defs/CaseRoute");
 
-    // A route is one of three closed objects, never a bare step name.
+    // A route is one of three objects, never a bare step name.
     let variants = defs["CaseRoute"]["anyOf"].as_array().expect("CaseRoute is an anyOf");
     let refs: Vec<&str> = variants.iter().map(|v| v["$ref"].as_str().unwrap()).collect();
     assert_eq!(
@@ -196,8 +193,11 @@ fn case_routes_are_closed_and_non_empty_all_the_way_down() {
     ] {
         let def = &defs[name];
         assert_eq!(def["type"], "object", "{name}");
-        assert_eq!(def["additionalProperties"], false, "{name}: a typo must not validate");
         assert_eq!(def["required"], required, "{name}");
+        assert!(
+            def.get("additionalProperties").is_none(),
+            "{name}: unknown keys are dialect warnings at runtime, so the schema must not reject them: {def}"
+        );
     }
 
     // `args` is parsed as a map, so the schema must not accept `args: [1]` or
@@ -215,6 +215,43 @@ fn case_routes_are_closed_and_non_empty_all_the_way_down() {
         defs.get("NextStep").is_none(),
         "case routes must use the strict CaseRoute"
     );
+}
+
+/// Review r3: the case entry must describe what the runtime reads: exactly
+/// one condition out of `when`, `rhai` and its alias `when_rhai` (`oneOf`, so
+/// two conditions do not validate, as at runtime), a required `then`, an
+/// optional non-empty `else`, and unknown keys allowed (they are dialect
+/// warnings, errors only under `--strict`).
+#[test]
+fn case_entry_matches_the_runtime() {
+    let s = committed();
+    let entry = &s["$defs"]["CaseCondition"];
+    assert_eq!(entry["type"], "object", "{entry}");
+    assert_eq!(entry["required"], serde_json::json!(["then"]), "{entry}");
+    assert_eq!(entry["properties"]["then"]["$ref"], "#/$defs/ThenBlock");
+    assert_eq!(entry["properties"]["else"]["items"]["$ref"], "#/$defs/CaseRoute");
+    assert!(
+        entry.get("additionalProperties").is_none(),
+        "the case entry must stay open (unknown keys warn): {entry}"
+    );
+    assert!(
+        entry.get("anyOf").is_none(),
+        "anyOf would accept two conditions: {entry}"
+    );
+
+    let branches = entry["oneOf"].as_array().expect("the condition is a oneOf");
+    let mut keys: Vec<&str> = branches
+        .iter()
+        .map(|b| {
+            let required = b["required"].as_array().expect("each branch requires its key");
+            assert_eq!(required.len(), 1, "{b}");
+            let key = required[0].as_str().unwrap();
+            assert_eq!(b["properties"][key]["type"], "string", "{b}");
+            key
+        })
+        .collect();
+    keys.sort();
+    assert_eq!(keys, vec!["rhai", "when", "when_rhai"]);
 }
 
 /// A numeric DSL field must accept a template expression, because real

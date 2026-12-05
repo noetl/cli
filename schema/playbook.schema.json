@@ -54,7 +54,20 @@
       "type": "object"
     },
     "CaseCondition": {
-      "anyOf": [
+      "description": "One entry of a step's `case:` list: exactly one condition (`when`, `rhai`\nor its alias `when_rhai`), `then:` and an optional `else:`.  Other keys\nare ignored, and the CLI reports them as dialect warnings.",
+      "oneOf": [
+        {
+          "description": "Simple template string condition (Jinja2-style).",
+          "properties": {
+            "when": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "when"
+          ],
+          "type": "object"
+        },
         {
           "description": "Rhai expression for complex conditions.",
           "properties": {
@@ -68,22 +81,21 @@
           "type": "object"
         },
         {
-          "description": "Simple template string condition (Jinja2-style).",
+          "description": "Alias of `rhai`.",
           "properties": {
-            "when": {
+            "when_rhai": {
               "type": "string"
             }
           },
           "required": [
-            "when"
+            "when_rhai"
           ],
           "type": "object"
         }
       ],
-      "description": "One entry of a step's `case:` list: one condition (`when`, or `rhai` /\n`when_rhai`), `then:` and an optional `else:`; no other keys.",
       "properties": {
         "else": {
-          "description": "Routes taken when `when` is false (a non-empty list), read as strictly\nas `then:`.",
+          "description": "Routes taken when the condition is false (a non-empty list), read like\n`then:`.",
           "items": {
             "$ref": "#/$defs/CaseRoute"
           },
@@ -103,7 +115,6 @@
       "type": "object"
     },
     "CaseConditionalRoute": {
-      "additionalProperties": false,
       "description": "Schema of a legacy conditional route inside a case block.",
       "properties": {
         "then": {
@@ -143,7 +154,6 @@
       "description": "Schema of `then: {next: ...}`: one route or a non-empty list."
     },
     "CaseNextRoute": {
-      "additionalProperties": false,
       "description": "Schema of a legacy `{next: [...]}` route inside a case block.",
       "properties": {
         "next": {
@@ -178,8 +188,7 @@
       "description": "Schema of one route inside a case `then:` / `else:` block."
     },
     "CaseStepRoute": {
-      "additionalProperties": false,
-      "description": "A case route read strictly: `{step, when?, args?}` and nothing else.",
+      "description": "A case route: `{step, when?, args?}`.  Other keys are ignored (and\nreported by the CLI's dialect check).",
       "properties": {
         "args": {
           "additionalProperties": true,
@@ -867,8 +876,7 @@
       "type": "string"
     },
     "SingleThen": {
-      "additionalProperties": false,
-      "description": "The map form of a case `then:` block: `then: {next: ...}`.\n\n`next` is required and unknown keys are refused, here and in every route\nbelow it, so a typo or a scalar fails when the playbook loads instead of\nmatching the case and routing nowhere (or everywhere).",
+      "description": "The map form of a case `then:` block: `then: {next: ...}`.\n\n`next` is required, here and in every route below it, so a scalar or a\nmissing `next` fails when the playbook loads instead of matching the case\nand routing nowhere.  Unknown keys are ignored and reported by the CLI.",
       "properties": {
         "next": {
           "$ref": "#/$defs/CaseNext",

@@ -158,7 +158,8 @@ impl PlaybookRunner {
     ///    cannot interpret used to be dropped, ending the branch silently),
     ///    and every target it names must be a step of this playbook;
     /// 2. every case `then:` / `else:` route, at every depth, must route
-    ///    somewhere and must not ask for `pipe` ([`case_then_errors`]);
+    ///    somewhere, to a step of this playbook, and must not ask for `pipe`
+    ///    ([`case_then_errors`]);
     /// 3. dialect findings ([`crate::local_dialect::check`]) are printed as
     ///    `warning[dialect]:` lines (unless `quiet`), or refused in strict mode.
     fn check_dialect(&self, playbook: &Playbook, content: &str) -> Result<()> {
@@ -1971,9 +1972,13 @@ fn step_name_at(content: &str, at: &serde_path_to_error::Path) -> Option<String>
 /// message per problem (not per block), each naming the step, the case index
 /// and the path of the route inside it.
 ///
-/// The strict reading of case routes already refuses scalars, unknown keys and
-/// missing required keys; what types cannot express is checked here, before
-/// any step runs, at every depth:
+/// The typed reading of case routes already refuses scalars, wrong types and
+/// missing required keys (unknown keys are dialect warnings, see
+/// [`crate::local_dialect`]); what types cannot express is checked here,
+/// before any step runs, at every depth:
+/// - a route to a step this playbook does not have (`then: [{step: typo}]`)
+///   would fail only when the case matched, after earlier steps had run
+///   (the server validates every reference at parse time; same wording);
 /// - an empty list (`then: []`, `then: {next: []}`, `then: [{next: []}]`,
 ///   `then: [{when: c, then: []}]`, `else: []`) is inert: a matched case
 ///   routed nowhere and, because a matched case suppresses the step's own
@@ -1985,42 +1990,57 @@ fn step_name_at(content: &str, at: &serde_path_to_error::Path) -> Option<String>
 pub(crate) fn case_then_errors(playbook: &Playbook) -> Vec<String> {
     const EMPTY: &str = "an empty list routes nowhere; list at least one route";
 
-    fn route(route: &NextStep, at: &str, errors: &mut Vec<String>) {
-        match route {
-            NextStep::Canonical { .. } => {}
-            NextStep::Conditional { when, then } => {
-                if when.is_none() {
-                    errors.push(format!("{at}: a `then:` route without `when` never runs"));
+    struct Walk<'a> {
+        names: std::collections::HashSet<&'a str>,
+        errors: Vec<String>,
+    }
+
+    impl Walk<'_> {
+        fn route(&mut self, route: &NextStep, at: &str) {
+            match route {
+                NextStep::Canonical { step, .. } => {
+                    if !self.names.contains(step.as_str()) {
+                        self.errors.push(format!("{at}: references unknown step '{step}'"));
+                    }
                 }
-                routes(then, &format!("{at}.then"), errors);
+                NextStep::Conditional { when, then } => {
+                    if when.is_none() {
+                        self.errors
+                            .push(format!("{at}: a `then:` route without `when` never runs"));
+                    }
+                    self.routes(then, &format!("{at}.then"));
+                }
+                NextStep::NextAction { next } => self.routes(next, &format!("{at}.next")),
             }
-            NextStep::NextAction { next } => routes(next, &format!("{at}.next"), errors),
+        }
+
+        fn routes(&mut self, list: &[NextStep], at: &str) {
+            if list.is_empty() {
+                self.errors.push(format!("{at}: {EMPTY}"));
+            }
+            for (i, r) in list.iter().enumerate() {
+                self.route(r, &format!("{at}[{i}]"));
+            }
         }
     }
 
-    fn routes(list: &[NextStep], at: &str, errors: &mut Vec<String>) {
-        if list.is_empty() {
-            errors.push(format!("{at}: {EMPTY}"));
-        }
-        for (i, r) in list.iter().enumerate() {
-            route(r, &format!("{at}[{i}]"), errors);
-        }
-    }
-
-    let mut errors = Vec::new();
+    let mut walk = Walk {
+        names: playbook.workflow.iter().map(|s| s.step.as_str()).collect(),
+        errors: Vec::new(),
+    };
     for step in &playbook.workflow {
         for (i, case) in step.case.iter().flatten().enumerate() {
             let at = format!("step '{}': case[{i}]", step.step);
             match &case.then {
-                ThenBlock::List(list) => routes(list, &format!("{at}.then"), &mut errors),
+                ThenBlock::List(list) => walk.routes(list, &format!("{at}.then")),
                 ThenBlock::Single(single) => {
                     let at_next = format!("{at}.then.next");
                     match &single.next {
-                        noetl_executor::playbook::OneOrMany::Many(list) => routes(list, &at_next, &mut errors),
-                        noetl_executor::playbook::OneOrMany::One(one) => route(one, &at_next, &mut errors),
+                        noetl_executor::playbook::OneOrMany::Many(list) => walk.routes(list, &at_next),
+                        noetl_executor::playbook::OneOrMany::One(one) => walk.route(one, &at_next),
                     }
                     if single.pipe.is_some() {
-                        errors.push(format!(
+                        walk.errors.push(format!(
                             "{at}.then.pipe: `pipe` needs the distributed runtime (noetl run --runtime distributed); \
                              the local runtime cannot run it"
                         ));
@@ -2028,11 +2048,11 @@ pub(crate) fn case_then_errors(playbook: &Playbook) -> Vec<String> {
                 }
             }
             if let Some(else_steps) = &case.else_steps {
-                routes(else_steps, &format!("{at}.else"), &mut errors);
+                walk.routes(else_steps, &format!("{at}.else"));
             }
         }
     }
-    errors
+    walk.errors
 }
 
 /// Fail when any workflow step uses a tool kind the local runtime cannot run.
