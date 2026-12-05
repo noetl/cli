@@ -164,8 +164,20 @@ workflow:
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
     let lines = dialect_lines(&stderr);
-    assert_eq!(lines.len(), 1, "{stderr}");
-    assert!(lines[0].contains("runs sequentially locally"), "{}", lines[0]);
+    // One local finding, plus the core's own `max_in_flight` ignored-field
+    // warning (the server does not read it either).
+    assert_eq!(lines.len(), 2, "{stderr}");
+    assert_eq!(
+        lines.iter().filter(|l| l.contains("runs sequentially locally")).count(),
+        1,
+        "{stderr}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("'loop.spec.max_in_flight' is parsed but ignored")),
+        "{stderr}"
+    );
     let order = std::fs::read_to_string(dir.join("order.txt")).unwrap();
     assert_eq!(order.split_whitespace().collect::<Vec<_>>(), vec!["1", "2", "3"]);
     std::fs::remove_dir_all(&dir).ok();

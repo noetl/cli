@@ -102,7 +102,7 @@ noetl-executor = { path = "executor", version = "0.17" }
 # (branch feat/core-shared-parser).  Switch to the crates.io release
 # (`version = "=0.2.0"` alone) once the server release publishes it; the
 # version requirement already makes `cargo publish` resolve it from crates.io.
-noetl-orchestrate-core = { version = "=0.2.0", git = "https://github.com/noetl/server", rev = "e6f2889d6cb7ef649f3556df8c5029e8f03e1250", features = ["json-schema"] }
+noetl-orchestrate-core = { version = "=0.2.0", git = "https://github.com/noetl/server", rev = "fc6cbbff7a8b61410599fb53b24a72d6bbd5f4df", features = ["json-schema"] }
 
 # noetl/ai-meta#90 Phase 6 — the `noetl subscribe` local-mode listener
 # reuses the same source clients (`build_source`), header-directive engine,
