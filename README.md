@@ -263,7 +263,9 @@ key of the shared grammar and is accepted without a warning.
   its own `data` field) `<step>.data` / `<step>.data.<field>`. The aliases
   are bound in dotted form only: a bracket form (`steps["fetch"].status`,
   `fetch['data'].id`) is a `local_runtime` warning, and `--strict` refuses
-  it. A name it does not
+  it. A step named `steps` keeps its own fields as `steps.<field>` locally,
+  where the server's `steps` namespace wins, so it is a `local_runtime`
+  warning too. A name it does not
   bind is left as literal text, not an error, except in a `when:` guard:
   there `{{ name }}` / `{{ a.b }}` that nothing binds is undefined and renders
   empty, so the guard is false, as on the server. A guard naming something

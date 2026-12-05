@@ -355,6 +355,44 @@ fn server_result_aliases_render_locally() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// noetl/cli#131 review r2 #1: after a fan-out `start -> [a, b]`, a
+/// `final_step` run after quiescence (on the parent context the branches'
+/// results are absorbed into) renders `steps.a.x`, `a.data.x` and `a.x`.
+#[test]
+fn fan_out_result_aliases_reach_the_final_step() {
+    let dir = scratch("fanout-aliases");
+    let mut yaml = header("dialect_fanout_aliases", &dir).replace(
+        "  version: noetl-runtime/1\n",
+        "  version: noetl-runtime/1\n  spec: {final_step: fin}\n",
+    );
+    yaml.push_str(
+        r#"  - step: start
+    tool: {kind: noop}
+    next: [a, b]
+  - step: a
+    tool: {kind: noop, result: {x: 1}}
+  - step: b
+    tool: {kind: noop, result: {x: 2}}
+  - step: fin
+    tool:
+      kind: shell
+      cmds:
+        - echo "{{ steps.a.x }} {{ a.data.x }} {{ a.x }} {{ steps.b.x }} {{ b.data.x }} {{ b.x }}" > "{{ workload.out }}/ECHO"
+"#,
+    );
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+    for extra in [&[][..], &["--strict"][..]] {
+        std::fs::remove_file(dir.join("ECHO")).ok();
+        let out = noetl_run(&dir, &pb, extra, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{extra:?}: run failed:\n{stderr}");
+        let echoed = std::fs::read_to_string(dir.join("ECHO")).expect("the final step ran");
+        assert_eq!(echoed.trim(), "1 1 1 2 2 2", "{extra:?}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// noetl/cli#131 review r1 #1: the local renderer binds the result aliases
 /// in dotted form only, so a bracket-form reference (`steps["start"].id`,
 /// `start['data'].id`) is one `local_runtime` finding per reference, for

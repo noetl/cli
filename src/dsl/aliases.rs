@@ -50,6 +50,26 @@ pub(super) fn bracket_alias_findings(workflow: &[Value], step_names: &HashSet<St
     out
 }
 
+/// A step literally named `steps`: on the server `steps.<x>` is the result
+/// namespace (`steps.<step>`), locally it stays that step's own field `<x>`
+/// where one exists.  One `local_runtime` finding, at the step's name.
+pub(super) fn steps_named_step_findings(workflow: &[Value]) -> Vec<Finding> {
+    workflow
+        .iter()
+        .enumerate()
+        .filter(|(_, step)| step.get("step").and_then(Value::as_str) == Some("steps"))
+        .map(|(i, _)| Finding {
+            rule: RULE_LOCAL_RUNTIME,
+            step: Some("steps".to_string()),
+            path: format!("workflow[{i}].step"),
+            message: "a step named `steps` makes `steps.<x>` ambiguous: the local runtime resolves it to \
+                      that step's own field `<x>` where it has one, the server to its `steps` result \
+                      namespace (`steps.<step>`). Rename the step, or run it with `--runtime distributed`"
+                .to_string(),
+        })
+        .collect()
+}
+
 /// Whether a dotted reference is a server result alias: `steps.<x>...` or
 /// `<known-step>.data...`.
 fn is_result_alias(reference: &str, step_names: &HashSet<String>) -> bool {
@@ -179,6 +199,17 @@ fn quoted_subscript(expr: &str, at: usize) -> Option<(&str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// noetl/cli#131 review r2 #3: a step named `steps` is one finding.
+    #[test]
+    fn a_step_named_steps_is_reported() {
+        let steps: Vec<Value> = serde_yaml::from_str("- step: a\n- step: steps\n- step: stepsx\n").unwrap();
+        let got = steps_named_step_findings(&steps);
+        assert_eq!(got.len(), 1, "{got:#?}");
+        assert_eq!(got[0].path, "workflow[1].step");
+        assert_eq!(got[0].step.as_deref(), Some("steps"));
+        assert!(got[0].message.contains("ambiguous"), "{got:#?}");
+    }
 
     #[test]
     fn identifiers_skip_string_literals_and_filters() {

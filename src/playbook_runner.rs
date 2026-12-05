@@ -3140,7 +3140,10 @@ impl ExecutionContext {
     /// in that branch.  `base` is the snapshot the branch was forked from;
     /// only what the branch recorded on top of it is merged, so a branch that
     /// still carries the snapshot's copy of a result never overwrites a newer
-    /// value an earlier sibling recorded.
+    /// value an earlier sibling recorded.  The merged results' own bindings
+    /// (`<step>.<field>`, `<step>.data`, `steps.<step>`) come along, so a
+    /// `final_step` run on this context sees them; later siblings fork from
+    /// the snapshot taken before the first branch, so they still do not.
     fn absorb_outcome(&mut self, base: &Self, branch: Self) {
         for name in branch.executed_steps {
             if !self.executed_steps.contains(&name) {
@@ -3149,6 +3152,7 @@ impl ExecutionContext {
         }
         for (name, value) in branch.step_results {
             if base.step_results.get(&name) != Some(&value) {
+                self.bind_result(&name, &value);
                 self.step_results.insert(name, value);
             }
         }
@@ -3304,33 +3308,29 @@ impl ExecutionContext {
     ///   depth for `<step>.data`); a non-object result (text, array, scalar)
     ///   has no alias.
     ///
-    /// A step bound again (loop re-entry, a join) first drops its previous
-    /// `<step>.data*` and `steps.<step>*` keys, so a result of another shape
-    /// leaves none behind.  The `steps` namespace wins over a step literally
-    /// named `steps`, as on the server, whatever order the steps complete in.
+    /// Every binding, the first one included, starts by dropping whatever was
+    /// below `<step>.data` and `steps.<step>` (an earlier result of another
+    /// shape, a workload key equal to the step name: the server replaces
+    /// workload `<step>` with the completed result), so no stale alias key
+    /// survives.
+    ///
+    /// A step literally named `steps` keeps its own fields as
+    /// `steps.<field>`, as before the aliases existed: where one of them
+    /// collides with another step's `steps.<step>` alias, the field wins,
+    /// whatever order the steps complete in.  The DSL reports such a
+    /// playbook as ambiguous (the server's namespace wins there).
     fn bind_result(&mut self, step_name: &str, result: &str) {
-        if self.step_results.contains_key(step_name) {
-            self.unbind_tree(&format!("{step_name}.data"));
-        }
         let object = result_object(result);
-        if let Some(serde_json::Value::Object(map)) = &object {
-            for (k, v) in map {
-                if k == "result" {
-                    continue;
-                }
-                let key = format!("{step_name}.{k}");
-                self.variables.insert(key.clone(), json_to_text(v));
-                self.bind_children(&key, v, if k == "data" { 0 } else { 1 });
-            }
-            if !map.contains_key("data") {
-                self.bind(&format!("{step_name}.data"), object.as_ref().expect("an object"));
-            }
-        }
-        self.variables.insert(format!("{step_name}.result"), result.to_string());
-        self.bind_namespace(step_name, result, object.as_ref());
         if step_name == "steps" {
-            // Its own fields (`steps.<field>`) may have overwritten other
-            // steps' namespace keys: bind those again, after them.
+            // Its previous own fields go; other steps' aliases come back
+            // underneath its new ones.
+            let previous = self.step_results.get("steps").and_then(|r| result_object(r));
+            if let Some(serde_json::Value::Object(old)) = previous {
+                for k in old.keys() {
+                    self.unbind_tree(&format!("steps.{k}"));
+                }
+            }
+            self.unbind_tree("steps.data");
             let others: Vec<(String, String)> = self
                 .step_results
                 .iter()
@@ -3340,12 +3340,46 @@ impl ExecutionContext {
             for (name, value) in others {
                 self.bind_namespace(&name, &value, result_object(&value).as_ref());
             }
+        } else {
+            self.unbind_tree(&format!("{step_name}.data"));
+            self.unbind_tree(&format!("steps.{step_name}"));
+        }
+        if let Some(serde_json::Value::Object(map)) = &object {
+            for (k, v) in map {
+                if k == "result" {
+                    continue;
+                }
+                let key = format!("{step_name}.{k}");
+                if step_name == "steps" {
+                    self.unbind_tree(&key);
+                }
+                self.variables.insert(key.clone(), json_to_text(v));
+                self.bind_children(&key, v, if k == "data" { 0 } else { 1 });
+            }
+            if !map.contains_key("data") {
+                self.bind(&format!("{step_name}.data"), object.as_ref().expect("an object"));
+            }
+        }
+        self.variables.insert(format!("{step_name}.result"), result.to_string());
+        self.bind_namespace(step_name, result, object.as_ref());
+        // A field of the step named `steps` wins over the alias it collides
+        // with (`steps.<step_name>`).
+        let own = if step_name == "steps" {
+            object.clone()
+        } else {
+            self.step_results.get("steps").and_then(|r| result_object(r))
+        };
+        if let Some(field) = own.as_ref().and_then(|o| o.get(step_name)) {
+            let key = format!("steps.{step_name}");
+            self.unbind_tree(&key);
+            self.variables.insert(key.clone(), json_to_text(field));
+            self.bind_children(&key, field, if step_name == "data" { 0 } else { 1 });
         }
     }
 
     /// The server's `steps.<step>` namespace alias: the whole result, and an
     /// object's fields as deep as `<step>.<field>`.  Whatever was below the
-    /// key before (an earlier result, a field of a step named `steps`) goes.
+    /// key before (an earlier result) goes.
     fn bind_namespace(&mut self, step_name: &str, result: &str, object: Option<&serde_json::Value>) {
         let key = format!("steps.{step_name}");
         self.unbind_tree(&key);
@@ -3775,26 +3809,75 @@ workflow:
         assert!(!ctx.variables.contains_key("a.data.k.x.y.z.w"));
     }
 
-    /// Review r1 #4: for a step literally named `steps`, the server's `steps`
-    /// namespace wins over its own fields, whichever completes first.
+    /// Review r2 #3: a step literally named `steps` keeps its own fields as
+    /// `steps.<field>` (the behaviour before the aliases), whichever
+    /// completes first; another step's alias binds only where no such field
+    /// collides.  The DSL reports the playbook as ambiguous.
     #[test]
-    fn the_steps_namespace_wins_over_a_step_named_steps_in_any_order() {
+    fn a_step_named_steps_keeps_its_own_fields_in_any_order() {
         let a = r#"{"p":1}"#;
+        let b = r#"{"r":4}"#;
         let named_steps = r#"{"a":{"q":2},"own":3}"#;
         let mut a_first = ExecutionContext::new();
         a_first.set_step_result("a".into(), a.into());
+        a_first.set_step_result("b".into(), b.into());
         a_first.set_step_result("steps".into(), named_steps.into());
         let mut steps_first = ExecutionContext::new();
         steps_first.set_step_result("steps".into(), named_steps.into());
         steps_first.set_step_result("a".into(), a.into());
+        steps_first.set_step_result("b".into(), b.into());
         for ctx in [&a_first, &steps_first] {
-            assert_eq!(bound(ctx, "steps.a").as_deref(), Some(a));
-            assert_eq!(bound(ctx, "steps.a.p").as_deref(), Some("1"));
-            assert_eq!(bound(ctx, "steps.a.q"), None);
-            assert_eq!(bound(ctx, "steps.steps").as_deref(), Some(named_steps));
-            assert_eq!(bound(ctx, "steps.steps.a.q").as_deref(), Some("2"));
+            assert_eq!(bound(ctx, "steps.a").as_deref(), Some(r#"{"q":2}"#));
+            assert_eq!(bound(ctx, "steps.a.q").as_deref(), Some("2"));
+            assert_eq!(bound(ctx, "steps.a.p"), None);
+            assert_eq!(bound(ctx, "steps.own").as_deref(), Some("3"));
+            assert_eq!(bound(ctx, "steps.b.r").as_deref(), Some("4"));
+            assert_eq!(bound(ctx, "a.p").as_deref(), Some("1"));
         }
         assert_eq!(a_first.variables, steps_first.variables);
+
+        // Re-bound with other fields: the previous ones go, `a`'s alias
+        // comes back where the field no longer collides.
+        a_first.set_step_result("steps".into(), r#"{"z":5}"#.into());
+        assert_eq!(bound(&a_first, "steps.own"), None);
+        assert_eq!(bound(&a_first, "steps.z").as_deref(), Some("5"));
+        assert_eq!(bound(&a_first, "steps.a.p").as_deref(), Some("1"));
+        assert_eq!(bound(&a_first, "steps.a.q"), None);
+    }
+
+    /// Review r2 #2: the FIRST binding drops alias keys already present (a
+    /// workload key equal to the step name), as the server replaces workload
+    /// `<step>` with the completed result.
+    #[test]
+    fn the_first_binding_drops_stale_alias_keys() {
+        let mut ctx = ExecutionContext::new();
+        let workload: serde_json::Value = serde_json::json!({"data": {"old": 1}});
+        ctx.bind("a", &workload);
+        ctx.set_variable("steps.a.old".into(), "1".into());
+        assert_eq!(bound(&ctx, "a.data.old").as_deref(), Some("1"));
+        ctx.set_step_result("a".into(), r#"{"id":1}"#.into());
+        assert_eq!(bound(&ctx, "a.data.old"), None);
+        assert_eq!(bound(&ctx, "steps.a.old"), None);
+        assert_eq!(bound(&ctx, "a.data").as_deref(), Some(r#"{"id":1}"#));
+        assert_eq!(bound(&ctx, "a.data.id").as_deref(), Some("1"));
+        assert_eq!(bound(&ctx, "steps.a.id").as_deref(), Some("1"));
+    }
+
+    /// Review r2 #1: results absorbed from fan-out branches are bound in the
+    /// parent context (a `final_step` runs on it), while a later sibling,
+    /// forked from the snapshot, still does not see an earlier one's.
+    #[test]
+    fn absorbed_branch_results_are_bound_in_the_parent() {
+        let mut parent = ExecutionContext::new();
+        let snapshot = parent.fork();
+        let mut a = snapshot.fork();
+        a.set_step_result("a".into(), r#"{"x":1}"#.into());
+        parent.absorb_outcome(&snapshot, a);
+        let b = snapshot.fork();
+        assert_eq!(bound(&b, "a.x"), None, "sibling isolation");
+        for key in ["a.x", "a.data.x", "steps.a.x"] {
+            assert_eq!(bound(&parent, key).as_deref(), Some("1"), "{key}");
+        }
     }
 
     /// A join adopts the aliases of results recorded in sibling branches.
