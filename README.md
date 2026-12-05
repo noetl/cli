@@ -258,7 +258,9 @@ key of the shared grammar and is accepted without a warning.
   `in` may render differently. Parity is planned as a follow-up.
 - Plain lookups resolve only names the local runtime binds: workload keys
   (`k`, `workload.k`, `ctx.k`), `set` / target-`args` keys, loop bindings and
-  step results as `<step>.result` and `<step>.<field>`. A name it does not
+  step results as `<step>.result`, `<step>.<field>` and, as on the server,
+  `steps.<step>` / `steps.<step>.<field>` and (for an object result without
+  its own `data` field) `<step>.data` / `<step>.data.<field>`. A name it does not
   bind is left as literal text, not an error, except in a `when:` guard:
   there `{{ name }}` / `{{ a.b }}` that nothing binds is undefined and renders
   empty, so the guard is false, as on the server. A guard naming something
@@ -266,10 +268,6 @@ key of the shared grammar and is accepted without a warning.
   `event.*`, `execution_id` / `catalog_id` / `path` / `version`, the whole
   `ctx` / `workload`, or a path more than four levels below its key) is also
   false locally, and is a `local_runtime` warning (`--strict` refuses it).
-  The server's result aliases
-  `steps.<name>` and `<step>.data` are **not** bound locally: each reference
-  is a `local_runtime` warning, and `--strict` refuses it. Write
-  `<step>.result` / `<step>.<field>` instead, or run distributed.
 - `when:` conditions understand `==`, `!=`, `in`, `not in`, `not`, `and`,
   `or`, parentheses and a truthy check. A relational operator (`<`, `>`,
   `<=`, `>=`) is not evaluated locally: the run stops with an error naming

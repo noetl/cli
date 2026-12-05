@@ -1,86 +1,12 @@
-//! Server result-context aliases the local runtime does not bind (review r5 #2).
+//! Template-reference scanning shared by the guard checks ([`super::guards`]):
+//! the string leaves of a step, the `{{ }}` expressions in a text, and the
+//! dotted references in an expression.
 //!
-//! The server's template context exposes a step's result as `steps.<name>`
-//! and, for a flat user result, as a synthetic `<name>.data` (orchestrate-core
-//! `state.rs`). The local runtime binds only `<name>.result` and
-//! `<name>.<field>`, and leaves an unknown template untouched, so a reference
-//! to either alias would silently stay text. Until the aliases are implemented
-//! (follow-up), each reference is a `local_runtime` finding, refused by
-//! `--strict`.
-
-use std::collections::HashSet;
+//! The server's result aliases `steps.<name>` and `<name>.data` used to be
+//! reported from here as unbound locally (review r5 #2); the local runtime now
+//! binds both (noetl/cli#131), so they are no longer findings.
 
 use serde_yaml::Value;
-
-use super::{Finding, RULE_LOCAL_RUNTIME};
-
-/// Report every `steps.<x>` / `<known-step>.data` reference inside a `{{ }}`
-/// expression of each workflow step, once per step and reference.
-pub(super) fn alias_findings(workflow: &[Value], step_names: &HashSet<String>) -> Vec<Finding> {
-    let mut out = Vec::new();
-    for (i, step) in workflow.iter().enumerate() {
-        let Some(map) = step.as_mapping() else { continue };
-        let Some(label) = map.get(Value::from("step")).and_then(Value::as_str) else {
-            continue;
-        };
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut leaves = Vec::new();
-        strings(step, &format!("workflow[{i}]"), &mut leaves);
-        for (path, text) in leaves {
-            for expr in expressions(text) {
-                for reference in identifiers(expr) {
-                    let Some(alias) = unbound_alias(&reference, step_names) else {
-                        continue;
-                    };
-                    if !seen.insert(reference.clone()) {
-                        continue;
-                    }
-                    out.push(Finding {
-                        rule: RULE_LOCAL_RUNTIME,
-                        step: Some(label.to_string()),
-                        path: path.clone(),
-                        message: format!(
-                            "`{reference}`: the server's {alias} alias is not bound by the local runtime, so the \
-                             template stays unresolved text. Use `{}` locally, or run it with `--runtime \
-                             distributed`",
-                            local_spelling(&reference)
-                        ),
-                    });
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Which alias a dotted reference uses, if the local runtime lacks it.
-pub(super) fn unbound_alias(reference: &str, step_names: &HashSet<String>) -> Option<&'static str> {
-    let mut parts = reference.split('.');
-    let head = parts.next()?;
-    let second = parts.next()?;
-    if head == "steps" && !step_names.contains("steps") {
-        return Some("`steps.<name>`");
-    }
-    if second == "data" && step_names.contains(head) {
-        return Some("`<step>.data`");
-    }
-    None
-}
-
-/// The spelling the local runtime binds: `<step>.result` / `<step>.<field>`.
-fn local_spelling(reference: &str) -> String {
-    let parts: Vec<&str> = reference.split('.').collect();
-    let (step, rest) = if parts[0] == "steps" {
-        (parts.get(1).copied().unwrap_or("<name>"), &parts[parts.len().min(2)..])
-    } else {
-        (parts[0], &parts[2..])
-    };
-    if rest.is_empty() {
-        format!("{step}.result")
-    } else {
-        format!("{step}.{}", rest.join("."))
-    }
-}
 
 /// Every string leaf (map values and sequence items) with its path, plus
 /// every map KEY that holds a `{{ }}` template: both runtimes render
@@ -196,10 +122,6 @@ fn quoted_subscript(expr: &str, at: usize) -> Option<(&str, usize)> {
 mod tests {
     use super::*;
 
-    fn names(n: &[&str]) -> HashSet<String> {
-        n.iter().map(|s| s.to_string()).collect()
-    }
-
     #[test]
     fn identifiers_skip_string_literals_and_filters() {
         assert_eq!(
@@ -214,37 +136,5 @@ mod tests {
             identifiers(r#" steps["fetch"].status ~ fetch['data'].id ~ steps[ 'a' ]['b'] ~ xs[0].data ~ m[k] "#),
             vec!["steps.fetch.status", "fetch.data.id", "steps.a.b", "xs", "m", "k"]
         );
-    }
-
-    #[test]
-    fn templated_mapping_keys_are_scanned() {
-        let step: Value =
-            serde_yaml::from_str("step: s\ntool: {kind: http, body: {'{{ fetch.data.id }}': value, plain: 1}}\n")
-                .unwrap();
-        let findings = alias_findings(&[step], &names(&["fetch", "s"]));
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        assert_eq!(findings[0].path, "workflow[0].tool.body.{{ fetch.data.id }}");
-        assert!(
-            findings[0].message.contains("`fetch.data.id`"),
-            "{}",
-            findings[0].message
-        );
-    }
-
-    #[test]
-    fn only_the_unbound_aliases_are_reported() {
-        let steps = names(&["fetch", "start"]);
-        assert_eq!(unbound_alias("steps.fetch.status", &steps), Some("`steps.<name>`"));
-        assert_eq!(unbound_alias("fetch.data.id", &steps), Some("`<step>.data`"));
-        assert_eq!(unbound_alias("fetch.result", &steps), None);
-        assert_eq!(unbound_alias("fetch.status", &steps), None);
-        // `data` of something that is not a step (a workload key) is fine.
-        assert_eq!(unbound_alias("payload.data", &steps), None);
-        // A step actually named `steps` is bound locally.
-        assert_eq!(unbound_alias("steps.result", &names(&["steps"])), None);
-        assert_eq!(local_spelling("steps.fetch.status"), "fetch.status");
-        assert_eq!(local_spelling("steps.fetch"), "fetch.result");
-        assert_eq!(local_spelling("fetch.data.id"), "fetch.id");
-        assert_eq!(local_spelling("fetch.data"), "fetch.result");
     }
 }

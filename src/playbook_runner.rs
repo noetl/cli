@@ -3280,10 +3280,20 @@ impl ExecutionContext {
         self.completions += 1;
     }
 
-    /// Bind a step result's variables: `<step>.result` is the whole result,
-    /// and a JSON object result's fields are reachable as `<step>.<field>`
-    /// (the server's `{{ step_name.field }}`).
+    /// Bind a step result's variables, the shapes the server's template
+    /// context gives it (orchestrate-core 0.2.1 `WorkflowState::build_context`):
+    ///
+    /// - `<step>.result` is the whole result (local spelling), and a JSON
+    ///   object result's fields are reachable as `<step>.<field>`;
+    /// - `steps.<step>` is the whole result, and an object's fields are
+    ///   `steps.<step>.<field>`, as deep as `<step>.<field>`;
+    /// - an object result WITHOUT a `data` field also gets the server's
+    ///   synthetic `<step>.data`, the whole result (`<step>.data.<field>`, as
+    ///   deep as `<step>.<field>`).  An object with its own `data` field keeps
+    ///   that field; a non-object result (text, array, scalar) has no alias.
     fn bind_result(&mut self, step_name: &str, result: &str) {
+        let steps_key = format!("steps.{step_name}");
+        self.variables.insert(steps_key.clone(), result.to_string());
         if result.trim_start().starts_with('{') {
             if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(result) {
                 for (k, v) in &map {
@@ -3293,6 +3303,12 @@ impl ExecutionContext {
                     let key = format!("{step_name}.{k}");
                     self.variables.insert(key.clone(), json_to_text(v));
                     self.bind_children(&key, v, 1);
+                }
+                let has_data = map.contains_key("data");
+                let value = serde_json::Value::Object(map);
+                self.bind_children(&steps_key, &value, 0);
+                if !has_data {
+                    self.bind(&format!("{step_name}.data"), &value);
                 }
             }
         }
@@ -3592,5 +3608,98 @@ workflow:
             ctx.variables["check.result"].starts_with('{'),
             "<step>.result stays the whole result"
         );
+    }
+
+    // The server's result aliases (orchestrate-core 0.2.1
+    // `WorkflowState::build_context`), one test per case of its rule.
+
+    fn bound(ctx: &ExecutionContext, key: &str) -> Option<String> {
+        ctx.variables.get(key).cloned()
+    }
+
+    /// A flat object result: `steps.<step>` and the synthetic `<step>.data`
+    /// are the whole result, so `a.x`, `a.data.x` and `steps.a.x` agree.
+    #[test]
+    fn a_flat_object_result_gets_steps_and_synthetic_data_aliases() {
+        let mut ctx = ExecutionContext::new();
+        let result = r#"{"id":7,"status":"ok","n":{"m":1}}"#;
+        ctx.set_step_result("a".into(), result.into());
+        for key in ["a.id", "a.data.id", "steps.a.id"] {
+            assert_eq!(bound(&ctx, key).as_deref(), Some("7"), "{key}");
+        }
+        for key in ["a.n.m", "a.data.n.m", "steps.a.n.m"] {
+            assert_eq!(bound(&ctx, key).as_deref(), Some("1"), "{key}");
+        }
+        assert_eq!(bound(&ctx, "steps.a").as_deref(), Some(result));
+        let data: serde_json::Value = serde_json::from_str(&ctx.variables["a.data"]).unwrap();
+        assert_eq!(data, serde_json::from_str::<serde_json::Value>(result).unwrap());
+    }
+
+    /// A result with its own `data` field keeps it: no synthetic alias.
+    #[test]
+    fn a_result_with_its_own_data_field_keeps_it() {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"data":{"id":1},"id":2}"#.into());
+        assert_eq!(bound(&ctx, "a.data.id").as_deref(), Some("1"));
+        assert_eq!(bound(&ctx, "steps.a.data.id").as_deref(), Some("1"));
+        assert_eq!(bound(&ctx, "a.id").as_deref(), Some("2"));
+        assert_eq!(bound(&ctx, "a.data").as_deref(), Some(r#"{"id":1}"#));
+        assert_eq!(bound(&ctx, "a.data.data"), None);
+
+        // A non-object `data` field wins too.
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"data":null,"id":2}"#.into());
+        assert_eq!(bound(&ctx, "a.data").as_deref(), Some(""));
+        assert_eq!(bound(&ctx, "a.data.id"), None);
+    }
+
+    /// An empty object is still an object: `<step>.data` is `{}`.
+    #[test]
+    fn an_empty_object_result_gets_an_empty_data_alias() {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), "{}".into());
+        assert_eq!(bound(&ctx, "a.data").as_deref(), Some("{}"));
+        assert_eq!(bound(&ctx, "steps.a").as_deref(), Some("{}"));
+    }
+
+    /// Text, an array or a scalar: `steps.<step>` only, no `<step>.data`.
+    #[test]
+    fn a_non_object_result_has_no_data_alias() {
+        for result in ["hello", "[1,2]", "42", "true", "{not json"] {
+            let mut ctx = ExecutionContext::new();
+            ctx.set_step_result("a".into(), result.into());
+            assert_eq!(bound(&ctx, "steps.a").as_deref(), Some(result), "{result}");
+            assert_eq!(bound(&ctx, "a.result").as_deref(), Some(result), "{result}");
+            assert_eq!(bound(&ctx, "a.data"), None, "{result}");
+            assert!(
+                !ctx.variables.keys().any(|k| k.starts_with("steps.a.")),
+                "{result}: no fields"
+            );
+        }
+    }
+
+    /// Both aliases reach as deep as `<step>.<field>`.
+    #[test]
+    fn aliases_bind_as_deep_as_step_fields() {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"k":{"x":{"y":{"z":{"w":1}}}}}"#.into());
+        assert!(ctx.variables.contains_key("a.k.x.y.z"));
+        assert!(!ctx.variables.contains_key("a.k.x.y.z.w"));
+        for prefix in ["a.data", "steps.a"] {
+            assert!(ctx.variables.contains_key(&format!("{prefix}.k.x.y.z")), "{prefix}");
+            assert!(!ctx.variables.contains_key(&format!("{prefix}.k.x.y.z.w")), "{prefix}");
+        }
+    }
+
+    /// A join adopts the aliases of results recorded in sibling branches.
+    #[test]
+    fn a_join_adopts_the_aliases_of_sibling_results() {
+        let mut run = ExecutionContext::new();
+        let mut join = run.fork();
+        run.set_step_result("b".into(), r#"{"id":3}"#.into());
+        join.adopt_results(&run);
+        for key in ["b.id", "b.data.id", "steps.b.id"] {
+            assert_eq!(bound(&join, key).as_deref(), Some("3"), "{key}");
+        }
     }
 }
