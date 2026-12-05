@@ -38,6 +38,11 @@ name = "noetl-executor"
 #   `a` in `and` once workload keys are bound bare, as on the server), and
 #   returns an error for a relational operator (`<`, `>`, `<=`, `>=`), which it
 #   used to read as an always-true truthy check.  Same signature.
+# - `tools_bridge::prepare_sub_playbook_vars` is replaced by
+#   `sub_playbook_workload(args, input, render)`, which returns the child's
+#   workload overrides (bare keys, nested maps kept as JSON) instead of a copy of
+#   the parent's variables with only `workload.<k>` set; the CLI child merges
+#   them over its defaults and binds `k`, `workload.k` and `ctx.k` alike.
 # 0.18.0 — `playbook::ThenBlock::Single` is now the typed `SingleThen` (with
 # `OneOrMany`), and case routes are strict (case `then:` list fix, noetl/cli#126);
 # unknown keys on case wrappers, non-string ones included, are ignored (the CLI

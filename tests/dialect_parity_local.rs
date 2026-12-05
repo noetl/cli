@@ -1531,3 +1531,91 @@ workflow:
     assert_eq!(result(&o, "start"), "world/world/world/h1/h1");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Codex r4 finding 4: an override (`--set`, with or without the
+/// `workload.` prefix) replaces the default under EVERY alias (`k`,
+/// `workload.k`, `ctx.k`), and in a step `when:`; untouched keys keep their
+/// default under every alias.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workload_overrides_reach_every_alias_in_the_parent() {
+    let dir = scratch("workload-override");
+    let pb = write(
+        &dir,
+        r#"workload:
+  k: default
+  other: keep
+workflow:
+  - step: start
+    when: "{{ k != 'default' }}"
+    tool: { kind: shell, cmds: ["echo {{ k }}/{{ workload.k }}/{{ ctx.k }}/{{ other }}/{{ workload.other }}/{{ ctx.other }}"] }
+"#,
+    );
+    for key in ["k", "workload.k"] {
+        let vars = std::collections::HashMap::from([(key.to_string(), "over".to_string())]);
+        let o = PlaybookRunner::new(pb.clone())
+            .with_quiet(true)
+            .with_variables(vars)
+            .run()
+            .expect("playbook runs");
+        assert_eq!(o.executed_steps, vec!["start"], "--set {key}=over");
+        assert_eq!(result(&o, "start"), "over/over/over/keep/keep/keep", "--set {key}=over");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Codex r4 finding 4, child side: a sub-playbook's `input` (and the step
+/// `args` that becomes it) overrides the child's defaults under every alias;
+/// child keys the input does not set keep their defaults under every alias;
+/// and the parent's own `--set` override does not leak into the child's
+/// workload key of the same name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sub_playbook_input_overrides_every_alias_in_the_child() {
+    let dir = scratch("workload-override-child");
+    let child = dir.join("child.yaml");
+    std::fs::write(
+        &child,
+        format!(
+            "{HEAD}workload:\n  k: child-default\n  j: jd\n  shared: child-own\nworkflow:\n  - step: start\n    tool: {{ kind: shell, cmds: [\"echo {{{{ k }}}}/{{{{ workload.k }}}}/{{{{ ctx.k }}}}/{{{{ j }}}}/{{{{ workload.j }}}}/{{{{ ctx.j }}}}/{{{{ shared }}}}/{{{{ workload.shared }}}}/{{{{ ctx.shared }}}}\"] }}\n"
+        ),
+    )
+    .unwrap();
+    let pb = write(
+        &dir,
+        &format!(
+            r#"workload:
+  who: parent
+  shared: parent-default
+workflow:
+  - step: start
+    tool:
+      kind: playbook
+      path: "{child}"
+      input: {{ k: "from-{{{{ who }}}}" }}
+      return_result: true
+    next: via_args
+  - step: via_args
+    args: {{ k: "args-{{{{ workload.who }}}}" }}
+    tool:
+      kind: playbook
+      path: "{child}"
+      return_result: true
+"#,
+            child = child.display()
+        ),
+    );
+    let vars = std::collections::HashMap::from([("shared".to_string(), "parent-set".to_string())]);
+    let o = PlaybookRunner::new(pb)
+        .with_quiet(true)
+        .with_variables(vars)
+        .run()
+        .expect("playbook runs");
+    assert_eq!(
+        result(&o, "start"),
+        "from-parent/from-parent/from-parent/jd/jd/jd/child-own/child-own/child-own"
+    );
+    assert_eq!(
+        result(&o, "via_args"),
+        "args-parent/args-parent/args-parent/jd/jd/jd/child-own/child-own/child-own"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

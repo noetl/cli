@@ -136,7 +136,7 @@ step runs. The local runtime then executes it with the server's semantics:
 
 | Construct | Local runtime |
 |---|---|
-| `workload:` keys | Visible as `k`, `workload.k` and `ctx.k`, as on the server |
+| `workload:` keys | Visible as `k`, `workload.k` and `ctx.k`, as on the server. An override (`--set k=v` or `--set workload.k=v`, a sub-playbook's `input`) replaces the default under all three |
 | `next:` as a step name, a list of names, a list of `{step, when?, args?}` targets, or a router `{spec: {mode}, arcs: [{step, when?, set?}]}` | Routed as on the server. A router uses `spec.mode`, otherwise the step's `spec.next_mode`, otherwise `exclusive`. Target `args` are merged into the context as plain keys (`k`, and `ctx.k`; there is no `args.k`) |
 | step `set:` and arc `set:` | Applied. `ctx.x`, `iter.x` and `step.x` write `x`, and any other key is written as-is. Step `set` sees the step result as `output` |
 | `loop:` (sequential) | Runs every item, binding `<iterator>`, `iter.<iterator>`, `iter._index`/`_index` and `iter._total`/`_total`. The step result is the list of iteration results |

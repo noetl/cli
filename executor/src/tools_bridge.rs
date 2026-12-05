@@ -859,62 +859,50 @@ fn reshape_duckdb_result(mut result: ToolResult) -> Result<BridgeOutcome> {
     from_tools_result(result)
 }
 
-/// Prepare the variable map for a sub-playbook invocation.
+/// A sub-playbook's workload overrides: its `input:` (DSL v2) or, when that is
+/// empty, its `args:` (DSL v1 legacy), each value rendered against the parent
+/// context by the caller-supplied `render` closure (the CLI passes
+/// `|t| self.render_template(t, context)`).
 ///
-/// Used by the CLI's `Tool::Playbook` arm (which keeps owning the
-/// tree-walker recursion per § H.10).  The helper merges the
-/// parent context's variables with the sub-playbook's
-/// `input:` (DSL v2) or `args:` (DSL v1 legacy), each rendered
-/// against the parent context via the caller-supplied
-/// `render_template` closure and prefixed with `workload.` to
-/// match the sub-playbook's expected variable shape.
+/// Used by the CLI's `Tool::Playbook` arm (which keeps owning the tree-walker
+/// recursion per § H.10). The child merges the returned map over its own
+/// `workload:` defaults into ONE effective workload and binds every key as
+/// `k`, `workload.k` and `ctx.k` from it, so an override can never be visible
+/// under one alias and the default under another (0.19.0; this replaces
+/// `prepare_sub_playbook_vars`, which wrote only `workload.k` into a copy of
+/// the parent's variables).
 ///
-/// `input` takes precedence over `args` when both are present —
-/// same precedence the CLI's pre-PR-2c-7 inline implementation
-/// applied.
-///
-/// `parent_vars`, `args`, and `input` correspond directly to the
-/// caller's `context.variables`, `Tool::Playbook.args`, and
-/// `Tool::Playbook.input` fields.  The `render` closure receives
-/// each template string and is expected to return the rendered
-/// value (the CLI passes `|t| self.render_template(t, context)`).
-///
-/// Returning a fresh `HashMap` rather than mutating in place makes
-/// the helper easy to test and matches how the inline
-/// implementation operated.
-pub fn prepare_sub_playbook_vars<F>(
-    parent_vars: &HashMap<String, String>,
+/// Scalars become strings, as rendered. A nested map or list is rendered as
+/// YAML text and read back, so its fields stay addressable
+/// (`{{ k.field }}`); if the rendered text is not YAML it stays a string.
+pub fn sub_playbook_workload<F>(
     args: &HashMap<String, String>,
     input: &HashMap<String, serde_yaml::Value>,
     mut render: F,
-) -> Result<HashMap<String, String>>
+) -> Result<serde_json::Map<String, serde_json::Value>>
 where
     F: FnMut(&str) -> Result<String>,
 {
-    let mut sub_vars = parent_vars.clone();
-
+    let mut out = serde_json::Map::new();
     if !input.is_empty() {
-        // DSL v2: tool.input takes precedence — render and prefix
-        // with `workload.`.
         for (key, value_yaml) in input {
-            let template = match value_yaml {
-                serde_yaml::Value::String(s) => s.clone(),
-                serde_yaml::Value::Number(n) => n.to_string(),
-                serde_yaml::Value::Bool(b) => b.to_string(),
-                other => serde_yaml::to_string(other)?.trim().to_string(),
+            let value = match value_yaml {
+                serde_yaml::Value::String(s) => serde_json::Value::String(render(s)?),
+                serde_yaml::Value::Number(n) => serde_json::Value::String(render(&n.to_string())?),
+                serde_yaml::Value::Bool(b) => serde_json::Value::String(render(&b.to_string())?),
+                other => {
+                    let text = render(serde_yaml::to_string(other)?.trim())?;
+                    serde_yaml::from_str::<serde_json::Value>(&text).unwrap_or(serde_json::Value::String(text))
+                }
             };
-            let value = render(&template)?;
-            sub_vars.insert(format!("workload.{}", key), value);
+            out.insert(key.clone(), value);
         }
-    } else if !args.is_empty() {
-        // DSL v1 legacy: args field — prefix with `workload.`.
+    } else {
         for (key, template) in args {
-            let value = render(template)?;
-            sub_vars.insert(format!("workload.{}", key), value);
+            out.insert(key.clone(), serde_json::Value::String(render(template)?));
         }
     }
-
-    Ok(sub_vars)
+    Ok(out)
 }
 
 /// Apply post-resolution `Tool::Auth` side-effects to the CLI's
@@ -1488,7 +1476,7 @@ pub async fn dispatch_with_retry(
             // Sub-playbook variable preparation (the input + args
             // merging logic the CLI's call site performs before
             // recursing) DOES move into the executor as
-            // [`prepare_sub_playbook_vars`] — that part is reusable
+            // [`sub_playbook_workload`] — that part is reusable
             // and testable independent of the tree walker.
             anyhow::bail!(
                 "Tool::Playbook is not bridgeable: sub-playbook \
@@ -2561,80 +2549,71 @@ mod tests {
         assert!(outcome.result.is_none());
     }
 
-    // ---- PR-2c-7 — sub-playbook variable preparation ------------------
+    // ---- sub-playbook workload overrides (0.19.0) ------------------------
 
-    #[test]
-    fn prepare_sub_playbook_vars_passes_parent_vars_through() {
-        let parent: HashMap<String, String> = [("vars.timeout".into(), "30".into())].into();
-        let sub = prepare_sub_playbook_vars(&parent, &HashMap::new(), &HashMap::new(), |t| Ok(t.to_string())).unwrap();
-        assert_eq!(sub.get("vars.timeout"), Some(&"30".to_string()));
+    fn id(t: &str) -> Result<String> {
+        Ok(t.to_string())
     }
 
     #[test]
-    fn prepare_sub_playbook_vars_v2_input_takes_precedence_over_v1_args() {
-        let parent: HashMap<String, String> = HashMap::new();
+    fn sub_playbook_workload_v2_input_takes_precedence_over_v1_args() {
         let mut input = HashMap::new();
         input.insert("region".into(), serde_yaml::Value::String("us-east-1".into()));
         let mut args = HashMap::new();
         args.insert("region".into(), "us-west-1".into());
-
-        let sub = prepare_sub_playbook_vars(&parent, &args, &input, |t| Ok(t.to_string())).unwrap();
-        // input wins; args ignored when input is non-empty.
-        assert_eq!(sub.get("workload.region"), Some(&"us-east-1".to_string()));
+        let w = sub_playbook_workload(&args, &input, id).unwrap();
+        // input wins; args ignored when input is non-empty.  Keys are bare
+        // workload keys: the child derives every alias from them.
+        assert_eq!(w.get("region"), Some(&serde_json::json!("us-east-1")));
+        assert_eq!(w.len(), 1);
     }
 
     #[test]
-    fn prepare_sub_playbook_vars_v1_args_used_when_input_empty() {
-        let parent: HashMap<String, String> = HashMap::new();
+    fn sub_playbook_workload_v1_args_used_when_input_empty() {
         let mut args = HashMap::new();
         args.insert("tier".into(), "prod".into());
-        let sub = prepare_sub_playbook_vars(&parent, &args, &HashMap::new(), |t| Ok(t.to_string())).unwrap();
-        assert_eq!(sub.get("workload.tier"), Some(&"prod".to_string()));
+        let w = sub_playbook_workload(&args, &HashMap::new(), id).unwrap();
+        assert_eq!(w.get("tier"), Some(&serde_json::json!("prod")));
     }
 
     #[test]
-    fn prepare_sub_playbook_vars_renders_input_templates() {
-        let parent: HashMap<String, String> = HashMap::new();
+    fn sub_playbook_workload_renders_input_templates() {
         let mut input = HashMap::new();
         input.insert("url".into(), serde_yaml::Value::String("{{base}}/api".into()));
-        let sub = prepare_sub_playbook_vars(&parent, &HashMap::new(), &input, |t| {
+        let w = sub_playbook_workload(&HashMap::new(), &input, |t| {
             Ok(t.replace("{{base}}", "https://example.com"))
         })
         .unwrap();
-        assert_eq!(sub.get("workload.url"), Some(&"https://example.com/api".to_string()));
+        assert_eq!(w.get("url"), Some(&serde_json::json!("https://example.com/api")));
     }
 
     #[test]
-    fn prepare_sub_playbook_vars_coerces_yaml_numbers_and_bools() {
-        let parent: HashMap<String, String> = HashMap::new();
+    fn sub_playbook_workload_coerces_scalars_and_keeps_nested_maps() {
         let mut input = HashMap::new();
         input.insert(
             "timeout".into(),
             serde_yaml::Value::Number(serde_yaml::Number::from(30)),
         );
         input.insert("verbose".into(), serde_yaml::Value::Bool(true));
-        let sub = prepare_sub_playbook_vars(&parent, &HashMap::new(), &input, |t| Ok(t.to_string())).unwrap();
-        assert_eq!(sub.get("workload.timeout"), Some(&"30".to_string()));
-        assert_eq!(sub.get("workload.verbose"), Some(&"true".to_string()));
+        input.insert("db".into(), serde_yaml::from_str("{host: h, port: 5}").unwrap());
+        let w = sub_playbook_workload(&HashMap::new(), &input, id).unwrap();
+        assert_eq!(w.get("timeout"), Some(&serde_json::json!("30")));
+        assert_eq!(w.get("verbose"), Some(&serde_json::json!("true")));
+        assert_eq!(w.get("db"), Some(&serde_json::json!({"host": "h", "port": 5})));
     }
 
     #[test]
-    fn prepare_sub_playbook_vars_passes_through_when_both_empty() {
-        let parent: HashMap<String, String> = [("workload.region".into(), "us-east-1".into())].into();
-        let sub = prepare_sub_playbook_vars(&parent, &HashMap::new(), &HashMap::new(), |t| Ok(t.to_string())).unwrap();
-        // No input or args; parent vars come through unchanged.
-        assert_eq!(sub.len(), 1);
-        assert_eq!(sub.get("workload.region"), Some(&"us-east-1".to_string()));
+    fn sub_playbook_workload_is_empty_without_input_or_args() {
+        assert!(sub_playbook_workload(&HashMap::new(), &HashMap::new(), id)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
-    fn prepare_sub_playbook_vars_render_error_propagates() {
-        let parent: HashMap<String, String> = HashMap::new();
+    fn sub_playbook_workload_render_error_propagates() {
         let mut input = HashMap::new();
         input.insert("bad".into(), serde_yaml::Value::String("{{nope}}".into()));
-        let result = prepare_sub_playbook_vars(&parent, &HashMap::new(), &input, |_| {
-            Err(anyhow::anyhow!("render exploded"))
-        });
+        let result = sub_playbook_workload(&HashMap::new(), &input, |_| Err(anyhow::anyhow!("render exploded")));
         assert!(result.unwrap_err().to_string().contains("render exploded"));
     }
 

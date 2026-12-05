@@ -62,6 +62,24 @@ pub(crate) fn surface_findings(
     Ok(())
 }
 
+/// The one workload a run sees: the playbook's `workload:` defaults (an
+/// object; anything else counts as none), shallowly overridden key by key by
+/// `overrides` (`--set`, a sub-playbook's `input`). Every workload alias
+/// (`k`, `workload.k`, `ctx.k`) is derived from this map.
+pub(crate) fn effective_workload(
+    defaults: Option<&serde_json::Value>,
+    overrides: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut out = match defaults {
+        Some(serde_json::Value::Object(m)) => m.clone(),
+        _ => serde_json::Map::new(),
+    };
+    for (k, v) in overrides {
+        out.insert(k.clone(), v.clone());
+    }
+    out
+}
+
 /// Which [`preflight_local`] check refused a playbook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreflightStage {
@@ -268,7 +286,14 @@ struct Transition {
 
 pub struct PlaybookRunner {
     playbook_path: PathBuf,
-    variables: HashMap<String, String>,
+    /// Workload overrides (`--set`, a sub-playbook's `input`, an agent tool
+    /// call's input), merged over the playbook's `workload:` defaults into ONE
+    /// effective workload ([`effective_workload`]) whose keys are bound as
+    /// `k`, `workload.k` and `ctx.k` alike.
+    workload_overrides: serde_json::Map<String, serde_json::Value>,
+    /// A sub-playbook's view of its parent's context (local-runtime
+    /// behaviour): seeded first, so the child's own workload aliases win.
+    inherited: HashMap<String, String>,
     verbose: bool,
     target: Option<String>,
     merge: bool,
@@ -296,7 +321,8 @@ impl PlaybookRunner {
     pub fn new(playbook_path: PathBuf) -> Self {
         Self {
             playbook_path,
-            variables: HashMap::new(),
+            workload_overrides: serde_json::Map::new(),
+            inherited: HashMap::new(),
             verbose: false,
             target: None,
             merge: false,
@@ -312,8 +338,28 @@ impl PlaybookRunner {
         self
     }
 
+    /// Workload overrides as strings (`--set k=v`). A `workload.` prefix is
+    /// accepted and dropped: `k` and `workload.k` name the same workload key.
     pub fn with_variables(mut self, vars: HashMap<String, String>) -> Self {
-        self.variables = vars;
+        self.workload_overrides = vars
+            .into_iter()
+            .map(|(k, v)| {
+                let k = k.strip_prefix("workload.").map(str::to_string).unwrap_or(k);
+                (k, serde_json::Value::String(v))
+            })
+            .collect();
+        self
+    }
+
+    /// Typed workload overrides (a sub-playbook's rendered `input`).
+    pub fn with_workload(mut self, overrides: serde_json::Map<String, serde_json::Value>) -> Self {
+        self.workload_overrides = overrides;
+        self
+    }
+
+    /// The parent's context, for a sub-playbook run in-process.
+    pub(crate) fn with_inherited_context(mut self, vars: HashMap<String, String>) -> Self {
+        self.inherited = vars;
         self
     }
 
@@ -424,43 +470,33 @@ impl PlaybookRunner {
             }
         }
 
-        // Initialize execution context with workload variables.  Same shape
-        // as the server's `state::build_context`: every workload key is
-        // visible bare (`{{ k }}`) AND as `{{ workload.k }}`, and, through the
-        // server's render-time `ctx` shim (the whole context), as
-        // `{{ ctx.k }}`.
+        // Initialize the execution context.  A sub-playbook first sees its
+        // parent's context (local-runtime behaviour); then ONE effective
+        // workload (the playbook's `workload:` defaults, shallowly overridden
+        // by `--set` / the sub-playbook input) is bound with the shape of the
+        // server's `state::build_context`: every key visible bare (`{{ k }}`)
+        // AND as `{{ workload.k }}`, and, through the server's render-time
+        // `ctx` shim (the whole context), as `{{ ctx.k }}`.  All three come
+        // from the same value, so they can never disagree (Codex r4 #4).
         let mut context = ExecutionContext::new();
-        if let Some(serde_json::Value::Object(workload)) = &playbook.core.workload {
-            for (key, value) in workload {
-                // Scalars as plain strings; nested values keep their
-                // historical YAML text form, and their fields are also
-                // reachable as `<name>.<field>`.
-                let value_str = match value {
-                    serde_json::Value::String(s) => s.clone(),
-                    serde_json::Value::Number(n) => n.to_string(),
-                    serde_json::Value::Bool(b) => b.to_string(),
-                    other => serde_yaml::to_string(other)?.trim().to_string(),
-                };
-                for k in [key.clone(), format!("workload.{key}"), format!("ctx.{key}")] {
-                    context.bind_children(&k, value, 0);
-                    context.set_variable(k, value_str.clone());
-                }
-            }
+        for (k, v) in &self.inherited {
+            context.set_variable(k.clone(), v.clone());
         }
-
-        // Add user-provided variables
-        // By default (merge=false), user variables override workload variables (shallow merge)
-        // With merge=true, we would do deep merge (but for now, we only support shallow)
-        for (key, value) in &self.variables {
-            // If key doesn't have workload prefix, add it for consistency with API
-            let var_key = if key.starts_with("workload.") {
-                key.clone()
-            } else {
-                // Set both with and without workload prefix for compatibility
-                context.set_variable(key.clone(), value.clone());
-                format!("workload.{}", key)
+        let workload = effective_workload(playbook.core.workload.as_ref(), &self.workload_overrides);
+        for (key, value) in &workload {
+            // Scalars as plain strings; nested values keep their historical
+            // YAML text form, and their fields are also reachable as
+            // `<name>.<field>`.
+            let value_str = match value {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                other => serde_yaml::to_string(other)?.trim().to_string(),
             };
-            context.set_variable(var_key, value.clone());
+            for k in [key.clone(), format!("workload.{key}"), format!("ctx.{key}")] {
+                context.bind_children(&k, value, 0);
+                context.set_variable(k, value_str.clone());
+            }
         }
 
         // Entry step: --target > a step named `start` >
@@ -1381,13 +1417,11 @@ impl PlaybookRunner {
                 // bails loudly if anyone tries to route this kind
                 // through it.
                 //
-                // The variable-preparation step (merging the
-                // parent context with DSL v2 `input:` or DSL v1
-                // `args:`, each rendered against the parent and
-                // prefixed with `workload.`) DID move into the
-                // executor as
-                // `noetl_executor::tools_bridge::prepare_sub_playbook_vars`
-                // so future callers (and unit tests) can reuse it.
+                // Building the child's workload overrides (DSL v2
+                // `input:` or DSL v1 `args:`, rendered against the
+                // parent) lives in the executor as
+                // `noetl_executor::tools_bridge::sub_playbook_workload`;
+                // the child merges them over its defaults.
                 let rendered_path = self.render_template(path, context)?;
                 refuse_remote_reference(&rendered_path)?;
                 let playbook_path = self.resolve_playbook_path(&rendered_path)?;
@@ -1396,10 +1430,11 @@ impl PlaybookRunner {
                     eprintln!("   Executing sub-playbook: {}", playbook_path.display());
                 }
 
-                let sub_vars =
-                    noetl_executor::tools_bridge::prepare_sub_playbook_vars(&context.variables, args, input, |t| {
-                        self.render_template(t, context)
-                    })?;
+                // The input is the child's workload overrides; the child
+                // merges them over its own defaults and binds every alias.
+                let overrides = noetl_executor::tools_bridge::sub_playbook_workload(args, input, |t| {
+                    self.render_template(t, context)
+                })?;
 
                 // Propagate quiet to sub-playbooks so they're consistently
                 // silent; deliberately do NOT propagate emit_json — we
@@ -1407,7 +1442,8 @@ impl PlaybookRunner {
                 // on stdout. Sub-playbook outcomes are folded into the
                 // parent's step_results via the caller's code below.
                 let sub_runner = PlaybookRunner::new(playbook_path)
-                    .with_variables(sub_vars)
+                    .with_inherited_context(context.variables.clone())
+                    .with_workload(overrides)
                     .with_verbose(self.verbose)
                     .with_quiet(self.quiet)
                     .with_strict(self.strict);
@@ -2017,14 +2053,16 @@ impl PlaybookRunner {
             Err(e) => return error(format!("tool `{}`: {}", call.name, e)),
         };
 
-        let mut sub_vars = context.variables.clone();
+        // The model's input is the tool playbook's workload overrides (as
+        // defanged strings), bound under every workload alias by the child.
+        let mut overrides = serde_json::Map::new();
         if let Some(input) = call.input.as_object() {
             for (key, value) in input {
                 let value = match value {
                     serde_json::Value::String(s) => s.clone(),
                     other => other.to_string(),
                 };
-                sub_vars.insert(format!("workload.{}", key), defang_template_markers(&value));
+                overrides.insert(key.clone(), serde_json::Value::String(defang_template_markers(&value)));
             }
         }
 
@@ -2033,7 +2071,8 @@ impl PlaybookRunner {
         }
 
         let sub_runner = PlaybookRunner::new(playbook_path)
-            .with_variables(sub_vars)
+            .with_inherited_context(context.variables.clone())
+            .with_workload(overrides)
             .with_verbose(self.verbose)
             .with_quiet(self.quiet)
             .with_strict(self.strict);

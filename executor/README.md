@@ -42,7 +42,7 @@ But each binary keeps its own:
 | `capabilities` | `validate_capabilities` returning `ValidationReport` + `ValidationError`.  Pure function — returns the report rather than `bail!`ing so each binary can format errors its own way. |
 | `runtime` | `ExecutionContext` (executor-side variant with async `step_results` + `Arc<dyn CredentialResolver>`); `CredentialResolver` trait. |
 | `events` | `ExecutorEvent` (mirrors the Python `noetl.runtime.events.report_event` envelope), `EventSink` trait, `NoopSink`, `EventEmitter`. |
-| `tools_bridge` | Adapter layer between the CLI's YAML-parsed `Tool` enum and the `noetl-tools` registry.  Wires `Tool::Rhai` / `Tool::Shell` / `Tool::Http` / `Tool::DuckDb` through the registry; `Tool::Playbook` / `Tool::Auth` / `Tool::Sink` stay inline per § H.10 with pure helpers (`prepare_sub_playbook_vars`, `resolve_auth_to_bearer`, `auth_context_updates`, `format_sink_payload`, `json_to_csv`). |
+| `tools_bridge` | Adapter layer between the CLI's YAML-parsed `Tool` enum and the `noetl-tools` registry.  Wires `Tool::Rhai` / `Tool::Shell` / `Tool::Http` / `Tool::DuckDb` through the registry; `Tool::Playbook` / `Tool::Auth` / `Tool::Sink` stay inline per § H.10 with pure helpers (`sub_playbook_workload`, `resolve_auth_to_bearer`, `auth_context_updates`, `format_sink_payload`, `json_to_csv`). |
 | `worker::source` | Worker-only — `Command` envelope + `CommandSource` trait.  CLI's tree walker does NOT consume this. |
 
 ## R-1.1 PR landing history
