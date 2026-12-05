@@ -656,6 +656,22 @@
       ],
       "type": "string"
     },
+    "OneOrMany": {
+      "anyOf": [
+        {
+          "description": "A list of values.",
+          "items": {
+            "$ref": "#/$defs/NextStep"
+          },
+          "type": "array"
+        },
+        {
+          "$ref": "#/$defs/NextStep",
+          "description": "A single value."
+        }
+      ],
+      "description": "One value or a list of them (`next: {step: a}` / `next: [{step: a}]`)."
+    },
     "OutputAccumulate": {
       "description": "Result accumulation across loop iterations.",
       "properties": {
@@ -819,6 +835,24 @@
         "eventlog"
       ],
       "type": "string"
+    },
+    "SingleThen": {
+      "additionalProperties": false,
+      "description": "The map form of a case `then:` block: `then: {next: ...}`.\n\n`next` is required and unknown keys are refused, so a typo or a scalar\nfails when the playbook loads instead of matching the case and routing\nnowhere.",
+      "properties": {
+        "next": {
+          "$ref": "#/$defs/OneOrMany",
+          "description": "Where the matched case routes: one route or a list of them."
+        },
+        "pipe": {
+          "default": null,
+          "description": "A distributed-runtime pipeline.  The local runtime refuses it when the\nplaybook loads."
+        }
+      },
+      "required": [
+        "next"
+      ],
+      "type": "object"
     },
     "Step": {
       "properties": {
@@ -1063,17 +1097,18 @@
     "ThenBlock": {
       "anyOf": [
         {
-          "description": "Single action object (backwards compatible)."
-        },
-        {
-          "description": "List of action objects.",
+          "description": "List of routes: `then: [{step: a}, ...]`.",
           "items": {
             "$ref": "#/$defs/NextStep"
           },
           "type": "array"
+        },
+        {
+          "$ref": "#/$defs/SingleThen",
+          "description": "Map form: `then: {next: ...}`."
         }
       ],
-      "description": "Then block can be either a list of actions or a single action dict."
+      "description": "A case `then:` block: a list of routes, or a `{next: ...}` map."
     },
     "ToolOutput": {
       "description": "A tool's `output:` block.",

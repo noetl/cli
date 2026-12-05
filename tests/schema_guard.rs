@@ -111,6 +111,49 @@ fn schema_constrains_rather_than_rubber_stamps() {
     );
 }
 
+/// A case `then:` is a list of routes or a `{next: ...}` map, nothing else.
+/// The old schema had an unconstrained first branch, so `then: done` (a scalar)
+/// validated, matching what the parser used to accept and then ignore.
+#[test]
+fn case_then_admits_only_a_list_or_a_next_map() {
+    let s = committed();
+    let defs = &s["$defs"];
+    let branches = defs["ThenBlock"]["anyOf"].as_array().expect("ThenBlock is an anyOf");
+    assert_eq!(branches.len(), 2, "ThenBlock: {}", defs["ThenBlock"]);
+
+    // Every branch is typed: none admits a string, number, bool or null.
+    assert_eq!(branches[0]["type"], "array", "the list form comes first");
+    assert_eq!(branches[0]["items"]["$ref"], "#/$defs/NextStep");
+    assert_eq!(branches[1]["$ref"], "#/$defs/SingleThen");
+    for b in branches {
+        assert!(
+            b.get("type").is_some() || b.get("$ref").is_some(),
+            "an untyped ThenBlock branch admits a scalar `then:`: {b}"
+        );
+    }
+
+    let single = &defs["SingleThen"];
+    assert_eq!(single["type"], "object", "a scalar must not match the map form");
+    assert_eq!(single["required"], serde_json::json!(["next"]));
+    assert_eq!(
+        single["additionalProperties"], false,
+        "typos in `then:` must not validate"
+    );
+    let mut props: Vec<&str> = single["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+    props.sort();
+    assert_eq!(props, vec!["next", "pipe"]);
+
+    // A route is an object, never a bare step name.
+    for v in defs["NextStep"]["anyOf"].as_array().expect("NextStep is an anyOf") {
+        assert_eq!(v["type"], "object", "NextStep variant: {v}");
+    }
+}
+
 /// A numeric DSL field must accept a template expression, because real
 /// playbooks write `lease_seconds: '{{ frame_lease_seconds }}'`. Typing these
 /// as plain numbers broke both parsing and validation before `TemplatableF64`.

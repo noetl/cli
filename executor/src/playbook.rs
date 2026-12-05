@@ -15,8 +15,8 @@
 //!   step shape.
 //! - [`NextFormat`] + impl — v10 router AND legacy array routing
 //!   normalisation.
-//! - [`CaseCondition`], [`ThenBlock`], [`WhenCondition`] —
-//!   conditional routing.
+//! - [`CaseCondition`], [`ThenBlock`], [`SingleThen`], [`OneOrMany`],
+//!   [`WhenCondition`] — conditional routing.
 //! - [`SinkTarget`], [`SinkFormat`], [`AuthConfig`] — tool support
 //!   types.
 //!
@@ -481,16 +481,80 @@ fn describe_yaml(value: &serde_yaml::Value) -> String {
     }
 }
 
+/// One value or a list of them (`next: {step: a}` / `next: [{step: a}]`).
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
-/// Then block can be either a list of actions or a single action dict.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
+pub enum OneOrMany<T> {
+    // First, so a sequence is never read as `One`.
+    /// A list of values.
+    Many(Vec<T>),
+    /// A single value.
+    One(T),
+}
+
+impl<T> OneOrMany<T> {
+    /// The values, one or many, as a slice.
+    pub fn as_slice(&self) -> &[T] {
+        match self {
+            OneOrMany::Many(v) => v,
+            OneOrMany::One(t) => std::slice::from_ref(t),
+        }
+    }
+}
+
+/// The map form of a case `then:` block: `then: {next: ...}`.
+///
+/// `next` is required and unknown keys are refused, so a typo or a scalar
+/// fails when the playbook loads instead of matching the case and routing
+/// nowhere.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SingleThen {
+    /// Where the matched case routes: one route or a list of them.
+    pub next: OneOrMany<NextStep>,
+    // Parsed so the load-time error can name it.
+    /// A distributed-runtime pipeline.  The local runtime refuses it when the
+    /// playbook loads.
+    #[serde(default)]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<serde_json::Value>"))]
+    pub pipe: Option<serde_yaml::Value>,
+}
+
+// Deserialized by shape (a sequence is always `List`, a map is always
+// `Single`) rather than by trying variants in order, so an error says what was
+// wrong with the block instead of "did not match any variant".  The list form
+// used to be unreachable: a free-form `Single(Value)` came first and swallowed
+// every sequence.
+/// A case `then:` block: a list of routes, or a `{next: ...}` map.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", schemars(untagged))]
+#[derive(Debug)]
 pub enum ThenBlock {
-    /// Single action object (backwards compatible).
-    #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
-    Single(serde_yaml::Value),
-    /// List of action objects.
+    /// List of routes: `then: [{step: a}, ...]`.
     List(Vec<NextStep>),
+    /// Map form: `then: {next: ...}`.
+    Single(SingleThen),
+}
+
+impl<'de> Deserialize<'de> for ThenBlock {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let value = serde_yaml::Value::deserialize(deserializer)?;
+        match &value {
+            serde_yaml::Value::Sequence(_) => serde_yaml::from_value(value)
+                .map(ThenBlock::List)
+                .map_err(|e| D::Error::custom(format!("`then:` list: {e}"))),
+            serde_yaml::Value::Mapping(_) => serde_yaml::from_value(value)
+                .map(ThenBlock::Single)
+                .map_err(|e| D::Error::custom(format!("`then:` map: {e}"))),
+            other => Err(D::Error::custom(format!(
+                "`then:` must be a list of routes or a `{{next: ...}}` map, got {}",
+                describe_yaml(other)
+            ))),
+        }
+    }
 }
 
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -1539,5 +1603,101 @@ mod next_format_tests {
     fn from_yaml_value_routes_bare_names() {
         let v: serde_yaml::Value = serde_yaml::from_str("done").unwrap();
         assert!(matches!(NextFormat::from_yaml_value(&v), Some(NextFormat::Steps(_))));
+    }
+}
+
+#[cfg(test)]
+mod then_block_tests {
+    use super::*;
+
+    fn then(yaml: &str) -> Result<ThenBlock, serde_yaml::Error> {
+        serde_yaml::from_str(yaml)
+    }
+
+    fn canonical_step(next: &NextStep) -> &str {
+        match next {
+            NextStep::Canonical { step, .. } => step,
+            other => panic!("expected a canonical route, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_list_is_list() {
+        match then("[{step: a}, {step: b, when: '{{ x }}'}]").unwrap() {
+            ThenBlock::List(steps) => {
+                assert_eq!(steps.len(), 2);
+                assert_eq!(canonical_step(&steps[0]), "a");
+                assert_eq!(canonical_step(&steps[1]), "b");
+            }
+            other => panic!("a sequence must be List, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn next_list_map_is_single() {
+        match then("{next: [{step: a}, {step: b}]}").unwrap() {
+            ThenBlock::Single(s) => {
+                assert!(matches!(s.next, OneOrMany::Many(_)));
+                assert_eq!(s.next.as_slice().len(), 2);
+                assert!(s.pipe.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn next_single_route_map_is_single() {
+        match then("{next: {step: a}}").unwrap() {
+            ThenBlock::Single(s) => {
+                assert!(matches!(s.next, OneOrMany::One(_)));
+                assert_eq!(canonical_step(&s.next.as_slice()[0]), "a");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn pipe_is_parsed_so_it_can_be_refused() {
+        match then("{next: [{step: a}], pipe: {kind: x}}").unwrap() {
+            ThenBlock::Single(s) => assert!(s.pipe.is_some()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_forms_parse_for_the_runner_to_refuse() {
+        // Types cannot express "non-empty"; the load-time check rejects these.
+        assert!(matches!(then("[]").unwrap(), ThenBlock::List(v) if v.is_empty()));
+        assert!(matches!(
+            then("{next: []}").unwrap(),
+            ThenBlock::Single(s) if s.next.as_slice().is_empty()
+        ));
+    }
+
+    #[test]
+    fn malformed_blocks_fail_to_parse() {
+        for (yaml, needle) in [
+            (
+                "done",
+                "must be a list of routes or a `{next: ...}` map, got the string \"done\"",
+            ),
+            ("42", "got the number 42"),
+            ("~", "got null"),
+            ("{foo: 1}", "unknown field `foo`"),
+            ("{next: [{step: a}], foo: 1}", "unknown field `foo`"),
+            ("{}", "missing field `next`"),
+            ("{pipe: {kind: x}}", "missing field `next`"),
+            ("[{bogus: 1}]", "`then:` list"),
+            ("{next: done}", "`then:` map"),
+        ] {
+            let err = then(yaml).err().unwrap_or_else(|| panic!("{yaml} should not parse"));
+            assert!(err.to_string().contains(needle), "{yaml}: {err}");
+        }
+    }
+
+    #[test]
+    fn case_condition_carries_a_typed_then() {
+        let case: CaseCondition = serde_yaml::from_str("when: '{{ x }}'\nthen:\n  - step: a\n").unwrap();
+        assert!(matches!(case.then, ThenBlock::List(_)));
     }
 }
