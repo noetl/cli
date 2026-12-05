@@ -29,10 +29,10 @@ pub(super) fn alias_findings(workflow: &[Value], step_names: &HashSet<String>) -
         for (path, text) in leaves {
             for expr in expressions(text) {
                 for reference in identifiers(expr) {
-                    let Some(alias) = unbound_alias(reference, step_names) else {
+                    let Some(alias) = unbound_alias(&reference, step_names) else {
                         continue;
                     };
-                    if !seen.insert(reference.to_string()) {
+                    if !seen.insert(reference.clone()) {
                         continue;
                     }
                     out.push(Finding {
@@ -43,7 +43,7 @@ pub(super) fn alias_findings(workflow: &[Value], step_names: &HashSet<String>) -
                             "`{reference}`: the server's {alias} alias is not bound by the local runtime, so the \
                              template stays unresolved text. Use `{}` locally, or run it with `--runtime \
                              distributed`",
-                            local_spelling(reference)
+                            local_spelling(&reference)
                         ),
                     });
                 }
@@ -82,7 +82,10 @@ fn local_spelling(reference: &str) -> String {
     }
 }
 
-/// Every string leaf (map values and sequence items) with its path.
+/// Every string leaf (map values and sequence items) with its path, plus
+/// every map KEY that holds a `{{ }}` template: both runtimes render
+/// structured mapping keys (review r12 #3).  A key's path is the path of its
+/// value.
 pub(super) fn strings<'a>(value: &'a Value, path: &str, out: &mut Vec<(String, &'a str)>) {
     match value {
         Value::String(s) => out.push((path.to_string(), s)),
@@ -97,6 +100,11 @@ pub(super) fn strings<'a>(value: &'a Value, path: &str, out: &mut Vec<(String, &
                     Value::String(s) => s.clone(),
                     other => serde_yaml::to_string(other).unwrap_or_default().trim().to_string(),
                 };
+                if let Value::String(s) = k {
+                    if s.contains("{{") {
+                        out.push((format!("{path}.{key}"), s));
+                    }
+                }
                 strings(v, &format!("{path}.{key}"), out);
             }
         }
@@ -118,10 +126,12 @@ fn expressions(text: &str) -> Vec<&str> {
     out
 }
 
-/// Dotted identifiers (`a.b.c`) outside string literals; a name right after
-/// a `.` or `|` (attribute access on a literal, a filter) is not a reference
-/// head.
-fn identifiers(expr: &str) -> Vec<&str> {
+/// Dotted identifiers (`a.b.c`) outside string literals, with a quoted
+/// bracket component folded into the dotted form (`steps["fetch"].status`,
+/// `fetch['data'].id` -> `steps.fetch.status`, `fetch.data.id`; review r12
+/// #3).  A name right after a `.` or `|` (attribute access on a literal, a
+/// filter) is not a reference head.
+pub(super) fn identifiers(expr: &str) -> Vec<String> {
     let bytes = expr.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -142,18 +152,44 @@ fn identifiers(expr: &str) -> Vec<&str> {
         }
         if c.is_ascii_alphabetic() || c == b'_' {
             let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') {
-                i += 1;
+            let mut reference = String::new();
+            loop {
+                let from = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') {
+                    i += 1;
+                }
+                reference.push_str(&expr[from..i]);
+                match quoted_subscript(expr, i) {
+                    Some((name, next)) => {
+                        reference.push('.');
+                        reference.push_str(name);
+                        i = next;
+                    }
+                    None => break,
+                }
             }
             let prev = expr[..start].trim_end().as_bytes().last().copied();
             if !matches!(prev, Some(b'.') | Some(b'|')) {
-                out.push(expr[start..i].trim_end_matches('.'));
+                out.push(reference.trim_end_matches('.').to_string());
             }
             continue;
         }
         i += 1;
     }
     out
+}
+
+/// A `["name"]` / `['name']` subscript starting at byte `at`: the quoted
+/// name and the offset after the `]`.
+fn quoted_subscript(expr: &str, at: usize) -> Option<(&str, usize)> {
+    let rest = expr.get(at..)?.strip_prefix('[')?;
+    let inner = rest.trim_start();
+    let q = inner.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let body = &inner[1..];
+    let end = body.find(q)?;
+    let name = &body[..end];
+    let after = body[end + 1..].trim_start().strip_prefix(']')?;
+    Some((name, expr.len() - after.len()))
 }
 
 #[cfg(test)]
@@ -169,6 +205,29 @@ mod tests {
         assert_eq!(
             identifiers(" steps.fetch.status == 'steps.x' and fetch.data.id | lower "),
             vec!["steps.fetch.status", "and", "fetch.data.id"]
+        );
+    }
+
+    #[test]
+    fn identifiers_fold_quoted_subscripts() {
+        assert_eq!(
+            identifiers(r#" steps["fetch"].status ~ fetch['data'].id ~ steps[ 'a' ]['b'] ~ xs[0].data ~ m[k] "#),
+            vec!["steps.fetch.status", "fetch.data.id", "steps.a.b", "xs", "m", "k"]
+        );
+    }
+
+    #[test]
+    fn templated_mapping_keys_are_scanned() {
+        let step: Value =
+            serde_yaml::from_str("step: s\ntool: {kind: http, body: {'{{ fetch.data.id }}': value, plain: 1}}\n")
+                .unwrap();
+        let findings = alias_findings(&[step], &names(&["fetch", "s"]));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].path, "workflow[0].tool.body.{{ fetch.data.id }}");
+        assert!(
+            findings[0].message.contains("`fetch.data.id`"),
+            "{}",
+            findings[0].message
         );
     }
 

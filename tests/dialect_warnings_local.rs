@@ -348,6 +348,67 @@ fn server_result_aliases_the_local_runtime_lacks_are_findings() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Review r12 #3: the alias safeguard also covers templated mapping keys
+/// (both runtimes render them) and quoted bracket references, both quote
+/// kinds.  Each is a finding; `--strict` refuses before any step runs.
+#[test]
+fn aliases_in_mapping_keys_and_bracket_form_are_findings() {
+    let dir = scratch("aliases-keys");
+    let mut yaml = header("dialect_aliases_keys", &dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str(
+        r#"    next: use
+  - step: use
+    tool:
+      kind: rhai
+      code: "1"
+      args:
+        "{{ start.data.id }}": value
+        plain: "{{ steps[\"start\"].status }} {{ start['data'].id }} {{ start['result'] }}"
+    next: done
+  - step: done
+    tool: {kind: noop}
+"#,
+    );
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+
+    let out = noetl_run(&dir, &pb, &[], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run failed:\n{stderr}");
+    let lines = dialect_lines(&stderr);
+    // `start.data.id` (the key; once per step, so not again for the bracket
+    // spelling) and `steps.start.status`; `start['result']` is bound locally.
+    assert_eq!(lines.len(), 2, "dialect lines:\n{}", lines.join("\n"));
+    assert!(lines.iter().any(|l| l.contains("`start.data.id`")), "{stderr}");
+    assert!(lines.iter().any(|l| l.contains("`steps.start.status`")), "{stderr}");
+
+    std::fs::remove_file(dir.join("STARTED")).ok();
+    let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
+    assert!(stderr.contains("refuses 2 construct(s)"), "{stderr}");
+    assert!(!dir.join("STARTED").exists(), "a step ran before the strict check");
+
+    // Only the key, in an HTTP body (strict only: nothing is sent).
+    let yaml = std::fs::read_to_string(&pb).unwrap();
+    let plain = yaml.lines().find(|l| l.trim_start().starts_with("plain:")).unwrap();
+    let http = yaml.replace(plain, "        plain: x").replace(
+        "      kind: rhai\n      code: \"1\"\n      args:\n",
+        "      kind: http\n      method: POST\n      url: http://127.0.0.1:9/x\n      body:\n",
+    );
+    assert!(http.contains("kind: http"));
+    std::fs::write(&pb, http).unwrap();
+    let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
+    assert!(stderr.contains("refuses 1 construct(s)"), "{stderr}");
+    assert!(stderr.contains("`start.data.id`"), "{stderr}");
+    assert!(!dir.join("STARTED").exists(), "a step ran before the strict check");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Review r10 #2: a guard mixing `{{ }}` with text is rendered and checked
 /// for truthiness as on the server (`{{ workload.flag }} == 'off'` renders
 /// `on == 'off'`, true), and is one `local_runtime` finding, refused by
