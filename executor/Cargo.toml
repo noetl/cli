@@ -45,6 +45,9 @@ name = "noetl-executor"
 #   `a` in `and` once workload keys are bound bare, as on the server), and
 #   returns an error for a relational operator (`<`, `>`, `<=`, `>=`), which it
 #   used to read as an always-true truthy check.  Same signature.
+#   `condition::evaluate_guard` (new) renders a guard once; a guard mixing
+#   `{{ }}` with text is rendered whole and its text checked for truthiness,
+#   as on the server (review r10 #2; `condition::is_mixed_template_guard`).
 # - `tools_bridge::prepare_sub_playbook_vars` is replaced by
 #   `sub_playbook_workload(args, input, render)`, which returns the child's
 #   workload overrides (bare keys, nested maps kept as JSON) instead of a copy of

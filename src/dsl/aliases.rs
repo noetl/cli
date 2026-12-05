@@ -83,7 +83,7 @@ fn local_spelling(reference: &str) -> String {
 }
 
 /// Every string leaf (map values and sequence items) with its path.
-fn strings<'a>(value: &'a Value, path: &str, out: &mut Vec<(String, &'a str)>) {
+pub(super) fn strings<'a>(value: &'a Value, path: &str, out: &mut Vec<(String, &'a str)>) {
     match value {
         Value::String(s) => out.push((path.to_string(), s)),
         Value::Sequence(items) => {

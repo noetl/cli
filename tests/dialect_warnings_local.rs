@@ -348,6 +348,63 @@ fn server_result_aliases_the_local_runtime_lacks_are_findings() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Review r10 #2: a guard mixing `{{ }}` with text is rendered and checked
+/// for truthiness as on the server (`{{ workload.flag }} == 'off'` renders
+/// `on == 'off'`, true), and is one `local_runtime` finding, refused by
+/// `--strict`.  A whole `{{ expression }}` is quiet.
+#[test]
+fn mixed_template_guards_follow_the_server_and_are_findings() {
+    let dir = scratch("mixed-guard");
+    let mut yaml = header("dialect_mixed_guard", &dir).replace("workload:\n", "workload:\n  flag: \"on\"\n");
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str(
+        r#"    next:
+      spec: {mode: exclusive}
+      arcs:
+        - {step: mixed, when: "{{ workload.flag }} == 'off'"}
+        - {step: whole}
+  - step: mixed
+"#,
+    );
+    yaml.push_str(&touch("MIXED"));
+    yaml.push_str("    next:\n      - step: whole\n        when: \"{{ workload.flag == 'off' }}\"\n  - step: whole\n");
+    yaml.push_str(&touch("WHOLE"));
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+
+    let out = noetl_run(&dir, &pb, &[], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run failed:\n{stderr}");
+    assert!(
+        dir.join("MIXED").exists(),
+        "the server takes the mixed arc (truthy text):\n{stderr}"
+    );
+    assert!(
+        !dir.join("WHOLE").exists(),
+        "`{{{{ flag == 'off' }}}}` is false:\n{stderr}"
+    );
+    let lines = dialect_lines(&stderr);
+    assert_eq!(lines.len(), 1, "dialect lines:\n{}", lines.join("\n"));
+    assert!(
+        lines[0].contains("step 'start': ") && lines[0].contains("mixed template guard `{{ workload.flag }} == 'off'`"),
+        "{stderr}"
+    );
+
+    for marker in ["STARTED", "MIXED"] {
+        std::fs::remove_file(dir.join(marker)).ok();
+    }
+    let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
+    assert!(
+        stderr.contains("error[dialect]:") && stderr.contains("mixed template guard"),
+        "{stderr}"
+    );
+    assert!(!dir.join("STARTED").exists(), "a step ran before the strict check");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn strict_builder_refuses_in_process_even_when_quiet() {
     let dir = scratch("strict-builder");

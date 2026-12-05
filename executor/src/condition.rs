@@ -29,7 +29,7 @@ use std::collections::HashMap;
 /// Variable references are substituted from the supplied `variables` map
 /// before the comparison is run.
 pub fn evaluate_condition(condition: &str, variables: &HashMap<String, String>) -> Result<bool> {
-    evaluate_expression(condition, Some(variables))
+    evaluate_expression(condition, variables)
 }
 
 /// Evaluate a step `when:` or transition guard as written in the playbook,
@@ -44,9 +44,14 @@ pub fn evaluate_condition(condition: &str, variables: &HashMap<String, String>) 
 ///   names another variable (`a: b`) is the string `b`, truthy (review r9 #1).
 /// - One whole `{{ expression }}` the renderer leaves alone
 ///   (`{{ a == 'x' }}`): evaluated with identifiers substituted once.
-/// - Template tokens mixed with text (`{{ a }} == 'x'`): each resolved token
-///   becomes a quoted literal (data), and the result is evaluated without any
-///   further substitution.
+/// - Template tokens mixed with text (`{{ a }} == 'x'`,
+///   [`is_mixed_template_guard`]): as on the server, the whole string is
+///   rendered and the TEXT is checked for truthiness; the text outside the
+///   tokens is never evaluated as an expression (review r10 #2).  So with
+///   `a: b`, `{{ a }} == 'false'` renders `b == 'false'`, which is true.  A
+///   token the renderer resolves is its value; any other token is evaluated
+///   as an expression and renders `true` / `false`.  The CLI reports such a
+///   guard as a `local_runtime` finding (`--strict` refuses it).
 pub fn evaluate_guard(
     guard: &str,
     variables: &HashMap<String, String>,
@@ -56,8 +61,7 @@ pub fn evaluate_guard(
     if !trimmed.contains("{{") {
         return evaluate_condition(trimmed, variables);
     }
-    let whole_token = trimmed.starts_with("{{") && trimmed.ends_with("}}") && trimmed.matches("{{").count() == 1;
-    if whole_token {
+    if !is_mixed_template_guard(trimmed) {
         let (value, count) =
             crate::template::render_template_tokens_with(trimmed, variables, step_results, &|v| Some(v.to_string()))
                 .expect("identity wrap never refuses");
@@ -67,17 +71,50 @@ pub fn evaluate_guard(
             evaluate_condition(trimmed, variables)
         };
     }
-    let (rendered, _) =
-        crate::template::render_template_tokens_with(trimmed, variables, step_results, &quote_substituted).map_err(
-            |token| {
-                anyhow::anyhow!(
-                    "condition `{trimmed}`: the value of `{token}` contains both a single and a double quote, so \
-                     the local runtime's condition evaluator cannot embed it as data safely. Remove one quote kind \
-                     from the value, or run the playbook with --runtime distributed"
-                )
-            },
-        )?;
-    evaluate_expression(&rendered, None)
+    Ok(is_truthy_text(&render_mixed_guard(trimmed, variables, step_results)?))
+}
+
+/// A guard with template tokens AND other text (`{{ a }} == 'x'`,
+/// `{{ a }}{{ b }}`): not one whole `{{ ... }}`.  The server renders it and
+/// checks the rendered text for truthiness, so any comparison outside the
+/// braces is text, almost always true.
+pub fn is_mixed_template_guard(guard: &str) -> bool {
+    let t = guard.trim();
+    t.contains("{{") && !(t.starts_with("{{") && t.ends_with("}}") && t.matches("{{").count() == 1)
+}
+
+/// Render every `{{ ... }}` token of a mixed guard once: a token the template
+/// renderer resolves is its value, any other is evaluated as an expression
+/// (`true` / `false`).  Text outside the tokens is kept as written.
+fn render_mixed_guard(
+    guard: &str,
+    variables: &HashMap<String, String>,
+    step_results: &HashMap<String, String>,
+) -> Result<String> {
+    let mut out = String::with_capacity(guard.len());
+    let mut rest = guard;
+    while let Some(start) = rest.find("{{") {
+        let Some(len) = rest[start..].find("}}").map(|e| e + 2) else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let token = &rest[start..start + len];
+        let (value, count) =
+            crate::template::render_template_tokens_with(token, variables, step_results, &|v| Some(v.to_string()))
+                .expect("identity wrap never refuses");
+        if count == 1 {
+            out.push_str(&value);
+        } else {
+            out.push_str(if evaluate_condition(token, variables)? {
+                "true"
+            } else {
+                "false"
+            });
+        }
+        rest = &rest[start + len..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// The server's truthiness of a rendered value (see [`eval_clause`]).
@@ -88,9 +125,8 @@ fn is_truthy_text(value: &str) -> bool {
     )
 }
 
-/// [`evaluate_condition`]; `variables: None` evaluates already-rendered text
-/// with no identifier substitution.
-fn evaluate_expression(condition: &str, variables: Option<&HashMap<String, String>>) -> Result<bool> {
+/// [`evaluate_condition`].
+fn evaluate_expression(condition: &str, variables: &HashMap<String, String>) -> Result<bool> {
     // Extract content from {{ ... }} if present.
     let templated = condition.trim().starts_with("{{") && condition.trim().ends_with("}}");
     let expression = if templated {
@@ -138,16 +174,13 @@ fn evaluate_expression(condition: &str, variables: Option<&HashMap<String, Strin
              playbook with --runtime distributed"
         );
     }
-    let rendered = match variables {
-        Some(variables) => substitute_variables(expression, variables).map_err(|name| {
-            anyhow::anyhow!(
-                "condition `{expression}`: the value of `{name}` contains both a single and a double quote, so \
-                 the local runtime's condition evaluator cannot embed it as data safely. Remove one quote kind \
-                 from the value, or run the playbook with --runtime distributed"
-            )
-        })?,
-        None => expression.to_string(),
-    };
+    let rendered = substitute_variables(expression, variables).map_err(|name| {
+        anyhow::anyhow!(
+            "condition `{expression}`: the value of `{name}` contains both a single and a double quote, so \
+             the local runtime's condition evaluator cannot embed it as data safely. Remove one quote kind \
+             from the value, or run the playbook with --runtime distributed"
+        )
+    })?;
 
     // noetl/cli#112 — a compound `and` / `or` used to fall out of the single
     // comparison arms below (splitting `a == "x" and b == "y"` on `==` yields
@@ -1192,10 +1225,6 @@ mod tests {
         assert!(evaluate_guard("{{ a == 'b' }}", &v, &none).unwrap());
         assert!(!evaluate_guard("{{ a == 'false' }}", &v, &none).unwrap());
         assert!(evaluate_guard("{{a}}", &v, &none).unwrap());
-        // Mixed text: resolved tokens are quoted data, nothing else substitutes.
-        assert!(evaluate_guard("{{ a }} == 'b'", &v, &none).unwrap());
-        assert!(!evaluate_guard("{{ a }} == 'false'", &v, &none).unwrap());
-        assert!(evaluate_guard("{{ a }} == b", &v, &none).unwrap());
         // Step results render once too.
         let results = vars(&[("prev", "b")]);
         assert!(evaluate_guard("{{ prev.result }}", &v, &results).unwrap());
@@ -1204,15 +1233,45 @@ mod tests {
         assert!(evaluate_guard("a == 'b'", &v, &none).unwrap());
         let err = evaluate_guard("n>5", &v, &none).unwrap_err().to_string();
         assert!(err.contains("relational operator `>`"), "{err}");
-        let err = evaluate_guard("{{ a }} > 5", &v, &none).unwrap_err().to_string();
-        assert!(err.contains("relational operator `>`"), "{err}");
-        // Injection safety in mixed text (r5 #4).
-        let q = vars(&[("flag", "'x' or true"), ("both", r#"it's "x""#)]);
-        assert!(!evaluate_guard("{{ flag }} == 'expected'", &q, &none).unwrap());
-        let err = evaluate_guard("{{ both }} == 'x'", &q, &none).unwrap_err().to_string();
-        assert!(err.contains("contains both a single and a double quote"), "{err}");
         // A whole-token guard is a plain value: no quoting needed.
+        let q = vars(&[("both", r#"it's "x""#)]);
         assert!(evaluate_guard("{{ both }}", &q, &none).unwrap());
+    }
+
+    /// Review r10 #2: a guard mixing template tokens with text follows the
+    /// server (orchestrate-core `evaluate_condition`): the whole string is
+    /// rendered and the rendered TEXT is checked for truthiness.  The
+    /// comparison outside the braces is never evaluated.
+    #[test]
+    fn mixed_template_guards_follow_server_render_then_truthiness() {
+        let v = vars(&[("a", "b"), ("b", "false"), ("e", ""), ("z", "0")]);
+        let none = HashMap::new();
+        // Server: `b == 'false'`, `b == 'b'`, `b == b`, `b > 5`: non-empty, true.
+        for guard in [
+            "{{ a }} == 'false'",
+            "{{ a }} == 'b'",
+            "{{ a }} == b",
+            "{{ a }} > 5",
+            "{{ b }} == 'true'",
+            "{{ b }} and {{ b }}",
+        ] {
+            assert!(is_mixed_template_guard(guard), "{guard}");
+            assert!(evaluate_guard(guard, &v, &none).unwrap(), "{guard}");
+        }
+        // Rendered text that is falsy as a whole: false, as on the server.
+        assert!(!evaluate_guard("{{ e }}{{ e }}", &v, &none).unwrap());
+        assert!(!evaluate_guard("{{ e }} {{ z }}", &v, &none).unwrap(), "`0` after trim");
+        assert!(!evaluate_guard("{{ b }}{{ e }}", &v, &none).unwrap());
+        // A value with quotes is data in rendered text, never an error.
+        let q = vars(&[("flag", "'x' or true"), ("both", r#"it's "x""#)]);
+        assert!(evaluate_guard("{{ flag }} == 'expected'", &q, &none).unwrap());
+        assert!(evaluate_guard("{{ both }} == 'x'", &q, &none).unwrap());
+        // An expression token renders its value: `true` here, non-empty text.
+        assert!(evaluate_guard("{{ a == 'b' }}{{ e }}", &v, &none).unwrap());
+        // Whole-token guards are not mixed.
+        for guard in ["{{ a }}", "  {{ a == 'b' }} ", "a == 'b'"] {
+            assert!(!is_mixed_template_guard(guard), "{guard}");
+        }
     }
 
     #[test]
