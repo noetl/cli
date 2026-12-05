@@ -1,0 +1,373 @@
+//! The local runtime stops ignoring things silently (plan issue #6, PR 1).
+//!
+//! - A bare `next: name` (and `next: [a, b]`) routes, as on the server.
+//! - A `next:` the runner cannot interpret is a load-time error naming the step.
+//! - `loop`, step `set`, arc `set`, router-arc `args`, `case` and step `vars`
+//!   each print one `warning[dialect]:` line naming the step, suppressed by
+//!   quiet (`--json`), and refused before any step runs in strict mode
+//!   (`--strict` or `NOETL_LOCAL_STRICT=1`).
+//!
+//! Warnings are asserted on the real binary's stderr; routing and errors run
+//! in-process.
+
+use noetl::PlaybookRunner;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// A fresh scratch directory per test.
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "noetl-dialect-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Header shared by every playbook here.  `workload.out` is the scratch dir
+/// the shell steps write their markers into.
+fn header(name: &str, out: &Path) -> String {
+    format!(
+        r#"apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: {name}
+  path: tests/{name}
+executor:
+  profile: local
+  version: noetl-runtime/1
+workload:
+  out: "{out}"
+  items: "[1, 2]"
+workflow:
+"#,
+        out = out.display()
+    )
+}
+
+/// A shell step body that touches `<out>/<marker>` and echoes the marker.
+fn touch(marker: &str) -> String {
+    format!(
+        r#"    tool:
+      kind: shell
+      cmds:
+        - |
+          set -eu
+          touch "{{{{ workload.out }}}}/{marker}"
+          echo {marker}
+"#
+    )
+}
+
+/// Every construct the dialect check reports, once each, on named steps.
+/// The run itself succeeds: warnings never change what the runtime does.
+fn every_construct(dir: &Path) -> PathBuf {
+    let mut yaml = header("dialect_every_construct", dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str(
+        r#"    set:
+      a: 1
+    next:
+      arcs:
+        - step: looped
+          args:
+            k: v
+          set:
+            b: 2
+  - step: looped
+    loop:
+      in: "{{ workload.items }}"
+      iterator: it
+    vars:
+      v: "x"
+"#,
+    );
+    yaml.push_str(&touch("LOOPED"));
+    yaml.push_str(
+        r#"    case:
+      - when: "{{ true }}"
+        then:
+          next:
+            - step: done
+  - step: done
+"#,
+    );
+    yaml.push_str(&touch("DONE"));
+    let path = dir.join("playbook.yaml");
+    std::fs::write(&path, yaml).unwrap();
+    path
+}
+
+/// The real `noetl` binary, `run -r local`, with HOME pointed at the scratch
+/// dir so no user config is read, and strict mode off unless `env` sets it.
+fn noetl_run(dir: &Path, playbook: &Path, extra: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_noetl"));
+    cmd.arg("run")
+        .arg("-r")
+        .arg("local")
+        .args(extra)
+        .arg(playbook)
+        .env("HOME", dir)
+        .env("NOETL_LOCAL_DIR", dir.join("local"))
+        .env_remove("NOETL_LOCAL_STRICT");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("noetl binary runs")
+}
+
+fn dialect_lines(stderr: &str) -> Vec<&str> {
+    stderr.lines().filter(|l| l.starts_with("warning[dialect]:")).collect()
+}
+
+#[test]
+fn each_warning_fires_once_with_its_step_name() {
+    let dir = scratch("every");
+    let pb = every_construct(&dir);
+    let out = noetl_run(&dir, &pb, &[], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run failed:\n{stderr}");
+
+    let lines = dialect_lines(&stderr);
+    let expected = [
+        ("start", "step `set` is ignored by the local runtime"),
+        (
+            "start",
+            "`args` on the router arc 'looped' works locally, but the server ignores args on router arcs",
+        ),
+        (
+            "start",
+            "`set` on the next target 'looped' is ignored by the local runtime",
+        ),
+        (
+            "looped",
+            "`loop` is not executed by the local runtime yet; the step runs once",
+        ),
+        ("looped", "step `vars` is ignored by the server; use `set`"),
+        (
+            "looped",
+            "`case:` is rejected by the server and is deprecated in the local runtime; it will be removed no \
+             earlier than 6.7.0",
+        ),
+    ];
+    assert_eq!(lines.len(), expected.len(), "dialect lines:\n{}", lines.join("\n"));
+    for (step, msg) in expected {
+        let hits: Vec<&&str> = lines
+            .iter()
+            .filter(|l| l.contains(&format!("step '{step}': ")) && l.contains(msg))
+            .collect();
+        assert_eq!(hits.len(), 1, "expected one `{msg}` on step '{step}', got:\n{stderr}");
+    }
+    // Each line names the playbook file, so a sub-playbook's findings are
+    // attributable.
+    assert!(lines.iter().all(|l| l.contains(&pb.display().to_string())));
+
+    // Warnings do not change behaviour: everything still ran.
+    for m in ["STARTED", "LOOPED", "DONE"] {
+        assert!(dir.join(m).exists(), "{m} missing");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn quiet_suppresses_dialect_warnings() {
+    let dir = scratch("quiet");
+    let pb = every_construct(&dir);
+    // `--json` sets the runner's quiet mode: stdout is the outcome envelope,
+    // stderr carries no human output.
+    let out = noetl_run(&dir, &pb, &["--json"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run failed:\n{stderr}");
+    assert!(dialect_lines(&stderr).is_empty(), "quiet printed warnings:\n{stderr}");
+    let outcome: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is the JSON outcome");
+    assert_eq!(outcome["status"], "ok");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn strict_env_refuses_before_any_step_runs() {
+    let dir = scratch("strict-env");
+    let pb = every_construct(&dir);
+    let out = noetl_run(&dir, &pb, &[], &[("NOETL_LOCAL_STRICT", "1")]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
+    assert!(stderr.contains("error[dialect]:"), "{stderr}");
+    assert!(stderr.contains("refuses 6 construct(s)"), "{stderr}");
+    assert!(stderr.contains("step 'looped': `loop` is not executed"), "{stderr}");
+    assert!(
+        !dir.join("STARTED").exists(),
+        "the first step ran before the strict check"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn strict_flag_refuses_before_any_step_runs() {
+    let dir = scratch("strict-flag");
+    let pb = every_construct(&dir);
+    let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
+    assert!(stderr.contains("error[dialect]:"), "{stderr}");
+    assert!(
+        !dir.join("STARTED").exists(),
+        "the first step ran before the strict check"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn strict_builder_refuses_in_process_even_when_quiet() {
+    let dir = scratch("strict-builder");
+    let pb = every_construct(&dir);
+    let err = PlaybookRunner::new(pb)
+        .with_quiet(true)
+        .with_strict(true)
+        .run()
+        .expect_err("strict mode refuses the playbook");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("error[dialect]:"), "{msg}");
+    assert!(msg.contains("step 'start': step `set` is ignored"), "{msg}");
+    assert!(!dir.join("STARTED").exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn sub_playbook_findings_are_reported_against_the_child() {
+    let dir = scratch("child");
+    let child = dir.join("child.yaml");
+    let mut child_yaml = header("dialect_child", &dir);
+    child_yaml.push_str("  - step: start\n    loop:\n      in: \"{{ workload.items }}\"\n      iterator: it\n");
+    child_yaml.push_str(&touch("CHILD"));
+    std::fs::write(&child, child_yaml).unwrap();
+
+    let parent = dir.join("parent.yaml");
+    let mut parent_yaml = header("dialect_parent", &dir);
+    parent_yaml.push_str(&format!(
+        "  - step: start\n    tool:\n      kind: playbook\n      path: \"{}\"\n",
+        child.display()
+    ));
+    std::fs::write(&parent, parent_yaml).unwrap();
+
+    let out = noetl_run(&dir, &parent, &[], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run failed:\n{stderr}");
+    let lines = dialect_lines(&stderr);
+    assert_eq!(lines.len(), 1, "{stderr}");
+    assert!(lines[0].contains(&child.display().to_string()), "{}", lines[0]);
+    assert!(lines[0].contains("step 'start': `loop`"), "{}", lines[0]);
+    assert!(dir.join("CHILD").exists());
+
+    // Strict mode reaches the child too.
+    std::fs::remove_file(dir.join("CHILD")).unwrap();
+    let out = noetl_run(&dir, &parent, &["--strict"], &[]);
+    assert!(!out.status.success());
+    assert!(!dir.join("CHILD").exists(), "the child ran under --strict");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_clean_playbook_prints_no_dialect_warnings() {
+    let dir = scratch("clean");
+    let mut yaml = header("dialect_clean", &dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str("    next:\n      - step: done\n        args:\n          k: v\n  - step: done\n");
+    yaml.push_str(&touch("DONE"));
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+
+    let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "clean playbook failed under --strict:\n{stderr}");
+    assert!(dialect_lines(&stderr).is_empty(), "{stderr}");
+    assert!(dir.join("DONE").exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// --------------------------------------------------------------------------
+// Routing (in-process)
+// --------------------------------------------------------------------------
+
+fn run_ok(path: PathBuf) -> noetl::RunOutcome {
+    PlaybookRunner::new(path).with_quiet(true).run().expect("playbook runs")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bare_next_routes_to_the_named_step() {
+    let dir = scratch("bare");
+    let mut yaml = header("dialect_bare_next", &dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str("    next: done\n  - step: done\n");
+    yaml.push_str(&touch("DONE"));
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+
+    let outcome = run_ok(pb);
+    assert_eq!(outcome.executed_steps, vec!["start".to_string(), "done".to_string()]);
+    assert!(dir.join("DONE").exists(), "bare next was dropped");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_of_bare_names_runs_every_one() {
+    let dir = scratch("bare-list");
+    let mut yaml = header("dialect_bare_list", &dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str("    next: [left, right]\n  - step: left\n");
+    yaml.push_str(&touch("LEFT"));
+    yaml.push_str("  - step: right\n");
+    yaml.push_str(&touch("RIGHT"));
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+
+    let outcome = run_ok(pb);
+    assert_eq!(
+        outcome.executed_steps,
+        vec!["start".to_string(), "left".to_string(), "right".to_string()]
+    );
+    assert!(dir.join("LEFT").exists() && dir.join("RIGHT").exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_next_is_a_load_time_error_naming_the_step() {
+    for (case, next) in [
+        ("map-without-arcs", "    next:\n      step: done\n"),
+        ("number", "    next: 42\n"),
+        (
+            "arc-without-step",
+            "    next:\n      arcs:\n        - when: \"{{ true }}\"\n",
+        ),
+    ] {
+        let dir = scratch(case);
+        let mut yaml = header("dialect_malformed_next", &dir);
+        yaml.push_str("  - step: start\n");
+        yaml.push_str(&touch("STARTED"));
+        yaml.push_str(next);
+        yaml.push_str("  - step: done\n");
+        yaml.push_str(&touch("DONE"));
+        let pb = dir.join("playbook.yaml");
+        std::fs::write(&pb, yaml).unwrap();
+
+        let err = PlaybookRunner::new(pb)
+            .with_quiet(true)
+            .run()
+            .expect_err("malformed next must not load");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("step 'start'"), "{case}: {msg}");
+        assert!(msg.contains("cannot route"), "{case}: {msg}");
+        assert!(
+            !dir.join("STARTED").exists(),
+            "{case}: a step ran before the load-time error"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

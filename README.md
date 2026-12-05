@@ -122,7 +122,41 @@ noetl run playbook.yaml --set env=prod --set version=v2.5.5
 
 # Verbose output
 noetl run playbook.yaml --verbose
+
+# Refuse playbooks that use constructs the local runtime ignores (see below)
+noetl run playbook.yaml --strict
 ```
+
+#### Dialect warnings (local runtime)
+
+The local runtime and the server do not yet accept exactly the same playbook
+dialect. Rather than drop a field without a word, the local runtime checks
+each playbook (and every sub-playbook it loads) after parsing it and before
+any step runs. It prints one line per occurrence to stderr, naming the file
+and the step:
+
+```
+warning[dialect]: ./flow.yaml: step 'fetch': `loop` is not executed by the local runtime yet; the step runs once
+```
+
+| Construct | Message | What happens locally |
+|---|---|---|
+| `loop:` on a step | `loop` is not executed by the local runtime yet; the step runs once | Step runs once |
+| step `set:` | step `set` is ignored by the local runtime | Ignored (the server applies it) |
+| `set:` on a `next` target or router arc | `set` on the next target '…' is ignored by the local runtime | Ignored (the server applies it) |
+| `args:` on a router arc (`next: {arcs: [...]}`) | `args` on the router arc '…' works locally, but the server ignores args on router arcs; use set or canonical next targets | Applied |
+| `case:` | `case:` is rejected by the server and is deprecated in the local runtime; it will be removed no earlier than 6.7.0. Use step `when:` and `next[].when:` | Still runs (deprecated) |
+| step `vars:` | step `vars` is ignored by the server; use `set` | Still applied during the deprecation window |
+
+- The warnings are suppressed in quiet mode (`--json`, and `noetl.run()` from
+  the Python wheel), which keeps stderr free of human output.
+- `--strict`, or `NOETL_LOCAL_STRICT=1`, turns every one of these into an
+  `error[dialect]:` that refuses the playbook before its first step runs.
+  Strict mode applies to sub-playbooks too.
+- A `next:` value the runner cannot route (a map without `arcs`, an arc
+  without `step`, a number, ...) is always a load-time error naming the step.
+  A bare `next: step_name` routes to that step, and `next: [a, b]` runs both,
+  as on the server.
 
 ### Server Management
 

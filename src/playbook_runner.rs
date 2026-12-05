@@ -81,6 +81,11 @@ pub struct PlaybookRunner {
     /// When true, suppress all human-readable progress output (even
     /// stderr).  JSON output on stdout via `emit_json` is unaffected.
     quiet: bool,
+    /// When true, every load-time dialect warning (see
+    /// [`crate::local_dialect`]) is an error instead, raised before any step
+    /// runs.  `NOETL_LOCAL_STRICT=1` has the same effect.  Propagated to
+    /// sub-playbooks.
+    strict: bool,
     /// When true, after `run()` completes the runner serialises a
     /// `RunOutcome` to stdout as JSON. Combined with `quiet=true` this
     /// gives a pipeline-friendly invocation:
@@ -103,6 +108,7 @@ impl PlaybookRunner {
             target: None,
             merge: false,
             quiet: false,
+            strict: false,
             emit_json: false,
             facts_out: None,
         }
@@ -136,6 +142,66 @@ impl PlaybookRunner {
     pub fn with_quiet(mut self, quiet: bool) -> Self {
         self.quiet = quiet;
         self
+    }
+
+    /// Strict dialect mode: refuse the playbook at load time instead of
+    /// warning.  `NOETL_LOCAL_STRICT=1` turns it on regardless of this flag.
+    pub fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
+    }
+
+    /// Load-time checks that run after the playbook deserializes and before
+    /// any step runs:
+    ///
+    /// 1. every step's `next:` must be a form the runner can route (a value it
+    ///    cannot interpret used to be dropped, ending the branch silently);
+    /// 2. dialect findings ([`crate::local_dialect::check`]) are printed as
+    ///    `warning[dialect]:` lines (unless `quiet`), or refused in strict mode.
+    fn check_dialect(&self, playbook: &Playbook, content: &str) -> Result<()> {
+        use crate::local_dialect;
+
+        for step in &playbook.workflow {
+            if let Some(next) = &step.next {
+                if let Err(why) = NextFormat::parse(next) {
+                    anyhow::bail!(
+                        "{}: step '{}' has a `next:` the local runtime cannot route: {}",
+                        self.playbook_path.display(),
+                        step.step,
+                        why
+                    );
+                }
+            }
+        }
+
+        let raw: serde_yaml::Value = serde_yaml::from_str(content).unwrap_or(serde_yaml::Value::Null);
+        let findings = local_dialect::check(&raw);
+        if findings.is_empty() {
+            return Ok(());
+        }
+        if self.strict || local_dialect::strict_from_env() {
+            let lines: Vec<String> = findings.iter().map(|f| format!("  {f}")).collect();
+            anyhow::bail!(
+                "{} {}: strict mode (--strict / {}=1) refuses {} construct(s) the local runtime ignores or the \
+                 server does not accept:\n{}",
+                local_dialect::ERROR_PREFIX,
+                self.playbook_path.display(),
+                local_dialect::STRICT_ENV,
+                findings.len(),
+                lines.join("\n")
+            );
+        }
+        if !self.quiet {
+            for f in &findings {
+                eprintln!(
+                    "{} {}: {}",
+                    local_dialect::WARNING_PREFIX,
+                    self.playbook_path.display(),
+                    f
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn with_emit_json(mut self, emit_json: bool) -> Self {
@@ -220,6 +286,11 @@ impl PlaybookRunner {
         let content = fs::read_to_string(&self.playbook_path).context("Failed to read playbook file")?;
 
         let playbook: Playbook = serde_yaml::from_str(&content).context("Failed to parse playbook YAML")?;
+
+        // Unroutable `next:` is an error; constructs this runtime ignores (or
+        // the server rejects) are warnings, or errors in strict mode.  Runs for
+        // sub-playbooks too: they go through this same `run()`.
+        self.check_dialect(&playbook, &content)?;
 
         // Validate playbook against local runtime capabilities
         self.validate_capabilities(&playbook)?;
@@ -542,35 +613,50 @@ impl PlaybookRunner {
         // Execute next steps only if no case matched or no case defined
         if !case_matched {
             if let Some(next_value) = &step.next {
-                // Parse next as either v10 router format or legacy array format
-                if let Some(next_format) = NextFormat::from_yaml_value(next_value) {
-                    match next_format {
-                        NextFormat::Router { spec, arcs } => {
-                            // V10 router format: get mode from router.spec
-                            let next_mode = spec
-                                .as_ref()
-                                .and_then(|s| s.mode.as_ref())
-                                .map(|m| {
-                                    if m == "inclusive" {
-                                        NextMode::Inclusive
-                                    } else {
-                                        NextMode::Exclusive
-                                    }
-                                })
-                                .unwrap_or(NextMode::Exclusive);
-
-                            self.execute_router_arcs(playbook, &arcs, context, &next_mode)?;
+                // Parse next as the v10 router, the legacy array, or bare step
+                // names.  `check_dialect` already refused an unroutable value
+                // at load time; the error here only guards a direct caller.
+                let next_format = NextFormat::parse(next_value)
+                    .map_err(|why| anyhow::anyhow!("step '{}': cannot route `next:`: {}", step_name, why))?;
+                match next_format {
+                    NextFormat::Steps(names) => {
+                        // Bare names are unconditional transitions: every
+                        // one runs, in order (server: NextSpec::Single/List).
+                        if names.len() > 1 && self.verbose {
+                            eprintln!("   ⚡ Fan-out to {} steps: {:?}", names.len(), names);
                         }
-                        NextFormat::Array(next_steps) => {
-                            // Legacy array format: get next_mode from step spec
-                            let next_mode = step
-                                .spec
-                                .as_ref()
-                                .and_then(|s| s.next_mode.clone())
-                                .unwrap_or(NextMode::Exclusive);
-
-                            self.execute_next_steps_with_mode(playbook, &next_steps, context, &next_mode)?;
+                        for name in &names {
+                            if self.verbose {
+                                eprintln!("   ✓ Route: {} (bare next)", name);
+                            }
+                            self.execute_step(playbook, name, context)?;
                         }
+                    }
+                    NextFormat::Router { spec, arcs } => {
+                        // V10 router format: get mode from router.spec
+                        let next_mode = spec
+                            .as_ref()
+                            .and_then(|s| s.mode.as_ref())
+                            .map(|m| {
+                                if m == "inclusive" {
+                                    NextMode::Inclusive
+                                } else {
+                                    NextMode::Exclusive
+                                }
+                            })
+                            .unwrap_or(NextMode::Exclusive);
+
+                        self.execute_router_arcs(playbook, &arcs, context, &next_mode)?;
+                    }
+                    NextFormat::Array(next_steps) => {
+                        // Legacy array format: get next_mode from step spec
+                        let next_mode = step
+                            .spec
+                            .as_ref()
+                            .and_then(|s| s.next_mode.clone())
+                            .unwrap_or(NextMode::Exclusive);
+
+                        self.execute_next_steps_with_mode(playbook, &next_steps, context, &next_mode)?;
                     }
                 }
             }
@@ -969,7 +1055,8 @@ impl PlaybookRunner {
                 let sub_runner = PlaybookRunner::new(playbook_path)
                     .with_variables(sub_vars)
                     .with_verbose(self.verbose)
-                    .with_quiet(self.quiet);
+                    .with_quiet(self.quiet)
+                    .with_strict(self.strict);
                 let sub_outcome = sub_runner.run()?;
 
                 if !*return_result {
@@ -1590,7 +1677,8 @@ impl PlaybookRunner {
         let sub_runner = PlaybookRunner::new(playbook_path)
             .with_variables(sub_vars)
             .with_verbose(self.verbose)
-            .with_quiet(self.quiet);
+            .with_quiet(self.quiet)
+            .with_strict(self.strict);
         match sub_runner.run() {
             Ok(outcome) if outcome.status == "ok" => noetl_tools::tools::AgentToolOutput {
                 tool_use_id: call.id.clone(),
