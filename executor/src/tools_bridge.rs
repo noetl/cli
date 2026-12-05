@@ -30,7 +30,7 @@
 //!   the runner's filesystem helpers.  The registry would dispatch
 //!   sinks through the same `noetl-tools` registry, but the tool kind
 //!   doesn't exist on the worker side yet (PR-2c-8 may add it).
-//! - The CLI's `Tool::DuckDb { db, query, params }` opens a fresh
+//! - The CLI's `Tool::DuckDb { db, command, query, params }` opens a fresh
 //!   DuckDB connection per call.  `noetl-tools::tools::duckdb`
 //!   manages a pool.  Semantic difference; needs careful migration.
 //!
@@ -300,30 +300,22 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
                 "result_step": result_step,
             }),
         ),
-        Tool::DuckDb { db, query, params } => (
+        Tool::DuckDb {
+            db,
+            command,
+            query,
+            params,
+        } => (
             // noetl-tools' DuckdbConfig schema uses `db_path` (not
-            // `db`), `query` is required (so we substitute an empty
-            // string when the CLI doesn't carry one — the dispatch
-            // arm short-circuits in that case), and params are
-            // `Vec<serde_json::Value>` rather than `Vec<String>`.
-            // Conversion is faithful: a CLI string param becomes a
-            // JSON string value bound at the `?` placeholder by
-            // noetl-tools' DuckdbTool.
-            //
-            // Compatibility note: the CLI's pre-PR-2c-6
-            // `execute_duckdb_query` accepted but **ignored** the
-            // `params` field (signature was `_params: &[String]`).
-            // The bridge now binds them, which is a feature gain
-            // documented in the PR body and on the executor-crate-
-            // architecture wiki page.
+            // `db`) and `query` (alias `command`); `command` wins here
+            // and a missing one becomes an empty string (the dispatch
+            // arm refuses both cases via `duckdb_sql`).  Params pass
+            // through as the JSON values they are.
             "duckdb",
             serde_json::json!({
                 "db_path": db,
-                "query": query.clone().unwrap_or_default(),
-                "params": params
-                    .iter()
-                    .map(|p| serde_json::Value::String(p.clone()))
-                    .collect::<Vec<_>>(),
+                "query": command.clone().or_else(|| query.clone()).unwrap_or_default(),
+                "params": params,
                 "as_objects": true,
             }),
         ),
@@ -781,16 +773,13 @@ fn reshape_http_result(result: ToolResult) -> Result<BridgeOutcome> {
 /// directory are handled at the CLI call site BEFORE the bridge is
 /// invoked, so this helper receives an already-resolved absolute
 /// path string (or `:memory:` for in-memory mode).
-fn duckdb_tool_config(db_path: &str, query: &str, params: &[String]) -> ToolConfig {
+fn duckdb_tool_config(db_path: &str, query: &str, params: &[serde_json::Value]) -> ToolConfig {
     ToolConfig {
         kind: "duckdb".to_string(),
         config: serde_json::json!({
             "db_path": db_path,
             "query": query,
-            "params": params
-                .iter()
-                .map(|p| serde_json::Value::String(p.clone()))
-                .collect::<Vec<_>>(),
+            "params": params,
             // CLI's pre-PR-2c-6 SELECT result shape was an array of
             // JSON objects keyed by column name; `as_objects: true`
             // matches that.  `reshape_duckdb_result` then unwraps
@@ -801,6 +790,24 @@ fn duckdb_tool_config(db_path: &str, query: &str, params: &[String]) -> ToolConf
         retry: None,
         auth: None,
     }
+}
+
+/// The SQL of a `kind: duckdb` step: `command:` (canonical, the server's
+/// spelling) or `query:` (the CLI alias), exactly one of them, non-blank.
+/// A step with neither used to succeed without running anything; the worker
+/// refuses it (`DuckdbConfig.query` is required), and so does the CLI now.
+pub fn duckdb_sql<'a>(command: Option<&'a str>, query: Option<&'a str>) -> Result<&'a str> {
+    let sql = match (command, query) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("duckdb: set `command:` or its alias `query:`, not both")
+        }
+        (Some(s), None) | (None, Some(s)) => s,
+        (None, None) => anyhow::bail!("duckdb: the step has no SQL; set `command:` (or its alias `query:`)"),
+    };
+    if sql.trim().is_empty() {
+        anyhow::bail!("duckdb: `command:` is empty");
+    }
+    Ok(sql)
 }
 
 /// Reshape noetl-tools' DuckDB result envelope back to the CLI's
@@ -1420,7 +1427,12 @@ pub async fn dispatch_with_retry(
                 .map_err(|e| anyhow::anyhow!("http dispatch failed: {}", e))?;
             reshape_http_result(result)
         }
-        Tool::DuckDb { db, query, params } => {
+        Tool::DuckDb {
+            db,
+            command,
+            query,
+            params,
+        } => {
             // PR-2c-6: dispatch through noetl_tools::DuckdbTool.
             //
             // CLI semantics preserved:
@@ -1434,22 +1446,11 @@ pub async fn dispatch_with_retry(
             // - Non-SELECT queries return the literal envelope
             //   `{"status": "ok"}` (CLI never exposed
             //   noetl-tools' `affected_rows`).
-            // - Empty / missing query short-circuits to an empty
-            //   outcome, matching the CLI arm's
-            //   `if let Some(query_str) = query` guard.
-            //
-            // Feature gain: CLI's pre-PR-2c-6 inline impl took a
-            // `_params: &[String]` and silently ignored it.  The
-            // bridge now binds those params as JSON values at
-            // `?` placeholders.  Playbooks that had a stale
-            // `params:` list under a query without `?` placeholders
-            // continue to work (DuckDB ignores extra params); any
-            // playbook that *intended* the params would now see
-            // them applied — documented in the PR body.
-            let query = match query {
-                Some(q) if !q.trim().is_empty() => q,
-                _ => return Ok(BridgeOutcome::empty()),
-            };
+            // - A missing, doubled or blank `command:` / `query:` is an
+            //   error (`duckdb_sql`), never a successful no-op.
+            // - Params are bound as the JSON values they are (numbers,
+            //   booleans, null, strings) at `?` placeholders.
+            let query = duckdb_sql(command.as_deref(), query.as_deref())?;
             let config = escape_prerendered(duckdb_tool_config(db, query, params));
             let ctx = to_tools_context(bridge);
             let result = run_registered(DuckdbTool::new(), config, retry, &ctx)
@@ -2425,21 +2426,55 @@ mod tests {
 
     #[test]
     fn duckdb_tool_config_emits_noetl_tools_schema() {
-        let cfg = duckdb_tool_config(":memory:", "SELECT 1", &["arg1".to_string()]);
+        let params = serde_json::json!(["arg1", 42, true, null]);
+        let cfg = duckdb_tool_config(":memory:", "SELECT 1", params.as_array().unwrap());
         assert_eq!(cfg.kind, "duckdb");
         assert_eq!(cfg.config["db_path"], ":memory:");
         assert_eq!(cfg.config["query"], "SELECT 1");
         assert_eq!(cfg.config["as_objects"], true);
-        assert_eq!(
-            cfg.config["params"],
-            serde_json::json!([serde_json::Value::String("arg1".into())])
-        );
+        assert_eq!(cfg.config["params"], params, "typed params pass through as typed");
+    }
+
+    #[test]
+    fn duckdb_sql_takes_command_or_query_exactly_once() {
+        assert_eq!(duckdb_sql(Some("select 1"), None).unwrap(), "select 1");
+        assert_eq!(duckdb_sql(None, Some("select 2")).unwrap(), "select 2");
+        let both = duckdb_sql(Some("a"), Some("b")).unwrap_err().to_string();
+        assert!(both.contains("not both"), "{both}");
+        let none = duckdb_sql(None, None).unwrap_err().to_string();
+        assert!(none.contains("no SQL") && none.contains("command:"), "{none}");
+        assert!(duckdb_sql(Some("  "), None).is_err());
+    }
+
+    #[test]
+    fn duckdb_decodes_the_server_grammar() {
+        let tool: Tool =
+            serde_yaml::from_str("kind: duckdb\ndb_path: x.duckdb\ncommand: select ?\nparams: [42, true, null, s]\n")
+                .unwrap();
+        match tool {
+            Tool::DuckDb {
+                db,
+                command,
+                query,
+                params,
+            } => {
+                assert_eq!(db, "x.duckdb");
+                assert_eq!(command.as_deref(), Some("select ?"));
+                assert!(query.is_none());
+                assert_eq!(
+                    serde_json::Value::Array(params),
+                    serde_json::json!([42, true, null, "s"])
+                );
+            }
+            other => panic!("expected duckdb, got {other:?}"),
+        }
     }
 
     #[test]
     fn to_tools_config_duckdb_carries_path_and_query() {
         let tool = Tool::DuckDb {
             db: "warehouse.db".into(),
+            command: None,
             query: Some("SELECT count(*) FROM orders".into()),
             params: vec![],
         };
@@ -2454,11 +2489,25 @@ mod tests {
     fn to_tools_config_duckdb_missing_query_becomes_empty_string() {
         let tool = Tool::DuckDb {
             db: ":memory:".into(),
+            command: None,
             query: None,
             params: vec![],
         };
         let cfg = to_tools_config(&tool);
         assert_eq!(cfg.config["query"], "");
+    }
+
+    #[test]
+    fn to_tools_config_duckdb_prefers_command() {
+        let tool = Tool::DuckDb {
+            db: ":memory:".into(),
+            command: Some("SELECT 1".into()),
+            query: None,
+            params: vec![serde_json::json!(7)],
+        };
+        let cfg = to_tools_config(&tool);
+        assert_eq!(cfg.config["query"], "SELECT 1");
+        assert_eq!(cfg.config["params"], serde_json::json!([7]));
     }
 
     #[test]
@@ -2541,6 +2590,7 @@ mod tests {
         let bridge = bridge_ctx(&vars);
         let tool = Tool::DuckDb {
             db: ":memory:".into(),
+            command: None,
             query: Some("SELECT 1 AS num, 'hello' AS msg".into()),
             params: vec![],
         };
@@ -2553,31 +2603,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_duckdb_missing_query_returns_empty_outcome() {
-        // Mirrors the CLI arm's `if let Some(query_str) = query` guard:
-        // a Tool::DuckDb with no query falls through to None.
+    async fn dispatch_duckdb_missing_sql_is_an_error() {
+        // r10 #1: a step with neither `command:` nor `query:` used to
+        // succeed without running anything.
         let vars = empty_vars();
         let bridge = bridge_ctx(&vars);
         let tool = Tool::DuckDb {
             db: ":memory:".into(),
+            command: None,
             query: None,
             params: vec![],
         };
-        let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
-        assert!(outcome.result.is_none());
+        let err = dispatch_via_registry(&tool, &bridge).await.unwrap_err().to_string();
+        assert!(err.contains("no SQL"), "{err}");
     }
 
     #[tokio::test]
-    async fn dispatch_duckdb_empty_query_returns_empty_outcome() {
+    async fn dispatch_duckdb_blank_query_is_an_error() {
         let vars = empty_vars();
         let bridge = bridge_ctx(&vars);
         let tool = Tool::DuckDb {
             db: ":memory:".into(),
+            command: None,
             query: Some("   ".into()), // whitespace only
             params: vec![],
         };
-        let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
-        assert!(outcome.result.is_none());
+        assert!(dispatch_via_registry(&tool, &bridge).await.is_err());
     }
 
     // ---- sub-playbook workload overrides (0.19.0) ------------------------

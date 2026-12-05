@@ -1908,7 +1908,12 @@ impl PlaybookRunner {
                 };
                 child_result(&sub_outcome, rendered_step.as_deref())
             }
-            Tool::DuckDb { db, query, params } => {
+            Tool::DuckDb {
+                db,
+                command,
+                query,
+                params,
+            } => {
                 // R-1.1 PR-2c-6: dispatch through the noetl-tools
                 // bridge instead of CLI's inline execute_duckdb_query.
                 //
@@ -1929,14 +1934,15 @@ impl PlaybookRunner {
                     eprintln!("   DuckDB: {}", db_path.display());
                 }
 
-                let query_str = match query {
-                    Some(q) => q,
-                    None => return Ok(None),
-                };
-                let rendered_query = self.render_template(query_str, context)?;
-                let rendered_params: Vec<String> = params
+                // `command:` (canonical) or `query:` (alias), exactly one:
+                // a step without SQL is an error, not a successful no-op.
+                let sql = noetl_executor::tools_bridge::duckdb_sql(command.as_deref(), query.as_deref())?;
+                let rendered_query = self.render_template(sql, context)?;
+                // Params render once, typed like the server's command
+                // builder: `{{ n }}` bound to 3 is the number 3.
+                let rendered_params: Vec<serde_json::Value> = params
                     .iter()
-                    .map(|p| self.render_template(p, context))
+                    .map(|p| noetl_executor::template::render_value(p, &context.variables, &context.step_results))
                     .collect::<Result<Vec<_>>>()?;
 
                 // Ensure parent directory exists — matches the CLI's
@@ -1950,7 +1956,8 @@ impl PlaybookRunner {
                 let db_path_str = db_path.to_str().context("DuckDB path is not valid UTF-8")?.to_string();
                 let rendered_tool = Tool::DuckDb {
                     db: db_path_str,
-                    query: Some(rendered_query),
+                    command: Some(rendered_query),
+                    query: None,
                     params: rendered_params,
                 };
                 let bridge_ctx = noetl_executor::tools_bridge::BridgeContext {

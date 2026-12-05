@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 fn aliases(kind: &str) -> &'static [&'static str] {
     match kind {
         "mcp" => &["url", "name", "action", "tool_name", "args"],
+        "duckdb" => &["db_path"],
         _ => &[],
     }
 }

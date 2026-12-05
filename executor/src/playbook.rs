@@ -722,11 +722,21 @@ pub enum Tool {
     },
     #[serde(rename = "duckdb")]
     DuckDb {
-        #[serde(default = "default_duckdb_path")]
+        /// `db_path:` is the worker's spelling (noetl-tools `DuckdbConfig`).
+        #[serde(default = "default_duckdb_path", alias = "db_path")]
         db: String,
-        query: Option<String>,
+        /// `command:` (the server's `ToolSpec` field, the canonical form): the
+        /// SQL to run.
         #[serde(default)]
-        params: Vec<String>,
+        command: Option<String>,
+        /// `query:` (CLI spelling, alias of `command`; noetl-tools aliases them
+        /// too).  Setting both, or neither, is an error at dispatch.
+        #[serde(default)]
+        query: Option<String>,
+        /// Positional parameters, any JSON value (noetl-tools binds
+        /// `Vec<serde_json::Value>`).
+        #[serde(default)]
+        params: Vec<serde_json::Value>,
     },
     Auth {
         provider: String,

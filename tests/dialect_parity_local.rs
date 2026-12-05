@@ -822,6 +822,40 @@ async fn step_args_a_tool_does_not_read_follow_the_worker_and_are_findings() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// r10 #1: `kind: duckdb` takes the server grammar: `command:` (canonical;
+/// `query:` stays an alias), `db_path:`, and typed positional `params`
+/// rendered once (`{{ workload.n }}` bound to 41 binds the number 41).  A step
+/// without SQL is an error, not a successful no-op.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duckdb_takes_command_and_typed_params() {
+    let dir = scratch("duckdb-command");
+    let pb = write(
+        &dir,
+        "workload:\n  n: 41\nworkflow:\n  - step: start\n    tool: {kind: duckdb, db_path: t.duckdb, command: \"select ? as n, ? as b, ? as z, ? as s\", params: [\"{{ workload.n }}\", true, null, x]}\n    next: alias\n  - step: alias\n    tool: {kind: duckdb, db_path: t.duckdb, query: \"select ? as m\", params: [2.5]}\n",
+    );
+    if cfg!(feature = "duckdb-integration") {
+        let o = run_ok(pb);
+        let start: serde_json::Value = serde_json::from_str(result(&o, "start")).unwrap();
+        assert_eq!(start, serde_json::json!([{"n": 41, "b": true, "z": null, "s": "x"}]));
+        let alias: serde_json::Value = serde_json::from_str(result(&o, "alias")).unwrap();
+        assert_eq!(alias, serde_json::json!([{"m": 2.5}]));
+        assert!(dir.join("t.duckdb").exists(), "db_path is the database file");
+    } else {
+        let err = run_err(pb);
+        assert!(err.contains("duckdb-integration"), "{err}");
+    }
+
+    let none = dir.join("none.yaml");
+    std::fs::write(
+        &none,
+        format!("{HEAD}workflow:\n  - step: start\n    tool: {{kind: duckdb, db: \":memory:\"}}\n"),
+    )
+    .unwrap();
+    let err = run_err(none);
+    assert!(err.contains("no SQL"), "{err}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// CLI-only step `input:` is a deprecated alias of step `args:` (removed in
 /// 10.0.0): it reaches a tool that reads `args` (here the child playbook's
 /// workload) and, during the window, still binds `input.<key>`.

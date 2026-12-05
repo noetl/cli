@@ -1290,7 +1290,7 @@ pub fn local_tool_keys(kind: &str) -> Option<&'static [&'static str]> {
         "shell" => &["command", "cmds"],
         "http" => &["method", "url", "headers", "params", "body", "auth"],
         "playbook" => &["path", "args", "input", "return_result", "result_step"],
-        "duckdb" => &["db", "query", "params"],
+        "duckdb" => &["db", "db_path", "command", "query", "params"],
         "rhai" => &["code", "args"],
         "agent" => &[
             "framework",

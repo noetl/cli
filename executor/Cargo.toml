@@ -33,6 +33,13 @@ name = "noetl-executor"
 #   calling the tool's `execute` directly.  `dispatch_via_registry` is
 #   `dispatch_with_retry(.., None)`.  Re-exports
 #   `noetl_tools::registry::RetryConfig`.
+# - `Tool::DuckDb` takes the server grammar (review r10 #1): a new
+#   `command: Option<String>` field (canonical; `query` is its alias, both is
+#   an error), `db_path` as an alias of `db`, and `params:
+#   Vec<serde_json::Value>` (was `Vec<String>`).  A step with no SQL is an
+#   error (`tools_bridge::duckdb_sql`, new), no longer an empty success.
+#   `template::{typed_value, render_value}` (new) render a structure the way
+#   the server's core renderer does.
 # - `condition::evaluate_condition` substitutes only whole identifier tokens
 #   outside quoted literals (it used a substring `replace`, which rewrote the
 #   `a` in `and` once workload keys are bound bare, as on the server), and
