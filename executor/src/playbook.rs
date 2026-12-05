@@ -698,18 +698,31 @@ fn de_case_else<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Opt
 /// `next` is required, here and in every route below it, so a scalar or a
 /// missing `next` fails when the playbook loads instead of matching the case
 /// and routing nowhere.  Unknown keys are ignored and reported by the CLI.
+/// `pipe` is not allowed: the local runtime refuses it when the playbook
+/// loads (`pipe: ~` included) and the server has no `case:`.
 #[derive(Debug)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", schemars(transform = forbid_single_then_pipe))]
 pub struct SingleThen {
     /// Where the matched case routes: one route or a non-empty list.
     #[cfg_attr(feature = "json-schema", schemars(with = "CaseNext"))]
     pub next: OneOrMany<NextStep>,
     // Parsed so the load-time error can name it.
     // `Some` whenever the key is present: `pipe: ~` is `Some(Null)`.
-    /// A distributed-runtime pipeline.  The local runtime refuses it when the
-    /// playbook loads, `pipe: ~` included.
-    #[cfg_attr(feature = "json-schema", schemars(with = "Option<serde_json::Value>"))]
+    // Not in the schema as a usable property: `forbid_single_then_pipe`
+    // publishes it as `pipe: false`, so no value (null included) validates.
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
     pub pipe: Option<serde_yaml::Value>,
+}
+
+/// Review r4: the schema must refuse what every local load refuses.  The
+/// object stays open (unknown keys are dialect warnings), so leaving `pipe`
+/// out is not enough; `"pipe": false` rejects any value, `null` included.
+#[cfg(feature = "json-schema")]
+fn forbid_single_then_pipe(schema: &mut schemars::Schema) {
+    if let Some(props) = schema.get_mut("properties").and_then(|p| p.as_object_mut()) {
+        props.insert("pipe".to_string(), serde_json::Value::Bool(false));
+    }
 }
 
 // Deserialized by shape (a sequence is always `List`, a map is always

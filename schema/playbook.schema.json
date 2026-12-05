@@ -876,15 +876,13 @@
       "type": "string"
     },
     "SingleThen": {
-      "description": "The map form of a case `then:` block: `then: {next: ...}`.\n\n`next` is required, here and in every route below it, so a scalar or a\nmissing `next` fails when the playbook loads instead of matching the case\nand routing nowhere.  Unknown keys are ignored and reported by the CLI.",
+      "description": "The map form of a case `then:` block: `then: {next: ...}`.\n\n`next` is required, here and in every route below it, so a scalar or a\nmissing `next` fails when the playbook loads instead of matching the case\nand routing nowhere.  Unknown keys are ignored and reported by the CLI.\n`pipe` is not allowed: the local runtime refuses it when the playbook\nloads (`pipe: ~` included) and the server has no `case:`.",
       "properties": {
         "next": {
           "$ref": "#/$defs/CaseNext",
           "description": "Where the matched case routes: one route or a non-empty list."
         },
-        "pipe": {
-          "description": "A distributed-runtime pipeline.  The local runtime refuses it when the\nplaybook loads, `pipe: ~` included."
-        }
+        "pipe": false
       },
       "required": [
         "next"

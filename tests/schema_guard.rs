@@ -143,6 +143,163 @@ fn case_then_admits_only_a_list_or_a_next_map() {
         .collect();
     props.sort();
     assert_eq!(props, vec!["next", "pipe"]);
+    // Review r4: every local load refuses `pipe` (`pipe: ~` included), so the
+    // schema must not offer it: `false` rejects any value.
+    assert_eq!(single["properties"]["pipe"], false, "SingleThen.pipe must be `false`");
+}
+
+// --------------------------------------------------------------------------
+// Real validation: documents through a JSON Schema validator (review r4).
+// Structural assertions above can pass for the wrong reason; these check
+// what an editor or CI linter using the published schema will actually say.
+// --------------------------------------------------------------------------
+
+fn validator() -> jsonschema::Validator {
+    jsonschema::draft202012::new(&committed()).expect("committed schema compiles")
+}
+
+/// A minimal playbook whose step `route` has one case with `then`, plus the
+/// steps `done` and `other` for the routes to target.
+fn playbook_with_case(case: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "apiVersion": "noetl.io/v2",
+        "kind": "Playbook",
+        "metadata": {"name": "schema_fixture"},
+        "workflow": [
+            {"step": "route", "case": [case]},
+            {"step": "done"},
+            {"step": "other"}
+        ]
+    })
+}
+
+#[test]
+fn accepted_case_forms_validate() {
+    let v = validator();
+    let accepted = [
+        (
+            "then-list",
+            serde_json::json!({"when": "{{ true }}", "then": [{"step": "done"}]}),
+        ),
+        (
+            "then-list-when-args",
+            serde_json::json!({"when": "{{ true }}", "then": [
+                {"step": "other", "when": "{{ false }}"},
+                {"step": "done", "args": {"k": "v"}}
+            ]}),
+        ),
+        (
+            "then-next-list",
+            serde_json::json!({"when": "{{ true }}", "then": {"next": [{"step": "done"}]}}),
+        ),
+        (
+            "then-next-one",
+            serde_json::json!({"when": "{{ true }}", "then": {"next": {"step": "done"}}}),
+        ),
+        (
+            "nested-conditional",
+            serde_json::json!({"when": "{{ true }}", "then": [
+                {"when": "{{ true }}", "then": [{"step": "done"}]}
+            ]}),
+        ),
+        (
+            "nested-next",
+            serde_json::json!({"when": "{{ true }}", "then": [{"next": [{"step": "done"}]}]}),
+        ),
+        (
+            "rhai-with-else",
+            serde_json::json!({"rhai": "true", "then": [{"step": "done"}], "else": [{"step": "other"}]}),
+        ),
+        (
+            "when_rhai-alias",
+            serde_json::json!({"when_rhai": "true", "then": [{"step": "done"}]}),
+        ),
+        (
+            "else-null",
+            serde_json::json!({"when": "{{ true }}", "then": [{"step": "done"}], "else": null}),
+        ),
+        // Unknown keys stay open (dialect warnings, errors only under --strict).
+        (
+            "unknown-key-on-route",
+            serde_json::json!({"when": "{{ true }}", "then": [{"step": "done", "whne": "x"}]}),
+        ),
+    ];
+    for (name, case) in accepted {
+        let doc = playbook_with_case(case);
+        let errors: Vec<String> = v
+            .iter_errors(&doc)
+            .map(|e| format!("{e} at {}", e.instance_path))
+            .collect();
+        assert!(errors.is_empty(), "{name} must validate: {errors:#?}\n{doc}");
+    }
+}
+
+#[test]
+fn rejected_case_forms_do_not_validate() {
+    let v = validator();
+    let rejected = [
+        ("scalar-then", serde_json::json!({"when": "{{ true }}", "then": "done"})),
+        ("null-then", serde_json::json!({"when": "{{ true }}", "then": null})),
+        ("missing-then", serde_json::json!({"when": "{{ true }}"})),
+        ("empty-then-list", serde_json::json!({"when": "{{ true }}", "then": []})),
+        (
+            "empty-next",
+            serde_json::json!({"when": "{{ true }}", "then": {"next": []}}),
+        ),
+        (
+            "missing-next",
+            serde_json::json!({"when": "{{ true }}", "then": {"nxt": [{"step": "done"}]}}),
+        ),
+        (
+            "bare-name-next",
+            serde_json::json!({"when": "{{ true }}", "then": {"next": "done"}}),
+        ),
+        (
+            "pipe",
+            serde_json::json!({"when": "{{ true }}", "then": {"next": {"step": "done"}, "pipe": {"kind": "x"}}}),
+        ),
+        (
+            "pipe-null",
+            serde_json::json!({"when": "{{ true }}", "then": {"next": {"step": "done"}, "pipe": null}}),
+        ),
+        (
+            "pipe-scalar",
+            serde_json::json!({"when": "{{ true }}", "then": {"next": [{"step": "done"}], "pipe": "x"}}),
+        ),
+        (
+            "route-without-key",
+            serde_json::json!({"when": "{{ true }}", "then": [{"bogus": 1}]}),
+        ),
+        (
+            "route-bare-name",
+            serde_json::json!({"when": "{{ true }}", "then": ["done"]}),
+        ),
+        (
+            "conditional-route-without-when",
+            serde_json::json!({"when": "{{ true }}", "then": [{"then": [{"step": "done"}]}]}),
+        ),
+        (
+            "nested-empty-then",
+            serde_json::json!({"when": "{{ true }}", "then": [{"when": "x", "then": []}]}),
+        ),
+        (
+            "empty-else",
+            serde_json::json!({"when": "{{ true }}", "then": [{"step": "done"}], "else": []}),
+        ),
+        (
+            "two-conditions",
+            serde_json::json!({"when": "{{ true }}", "rhai": "true", "then": [{"step": "done"}]}),
+        ),
+        ("no-condition", serde_json::json!({"then": [{"step": "done"}]})),
+        (
+            "args-not-a-map",
+            serde_json::json!({"when": "{{ true }}", "then": [{"step": "done", "args": [1]}]}),
+        ),
+    ];
+    for (name, case) in rejected {
+        let doc = playbook_with_case(case);
+        assert!(!v.is_valid(&doc), "{name} must NOT validate:\n{doc}");
+    }
 }
 
 /// Every list under a case `then:` / `else:` is non-empty (`minItems: 1`) and

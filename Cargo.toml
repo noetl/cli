@@ -164,6 +164,9 @@ arrow-schema = "53"
 
 [dev-dependencies]
 tempfile = "3"
+# Validates real playbook fixtures against the committed schema
+# (tests/schema_guard.rs).  No default features: no remote `$ref` fetching.
+jsonschema = { version = "0.30", default-features = false }
 # Mock Anthropic Messages API for the `kind: agent` end-to-end test
 # (tests/agent_local.rs).  Same major as noetl-tools uses for its tool tests.
 wiremock = "0.6"

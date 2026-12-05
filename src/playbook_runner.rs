@@ -129,9 +129,18 @@ impl PlaybookRunner {
         self
     }
 
+    /// Verbose diagnostics.  Quiet dominates: once the runner is quiet
+    /// (`--json`), verbose stays off whatever order the builders run in, so
+    /// `--json --verbose` keeps stdout to the JSON envelope and stderr free of
+    /// progress chatter.
     pub fn with_verbose(mut self, verbose: bool) -> Self {
-        self.verbose = verbose;
+        self.verbose = verbose && !self.quiet;
         self
+    }
+
+    /// Whether verbose diagnostics are on (always false when quiet).
+    pub fn is_verbose(&self) -> bool {
+        self.verbose
     }
 
     pub fn with_target(mut self, target: Option<String>) -> Self {
@@ -141,6 +150,10 @@ impl PlaybookRunner {
 
     pub fn with_quiet(mut self, quiet: bool) -> Self {
         self.quiet = quiet;
+        if quiet {
+            // Quiet dominates verbose (see `with_verbose`).
+            self.verbose = false;
+        }
         self
     }
 

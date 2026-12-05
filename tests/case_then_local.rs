@@ -232,29 +232,57 @@ async fn several_steps_with_cases_each_route() {
 /// Quiet (`--json`) means nothing on stderr, a case-routed run included: the
 /// deprecation warning for `case:` and the old verbose-only `pipe` note were
 /// the two ways this path could print.
+///
+/// Review r4: quiet dominates verbose.  `--json --verbose` gives the same
+/// result: exactly one JSON document on stdout (no "Execution Context"
+/// block) and only the provenance line on stderr (no case-evaluation
+/// chatter).
 #[test]
 fn quiet_case_routing_prints_nothing_on_stderr() {
-    let dir = scratch("quiet");
-    let pb = playbook_with_then(&dir, "case_then_quiet", "          - step: done\n");
-    let out = Command::new(env!("CARGO_BIN_EXE_noetl"))
-        .args(["run", "-r", "local", "--json"])
-        .arg(&pb)
-        .env("HOME", &dir)
-        .env("NOETL_LOCAL_DIR", dir.join("local"))
-        .env_remove("NOETL_LOCAL_STRICT")
-        .output()
-        .expect("noetl binary runs");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "run failed:\n{stderr}");
-    // The one line allowed is the CLI's runtime-provenance banner, printed by
-    // `noetl run` before the runner starts (on stderr by design, so stdout
-    // stays JSON).  Nothing from the runner itself.
-    let runner_lines: Vec<&str> = stderr.lines().filter(|l| !l.starts_with("runtime: local (")).collect();
-    assert!(runner_lines.is_empty(), "quiet run wrote to stderr:\n{stderr}");
-    let outcome: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is the JSON outcome");
-    assert_eq!(outcome["status"], "ok");
-    assert_eq!(outcome["executed_steps"], serde_json::json!(["start", "done"]));
-    std::fs::remove_dir_all(&dir).ok();
+    for (case, extra) in [
+        ("json", &["--json"][..]),
+        ("json-verbose", &["--json", "--verbose"][..]),
+    ] {
+        let dir = scratch(&format!("quiet-{case}"));
+        let pb = playbook_with_then(&dir, "case_then_quiet", "          - step: done\n");
+        let out = run_bin(&dir, &pb, extra, false);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{case}: run failed:\n{stderr}");
+        // The one line allowed is the CLI's runtime-provenance banner, printed
+        // by `noetl run` before the runner starts (on stderr by design, so
+        // stdout stays JSON).  Nothing from the runner itself.
+        let runner_lines: Vec<&str> = stderr.lines().filter(|l| !l.starts_with("runtime: local (")).collect();
+        assert!(runner_lines.is_empty(), "{case}: quiet run wrote to stderr:\n{stderr}");
+        // `from_slice` rejects trailing non-whitespace, so this also proves
+        // stdout is ONE document with nothing before or after it.
+        let outcome: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "{case}: stdout is not exactly one JSON document ({e}):\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        assert_eq!(outcome["status"], "ok", "{case}");
+        assert_eq!(
+            outcome["executed_steps"],
+            serde_json::json!(["start", "done"]),
+            "{case}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// Quiet beats verbose in the library too, whichever builder runs last.
+#[test]
+fn quiet_dominates_verbose_in_either_builder_order() {
+    let a = PlaybookRunner::new(PathBuf::from("x.yaml"))
+        .with_verbose(true)
+        .with_quiet(true);
+    let b = PlaybookRunner::new(PathBuf::from("x.yaml"))
+        .with_quiet(true)
+        .with_verbose(true);
+    assert!(!a.is_verbose() && !b.is_verbose());
+    let c = PlaybookRunner::new(PathBuf::from("x.yaml")).with_verbose(true);
+    assert!(c.is_verbose());
 }
 
 // --------------------------------------------------------------------------
