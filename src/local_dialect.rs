@@ -38,6 +38,14 @@ pub const STRICT_ENV: &str = "NOETL_LOCAL_STRICT";
 pub const CASE_REMOVAL: &str =
     "will be removed in 9.0.0 (the next major release, after at least two 8.x minor releases of warnings)";
 
+/// The step `vars` timeline (same owner decision and wording as
+/// [`CASE_REMOVAL`]): the local runtime keeps applying `vars` through the
+/// 8.x deprecation window and stops in 9.0.0, after which `vars` is ignored
+/// locally just as the server ignores it.
+pub const VARS_TIMELINE: &str = "The local runtime still applies `vars` through the 8.x deprecation window; \
+     that stops in 9.0.0 (the next major release, after at least two 8.x minor releases of warnings), after \
+     which `vars` is ignored like on the server";
+
 /// What the local runtime does differently from what the playbook says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialectIssue {
@@ -115,9 +123,7 @@ impl DialectWarning {
                 "`case:` is rejected by the server and is deprecated in the local runtime; it {CASE_REMOVAL}. Use \
                  step `when:` and `next[].when:`"
             ),
-            DialectIssue::Vars => "step `vars` is ignored by the server; use `set` (the local runtime still applies \
-                                   `vars` during the deprecation window)"
-                .to_string(),
+            DialectIssue::Vars => format!("step `vars` is ignored by the server; use `set`. {VARS_TIMELINE}"),
         }
     }
 }
@@ -334,18 +340,34 @@ fn unknown_keys(map: &serde_yaml::Mapping, known: &[&str], path: &str, push: &mu
     }
 }
 
-/// The keys of `map` not in `known`, in document order (a non-string key is
-/// rendered as YAML).
+/// The keys of `map` not in `known`, in document order.  A non-string key is
+/// never known (the parser drops it) and is rendered as one-line YAML flow
+/// (`42`, `true`, `[extension, key]`), so the warning stays on one line.
 fn unknown_key_names(map: &serde_yaml::Mapping, known: &[&str]) -> Vec<String> {
     map.keys()
-        .map(|key| match key.as_str() {
-            Some(s) => s.to_string(),
-            None => serde_yaml::to_string(key)
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default(),
+        .filter_map(|key| match key.as_str() {
+            Some(s) => (!known.contains(&s)).then(|| s.to_string()),
+            None => Some(flow(key)),
         })
-        .filter(|k| !known.contains(&k.as_str()))
         .collect()
+}
+
+/// One-line YAML flow rendering of a (key) value.
+fn flow(v: &Value) -> String {
+    match v {
+        Value::Sequence(items) => format!("[{}]", items.iter().map(flow).collect::<Vec<_>>().join(", ")),
+        Value::Mapping(map) => format!(
+            "{{{}}}",
+            map.iter()
+                .map(|(k, v)| format!("{}: {}", flow(k), flow(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::Tagged(t) => format!("{} {}", t.tag, flow(&t.value)),
+        scalar => serde_yaml::to_string(scalar)
+            .map(|s| s.trim().replace('\n', " "))
+            .unwrap_or_default(),
+    }
 }
 
 /// The key exists, whatever its value: `case: ~` is still a `case` key, and
@@ -611,6 +633,61 @@ workflow:
                 unknown("case[2].then.next[0].bad"),
             ]
         );
+    }
+
+    /// Review r8: non-string keys are unknown keys, reported on one line.
+    #[test]
+    fn non_string_case_keys_are_reported_on_one_line() {
+        let w = check_str(
+            r#"
+workflow:
+  - step: a
+    case:
+      - when: "{{ true }}"
+        then:
+          next: {step: b, 7: x}
+          ? [extension, key]
+          : ignored
+        42: x
+        else:
+          - step: b
+            ? {k: [1, 2]}
+            : v
+          - step: b
+            true: y
+  - step: b
+"#,
+        );
+        let got: Vec<DialectIssue> = w.into_iter().map(|w| w.issue).collect();
+        let unknown = |p: &str| DialectIssue::UnknownCaseKey { path: p.into() };
+        assert_eq!(
+            got,
+            vec![
+                DialectIssue::Case,
+                unknown("case[0].42"),
+                unknown("case[0].then.[extension, key]"),
+                unknown("case[0].then.next.7"),
+                unknown("case[0].else[0].{k: [1, 2]}"),
+                unknown("case[0].else[1].true"),
+            ]
+        );
+    }
+
+    /// Review r8: the `vars` warning states when local application stops,
+    /// in the same words as the `case:` removal.
+    #[test]
+    fn vars_warning_states_the_9_0_0_timeline() {
+        let msg = DialectWarning {
+            step: "s".into(),
+            issue: DialectIssue::Vars,
+        }
+        .message();
+        let window = "9.0.0 (the next major release, after at least two 8.x minor releases of warnings)";
+        assert!(CASE_REMOVAL.contains(window));
+        assert!(msg.contains(window), "{msg}");
+        assert!(msg.contains("through the 8.x deprecation window"), "{msg}");
+        assert!(msg.contains("ignored like on the server"), "{msg}");
+        assert!(msg.contains("use `set`"), "{msg}");
     }
 
     #[test]

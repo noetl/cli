@@ -149,7 +149,7 @@ warning[dialect]: ./flow.yaml: step 'fetch': `loop` is not executed by the local
 | router `next:` map with no `arcs` | `next` is a router map with no `arcs`, so the step routes nowhere | Routes nowhere (same on the server) |
 | unknown key in a `next:` router or list target (e.g. `next.arcs[0].condition`, `next[0].whem`) | unknown key `…` is ignored by the local runtime and by the server | Ignored (a misspelled `when` makes the transition unconditional) |
 | `case:` | `case:` is rejected by the server and is deprecated in the local runtime; it will be removed in 9.0.0 (the next major release, after at least two 8.x minor releases of warnings). Use step `when:` and `next[].when:` | Still runs (deprecated) |
-| step `vars:` | step `vars` is ignored by the server; use `set` | Still applied during the deprecation window |
+| step `vars:` | step `vars` is ignored by the server; use `set`. The local runtime still applies `vars` through the 8.x deprecation window; that stops in 9.0.0 (the next major release, after at least two 8.x minor releases of warnings), after which `vars` is ignored like on the server | Still applied through 8.x; ignored from 9.0.0, as on the server |
 
 A key counts when it is present, even with an empty value (`case: ~` is
 still reported, because the server rejects it).
@@ -170,9 +170,12 @@ still reported, because the server rejects it).
   `warning[dialect]:` naming the step and its path (e.g. `case[0].els` beside
   `when` / `then`, or `case[0].then[1].whne` in
   `then: [..., {step: deploy, whne: ...}]`), and `--strict` /
-  `NOETL_LOCAL_STRICT=1` turns it into an error before any step runs. Check
-  these warnings: a misspelt `when` makes a route unconditional, and a
-  misspelt `else` never runs.
+  `NOETL_LOCAL_STRICT=1` turns it into an error before any step runs. A
+  non-string key (`42:`, `true:`, `? [a, b]`) on a case entry, a `then:` map
+  or a route is treated the same way: a warning shown as one-line YAML (e.g.
+  `case[0].then.[a, b]`), never a parse error. Check these warnings: a
+  misspelt `when` makes a route unconditional, and a misspelt `else` never
+  runs.
 - What a `case:` cannot mean is always a load-time error naming the step, the
   case index and the path, before any step runs, in quiet mode too: no
   condition or two of them on one entry (`when`, `rhai`, `when_rhai`), a
@@ -180,6 +183,10 @@ still reported, because the server rejects it).
   empty list (`then: []`, `then: {next: []}`, `then: [{next: []}]`,
   `else: []`), a `pipe` (even `pipe: ~`), or a route at any depth of `then:`
   / `else:` to a step the playbook does not have (`then: [{step: typo}]`).
+  A `pipe` cannot move to `--runtime distributed` either, because the server
+  rejects every `case:` block: rewrite the whole block in the canonical
+  server syntax (step `when:` and `next: {arcs: [{step, when}]}` for the
+  routing, the pipeline as a step `tool:` task list or its own steps).
   The JSON schema matches: the case entry is a `oneOf` over `when` / `rhai` /
   `when_rhai`, every case route requires its classifying key, every case list
   has `minItems: 1`, `args` is an object, and the objects stay open because

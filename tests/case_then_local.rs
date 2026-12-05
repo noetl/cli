@@ -341,14 +341,15 @@ async fn empty_routes_and_pipe_are_refused_naming_step_and_case() {
         (
             "null-pipe",
             "\n          next:\n            - step: done\n          pipe: ~\n",
-            &["step 'route': case[1].then.pipe: `pipe` needs the distributed runtime"][..],
+            &["step 'route': case[1].then.pipe: `pipe` inside `case:` cannot run in the local runtime"][..],
         ),
         (
             "pipe",
             "\n          next:\n            - step: done\n          pipe:\n            kind: x\n",
             &[
-                "step 'route': case[1].then.pipe: `pipe` needs the distributed runtime",
-                "--runtime distributed",
+                "step 'route': case[1].then.pipe: `pipe` inside `case:` cannot run in the local runtime",
+                "the server rejects every `case:` block",
+                "rewrite the whole `case:` block in the canonical server syntax",
             ][..],
         ),
     ] {
@@ -363,6 +364,9 @@ async fn empty_routes_and_pipe_are_refused_naming_step_and_case() {
         for needle in needles {
             assert!(msg.contains(needle), "{case}: missing `{needle}` in: {msg}");
         }
+        // Review r8: the server rejects every `case:`, so the remedy is never
+        // "switch to the distributed runtime".
+        assert!(!msg.contains("--runtime distributed"), "{case}: {msg}");
         assert!(
             !dir.join("STARTED").exists(),
             "{case}: a step ran before the load-time error"
@@ -717,6 +721,108 @@ fn an_unknown_case_entry_key_is_silent_when_quiet_and_refused_when_strict() {
         );
         assert!(!dir.join("STARTED").exists(), "{case}: a step ran before the error");
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// Review r8: non-string unknown keys on a case entry, a `then:` map and
+/// routes at every depth (including `else:`).  The typed parser used to refuse
+/// the whole playbook on them; they are unknown keys like any string typo.
+/// Each is a `then_yaml` for [`playbook_with_bad_then`] and the path the
+/// dialect check reports (one-line YAML flow).
+const NON_STRING_KEYS: &[(&str, &str, &str)] = &[
+    (
+        "then-map-complex",
+        "\n          next: {step: done}\n          ? [extension, key]\n          : ignored\n",
+        "case[1].then.[extension, key]",
+    ),
+    (
+        "then-map-number",
+        "\n          next: [{step: done}]\n          42: x\n",
+        "case[1].then.42",
+    ),
+    (
+        "entry-complex",
+        "\n          - step: done\n        ? [extension, key]\n        : ignored\n",
+        "case[1].[extension, key]",
+    ),
+    (
+        "entry-bool",
+        "\n          - step: done\n        true: x\n",
+        "case[1].true",
+    ),
+    (
+        "route-number",
+        "\n          - step: done\n            1: x\n",
+        "case[1].then[0].1",
+    ),
+    (
+        "next-route-map-key",
+        "\n          next:\n            step: done\n            ? {k: v}\n            : x\n",
+        "case[1].then.next.{k: v}",
+    ),
+    (
+        "nested-route-complex",
+        "\n          - next:\n              - step: done\n                ? [a]\n                : x\n",
+        "case[1].then[0].next[0].[a]",
+    ),
+    (
+        "else-route-number",
+        "\n          - step: done\n        else:\n          - step: done\n            7: x\n",
+        "case[1].else[0].7",
+    ),
+];
+
+#[test]
+fn a_non_string_unknown_case_key_warns_by_default() {
+    for (case, then_yaml, path) in NON_STRING_KEYS {
+        let dir = scratch(case);
+        let pb = playbook_with_bad_then(&dir, then_yaml);
+        let out = run_bin(&dir, &pb, &[], false);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{case}: run failed:\n{stderr}");
+        let line = stderr
+            .lines()
+            .find(|l| l.contains(&format!("unknown key `{path}`")))
+            .unwrap_or_else(|| panic!("{case}: no warning for `{path}` in:\n{stderr}"));
+        assert!(line.starts_with("warning[dialect]:"), "{case}: {line}");
+        assert!(line.contains("step 'route'"), "{case}: {line}");
+        assert!(dir.join("DONE").exists(), "{case}: the route did not run");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[test]
+fn a_non_string_unknown_case_key_is_silent_when_quiet_and_refused_when_strict() {
+    for (case, then_yaml, path) in NON_STRING_KEYS {
+        let dir = scratch(&format!("{case}-quiet"));
+        let pb = playbook_with_bad_then(&dir, then_yaml);
+        let out = run_bin(&dir, &pb, &["--json"], false);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{case}: quiet run failed:\n{stderr}");
+        assert!(
+            !stderr.contains("warning[dialect]"),
+            "{case}: quiet run warned:\n{stderr}"
+        );
+        assert!(dir.join("DONE").exists(), "{case}: the route did not run");
+        std::fs::remove_dir_all(&dir).ok();
+
+        for (mode, extra, env) in [("flag", &["--strict"][..], false), ("env-json", &["--json"][..], true)] {
+            let dir = scratch(&format!("{case}-strict-{mode}"));
+            let pb = playbook_with_bad_then(&dir, then_yaml);
+            let out = run_bin(&dir, &pb, extra, env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{case}/{mode}: strict ran it:\n{stderr}");
+            assert!(
+                stderr.contains("error[dialect]:") && stderr.contains(&format!("step 'route': unknown key `{path}`")),
+                "{case}/{mode}: {stderr}"
+            );
+            assert!(!stderr.contains("Failed to parse"), "{case}/{mode}: {stderr}");
+            assert!(
+                !dir.join("STARTED").exists(),
+                "{case}/{mode}: a step ran before the error"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 }
 

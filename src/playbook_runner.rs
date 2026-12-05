@@ -624,7 +624,8 @@ impl PlaybookRunner {
                         ThenBlock::Single(single) => {
                             if single.pipe.is_some() {
                                 anyhow::bail!(
-                                    "step '{}': case `then: {{pipe: ...}}` needs the distributed runtime",
+                                    "step '{}': case `then: {{pipe: ...}}` cannot run locally and the server rejects `case:`; \
+                                     rewrite the `case:` block in the canonical server syntax",
                                     step_name
                                 );
                             }
@@ -2028,8 +2029,10 @@ fn step_name_at(content: &str, at: &serde_path_to_error::Path) -> Option<String>
 ///   `next:`, the branch ended silently;
 /// - a legacy `{then: [...]}` route without `when` never runs (the strict
 ///   reading requires `when`; this is the backstop);
-/// - `pipe` needs the distributed runtime, and skipping it while reporting the
-///   run as `ok` would hide work that never happened.
+/// - `pipe` cannot run locally, and skipping it while reporting the run as
+///   `ok` would hide work that never happened.  The server rejects every
+///   `case:`, so the remedy is a rewrite of the whole block in the canonical
+///   server syntax, not another runtime (review r8).
 pub(crate) fn case_then_errors(playbook: &Playbook) -> Vec<String> {
     const EMPTY: &str = "an empty list routes nowhere; list at least one route";
 
@@ -2084,8 +2087,11 @@ pub(crate) fn case_then_errors(playbook: &Playbook) -> Vec<String> {
                     }
                     if single.pipe.is_some() {
                         walk.errors.push(format!(
-                            "{at}.then.pipe: `pipe` needs the distributed runtime (noetl run --runtime distributed); \
-                             the local runtime cannot run it"
+                            "{at}.then.pipe: `pipe` inside `case:` cannot run in the local runtime, and the server \
+                             rejects every `case:` block, so switching runtimes does not help; rewrite the whole \
+                             `case:` block in the canonical server syntax: step `when:` and \
+                             `next: {{arcs: [{{step, when}}]}}` for the routing, and the pipeline as a step `tool:` \
+                             task list (or its own steps)"
                         ));
                     }
                 }
