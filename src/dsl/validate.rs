@@ -1,8 +1,12 @@
 //! `noetl dsl validate`: parse and validate playbooks with the shared core.
 //!
 //! - `--runtime local` (default): exactly what `noetl run --runtime local`
-//!   loads ([`super::load_local`]), including the transition shim and the local
-//!   runtime's limits.
+//!   accepts: the same preflight
+//!   ([`crate::playbook_runner::preflight_local`]): the loader
+//!   ([`super::load_local`], with the transition shim and the local runtime's
+//!   limits), the deprecated `case:` route checks and the `executor:`
+//!   requirements. `executor:` notes are warnings with rule `executor`, which
+//!   `--strict` does not refuse (nor does `noetl run --strict`).
 //! - `--runtime distributed`: the server's verdict. The document is parsed by
 //!   `noetl_orchestrate_core::parse::parse_playbook_with` unchanged, under the
 //!   process-wide tool-kind gates (`NOETL_TOOL_KIND_MCP`,
@@ -23,7 +27,7 @@ use anyhow::Result;
 use noetl_orchestrate_core::parse::{parse_playbook_with, playbook_warnings, ParseOptions};
 use serde_yaml::Value;
 
-use super::{load_local, local_only_kinds, Finding};
+use super::{local_only_kinds, Finding, RULE_EXECUTOR};
 
 /// Which runtime's verdict to compute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
@@ -47,21 +51,52 @@ pub struct Verdict {
 
 /// Validate one document for `runtime`. `strict` turns warnings into errors.
 pub fn validate_str(content: &str, runtime: Runtime, strict: bool) -> (Vec<String>, Vec<Finding>) {
+    validate_str_at(Path::new("<playbook>"), content, runtime, strict)
+}
+
+/// [`validate_str`] for the file at `path` (named in `executor:` messages,
+/// as `noetl run` names it).
+pub fn validate_str_at(path: &Path, content: &str, runtime: Runtime, strict: bool) -> (Vec<String>, Vec<Finding>) {
     let (mut errors, warnings) = match runtime {
-        Runtime::Local => match load_local(content) {
-            Ok(pb) => (Vec::new(), pb.warnings),
-            Err(rej) => (rej.errors, rej.warnings),
-        },
+        Runtime::Local => validate_local(path, content),
         Runtime::Distributed => validate_distributed(content),
     };
-    if strict && !warnings.is_empty() {
+    // `executor:` notes are `Warning:` lines on `noetl run`; strict mode does
+    // not refuse them there, so it does not here either.
+    let dialect: Vec<&Finding> = warnings.iter().filter(|w| w.rule != RULE_EXECUTOR).collect();
+    if strict && !dialect.is_empty() {
         errors.push(format!(
             "strict mode refuses {} warning(s): {}",
-            warnings.len(),
-            warnings.iter().map(|w| w.to_string()).collect::<Vec<_>>().join("; ")
+            dialect.len(),
+            dialect.iter().map(|w| w.to_string()).collect::<Vec<_>>().join("; ")
         ));
     }
     (errors, warnings)
+}
+
+/// The local runtime's verdict: the same preflight `noetl run --runtime
+/// local` makes before its first step
+/// ([`crate::playbook_runner::preflight_local`]): the loader, the deprecated
+/// `case:` route checks and the `executor:` requirements.
+pub fn validate_local(path: &Path, content: &str) -> (Vec<String>, Vec<Finding>) {
+    let executor_finding = |message: String| Finding {
+        rule: RULE_EXECUTOR,
+        step: None,
+        path: "executor".to_string(),
+        message,
+    };
+    match crate::playbook_runner::preflight_local(path, content) {
+        Ok(pre) => {
+            let mut warnings = pre.playbook.warnings;
+            warnings.extend(pre.executor_warnings.into_iter().map(executor_finding));
+            (Vec::new(), warnings)
+        }
+        Err(f) => {
+            let mut warnings = f.warnings;
+            warnings.extend(f.executor_warnings.into_iter().map(executor_finding));
+            (f.errors, warnings)
+        }
+    }
 }
 
 /// The server's verdict on a document: errors and warnings.
@@ -236,7 +271,7 @@ pub fn run(paths: &[PathBuf], runtime: Runtime, json: bool, strict: bool) -> Res
             Candidate::File(f) => (
                 f,
                 match std::fs::read_to_string(f) {
-                    Ok(text) => validate_str(&text, runtime, strict),
+                    Ok(text) => validate_str_at(f, &text, runtime, strict),
                     Err(e) => (vec![format!("cannot read file: {e}")], Vec::new()),
                 },
             ),
@@ -321,6 +356,67 @@ mod tests {
             de[0].contains("kind 'provider' runs only on the local CLI runtime; the server rejects it"),
             "{de:?}"
         );
+    }
+
+    /// Codex r4 finding 3: `--runtime local` runs the same preflight as
+    /// `noetl run`, so what run refuses after loading (a `case:` route to an
+    /// unknown step, `executor:` requirements the local runtime lacks) is
+    /// invalid here too, with run's own messages.
+    #[test]
+    fn local_validation_refuses_what_run_refuses_after_loading() {
+        for (name, body, needle) in [
+            (
+                "case-route-unknown-step",
+                "workflow:\n  - step: start\n    tool: {kind: noop}\n    case:\n      - when: '{{ true }}'\n        then: [{step: nope}]\n",
+                "references unknown step 'nope'",
+            ),
+            (
+                "case-then-pipe",
+                "workflow:\n  - step: start\n    tool: {kind: noop}\n    case:\n      - when: '{{ true }}'\n        then:\n          next: [{step: start}]\n          pipe: [a]\n",
+                "`pipe` inside `case:` cannot run in the local runtime",
+            ),
+            (
+                "executor-distributed-profile",
+                "executor: {profile: distributed}\nworkflow:\n  - step: start\n    tool: {kind: noop}\n",
+                "requires distributed runtime (executor.profile: distributed)",
+            ),
+            (
+                "executor-missing-tool",
+                "executor: {profile: local, requires: {tools: [snowflake]}}\nworkflow:\n  - step: start\n    tool: {kind: noop}\n",
+                "requires tool 'snowflake' which is not supported by local runtime",
+            ),
+            (
+                "executor-missing-feature",
+                "executor: {profile: local, requires: {features: [teleport]}}\nworkflow:\n  - step: start\n    tool: {kind: noop}\n",
+                "requires feature 'teleport' which is not supported by local runtime",
+            ),
+        ] {
+            let doc = format!("{HEAD}{body}");
+            let (errors, _) = validate_str_at(Path::new("pb.yaml"), &doc, Runtime::Local, false);
+            assert!(errors.iter().any(|e| e.contains(needle)), "{name}: {errors:?}");
+            // The same refusal `noetl run` makes, from the same function.
+            let run = crate::playbook_runner::preflight_local(Path::new("pb.yaml"), &doc)
+                .err()
+                .unwrap_or_else(|| panic!("{name}: run's preflight accepted it"));
+            assert!(run.message.contains(needle), "{name}: {}", run.message);
+        }
+    }
+
+    /// `executor:` notes are warnings (rule `executor`) and, as on `noetl run
+    /// --strict`, strict mode does not refuse them.
+    #[test]
+    fn executor_notes_are_warnings_strict_does_not_refuse() {
+        let doc = format!("{HEAD}executor: {{profile: warp}}\nworkflow:\n  - step: start\n    tool: {{kind: noop}}\n");
+        for strict in [false, true] {
+            let (errors, warnings) = validate_str(&doc, Runtime::Local, strict);
+            assert!(errors.is_empty(), "strict={strict}: {errors:?}");
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.rule == RULE_EXECUTOR && w.message.contains("Unknown executor profile 'warp'")),
+                "{warnings:?}"
+            );
+        }
     }
 
     /// Review r2: a symlink to the directory itself and one to an ancestor

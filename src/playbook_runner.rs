@@ -62,6 +62,148 @@ pub(crate) fn surface_findings(
     Ok(())
 }
 
+/// Which [`preflight_local`] check refused a playbook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreflightStage {
+    /// The shared core parse and validation, the local transition shim and
+    /// the local runtime's limits ([`dsl::load_local`]).
+    Load,
+    /// A deprecated `case:` `then:` / `else:` route the local runtime cannot
+    /// run ([`case_then_errors`]).
+    CaseRoutes,
+    /// The `executor:` block's requirements are not met by the local runtime.
+    Executor,
+}
+
+/// A playbook that passed [`preflight_local`].
+#[derive(Debug)]
+pub struct LocalPreflight {
+    pub playbook: LocalPlaybook,
+    /// Non-fatal `executor:` notes (an unknown profile, a version mismatch):
+    /// `Warning:` lines on `noetl run`, never refused by strict mode.
+    pub executor_warnings: Vec<String>,
+}
+
+/// Why [`preflight_local`] refused a playbook.
+#[derive(Debug)]
+pub struct PreflightFailure {
+    pub stage: PreflightStage,
+    /// The error `noetl run` reports, verbatim.
+    pub message: String,
+    /// Every problem the failing check found, one per entry
+    /// (`noetl dsl validate`).
+    pub errors: Vec<String>,
+    /// Loader findings collected before the refusal.
+    pub warnings: Vec<dsl::Finding>,
+    /// `executor:` notes (only at [`PreflightStage::Executor`]).
+    pub executor_warnings: Vec<String>,
+}
+
+/// Every check `noetl run --runtime local` makes before the first step, in
+/// its order, stopping at the first that fails. `noetl run` and `noetl dsl
+/// validate --runtime local` both call it, so validation accepts exactly what
+/// a run accepts (Codex cli-core r4 finding 3):
+///
+/// 1. [`dsl::load_local`]: the core parse and validation, the local
+///    transition shim and the local runtime's limits (all errors at once);
+/// 2. every case `then:` / `else:` route, at every depth, must route
+///    somewhere, to a step of this playbook, and must not ask for `pipe`
+///    ([`case_then_errors`]);
+/// 3. the `executor:` block's requirements (profile, tools, features) against
+///    [`RuntimeCapabilities::local`].
+///
+/// Findings are returned, not printed or refused: the caller applies
+/// [`surface_findings`] (strict mode) itself. `path` appears in messages only.
+pub fn preflight_local(path: &std::path::Path, content: &str) -> Result<LocalPreflight, PreflightFailure> {
+    use noetl_executor::capabilities::{validate_capabilities, ValidationError};
+
+    let playbook = dsl::load_local(content).map_err(|rej| PreflightFailure {
+        stage: PreflightStage::Load,
+        message: format!("{}: the playbook does not load: {}", path.display(), rej),
+        errors: rej.errors.clone(),
+        warnings: rej.warnings.clone(),
+        executor_warnings: Vec::new(),
+    })?;
+
+    let then_errors = case_then_errors(&playbook);
+    if !then_errors.is_empty() {
+        let lines: Vec<String> = then_errors.iter().map(|e| format!("  {e}")).collect();
+        return Err(PreflightFailure {
+            stage: PreflightStage::CaseRoutes,
+            message: format!(
+                "{}: {} problem(s) in case `then:`/`else:` blocks the local runtime cannot run:\n{}",
+                path.display(),
+                then_errors.len(),
+                lines.join("\n")
+            ),
+            errors: then_errors,
+            warnings: playbook.warnings,
+            executor_warnings: Vec::new(),
+        });
+    }
+
+    let name = playbook.core.name();
+    let report = match validate_capabilities(name, playbook.executor.as_ref(), &RuntimeCapabilities::local()) {
+        Ok(r) => r,
+        Err(e) => {
+            return Err(PreflightFailure {
+                stage: PreflightStage::Executor,
+                message: e.to_string(),
+                errors: vec![e.to_string()],
+                warnings: playbook.warnings,
+                executor_warnings: Vec::new(),
+            })
+        }
+    };
+    let errors: Vec<String> = report
+        .errors
+        .iter()
+        .map(|err| match err {
+            ValidationError::IncompatibleProfile { required } => format!(
+                "Playbook '{}' requires {} runtime (executor.profile: {})\n\
+                 Use: noetl run {} --runtime {}",
+                name,
+                required,
+                required,
+                path.display(),
+                required,
+            ),
+            ValidationError::MissingTool { tool, supported } => format!(
+                "Playbook '{}' requires tool '{}' which is not supported by local runtime.\n\
+                 Supported tools: {:?}\n\
+                 Consider using: noetl run {} --runtime distributed",
+                name,
+                tool,
+                supported,
+                path.display(),
+            ),
+            ValidationError::MissingFeature { feature, supported } => format!(
+                "Playbook '{}' requires feature '{}' which is not supported by local runtime.\n\
+                 Supported features: {:?}\n\
+                 Consider using: noetl run {} --runtime distributed",
+                name,
+                feature,
+                supported,
+                path.display(),
+            ),
+        })
+        .collect();
+    if let Some(first) = errors.first() {
+        // `noetl run` reports the first; validation lists them all.
+        return Err(PreflightFailure {
+            stage: PreflightStage::Executor,
+            message: first.clone(),
+            errors,
+            warnings: playbook.warnings,
+            executor_warnings: report.warnings,
+        });
+    }
+    Ok(LocalPreflight {
+        playbook,
+        executor_warnings: report.warnings,
+    })
+}
+
 /// Structured outcome of a local playbook run.
 ///
 /// Captures status, per-step results, timing, and the final result (last
@@ -227,89 +369,33 @@ impl PlaybookRunner {
         self
     }
 
-    /// Load the playbook through the shared core ([`crate::dsl::load_local`])
-    /// and apply the load-time checks, before any step runs:
-    ///
-    /// 1. the core parse and validation, the local transition shim and the
-    ///    local runtime's limits (all errors at once);
-    /// 2. every case `then:` / `else:` route, at every depth, must route
-    ///    somewhere, to a step of this playbook, and must not ask for `pipe`
-    ///    ([`case_then_errors`]);
-    /// 3. findings are printed as `warning[dialect]:` lines (unless `quiet`),
-    ///    or refused in strict mode.
+    /// Load the playbook and run the local preflight ([`preflight_local`]),
+    /// before any step runs. Findings are printed as `warning[dialect]:`
+    /// lines (unless `quiet`) or refused in strict mode
+    /// ([`surface_findings`]), and `executor:` notes as `Warning:` lines, in
+    /// that order, before an `executor:` requirement error.
     fn load(&self, content: &str) -> Result<LocalPlaybook> {
-        let playbook = dsl::load_local(content)
-            .map_err(|rej| anyhow::anyhow!("{}: the playbook does not load: {}", self.playbook_path.display(), rej))?;
-
-        let then_errors = case_then_errors(&playbook);
-        if !then_errors.is_empty() {
-            let lines: Vec<String> = then_errors.iter().map(|e| format!("  {e}")).collect();
-            anyhow::bail!(
-                "{}: {} problem(s) in case `then:`/`else:` blocks the local runtime cannot run:\n{}",
-                self.playbook_path.display(),
-                then_errors.len(),
-                lines.join("\n")
-            );
-        }
-
+        let (playbook, executor_warnings) = match preflight_local(&self.playbook_path, content) {
+            Ok(pre) => (pre.playbook, pre.executor_warnings),
+            Err(f) => {
+                if f.stage == PreflightStage::Executor {
+                    surface_findings(&self.playbook_path, &f.warnings, self.strict, self.quiet)?;
+                    self.print_executor_warnings(&f.executor_warnings);
+                }
+                anyhow::bail!("{}", f.message);
+            }
+        };
         surface_findings(&self.playbook_path, &playbook.warnings, self.strict, self.quiet)?;
+        self.print_executor_warnings(&executor_warnings);
         Ok(playbook)
     }
 
-    /// Validate the `executor:` block's requirements against the local
-    /// runtime's capabilities.
-    fn validate_capabilities(&self, playbook: &LocalPlaybook) -> Result<()> {
-        use noetl_executor::capabilities::{validate_capabilities, ValidationError};
-
-        let name = playbook.core.name();
-        let local_caps = RuntimeCapabilities::local();
-        let report = validate_capabilities(name, playbook.executor.as_ref(), &local_caps)?;
-
+    fn print_executor_warnings(&self, warnings: &[String]) {
         if !self.quiet {
-            for warning in &report.warnings {
+            for warning in warnings {
                 eprintln!("Warning: {}", warning);
             }
         }
-
-        if let Some(err) = report.errors.first() {
-            match err {
-                ValidationError::IncompatibleProfile { required } => {
-                    anyhow::bail!(
-                        "Playbook '{}' requires {} runtime (executor.profile: {})\n\
-                         Use: noetl run {} --runtime {}",
-                        name,
-                        required,
-                        required,
-                        self.playbook_path.display(),
-                        required,
-                    );
-                }
-                ValidationError::MissingTool { tool, supported } => {
-                    anyhow::bail!(
-                        "Playbook '{}' requires tool '{}' which is not supported by local runtime.\n\
-                         Supported tools: {:?}\n\
-                         Consider using: noetl run {} --runtime distributed",
-                        name,
-                        tool,
-                        supported,
-                        self.playbook_path.display(),
-                    );
-                }
-                ValidationError::MissingFeature { feature, supported } => {
-                    anyhow::bail!(
-                        "Playbook '{}' requires feature '{}' which is not supported by local runtime.\n\
-                         Supported features: {:?}\n\
-                         Consider using: noetl run {} --runtime distributed",
-                        name,
-                        feature,
-                        supported,
-                        self.playbook_path.display(),
-                    );
-                }
-            }
-        }
-
-        Ok(())
     }
 
     pub fn run(&self) -> Result<RunOutcome> {
@@ -321,10 +407,9 @@ impl PlaybookRunner {
         // Load, parse and validate with the shared core.  Runs for
         // sub-playbooks too: they go through this same `run()`.
         let content = fs::read_to_string(&self.playbook_path).context("Failed to read playbook file")?;
+        // Includes the `executor:` requirements against the local runtime's
+        // capabilities (`preflight_local`).
         let playbook = self.load(&content)?;
-
-        // Validate playbook against local runtime capabilities
-        self.validate_capabilities(&playbook)?;
 
         let name = playbook.core.name().to_string();
         if !self.quiet {

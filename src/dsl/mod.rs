@@ -77,6 +77,10 @@ pub const RULE_CLI_ONLY: &str = "cli_only";
 /// Rule id of a finding about a server-valid construct that does nothing,
 /// here and on the server (e.g. a router map with no `arcs`).
 pub const RULE_NO_EFFECT: &str = "no_effect";
+/// Rule id of a non-fatal `executor:` note (an unknown profile, a version
+/// mismatch) reported by `noetl dsl validate --runtime local`. `noetl run`
+/// prints these as `Warning:` lines and strict mode does not refuse them.
+pub const RULE_EXECUTOR: &str = "executor";
 
 /// When the deprecated constructs go away, for messages: the one spelling,
 /// shared with the `case:` warning (owner decision, Dec 4 2026: removed in

@@ -749,7 +749,9 @@ enum DslCommand {
     /// --runtime local        what `noetl run` (local) accepts: the server
     ///                        grammar plus the transition shim (`case:`,
     ///                        step `vars`, no `start` step, a step without a
-    ///                        tool) and the CLI-only kinds provider/auth/sink
+    ///                        tool) and the CLI-only kinds provider/auth/sink;
+    ///                        the same preflight as `noetl run`, including
+    ///                        `case:` route checks and `executor:` requirements
     /// --runtime distributed  what the server accepts: shim constructs and
     ///                        CLI-only kinds are errors
     ///
