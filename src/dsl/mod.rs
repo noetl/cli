@@ -1204,6 +1204,32 @@ fn unknown_executor_keys(ex: &Value, out: &mut Vec<Finding>) {
             None,
             out,
         );
+        // Known fields the local runner does not implement (review r6 #4):
+        // say so once each, so `--strict` refuses them. `no_next_is_error:
+        // false` is what the runner does anyway (a branch with no matching
+        // `next` ends), so only `true` is reported.
+        let get = |name: &str| spec.iter().find_map(|(k, v)| (k.as_str() == Some(name)).then_some(v));
+        // A non-bool value fails the `Executor` decode (a load error).
+        if get("no_next_is_error").and_then(Value::as_bool) == Some(true) {
+            out.push(Finding {
+                rule: RULE_LOCAL_RUNTIME,
+                step: None,
+                path: "executor.spec.no_next_is_error".to_string(),
+                message: "`executor.spec.no_next_is_error` is not implemented by the local runtime: a branch whose \
+                          `next` matches nothing ends quietly, it is not an error"
+                    .to_string(),
+            });
+        }
+        if get("policy").is_some_and(|v| !v.is_null()) {
+            out.push(Finding {
+                rule: RULE_LOCAL_RUNTIME,
+                step: None,
+                path: "executor.spec.policy".to_string(),
+                message: "`executor.spec.policy` is not implemented by the local runtime: its defaults, result \
+                          handling and limits are not applied"
+                    .to_string(),
+            });
+        }
     }
     if let Some(req) = m.get("requires").and_then(Value::as_mapping) {
         unknown_keys_in(

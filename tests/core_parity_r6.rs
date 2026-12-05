@@ -212,3 +212,62 @@ fn executor_step_references_are_checked_before_any_step() {
     let (ok, out) = validate(d, &pb, &[]);
     assert!(ok, "validate refused it:\n{out}");
 }
+
+/// r6 #4: `executor.spec.no_next_is_error: true` and `executor.spec.policy`
+/// are not implemented locally: one `local_runtime` finding each, which
+/// `--strict` refuses before any step.
+#[test]
+fn unimplemented_executor_controls_are_findings_strict_refuses() {
+    for (name, spec, needle) in [
+        (
+            "no-next-is-error",
+            "{no_next_is_error: true}",
+            "`executor.spec.no_next_is_error` is not implemented by the local runtime",
+        ),
+        (
+            "policy",
+            "{policy: {limits: {max_steps: 3}}}",
+            "`executor.spec.policy` is not implemented by the local runtime",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let pb = write(
+            d,
+            name,
+            &format!(
+                "executor: {{profile: local, spec: {spec}}}\nworkflow:\n  - step: start\n{}",
+                touch(d, "RAN")
+            ),
+        );
+
+        let (ok, err) = run(d, &pb, &[]);
+        assert!(ok, "{name}: default mode refused it:\n{err}");
+        assert_eq!(err.matches(needle).count(), 1, "{name}: one finding:\n{err}");
+        assert!(d.join("RAN").exists(), "{name}");
+        std::fs::remove_file(d.join("RAN")).unwrap();
+
+        let (ok, err) = run(d, &pb, &["--strict"]);
+        assert!(!ok, "{name}: --strict accepted it:\n{err}");
+        assert!(err.contains(needle), "{name}:\n{err}");
+        assert!(!d.join("RAN").exists(), "{name}: a step ran under --strict");
+
+        let (ok, out) = validate(d, &pb, &["--strict"]);
+        assert!(!ok, "{name}: validate --strict accepted it:\n{out}");
+        assert!(out.contains(needle), "{name}:\n{out}");
+    }
+
+    // `no_next_is_error: false` is what the runner does: no finding.
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let pb = write(
+        d,
+        "no-next-false",
+        &format!(
+            "executor: {{profile: local, spec: {{no_next_is_error: false}}}}\nworkflow:\n  - step: start\n{}",
+            touch(d, "RAN")
+        ),
+    );
+    let (ok, err) = run(d, &pb, &["--strict"]);
+    assert!(ok, "--strict refused `no_next_is_error: false`:\n{err}");
+}
