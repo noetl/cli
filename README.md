@@ -168,22 +168,22 @@ What the server rejects but the local runtime still runs prints a
 `warning[dialect]:` line to stderr, naming the file and the step:
 
 ```
-warning[dialect]: ./flow.yaml: step 'route': `case:` is rejected by the server and is deprecated in the local runtime; it will be removed in 9.0.0 (the next major release, after at least two 8.x minor releases of warnings). Use step `when:` and `next[].when:`
+warning[dialect]: ./flow.yaml: step 'route': `case:` is rejected by the server and is deprecated in the local runtime; it will be removed in 10.0.0 (the next major release, after at least two 9.x minor releases of warnings). Use step `when:` and `next[].when:`
 ```
 
 | Construct | Status | Locally | Write instead |
 |---|---|---|---|
 | `case:` | deprecated | still routes | step `when:` and `next: {arcs: [{step, when}]}` |
-| step `vars:` | deprecated | still applied through 8.x; ignored from 9.0.0, as on the server | step `set:` |
+| step `vars:` | deprecated | still applied through 9.x; ignored from 10.0.0, as on the server | step `set:` |
 | no step named `start` | deprecated | starts at `executor.spec.entry_step`, else `workflow[0]` | a `start` step |
 | a step without `tool:` | deprecated | runs as `kind: noop` | `tool: {kind: noop}` |
 | `next: [{when, then: [...]}]` | deprecated | runs as the equivalent router | `next: {arcs: [{step, when}]}` |
-| step `input:` | deprecated | an alias of step `args:`; still binds `input.<key>` through 8.x | step `args:` |
+| step `input:` | deprecated | an alias of step `args:`; still binds `input.<key>` through 9.x | step `args:` |
 | `provider`, `auth`, `sink` tool kinds, root `executor:` | CLI-only, not deprecated | supported | — (`noetl dsl validate --runtime distributed` reports the three kinds as errors, and root `executor:` as an unknown-key warning, an error under `--strict`) |
 
 **Deprecation timeline.** The deprecated constructs keep working, with the
-warning, through 8.x. They will be removed in 9.0.0 (the next major release,
-after at least two 8.x minor releases of warnings), in a separate,
+warning, through 9.x. They will be removed in 10.0.0 (the next major release,
+after at least two 9.x minor releases of warnings), in a separate,
 owner-approved change. Unknown keys stay warnings until then.
 
 - Warnings are suppressed in quiet mode (`--json`, and `noetl.run()` from the
@@ -294,7 +294,7 @@ key of the shared grammar and is accepted without a warning.
   `then:` / `else:` routes runs once per route that reaches it, and the
   fan-in and loop checks above do not look at `case:` routes. `case:` is
   rejected by the server, warns locally (`--strict` refuses it) and will be
-  removed in 9.0.0; rewrite it with step `when:` plus a `next:` router to get
+  removed in 10.0.0; rewrite it with step `when:` plus a `next:` router to get
   join semantics.
 
 When a step's `when:` is false, the step is skipped (no tool, no `set`) and
@@ -320,7 +320,7 @@ not resolve), and the same holds locally.
 | any tool with its own `args` / `input` | the tool's own value wins; `warning[dialect]` |
 
 Step-level `input:` (CLI-only) is a deprecated alias of step `args:` and is
-removed in 9.0.0. Until then it is handed to the tool like step `args` (when
+removed in 10.0.0. Until then it is handed to the tool like step `args` (when
 the step has no `args`), it still binds `input.<key>` template variables, and
 each use prints a `warning[dialect]`.
 

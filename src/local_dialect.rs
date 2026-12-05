@@ -33,17 +33,17 @@ pub const STRICT_ENV: &str = "NOETL_LOCAL_STRICT";
 
 /// When `case:` goes away (owner decision, Dec 4 2026): CLI 7.0.0 and 8.0.0
 /// shipped with `case:` still working, so it and the other deprecated forms
-/// are removed in 9.0.0, the next major, after at least two 8.x minor
+/// are removed in 10.0.0, the next major, after at least two 9.x minor
 /// releases of warnings. The removal itself is a separate owner-approved PR.
 pub const CASE_REMOVAL: &str =
-    "will be removed in 9.0.0 (the next major release, after at least two 8.x minor releases of warnings)";
+    "will be removed in 10.0.0 (the next major release, after at least two 9.x minor releases of warnings)";
 
 /// The step `vars` timeline (same owner decision and wording as
 /// [`CASE_REMOVAL`]): the local runtime keeps applying `vars` through the
-/// 8.x deprecation window and stops in 9.0.0, after which `vars` is ignored
+/// 9.x deprecation window and stops in 10.0.0, after which `vars` is ignored
 /// locally just as the server ignores it.
-pub const VARS_TIMELINE: &str = "The local runtime still applies `vars` through the 8.x deprecation window; \
-     that stops in 9.0.0 (the next major release, after at least two 8.x minor releases of warnings), after \
+pub const VARS_TIMELINE: &str = "The local runtime still applies `vars` through the 9.x deprecation window; \
+     that stops in 10.0.0 (the next major release, after at least two 9.x minor releases of warnings), after \
      which `vars` is ignored like on the server";
 
 /// What the local runtime does differently from what the playbook says.
@@ -588,7 +588,7 @@ workflow:
         );
     }
 
-    /// Owner decision (unknown keys warn until 9.0.0): every key a case
+    /// Owner decision (unknown keys warn until 10.0.0): every key a case
     /// entry or route does not define is a finding with its full path, at
     /// every depth, and nothing else is.
     #[test]
@@ -694,10 +694,10 @@ workflow:
             issue: DialectIssue::Vars,
         }
         .message();
-        let window = "9.0.0 (the next major release, after at least two 8.x minor releases of warnings)";
+        let window = "10.0.0 (the next major release, after at least two 9.x minor releases of warnings)";
         assert!(CASE_REMOVAL.contains(window));
         assert!(msg.contains(window), "{msg}");
-        assert!(msg.contains("through the 8.x deprecation window"), "{msg}");
+        assert!(msg.contains("through the 9.x deprecation window"), "{msg}");
         assert!(msg.contains("ignored like on the server"), "{msg}");
         assert!(msg.contains("use `set`"), "{msg}");
     }

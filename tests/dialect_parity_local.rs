@@ -823,7 +823,7 @@ async fn step_args_a_tool_does_not_read_follow_the_worker_and_are_findings() {
 }
 
 /// CLI-only step `input:` is a deprecated alias of step `args:` (removed in
-/// 9.0.0): it reaches a tool that reads `args` (here the child playbook's
+/// 10.0.0): it reaches a tool that reads `args` (here the child playbook's
 /// workload) and, during the window, still binds `input.<key>`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn step_input_is_a_deprecated_alias_of_step_args() {
@@ -866,7 +866,7 @@ async fn step_input_is_a_deprecated_alias_of_step_args() {
     for l in &lines {
         assert!(
             l.contains("step-level `input:` is a deprecated alias of step `args:`")
-                && l.contains("will be removed in 9.0.0"),
+                && l.contains("will be removed in 10.0.0"),
             "{l}"
         );
     }

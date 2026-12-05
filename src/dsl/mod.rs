@@ -14,13 +14,13 @@
 //!    CLI-only by design. The shim takes them out of the document before the
 //!    core parse and keeps them in side tables, each with a
 //!    `warning[dialect]` (see [`Finding`]):
-//!    - `case:` blocks (deprecated; removed in CLI 9.0.0) go to
+//!    - `case:` blocks (deprecated; removed in CLI 10.0.0) go to
 //!      [`LocalPlaybook::cases`] and run exactly as before;
 //!    - the top-level `executor:` block (CLI-only: `profile`, `requires`,
 //!      `spec.entry_step`, `spec.final_step`) goes to
 //!      [`LocalPlaybook::executor`];
 //!    - step-level `input:` (CLI-only, deprecated alias of step `args:`;
-//!      removed in CLI 9.0.0) goes to [`LocalPlaybook::step_input`] and, when
+//!      removed in CLI 10.0.0) goes to [`LocalPlaybook::step_input`] and, when
 //!      the step has no `args`, is handed to the tool like step `args`;
 //!    - a step without `tool:` is treated as `kind: noop` (deprecated);
 //!    - a workflow without a step named `start` gets a synthetic noop `start`
@@ -90,7 +90,7 @@ pub const RULE_EXECUTOR: &str = "executor";
 
 /// When the deprecated constructs go away, for messages: the one spelling,
 /// shared with the `case:` warning (owner decision, Dec 4 2026: removed in
-/// CLI 9.0.0, after at least two 8.x minor releases of warnings).
+/// CLI 10.0.0, after at least two 9.x minor releases of warnings).
 pub use crate::local_dialect::CASE_REMOVAL as REMOVAL;
 
 /// Tool kinds the local runtime runs but the server does not accept: the
@@ -625,7 +625,7 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                 });
                 if !case_val.is_null() {
                     // Unknown keys inside `case:` (owner decision: warnings
-                    // until 9.0.0, errors under `--strict`): the parser
+                    // until 10.0.0, errors under `--strict`): the parser
                     // ignores them, so report each with its path.
                     let unknown_case_keys = match &case_val {
                         Value::Sequence(entries) => crate::local_dialect::unknown_case_key_paths(entries),
@@ -955,7 +955,7 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                 rule: RULE_DEPRECATED,
                 step: w.step.clone(),
                 path: w.path.clone(),
-                // The message carries the 9.0.0 timeline itself
+                // The message carries the 10.0.0 timeline itself
                 // (`local_dialect::VARS_TIMELINE`, review r8).
                 message: crate::local_dialect::DialectWarning {
                     step: label,
@@ -2268,8 +2268,8 @@ mod tests {
         let vars = pb.warnings.iter().find(|w| w.path == "workflow[0].vars").unwrap();
         assert_eq!(vars.rule, RULE_DEPRECATED);
         assert!(vars.message.contains("still applies"), "{}", vars.message);
-        // Review r8: the 9.0.0 timeline, stated once, in the CASE_REMOVAL words.
-        let window = "9.0.0 (the next major release, after at least two 8.x minor releases of warnings)";
+        // Review r8: the 10.0.0 timeline, stated once, in the CASE_REMOVAL words.
+        let window = "10.0.0 (the next major release, after at least two 9.x minor releases of warnings)";
         assert_eq!(vars.message.matches(window).count(), 1, "{}", vars.message);
         assert!(vars.message.contains("ignored like on the server"), "{}", vars.message);
     }
