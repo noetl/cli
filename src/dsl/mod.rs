@@ -1042,10 +1042,15 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
             }
         }
     }
-    // Server result aliases the local runtime does not bind (review r5 #2).
     if let Some(Value::Sequence(steps)) = doc.get("workflow") {
         let names: HashSet<String> = core.workflow.iter().map(|s| s.step.clone()).collect();
+        // `steps.<x>` (the server's result envelope) is not bound locally, and
+        // `<step>.data` is bound in dotted form only (noetl/cli#131).
         warnings.extend(aliases::alias_findings(steps, &names));
+        // A step named `steps` shadows the server's result namespace locally.
+        warnings.extend(aliases::steps_named_step_findings(steps));
+        // A step named `<other>.data` / `steps.<x>` collides with a result alias.
+        warnings.extend(aliases::colliding_name_findings(steps, &names));
         // Guards mixing `{{ }}` with text are truthy text on the server (r10 #2).
         warnings.extend(guards::mixed_guard_findings(steps));
         // Guards naming what the server binds and the local runtime does not

@@ -264,7 +264,21 @@ binds in guards ([#132](https://github.com/noetl/cli/issues/132)), tool result s
   `in` may render differently. Parity is planned as a follow-up.
 - Plain lookups resolve only names the local runtime binds: workload keys
   (`k`, `workload.k`, `ctx.k`), `set` / target-`args` keys, loop bindings and
-  step results as `<step>.result` and `<step>.<field>`. A name it does not
+  step results as `<step>.result`, `<step>.<field>` and, as on the server,
+  (for an object result without its own `data` field) `<step>.data` /
+  `<step>.data.<field>`. As on the server, an object result whose values
+  are all objects (a pipeline's `{label: result}` map) also exposes each
+  value's fields directly (`{t: {x: 1}}` gives `<step>.x` and
+  `<step>.data.x`). `<step>.data` is bound in dotted form only: a bracket
+  form (`fetch['data'].id`) is a `local_runtime` warning, and `--strict`
+  refuses it. The server's `steps.<name>` is the worker's result envelope,
+  which the local runtime does not produce: every `steps.<name>` reference
+  is a `local_runtime` warning (`--strict` refuses it). A step named `steps`
+  keeps its own fields as `steps.<field>` locally, where the server's
+  `steps` namespace wins, so it is a `local_runtime` warning too, as is a
+  step named `<other>.data` (or `steps.<x>`): locally its own fields win
+  over `<other>`'s `data` alias in any completion order. A name it
+  does not
   bind is left as literal text, not an error, except in a `when:` guard:
   there `{{ name }}` / `{{ a.b }}` that nothing binds is undefined and renders
   empty, so the guard is false, as on the server. A guard naming something
@@ -272,10 +286,6 @@ binds in guards ([#132](https://github.com/noetl/cli/issues/132)), tool result s
   `event.*`, `execution_id` / `catalog_id` / `path` / `version`, the whole
   `ctx` / `workload`, or a path more than four levels below its key) is also
   false locally, and is a `local_runtime` warning (`--strict` refuses it).
-  The server's result aliases
-  `steps.<name>` and `<step>.data` are **not** bound locally: each reference
-  is a `local_runtime` warning, and `--strict` refuses it. Write
-  `<step>.result` / `<step>.<field>` instead, or run distributed.
 - `when:` conditions understand `==`, `!=`, `in`, `not in`, `not`, `and`,
   `or`, parentheses and a truthy check. A relational operator (`<`, `>`,
   `<=`, `>=`) is not evaluated locally: the run stops with an error naming
