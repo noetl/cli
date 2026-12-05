@@ -422,7 +422,11 @@ fn load_resources(path: &Path) -> Result<Vec<DeclaredResource>> {
         .map_err(|rej| anyhow::anyhow!("parsing playbook {}: {}", path.display(), rej))?;
     let mut out = Vec::new();
     for step in &pb.core.workflow {
-        if let Some(crate::dsl::LocalStepTool::Single(tool @ Tool::Provider { .. })) = pb.tools.remove(&step.step) {
+        if let Some(crate::dsl::LocalStepTool::Single {
+            tool: tool @ Tool::Provider { .. },
+            ..
+        }) = pb.tools.remove(&step.step)
+        {
             out.push(DeclaredResource {
                 step: step.step.clone(),
                 tool,

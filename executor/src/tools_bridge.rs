@@ -58,7 +58,11 @@ use anyhow::Result;
 use bytes::Bytes;
 use noetl_tools::auth::GcpAuth;
 use noetl_tools::context::ExecutionContext as ToolsExecutionContext;
-use noetl_tools::registry::{AuthConfig as ToolsAuthConfig, Tool as ToolsRegistryTool, ToolConfig};
+use noetl_tools::error::ToolError;
+/// noetl-tools' retry policy type, re-exported so the CLI parses a tool's
+/// `retry:` block into exactly what [`dispatch_with_retry`] hands over.
+pub use noetl_tools::registry::RetryConfig;
+use noetl_tools::registry::{AuthConfig as ToolsAuthConfig, Tool as ToolsRegistryTool, ToolConfig, ToolRegistry};
 use noetl_tools::result::{ToolResult, ToolStatus};
 use noetl_tools::tools::{AgentSession, DuckdbTool, HttpTool, McpTool, ProviderTool, RhaiTool, ShellTool};
 use object_store::path::Path as StorePath;
@@ -535,6 +539,7 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
         kind: kind.to_string(),
         config,
         timeout: None,
+        // The tool's `retry:` block is set at dispatch (`dispatch_with_retry`).
         retry: None,
         auth: None,
     }
@@ -1241,9 +1246,56 @@ fn escape_template_markers(s: &str) -> String {
 /// adapts via `tokio::runtime::Handle::current().block_on(...)` if
 /// the call site is sync — see PR-2c-3's wiring for the pattern.
 pub async fn dispatch_via_registry(tool: &Tool, bridge: &BridgeContext<'_>) -> Result<BridgeOutcome> {
-    let _config = to_tools_config(tool);
-    let _ctx = to_tools_context(bridge);
+    dispatch_with_retry(tool, bridge, None).await
+}
 
+/// Run one noetl-tools tool through a one-entry [`ToolRegistry`], with
+/// `retry` set as `ToolConfig.retry` (noetl/tools#127).
+///
+/// There is one retry engine. `ToolRegistry::execute` applies `retry` exactly
+/// as it does for the worker, and the bridge never loops itself, so a
+/// retryable failure is never retried twice. Calling the tool's own `execute`
+/// directly, as the bridge used to, would bypass that engine.
+async fn run_registered<T: ToolsRegistryTool + 'static>(
+    tool: T,
+    config: ToolConfig,
+    retry: Option<&RetryConfig>,
+    ctx: &ToolsExecutionContext,
+) -> std::result::Result<ToolResult, ToolError> {
+    let (registry, name) = single_tool_registry(tool);
+    run_in_registry(&registry, name, config, retry, ctx).await
+}
+
+/// A registry holding just `tool`, and the name it is registered under.
+fn single_tool_registry<T: ToolsRegistryTool + 'static>(tool: T) -> (ToolRegistry, &'static str) {
+    let name = tool.name();
+    let mut registry = ToolRegistry::new();
+    registry.register(tool);
+    (registry, name)
+}
+
+/// See [`run_registered`].
+async fn run_in_registry(
+    registry: &ToolRegistry,
+    name: &str,
+    mut config: ToolConfig,
+    retry: Option<&RetryConfig>,
+    ctx: &ToolsExecutionContext,
+) -> std::result::Result<ToolResult, ToolError> {
+    config.retry = retry.cloned();
+    registry.execute(name, &config, ctx).await
+}
+
+/// [`dispatch_via_registry`] with the tool's own `retry:` block, parsed as
+/// noetl-tools' [`RetryConfig`]. It is passed to noetl-tools as
+/// `ToolConfig.retry` for every kind the bridge dispatches (shell, http,
+/// duckdb, rhai, provider, mcp). For a shell `cmds:` list it applies to each
+/// process.
+pub async fn dispatch_with_retry(
+    tool: &Tool,
+    bridge: &BridgeContext<'_>,
+    retry: Option<&RetryConfig>,
+) -> Result<BridgeOutcome> {
     match tool {
         Tool::Rhai { .. } => {
             // PR-2c-3: first real tool replacement.  Builds a
@@ -1263,8 +1315,7 @@ pub async fn dispatch_via_registry(tool: &Tool, bridge: &BridgeContext<'_>) -> R
             // rhai needs a nested variable shape so
             // `workload.region` is a Rhai field-access expression.
             let ctx = to_tools_context_for_rhai(bridge);
-            let result = rhai_tool
-                .execute(&config, &ctx)
+            let result = run_registered(rhai_tool, config, retry, &ctx)
                 .await
                 .map_err(|e| anyhow::anyhow!("rhai dispatch failed: {}", e))?;
             from_tools_result(result)
@@ -1292,13 +1343,12 @@ pub async fn dispatch_via_registry(tool: &Tool, bridge: &BridgeContext<'_>) -> R
             // page's semantic-divergence table.
             let commands = shell_processes(command.as_deref(), cmds)?;
 
-            let shell_tool = ShellTool::new();
+            let (registry, name) = single_tool_registry(ShellTool::new());
             let ctx = to_tools_context(bridge);
             let mut last_outcome = BridgeOutcome::empty();
             for command in commands {
                 let config = escape_prerendered(shell_command_config(&command));
-                let result = shell_tool
-                    .execute(&config, &ctx)
+                let result = run_in_registry(&registry, name, config, retry, &ctx)
                     .await
                     .map_err(|e| anyhow::anyhow!("shell dispatch failed: {}", e))?;
 
@@ -1366,10 +1416,8 @@ pub async fn dispatch_via_registry(tool: &Tool, bridge: &BridgeContext<'_>) -> R
                 body.as_deref(),
                 auth_header,
             ));
-            let http_tool = HttpTool::new();
             let ctx = to_tools_context(bridge);
-            let result = http_tool
-                .execute(&config, &ctx)
+            let result = run_registered(HttpTool::new(), config, retry, &ctx)
                 .await
                 .map_err(|e| anyhow::anyhow!("http dispatch failed: {}", e))?;
             reshape_http_result(result)
@@ -1405,10 +1453,8 @@ pub async fn dispatch_via_registry(tool: &Tool, bridge: &BridgeContext<'_>) -> R
                 _ => return Ok(BridgeOutcome::empty()),
             };
             let config = escape_prerendered(duckdb_tool_config(db, query, params));
-            let duckdb_tool = DuckdbTool::new();
             let ctx = to_tools_context(bridge);
-            let result = duckdb_tool
-                .execute(&config, &ctx)
+            let result = run_registered(DuckdbTool::new(), config, retry, &ctx)
                 .await
                 .map_err(|e| anyhow::anyhow!("duckdb dispatch failed: {}", e))?;
             reshape_duckdb_result(result)
@@ -1519,9 +1565,7 @@ pub async fn dispatch_via_registry(tool: &Tool, bridge: &BridgeContext<'_>) -> R
                 None => None,
             };
             let ctx = to_tools_context(bridge);
-            let provider_tool = ProviderTool::new();
-            let result = provider_tool
-                .execute(&config, &ctx)
+            let result = run_registered(ProviderTool::new(), config, retry, &ctx)
                 .await
                 .map_err(|e| anyhow::anyhow!("provider dispatch failed: {}", e))?;
             from_tools_result(result)
@@ -1532,8 +1576,7 @@ pub async fn dispatch_via_registry(tool: &Tool, bridge: &BridgeContext<'_>) -> R
             // and on the cluster.  `auth:` resolves from the local
             // credential store (env var, then the 0600 file).
             let (config, ctx) = mcp_tool_config(tool, bridge)?;
-            let result = McpTool::new()
-                .execute(&escape_prerendered(config), &ctx)
+            let result = run_registered(McpTool::new(), escape_prerendered(config), retry, &ctx)
                 .await
                 .map_err(|e| anyhow::anyhow!("mcp dispatch failed: {}", e))?;
             from_tools_result(result)
@@ -2967,6 +3010,120 @@ mod tests {
         };
         let err = dispatch_via_registry(&tool, &bridge).await.unwrap_err();
         assert!(err.to_string().contains("not both"), "{err}");
+    }
+
+    // ---- noetl/tools#127 — one retry engine ---------------------------
+
+    /// Records the `ToolConfig.retry` it is called with, and fails with a
+    /// retryable error when `fail` is set.
+    struct RecordingTool {
+        seen: Arc<std::sync::Mutex<Vec<Option<serde_json::Value>>>>,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolsRegistryTool for RecordingTool {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+
+        async fn execute(
+            &self,
+            config: &ToolConfig,
+            _ctx: &ToolsExecutionContext,
+        ) -> std::result::Result<ToolResult, ToolError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(config.retry.as_ref().map(|r| serde_json::to_value(r).unwrap()));
+            if self.fail {
+                Err(ToolError::Http("connection reset".into()))
+            } else {
+                Ok(ToolResult::success(serde_json::json!("ok")))
+            }
+        }
+    }
+
+    fn retry_policy(v: serde_json::Value) -> RetryConfig {
+        serde_json::from_value(v).expect("a valid retry block")
+    }
+
+    fn recording_config() -> ToolConfig {
+        ToolConfig {
+            kind: "recording".into(),
+            config: serde_json::json!({}),
+            timeout: None,
+            retry: None,
+            auth: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn run_registered_passes_the_retry_block_as_tool_config_retry() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ctx = ToolsExecutionContext::default();
+        let policy = retry_policy(serde_json::json!({"max_retries": 2, "initial_delay_ms": 7}));
+        let tool = || RecordingTool {
+            seen: seen.clone(),
+            fail: false,
+        };
+        run_registered(tool(), recording_config(), Some(&policy), &ctx)
+            .await
+            .unwrap();
+        run_registered(tool(), recording_config(), None, &ctx).await.unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "a success runs once");
+        let passed = seen[0].as_ref().expect("retry reached ToolConfig.retry");
+        assert_eq!(passed["max_retries"], 2);
+        assert_eq!(passed["initial_delay_ms"], 7);
+        assert!(seen[1].is_none(), "no retry block: ToolConfig.retry stays None");
+    }
+
+    #[tokio::test]
+    async fn retryable_failure_is_never_retried_by_the_bridge_itself() {
+        // The retry engine is noetl-tools' (tools#127, in ToolRegistry::execute).
+        // Whatever that engine does, the bridge adds no loop of its own: a
+        // failing tool runs at most `max_retries + 1` times (a second loop
+        // would make it `(max_retries + 1)^2`), and exactly once without a
+        // retry block.
+        let ctx = ToolsExecutionContext::default();
+        let policy = retry_policy(serde_json::json!({"max_retries": 2, "initial_delay_ms": 1, "max_delay_ms": 1}));
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let failing = RecordingTool {
+            seen: seen.clone(),
+            fail: true,
+        };
+        let err = run_registered(failing, recording_config(), Some(&policy), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Http(_)), "{err}");
+        let runs = seen.lock().unwrap().len();
+        assert!((1..=3).contains(&runs), "ran {runs} times for max_retries 2");
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let failing = RecordingTool {
+            seen: seen.clone(),
+            fail: true,
+        };
+        run_registered(failing, recording_config(), None, &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dispatch_with_retry_runs_shell_with_a_retry_block() {
+        let vars = empty_vars();
+        let bridge = bridge_ctx(&vars);
+        let policy = retry_policy(serde_json::json!({"max_retries": 1, "initial_delay_ms": 1}));
+        let tool = Tool::Shell {
+            command: None,
+            cmds: CmdsList::Multiple(vec!["echo one".into(), "echo two".into()]),
+        };
+        let outcome = dispatch_with_retry(&tool, &bridge, Some(&policy)).await.unwrap();
+        assert_eq!(outcome.result, Some("two".into()));
     }
 
     #[tokio::test]

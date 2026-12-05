@@ -602,7 +602,7 @@ impl PlaybookRunner {
 
         match playbook.tools.get(&step.step) {
             None => Ok(None),
-            Some(LocalStepTool::Single(tool)) => self.execute_tool(tool, context),
+            Some(LocalStepTool::Single { tool, retry }) => self.execute_tool(tool, retry.as_ref(), context),
             Some(LocalStepTool::Pipeline(tasks)) => self.run_pipeline(&step.step, tasks, context),
         }
     }
@@ -728,7 +728,7 @@ impl PlaybookRunner {
             if self.chatty() {
                 eprintln!("   ▸ task {}", task.label);
             }
-            let r = match self.execute_tool(&task.tool, context) {
+            let r = match self.execute_tool(&task.tool, task.retry.as_ref(), context) {
                 Ok(r) => r,
                 Err(e) => {
                     outcome = Err(e.context(format!("step '{}': pipeline task '{}'", step_name, task.label)));
@@ -1068,7 +1068,16 @@ impl PlaybookRunner {
         noetl_executor::condition::evaluate_rhai_condition(code, &context.variables)
     }
 
-    fn execute_tool(&self, tool: &Tool, context: &mut ExecutionContext) -> Result<Option<String>> {
+    /// Run one tool. `retry` is the tool's own `retry:` block (noetl/tools#127):
+    /// it is handed to noetl-tools as `ToolConfig.retry` for the kinds that
+    /// dispatch through the bridge, and the registry's retry engine applies it.
+    /// The CLI has no retry loop of its own, so a retry never runs twice.
+    fn execute_tool(
+        &self,
+        tool: &Tool,
+        retry: Option<&noetl_executor::tools_bridge::RetryConfig>,
+        context: &mut ExecutionContext,
+    ) -> Result<Option<String>> {
         match tool {
             Tool::Shell { command, cmds } => {
                 // R-1.1 PR-2c-4: dispatch through the noetl-tools
@@ -1117,9 +1126,10 @@ impl PlaybookRunner {
                     command_id: None,
                 };
                 let outcome = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_via_registry(
+                    tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
+                        retry,
                     ))
                 })?;
                 Ok(outcome.result)
@@ -1199,9 +1209,10 @@ impl PlaybookRunner {
                     command_id: None,
                 };
                 let outcome = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_via_registry(
+                    tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
+                        retry,
                     ))
                 })?;
                 if self.chatty() {
@@ -1329,9 +1340,10 @@ impl PlaybookRunner {
                     command_id: None,
                 };
                 let outcome = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_via_registry(
+                    tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
+                        retry,
                     ))
                 })?;
                 Ok(outcome.result)
@@ -1487,9 +1499,10 @@ impl PlaybookRunner {
                     command_id: None,
                 };
                 let outcome = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_via_registry(
+                    tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
+                        retry,
                     ))
                 })?;
                 Ok(outcome.result)
@@ -1593,9 +1606,10 @@ impl PlaybookRunner {
                     command_id: None,
                 };
                 let outcome = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_via_registry(
+                    tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
+                        retry,
                     ))
                 })?;
                 // Git-backed state sink: persist the applied ownership fact.
@@ -1810,9 +1824,10 @@ impl PlaybookRunner {
                     command_id: None,
                 };
                 let outcome = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_via_registry(
+                    tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
+                        retry,
                     ))
                 })?;
                 Ok(outcome.result)

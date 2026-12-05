@@ -146,7 +146,12 @@ step runs. The local runtime then executes it with the server's semantics:
 | tool `eval:`, tool `spec.policy` | Refused at load time (worker flow control) |
 | `kind: shell` `command:` | One process, as on the worker ([noetl/tools#126](https://github.com/noetl/tools/pull/126)). A multi-line `command` runs as one script, so a variable, `cd` or function from one line is visible on the next |
 | `kind: shell` `cmds:` (CLI spelling) | A string is one process, like `command:`. A list runs one process per entry, in order, and stops at the first failure. Setting both `command` and `cmds` is a load-time error |
+| tool `retry:` (on a tool or a pipeline task) | Parsed when the playbook loads, and a malformed block is a load-time error. It is handed to noetl-tools as `ToolConfig.retry` and applied by the noetl-tools retry engine ([noetl/tools#127](https://github.com/noetl/tools/pull/127)), the same one the worker uses. The CLI has no retry loop of its own. Ignored with a warning on `kind: playbook` and `kind: agent`, because a retry would start a second child execution |
 | unknown keys | A warning naming the key path |
+
+**Retry note.** The retry is applied only by a noetl-tools release that
+includes noetl/tools#127. Until the CLI depends on that release, a valid
+`retry:` block is checked and passed through, but each tool still runs once.
 
 **Shell migration note.** Up to CLI 6.4.x, the CLI split a multi-line `command:`
 or `cmds:` string on newlines and ran each line as its own process, stopping

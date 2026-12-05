@@ -1141,3 +1141,55 @@ fn dsl_validate_reports_malformed_and_unreadable_yaml_in_a_directory() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// --------------------------------------------------------------------------
+// Tool `retry:` (noetl/tools#127): one retry engine, in noetl-tools
+// --------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_retry_block_is_accepted_and_a_success_runs_once() {
+    let dir = scratch("retry");
+    let log = dir.join("runs.log");
+    let pb = write(
+        &dir,
+        &format!(
+            r#"workflow:
+  - step: start
+    tool:
+      kind: shell
+      command: "echo run >> {log} && echo done"
+      retry: {{max_retries: 2, initial_delay_ms: 1}}
+    next: p
+  - step: p
+    tool:
+      - {{name: a, kind: shell, cmds: ["echo a"], retry: {{max_retries: 1}}}}
+"#,
+            log = log.display()
+        ),
+    );
+    let out = run_ok(pb);
+    assert_eq!(result(&out, "start"), "done");
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().lines().count(),
+        1,
+        "a success runs once"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn malformed_tool_retry_refuses_the_playbook_before_any_step() {
+    let dir = scratch("retry-bad");
+    let ran = dir.join("RAN");
+    let pb = write(
+        &dir,
+        &format!(
+            "workflow:\n  - step: start\n    tool: {{ kind: shell, command: 'touch {}', retry: 3 }}\n",
+            ran.display()
+        ),
+    );
+    let err = run_err(pb);
+    assert!(err.contains("workflow[0].tool.retry"), "{err}");
+    assert!(!ran.exists(), "a step ran");
+    std::fs::remove_dir_all(&dir).ok();
+}

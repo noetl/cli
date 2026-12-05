@@ -61,6 +61,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use noetl_executor::playbook::{CaseCondition, Executor, RuntimeCapabilities, Tool};
+pub use noetl_executor::tools_bridge::RetryConfig;
 use noetl_orchestrate_core::parse::{parse_playbook_with, ParseError, ParseOptions, ParseWarning};
 use noetl_orchestrate_core::playbook::{LoopMode, Playbook as CorePlaybook, ToolKind, ToolKindGates};
 use serde_yaml::{Mapping, Value};
@@ -165,12 +166,22 @@ pub struct PipelineTask {
     pub tool: Tool,
     /// The task's `set:` block (forward data flow to later tasks).
     pub set: Option<Mapping>,
+    /// The task's tool-level `retry:` block (see [`LocalStepTool::Single`]).
+    pub retry: Option<RetryConfig>,
 }
 
 /// A step's tool as the local runtime runs it.
 #[derive(Debug)]
 pub enum LocalStepTool {
-    Single(Tool),
+    Single {
+        tool: Tool,
+        /// The tool's `retry:` block (noetl/tools#127), parsed with
+        /// noetl-tools' own `RetryConfig` when the playbook loads. The runner
+        /// hands it to noetl-tools as `ToolConfig.retry`, so the tools' retry
+        /// engine, the same one the worker uses, applies it. The CLI has no
+        /// retry loop of its own.
+        retry: Option<RetryConfig>,
+    },
     Pipeline(Vec<PipelineTask>),
 }
 
@@ -677,6 +688,15 @@ fn decode_step_tool(
                 unknown_local_tool_keys(label, &format!("{path}.tool"), tool_val, &kind, &[], warnings);
             }
             let tool = decode_tool(label, &format!("{path}.tool"), tool_val, &mut errors);
+            let retry = decode_retry(
+                label,
+                &format!("{path}.tool"),
+                tool_val,
+                &kind,
+                local_only,
+                &mut errors,
+                warnings,
+            );
             if let Some(Tool::Unsupported) = &tool {
                 if kind != "noop" {
                     unsupported.push((label.to_string(), kind.clone()));
@@ -699,7 +719,13 @@ fn decode_step_tool(
             if !errors.is_empty() {
                 return Err(errors);
             }
-            Ok((LocalStepTool::Single(tool.unwrap_or(Tool::Unsupported)), unsupported))
+            Ok((
+                LocalStepTool::Single {
+                    tool: tool.unwrap_or(Tool::Unsupported),
+                    retry,
+                },
+                unsupported,
+            ))
         }
         Value::Sequence(items) => {
             let mut tasks = Vec::with_capacity(items.len());
@@ -749,6 +775,7 @@ fn decode_step_tool(
                     unknown_local_tool_keys(label, &ipath, spec, &kind, &["name", "set"], warnings);
                 }
                 let tool = decode_tool(label, &ipath, spec, &mut errors);
+                let retry = decode_retry(label, &ipath, spec, &kind, local_only, &mut errors, warnings);
                 if let Some(Tool::Unsupported) = &tool {
                     if kind != "noop" {
                         unsupported.push((format!("{label}.{task_label}"), kind.clone()));
@@ -768,6 +795,7 @@ fn decode_step_tool(
                         label: task_label,
                         tool,
                         set,
+                        retry,
                     });
                 }
             }
@@ -808,6 +836,8 @@ const PROVIDER_TOOL_KEYS: &[&str] = &[
     "known_desired",
     "guard",
     "auth",
+    // Tool-level, not a `Tool::Provider` field: see `decode_retry`.
+    "retry",
 ];
 const AUTH_TOOL_KEYS: &[&str] = &["kind", "provider", "scopes", "project"];
 const SINK_TOOL_KEYS: &[&str] = &["kind", "target", "format"];
@@ -1034,6 +1064,66 @@ fn refuse_flow_control(label: &str, path: &str, spec: &Value, errors: &mut Vec<S
             "step '{label}': {path}.spec.policy: tool policy rules are not supported by the local runtime; run it \
              with --runtime distributed"
         ));
+    }
+}
+
+/// A tool's own `retry:` block (noetl/tools#127), parsed with noetl-tools'
+/// `RetryConfig`, the type the worker hands the same block to. A malformed
+/// block is a load-time error instead of being ignored.
+///
+/// - `playbook` / `agent`: ignored with a finding, as in the tools' retry
+///   engine (a retry would start a second child execution).
+/// - `auth` / `sink` (CLI-only, never dispatched through noetl-tools): not
+///   read here; the unknown-key check reports the key.
+fn decode_retry(
+    label: &str,
+    path: &str,
+    spec: &Value,
+    kind: &str,
+    local_only: &[String],
+    errors: &mut Vec<String>,
+    warnings: &mut Vec<Finding>,
+) -> Option<RetryConfig> {
+    let raw = match spec.get("retry") {
+        None | Some(Value::Null) => return None,
+        Some(v) => v,
+    };
+    if local_only.iter().any(|k| k == kind) && kind != "provider" {
+        return None;
+    }
+    if matches!(kind, "playbook" | "agent") {
+        warnings.push(Finding {
+            rule: RULE_NO_EFFECT,
+            step: Some(label.to_string()),
+            path: format!("{path}.retry"),
+            message: format!(
+                "tool `retry:` is ignored for `kind: {kind}`: a retry would start a second child execution (the \
+                 worker ignores it too)"
+            ),
+        });
+        return None;
+    }
+    // A mapping only, as noetl-tools (tools#127) and the server's registration
+    // check (server#611) require; serde alone would also take a sequence.
+    if !raw.is_mapping() {
+        errors.push(format!(
+            "step '{label}': {path}.retry: expected a mapping, got {}; write it as e.g. `retry: {{max_retries: 2}}`, \
+             or `retry: {{}}` for the defaults",
+            describe_yaml(raw)
+        ));
+        return None;
+    }
+    let parsed = serde_json::to_value(raw)
+        .map_err(|e| e.to_string())
+        .and_then(|json| serde_json::from_value::<RetryConfig>(json).map_err(|e| e.to_string()));
+    match parsed {
+        Ok(retry) => Some(retry),
+        Err(e) => {
+            errors.push(format!(
+                "step '{label}': {path}.retry: {e} (write it as a mapping, e.g. `retry: {{max_retries: 2}}`)"
+            ));
+            None
+        }
     }
 }
 
@@ -1273,7 +1363,13 @@ mod tests {
         .unwrap();
         assert!(pb.warnings.is_empty(), "{:?}", pb.warnings);
         assert_eq!(pb.entry_step(None).as_deref(), Some("start"));
-        assert!(matches!(pb.tools["start"], LocalStepTool::Single(Tool::Shell { .. })));
+        assert!(matches!(
+            pb.tools["start"],
+            LocalStepTool::Single {
+                tool: Tool::Shell { .. },
+                retry: None
+            }
+        ));
     }
 
     /// noetl/tools#126: `command` is its own field (one process), not an
@@ -1283,7 +1379,10 @@ mod tests {
         let pb = load("workflow:\n  - step: start\n    tool:\n      kind: shell\n      command: |\n        X=1\n        echo \"$X\"\n")
             .unwrap();
         match &pb.tools["start"] {
-            LocalStepTool::Single(Tool::Shell { command, cmds }) => {
+            LocalStepTool::Single {
+                tool: Tool::Shell { command, cmds },
+                ..
+            } => {
                 assert_eq!(command.as_deref(), Some("X=1\necho \"$X\"\n"));
                 assert!(matches!(cmds, noetl_executor::playbook::CmdsList::Multiple(v) if v.is_empty()));
             }
@@ -1302,6 +1401,99 @@ mod tests {
             .to_string();
         assert!(err.contains("workflow[0].tool.command"), "{err}");
         assert!(err.contains("cmds: [...]"), "{err}");
+    }
+
+    /// noetl/tools#127: a tool's `retry:` block is parsed with noetl-tools'
+    /// `RetryConfig` when the playbook loads, for single tools and pipeline
+    /// tasks, and handed to the runner.
+    #[test]
+    fn tool_retry_is_parsed_for_single_tools_and_pipeline_tasks() {
+        let pb = load(
+            r#"workflow:
+  - step: start
+    tool: {kind: http, url: "http://127.0.0.1:9", retry: {max_retries: 2, initial_delay_ms: 5}}
+    next: p
+  - step: p
+    tool:
+      - {name: a, kind: shell, cmds: [echo a], retry: {max_retries: 1}}
+      - {name: b, kind: shell, cmds: [echo b]}
+"#,
+        )
+        .unwrap();
+        assert!(pb.warnings.is_empty(), "{:?}", pb.warnings);
+        match &pb.tools["start"] {
+            LocalStepTool::Single { retry: Some(r), .. } => {
+                assert_eq!(r.max_retries, 2);
+                assert_eq!(r.initial_delay_ms, 5);
+            }
+            other => panic!("expected a retry block on start, got {other:?}"),
+        }
+        match &pb.tools["p"] {
+            LocalStepTool::Pipeline(tasks) => {
+                assert_eq!(tasks[0].retry.as_ref().map(|r| r.max_retries), Some(1));
+                assert!(tasks[1].retry.is_none());
+            }
+            other => panic!("expected a pipeline, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn malformed_tool_retry_is_a_load_error() {
+        for retry in ["3", "true", "[1, 2]", "{max_retries: -1}"] {
+            let err = load(&format!(
+                "workflow:\n  - step: start\n    tool: {{kind: shell, cmds: [echo a], retry: {retry}}}\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("workflow[0].tool.retry"), "{retry}: {err}");
+        }
+        let err =
+            load("workflow:\n  - step: start\n    tool:\n      - {name: a, kind: shell, cmds: [echo a], retry: 3}\n")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("workflow[0].tool[0].retry"), "{err}");
+    }
+
+    #[test]
+    fn tool_retry_on_child_execution_and_cli_only_kinds() {
+        // playbook / agent: ignored, as by the tools' retry engine.
+        let pb =
+            load("workflow:\n  - step: start\n    tool: {kind: playbook, path: child.yaml, retry: {max_retries: 2}}\n")
+                .unwrap();
+        assert!(matches!(&pb.tools["start"], LocalStepTool::Single { retry: None, .. }));
+        assert_eq!(rules(&pb), vec![(RULE_NO_EFFECT, "workflow[0].tool.retry".to_string())]);
+
+        // provider dispatches through noetl-tools, so `retry` is a known key.
+        let pb = load(
+            "workflow:\n  - step: start\n    tool: {kind: provider, provider: gcp, action: noop, retry: {max_retries: 1}}\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            &pb.tools["start"],
+            LocalStepTool::Single { retry: Some(_), .. }
+        ));
+        assert!(
+            !rules(&pb)
+                .iter()
+                .any(|(r, _)| *r == noetl_orchestrate_core::parse::RULE_UNKNOWN_KEY),
+            "{:?}",
+            pb.warnings
+        );
+
+        // sink never reaches noetl-tools: `retry` is an unknown key there.
+        let pb = load(
+            "workflow:\n  - step: start\n    tool: {kind: sink, target: {type: file, path: o.json}, retry: {max_retries: 1}}\n",
+        )
+        .unwrap();
+        assert!(matches!(&pb.tools["start"], LocalStepTool::Single { retry: None, .. }));
+        assert!(
+            rules(&pb).contains(&(
+                noetl_orchestrate_core::parse::RULE_UNKNOWN_KEY,
+                "workflow[0].tool.retry".to_string()
+            )),
+            "{:?}",
+            pb.warnings
+        );
     }
 
     #[test]
@@ -1333,8 +1525,20 @@ mod tests {
         .unwrap();
         assert!(pb.cases.contains_key("start"));
         assert!(pb.step_input.contains_key("start"));
-        assert!(matches!(pb.tools["start"], LocalStepTool::Single(Tool::Unsupported)));
-        assert!(matches!(pb.tools["s"], LocalStepTool::Single(Tool::Sink { .. })));
+        assert!(matches!(
+            pb.tools["start"],
+            LocalStepTool::Single {
+                tool: Tool::Unsupported,
+                ..
+            }
+        ));
+        assert!(matches!(
+            pb.tools["s"],
+            LocalStepTool::Single {
+                tool: Tool::Sink { .. },
+                ..
+            }
+        ));
         let got: Vec<&str> = pb.warnings.iter().map(|w| w.path.as_str()).collect();
         assert_eq!(got, vec!["workflow[0].case", "workflow[0].input", "workflow[0].tool"]);
     }

@@ -9,6 +9,13 @@ name = "noetl-executor"
 # as lists instead of joining them.  A new field on a public enum variant breaks
 # construction and exhaustive patterns downstream, and the shell behaviour
 # changes, so a 0.x MINOR.  (0.17.0 is taken by noetl/cli#126.)
+# Also in 0.18.0 — one retry engine (noetl/tools#127): new
+# `tools_bridge::dispatch_with_retry(tool, bridge, retry)` hands a tool's
+# `retry:` block to noetl-tools as `ToolConfig.retry`, and every bridged kind
+# now runs through `ToolRegistry::execute` (where noetl-tools applies the retry)
+# instead of calling the tool's `execute` directly.  `dispatch_via_registry` is
+# `dispatch_with_retry(.., None)`.  Re-exports `noetl_tools::registry::RetryConfig`.
+# Additive API.
 # 0.17.0 — plan issue #6 ("one playbook language"): the CLI parses and validates
 # playbooks with the server's `noetl-orchestrate-core` crate, so this crate's own
 # playbook document model is removed: `Playbook`, `Step`, `StepSpec`, `NextMode`,
