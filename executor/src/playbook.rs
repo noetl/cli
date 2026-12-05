@@ -321,6 +321,22 @@ pub enum CaseNext {
     One(CaseRoute),
 }
 
+/// Review r8: a non-string key (`42:`, `true:`, `? [a, b]`) can never be one
+/// of the known keys, so on a case entry, a `then:` map or a route it is an
+/// unknown key like any other: dropped here before the typed reading (whose
+/// field visitor only takes strings and would refuse the whole block), and
+/// reported by the CLI's dialect check with its path (a warning, an error
+/// under strict).  Only the wrapper's own keys are filtered; values (`args`
+/// included) are read as they are.
+fn string_keys_only(value: serde_yaml::Value) -> serde_yaml::Value {
+    match value {
+        serde_yaml::Value::Mapping(map) => {
+            serde_yaml::Value::Mapping(map.into_iter().filter(|(k, _)| k.is_string()).collect())
+        }
+        other => other,
+    }
+}
+
 /// Read one case route by shape.  `at` is its path inside the case
 /// (`then[0]`, `else[1].then[0]`, ...), used in every error.  Unknown keys are
 /// ignored here; the CLI reports them (see [`case_route_keys`]).
@@ -346,20 +362,20 @@ fn case_route(value: serde_yaml::Value, at: &str) -> Result<NextStep, String> {
     let err = |e: serde_yaml::Error| format!("{at}: {e}");
     let keys = case_route_keys(map);
     if keys == Some(CASE_STEP_ROUTE_KEYS) {
-        let r: CaseStepRoute = serde_yaml::from_value(value).map_err(err)?;
+        let r: CaseStepRoute = serde_yaml::from_value(string_keys_only(value)).map_err(err)?;
         Ok(NextStep::Canonical {
             step: r.step,
             when_condition: r.when,
             args: r.args,
         })
     } else if keys == Some(CASE_CONDITIONAL_ROUTE_KEYS) {
-        let r: Conditional = serde_yaml::from_value(value).map_err(err)?;
+        let r: Conditional = serde_yaml::from_value(string_keys_only(value)).map_err(err)?;
         Ok(NextStep::Conditional {
             when: Some(r.when),
             then: case_routes(r.then, &format!("{at}.then"))?,
         })
     } else if keys == Some(CASE_NEXT_ROUTE_KEYS) {
-        let r: Next = serde_yaml::from_value(value).map_err(err)?;
+        let r: Next = serde_yaml::from_value(string_keys_only(value)).map_err(err)?;
         Ok(NextStep::NextAction {
             next: case_routes(r.next, &format!("{at}.next"))?,
         })
@@ -473,7 +489,7 @@ impl<'de> Deserialize<'de> for ThenBlock {
                 .map_err(|e| D::Error::custom(format!("`then:` list: {e}"))),
             Value::Mapping(_) => {
                 let map_err = |e: String| D::Error::custom(format!("`then:` map: {e}"));
-                let map: Map = serde_yaml::from_value(value).map_err(|e| map_err(e.to_string()))?;
+                let map: Map = serde_yaml::from_value(string_keys_only(value)).map_err(|e| map_err(e.to_string()))?;
                 let next = match map.next {
                     Value::Sequence(_) => OneOrMany::Many(case_routes(map.next, "then.next").map_err(map_err)?),
                     Value::Mapping(_) => OneOrMany::One(case_route(map.next, "then.next").map_err(map_err)?),
@@ -580,7 +596,7 @@ impl TryFrom<serde_yaml::Value> for CaseCondition {
                 ))
             }
         }
-        let raw: Raw = serde_yaml::from_value(value).map_err(|e| e.to_string())?;
+        let raw: Raw = serde_yaml::from_value(string_keys_only(value)).map_err(|e| e.to_string())?;
         Ok(CaseCondition {
             when: raw.when,
             then: raw.then,
@@ -1124,6 +1140,42 @@ mod then_block_tests {
             &routes[0],
             NextStep::Canonical { step, when_condition: Some(w), .. } if step == "a" && w == "y"
         ));
+    }
+
+    /// Review r8: a non-string key (number, bool, null, sequence, map,
+    /// tagged) on a case entry, a `then:` map or a route at any depth is an
+    /// unknown key like a string typo: ignored here (the CLI warns), not a
+    /// parse error; the known keys beside it are still read.
+    #[test]
+    fn non_string_unknown_keys_are_ignored_on_every_wrapper() {
+        for yaml in [
+            "{next: {step: a}, ? [extension, key] : ignored}",
+            "{next: [{step: a}], 42: x, true: y, ~: z, {a: 1}: w, !tag k: v}",
+            "[{step: a, 1: x}]",
+            "[{step: a, ? [x] : y}]",
+            "{next: {step: a, 7: x}}",
+            "[{when: x, then: [{step: a}], 3: y}]",
+            "[{next: [{step: a, false: x}], ? {k: v} : y}]",
+        ] {
+            then(yaml).unwrap_or_else(|e| panic!("{yaml}: {e}"));
+        }
+        let ThenBlock::List(routes) = then("[{step: a, when: y, 1: x}]").unwrap() else {
+            panic!("a sequence must be List")
+        };
+        assert!(matches!(
+            &routes[0],
+            NextStep::Canonical { step, when_condition: Some(w), .. } if step == "a" && w == "y"
+        ));
+        for yaml in [
+            "when: x\nthen: [{step: a}]\n? [extension, key]\n: ignored\n",
+            "when: x\nthen: [{step: a}]\n42: x\ntrue: y\n",
+            "rhai: 'true'\nthen: {next: {step: a}, 1: x}\nelse: [{step: b, ? [k] : v}]\n",
+        ] {
+            serde_yaml::from_str::<CaseCondition>(yaml).unwrap_or_else(|e| panic!("{yaml}: {e}"));
+        }
+        // A route with only non-string keys still has no classifying key.
+        let err = then("[{1: x}]").unwrap_err().to_string();
+        assert!(err.contains("a route needs `step`"), "{err}");
     }
 
     /// Shape errors stay errors at every depth.

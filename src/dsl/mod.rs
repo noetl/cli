@@ -640,14 +640,13 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                 rule: RULE_DEPRECATED,
                 step: w.step.clone(),
                 path: w.path.clone(),
-                message: format!(
-                    "{}; it {REMOVAL}",
-                    crate::local_dialect::DialectWarning {
-                        step: label,
-                        issue: crate::local_dialect::DialectIssue::Vars,
-                    }
-                    .message()
-                ),
+                // The message carries the 9.0.0 timeline itself
+                // (`local_dialect::VARS_TIMELINE`, review r8).
+                message: crate::local_dialect::DialectWarning {
+                    step: label,
+                    issue: crate::local_dialect::DialectIssue::Vars,
+                }
+                .message(),
             });
             continue;
         }
@@ -1753,6 +1752,37 @@ mod tests {
         let vars = pb.warnings.iter().find(|w| w.path == "workflow[0].vars").unwrap();
         assert_eq!(vars.rule, RULE_DEPRECATED);
         assert!(vars.message.contains("still applies"), "{}", vars.message);
+        // Review r8: the 9.0.0 timeline, stated once, in the CASE_REMOVAL words.
+        let window = "9.0.0 (the next major release, after at least two 8.x minor releases of warnings)";
+        assert_eq!(vars.message.matches(window).count(), 1, "{}", vars.message);
+        assert!(vars.message.contains("ignored like on the server"), "{}", vars.message);
+    }
+
+    /// Review r8 on this branch's loader: a non-string key on a case entry,
+    /// a `then:` map or a route is an unknown key (a warning with a one-line
+    /// path), never a parse error, and the case still loads.
+    #[test]
+    fn non_string_case_keys_warn_and_the_case_still_loads() {
+        let pb = load(
+            "workflow:\n  - step: start\n    tool: {kind: noop}\n    case:\n      - when: '{{ true }}'\n        42: x\n        then:\n          next: {step: b, 7: x}\n          ? [extension, key]\n          : ignored\n        else:\n          - step: b\n            true: y\n  - step: b\n    tool: {kind: noop}\n",
+        )
+        .unwrap_or_else(|r| panic!("{:?}", r.errors));
+        assert_eq!(pb.cases["start"].len(), 1);
+        let unknown: Vec<String> = pb
+            .warnings
+            .iter()
+            .filter(|w| w.rule == noetl_orchestrate_core::parse::RULE_UNKNOWN_KEY)
+            .map(|w| w.path.clone())
+            .collect();
+        assert_eq!(
+            unknown,
+            [
+                "workflow[0].case[0].42",
+                "workflow[0].case[0].then.[extension, key]",
+                "workflow[0].case[0].then.next.7",
+                "workflow[0].case[0].else[0].true",
+            ]
+        );
     }
 
     #[test]

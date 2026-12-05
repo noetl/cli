@@ -172,7 +172,7 @@ warning[dialect]: ./flow.yaml: step 'route': `case:` is rejected by the server a
 | Construct | Status | Locally | Write instead |
 |---|---|---|---|
 | `case:` | deprecated | still routes | step `when:` and `next: {arcs: [{step, when}]}` |
-| step `vars:` | deprecated | still applied | step `set:` |
+| step `vars:` | deprecated | still applied through 8.x; ignored from 9.0.0, as on the server | step `set:` |
 | no step named `start` | deprecated | starts at `executor.spec.entry_step`, else `workflow[0]` | a `start` step |
 | a step without `tool:` | deprecated | runs as `kind: noop` | `tool: {kind: noop}` |
 | `next: [{when, then: [...]}]` | deprecated | runs as the equivalent router | `next: {arcs: [{step, when}]}` |
@@ -200,9 +200,12 @@ owner-approved change. Unknown keys stay warnings until then.
   `warning[dialect]:` naming the step and its path (e.g. `case[0].els` beside
   `when` / `then`, or `case[0].then[1].whne` in
   `then: [..., {step: deploy, whne: ...}]`), and `--strict` /
-  `NOETL_LOCAL_STRICT=1` turns it into an error before any step runs. Check
-  these warnings: a misspelt `when` makes a route unconditional, and a
-  misspelt `else` never runs.
+  `NOETL_LOCAL_STRICT=1` turns it into an error before any step runs. A
+  non-string key (`42:`, `true:`, `? [a, b]`) on a case entry, a `then:` map
+  or a route is treated the same way: a warning shown as one-line YAML (e.g.
+  `case[0].then.[a, b]`), never a parse error. Check these warnings: a
+  misspelt `when` makes a route unconditional, and a misspelt `else` never
+  runs.
 - What a `case:` cannot mean is always a load-time error naming the step, the
   case index and the path, before any step runs, in quiet mode too: no
   condition or two of them on one entry (`when`, `rhai`, `when_rhai`), a
@@ -210,6 +213,10 @@ owner-approved change. Unknown keys stay warnings until then.
   empty list (`then: []`, `then: {next: []}`, `then: [{next: []}]`,
   `else: []`), a `pipe` (even `pipe: ~`), or a route at any depth of `then:`
   / `else:` to a step the playbook does not have (`then: [{step: typo}]`).
+  A `pipe` cannot move to `--runtime distributed` either, because the server
+  rejects every `case:` block: rewrite the whole block in the canonical
+  server syntax (step `when:` and `next: {arcs: [{step, when}]}` for the
+  routing, the pipeline as a step `tool:` task list or its own steps).
   The JSON schema has no `case:`: it describes the shared grammar, which
   does not include it.
 - A `case:` routes the step once: the first matching entry runs its `then:`,
