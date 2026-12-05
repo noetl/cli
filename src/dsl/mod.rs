@@ -307,6 +307,27 @@ pub(crate) fn describe_yaml(value: &Value) -> String {
     }
 }
 
+/// The error a `case:` block raises when it is read straight from the playbook
+/// text, which carries serde_yaml's line and column, if it is at the same
+/// document path (`workflow[i].case[j]...`) as the error from the value.
+/// Every other step key is ignored here, so an error elsewhere cannot mask it.
+fn located_case_error(content: &str, expected_path: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct CaseOnlyStep {
+        #[serde(default)]
+        #[allow(dead_code)]
+        case: Option<Vec<CaseCondition>>,
+    }
+    #[derive(serde::Deserialize)]
+    struct CaseOnlyDoc {
+        #[serde(default)]
+        #[allow(dead_code)]
+        workflow: Vec<CaseOnlyStep>,
+    }
+    let err = serde_path_to_error::deserialize::<_, CaseOnlyDoc>(serde_yaml::Deserializer::from_str(content)).err()?;
+    (err.path().to_string() == expected_path).then(|| err.into_inner().to_string())
+}
+
 /// The key exists (any value, including `null`).
 fn has_key(v: &Value, k: &str) -> bool {
     v.as_mapping().is_some_and(|m| m.contains_key(k))
@@ -397,7 +418,12 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                         Err(e) => {
                             let at = e.path().to_string();
                             let at = if at == "." { String::new() } else { at };
-                            errors.push(format!("step '{label}': {path}.case{at}: {}", e.into_inner()));
+                            // A `serde_yaml::Value` has no source spans: read
+                            // the same error back from the text for serde_yaml's
+                            // line and column (noetl/cli#126 review r7).
+                            let full = format!("{path}.case{at}");
+                            let inner = located_case_error(content, &full).unwrap_or_else(|| e.into_inner().to_string());
+                            errors.push(format!("step '{label}': {full}: {inner}"));
                         }
                     }
                 }

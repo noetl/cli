@@ -1,8 +1,9 @@
 [package]
 name = "noetl-executor"
-# 0.18.0 — plan issue #6 ("one playbook language"), built on noetl-tools 6
-# (merged on top of main's 0.17.0; this branch's earlier 0.17.0 / 0.18.0 drafts
-# were never published and are folded in here).  Breaking, so a 0.x MINOR:
+# 0.19.0 — plan issue #6 ("one playbook language"), built on noetl-tools 6.
+# Stacked on 0.18.0 (noetl/cli#126, which merges first and holds that number);
+# this branch's earlier 0.17.0 / 0.18.0 drafts were never published and are
+# folded in here.  Breaking, so a 0.x MINOR:
 # - The CLI parses and validates playbooks with the server's
 #   `noetl-orchestrate-core` crate, so this crate's own playbook document model
 #   is removed: `Playbook`, `Step`, `StepSpec`, `NextMode`, `NextFormat`,
@@ -15,9 +16,9 @@ name = "noetl-executor"
 #   which gains the per-runtime tool kind lists.
 #   `capabilities::validate_capabilities` takes the playbook name and its
 #   `executor:` block instead of the removed `Playbook`.
-# - The legacy `case:` types are the typed, strict reading from noetl/cli#126
-#   (`ThenBlock::Single` is `SingleThen` with `OneOrMany`; shapes are errors,
-#   unknown keys are ignored and reported by the CLI, keys in `CASE_*_KEYS`).
+# - The legacy `case:` types keep 0.18.0's typed, strict reading (and their
+#   optional `json-schema` derives); the CLI no longer publishes them: its
+#   schema is the server crate's, which rejects `case:`.
 # - `kind: shell` follows the noetl/tools#126 contract: `command` is ONE process
 #   (a multi-line value is one script) and `Tool::Shell` gains a separate
 #   `command: Option<String>` field (noetl/cli#122 had aliased `command` onto
@@ -32,6 +33,9 @@ name = "noetl-executor"
 #   calling the tool's `execute` directly.  `dispatch_via_registry` is
 #   `dispatch_with_retry(.., None)`.  Re-exports
 #   `noetl_tools::registry::RetryConfig`.
+# 0.18.0 — `playbook::ThenBlock::Single` is now the typed `SingleThen` (with
+# `OneOrMany`), and case routes are strict (case `then:` list fix, noetl/cli#126).
+# Changed public types on a non-#[non_exhaustive] enum: a 0.x MINOR.
 # 0.17.0 — built against noetl-tools 6 (noetl/cli#128); no source change.
 #   Breaking because this crate re-exports noetl-tools types.
 # 0.16.0 — `playbook::NextFormat` gains the `Steps(Vec<String>)` variant (bare
@@ -121,7 +125,7 @@ name = "noetl-executor"
 # replaces _prev/_results injection with explicit set:/input: forward-
 # only data binding.  Bumped from noetl-tools "2.21" → "3" so both the
 # CLI and noetl-worker resolve to the same major version.
-version = "0.18.0"
+version = "0.19.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
@@ -148,7 +152,7 @@ serde_json = "1.0"
 serde_yaml = "0.9"
 
 # JsonSchema derives on the tool types.  Optional and unused by the CLI since
-# 0.18.0 (`noetl schema` prints the core crate's schema); kept so downstream
+# 0.19.0 (`noetl schema` prints the core crate's schema); kept so downstream
 # users of the feature do not break.
 schemars = { version = "1", optional = true }
 

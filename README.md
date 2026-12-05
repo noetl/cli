@@ -210,6 +210,10 @@ separate, owner-approved change; no removal version is set yet.
   / `else:` to a step the playbook does not have (`then: [{step: typo}]`).
   The JSON schema has no `case:`: it describes the shared grammar, which
   does not include it.
+- A `case:` routes the step once: the first matching entry runs its `then:`,
+  and an unmatched entry with an `else:` runs that `else:` (later entries are
+  then not evaluated). Either way the step's own `next:` does not also run; it
+  runs only when no entry matched and none took an `else:`.
 
 #### Checking playbooks: `noetl dsl validate`
 
