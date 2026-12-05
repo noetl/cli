@@ -256,6 +256,13 @@ key of the shared grammar and is accepted without a warning.
 - Templates are rendered by the CLI's own `{{ ... }}` renderer, not
   minijinja. Filters and expressions beyond plain lookups, comparisons and
   `in` may render differently. Parity is planned as a follow-up.
+- Plain lookups resolve only names the local runtime binds: workload keys
+  (`k`, `workload.k`, `ctx.k`), `set` / target-`args` keys, loop bindings and
+  step results as `<step>.result` and `<step>.<field>`. A name it does not
+  bind is left as literal text, not an error. The server's result aliases
+  `steps.<name>` and `<step>.data` are **not** bound locally: each reference
+  is a `local_runtime` warning, and `--strict` refuses it. Write
+  `<step>.result` / `<step>.<field>` instead, or run distributed.
 - `when:` conditions understand `==`, `!=`, `in`, `not in`, `not`, `and`,
   `or`, parentheses and a truthy check. A relational operator (`<`, `>`,
   `<=`, `>=`) is not evaluated locally: the run stops with an error naming

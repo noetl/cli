@@ -58,6 +58,7 @@
 //! `--strict` / `NOETL_LOCAL_STRICT=1` turns every finding into an error
 //! (the runner and `noetl dsl validate` apply it).
 
+mod aliases;
 pub mod validate;
 
 use std::collections::{HashMap, HashSet};
@@ -704,6 +705,12 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
             }
         }
     }
+    // Server result aliases the local runtime does not bind (review r5 #2).
+    if let Some(Value::Sequence(steps)) = doc.get("workflow") {
+        let names: HashSet<String> = core.workflow.iter().map(|s| s.step.clone()).collect();
+        warnings.extend(aliases::alias_findings(steps, &names));
+    }
+
     // Root `keychain:` (review r5 #1): canonical, but the local runtime has no
     // keychain resolver, so a silent ignore would leave its templates as text.
     if let Some(n) = core.keychain.as_ref().map(Vec::len).filter(|n| *n > 0) {

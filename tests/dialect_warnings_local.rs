@@ -291,6 +291,63 @@ fn a_root_keychain_is_one_local_runtime_finding() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// `steps.<name>` and `<step>.data` are server context aliases the local
+/// runtime does not bind: each reference is one `local_runtime` finding, and
+/// `--strict` refuses them (review r5 #2).  Locally bound spellings are quiet.
+#[test]
+fn server_result_aliases_the_local_runtime_lacks_are_findings() {
+    let dir = scratch("aliases");
+    let mut yaml = header("dialect_aliases", &dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str(
+        r#"    next: use
+  - step: use
+    tool:
+      kind: shell
+      cmds:
+        - echo "{{ steps.start.status }} {{ start.data.id }} {{ start.result }} {{ 'steps.x' }}"
+    next:
+      - step: done
+        when: "{{ steps.start.status == 'ok' or start.data }}"
+  - step: done
+    tool: {kind: noop}
+"#,
+    );
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+
+    let out = noetl_run(&dir, &pb, &[], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run failed:\n{stderr}");
+    let lines = dialect_lines(&stderr);
+    // Once per step and reference: `steps.start.status`, `start.data.id`
+    // (cmds), `start.data` (the `when`).
+    assert_eq!(lines.len(), 3, "dialect lines:\n{}", lines.join("\n"));
+    assert!(lines.iter().all(|l| l.contains("step 'use': ")), "{stderr}");
+    assert!(
+        lines.iter().any(
+            |l| l.contains("`steps.start.status`: the server's `steps.<name>` alias")
+                && l.contains("Use `start.status` locally")
+        ),
+        "{stderr}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("`start.data.id`: the server's `<step>.data` alias") && l.contains("`start.id`")),
+        "{stderr}"
+    );
+
+    std::fs::remove_file(dir.join("STARTED")).ok();
+    let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
+    assert!(stderr.contains("refuses 3 construct(s)"), "{stderr}");
+    assert!(!dir.join("STARTED").exists(), "a step ran before the strict check");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn strict_builder_refuses_in_process_even_when_quiet() {
     let dir = scratch("strict-builder");
