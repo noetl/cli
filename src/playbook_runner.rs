@@ -3078,6 +3078,16 @@ fn child_keys(key: &str, value: &serde_json::Value, depth: usize, out: &mut Vec<
     }
 }
 
+/// A step result that is a JSON object, parsed.
+fn result_object(result: &str) -> Option<serde_json::Value> {
+    if !result.trim_start().starts_with('{') {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(result)
+        .ok()
+        .filter(serde_json::Value::is_object)
+}
+
 struct ExecutionContext {
     variables: HashMap<String, String>,
     step_results: HashMap<String, String>,
@@ -3290,29 +3300,65 @@ impl ExecutionContext {
     /// - an object result WITHOUT a `data` field also gets the server's
     ///   synthetic `<step>.data`, the whole result (`<step>.data.<field>`, as
     ///   deep as `<step>.<field>`).  An object with its own `data` field keeps
-    ///   that field; a non-object result (text, array, scalar) has no alias.
+    ///   that field, bound as deep as the synthetic alias (the guard check's
+    ///   depth for `<step>.data`); a non-object result (text, array, scalar)
+    ///   has no alias.
+    ///
+    /// A step bound again (loop re-entry, a join) first drops its previous
+    /// `<step>.data*` and `steps.<step>*` keys, so a result of another shape
+    /// leaves none behind.  The `steps` namespace wins over a step literally
+    /// named `steps`, as on the server, whatever order the steps complete in.
     fn bind_result(&mut self, step_name: &str, result: &str) {
-        let steps_key = format!("steps.{step_name}");
-        self.variables.insert(steps_key.clone(), result.to_string());
-        if result.trim_start().starts_with('{') {
-            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(result) {
-                for (k, v) in &map {
-                    if k == "result" {
-                        continue;
-                    }
-                    let key = format!("{step_name}.{k}");
-                    self.variables.insert(key.clone(), json_to_text(v));
-                    self.bind_children(&key, v, 1);
+        if self.step_results.contains_key(step_name) {
+            self.unbind_tree(&format!("{step_name}.data"));
+        }
+        let object = result_object(result);
+        if let Some(serde_json::Value::Object(map)) = &object {
+            for (k, v) in map {
+                if k == "result" {
+                    continue;
                 }
-                let has_data = map.contains_key("data");
-                let value = serde_json::Value::Object(map);
-                self.bind_children(&steps_key, &value, 0);
-                if !has_data {
-                    self.bind(&format!("{step_name}.data"), &value);
-                }
+                let key = format!("{step_name}.{k}");
+                self.variables.insert(key.clone(), json_to_text(v));
+                self.bind_children(&key, v, if k == "data" { 0 } else { 1 });
+            }
+            if !map.contains_key("data") {
+                self.bind(&format!("{step_name}.data"), object.as_ref().expect("an object"));
             }
         }
         self.variables.insert(format!("{step_name}.result"), result.to_string());
+        self.bind_namespace(step_name, result, object.as_ref());
+        if step_name == "steps" {
+            // Its own fields (`steps.<field>`) may have overwritten other
+            // steps' namespace keys: bind those again, after them.
+            let others: Vec<(String, String)> = self
+                .step_results
+                .iter()
+                .filter(|(name, _)| name.as_str() != "steps")
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+            for (name, value) in others {
+                self.bind_namespace(&name, &value, result_object(&value).as_ref());
+            }
+        }
+    }
+
+    /// The server's `steps.<step>` namespace alias: the whole result, and an
+    /// object's fields as deep as `<step>.<field>`.  Whatever was below the
+    /// key before (an earlier result, a field of a step named `steps`) goes.
+    fn bind_namespace(&mut self, step_name: &str, result: &str, object: Option<&serde_json::Value>) {
+        let key = format!("steps.{step_name}");
+        self.unbind_tree(&key);
+        self.variables.insert(key.clone(), result.to_string());
+        if let Some(value) = object {
+            self.bind_children(&key, value, 0);
+        }
+    }
+
+    /// Remove `key` and every `key.<...>` below it.
+    fn unbind_tree(&mut self, key: &str) {
+        let prefix = format!("{key}.");
+        self.variables.retain(|k, _| k != key && !k.starts_with(&prefix));
     }
 
     /// Prepare a join's context: keep this (the arriving branch's) variables,
@@ -3689,6 +3735,66 @@ workflow:
             assert!(ctx.variables.contains_key(&format!("{prefix}.k.x.y.z")), "{prefix}");
             assert!(!ctx.variables.contains_key(&format!("{prefix}.k.x.y.z.w")), "{prefix}");
         }
+    }
+
+    /// Review r1 #2: a step bound again with a result of another shape
+    /// (loop re-entry) leaves none of the previous alias keys behind.
+    #[test]
+    fn a_rebound_step_drops_its_previous_alias_keys() {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"id":7,"n":{"m":1}}"#.into());
+        assert_eq!(bound(&ctx, "a.data.n.m").as_deref(), Some("1"));
+        ctx.set_step_result("a".into(), "42".into());
+        assert_eq!(bound(&ctx, "steps.a").as_deref(), Some("42"));
+        assert_eq!(bound(&ctx, "a.result").as_deref(), Some("42"));
+        let stale: Vec<&String> = ctx
+            .variables
+            .keys()
+            .filter(|k| k.starts_with("steps.a.") || *k == "a.data" || k.starts_with("a.data."))
+            .collect();
+        assert!(stale.is_empty(), "{stale:?}");
+
+        // Synthetic `data` -> a real `data` field: only the new field's keys.
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"id":7}"#.into());
+        ctx.set_step_result("a".into(), r#"{"data":{"z":1}}"#.into());
+        assert_eq!(bound(&ctx, "a.data").as_deref(), Some(r#"{"z":1}"#));
+        assert_eq!(bound(&ctx, "a.data.z").as_deref(), Some("1"));
+        assert_eq!(bound(&ctx, "a.data.id"), None);
+        assert_eq!(bound(&ctx, "steps.a.id"), None);
+        assert_eq!(bound(&ctx, "steps.a.data.z").as_deref(), Some("1"));
+    }
+
+    /// Review r1 #3: a real `data` field is bound as deep as the synthetic
+    /// alias, the depth the guard check allows for `<step>.data`.
+    #[test]
+    fn a_real_data_field_is_bound_as_deep_as_the_synthetic_alias() {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"data":{"k":{"x":{"y":{"z":{"w":1}}}}}}"#.into());
+        assert!(ctx.variables.contains_key("a.data.k.x.y.z"));
+        assert!(!ctx.variables.contains_key("a.data.k.x.y.z.w"));
+    }
+
+    /// Review r1 #4: for a step literally named `steps`, the server's `steps`
+    /// namespace wins over its own fields, whichever completes first.
+    #[test]
+    fn the_steps_namespace_wins_over_a_step_named_steps_in_any_order() {
+        let a = r#"{"p":1}"#;
+        let named_steps = r#"{"a":{"q":2},"own":3}"#;
+        let mut a_first = ExecutionContext::new();
+        a_first.set_step_result("a".into(), a.into());
+        a_first.set_step_result("steps".into(), named_steps.into());
+        let mut steps_first = ExecutionContext::new();
+        steps_first.set_step_result("steps".into(), named_steps.into());
+        steps_first.set_step_result("a".into(), a.into());
+        for ctx in [&a_first, &steps_first] {
+            assert_eq!(bound(ctx, "steps.a").as_deref(), Some(a));
+            assert_eq!(bound(ctx, "steps.a.p").as_deref(), Some("1"));
+            assert_eq!(bound(ctx, "steps.a.q"), None);
+            assert_eq!(bound(ctx, "steps.steps").as_deref(), Some(named_steps));
+            assert_eq!(bound(ctx, "steps.steps.a.q").as_deref(), Some("2"));
+        }
+        assert_eq!(a_first.variables, steps_first.variables);
     }
 
     /// A join adopts the aliases of results recorded in sibling branches.

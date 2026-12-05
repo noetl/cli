@@ -1044,6 +1044,8 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
     }
     if let Some(Value::Sequence(steps)) = doc.get("workflow") {
         let names: HashSet<String> = core.workflow.iter().map(|s| s.step.clone()).collect();
+        // Result aliases are bound in dotted form only (noetl/cli#131).
+        warnings.extend(aliases::bracket_alias_findings(steps, &names));
         // Guards mixing `{{ }}` with text are truthy text on the server (r10 #2).
         warnings.extend(guards::mixed_guard_findings(steps));
         // Guards naming what the server binds and the local runtime does not

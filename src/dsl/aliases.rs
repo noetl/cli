@@ -2,11 +2,63 @@
 //! the string leaves of a step, the `{{ }}` expressions in a text, and the
 //! dotted references in an expression.
 //!
-//! The server's result aliases `steps.<name>` and `<name>.data` used to be
-//! reported from here as unbound locally (review r5 #2); the local runtime now
-//! binds both (noetl/cli#131), so they are no longer findings.
+//! The server's result aliases `steps.<name>` and `<name>.data` are bound by
+//! the local runtime in their dotted form (noetl/cli#131).  The local renderer
+//! looks a reference up by its exact text, so the bracket form
+//! (`steps["fetch"].status`, `fetch['data'].id`) would stay unresolved text:
+//! each such reference is a `local_runtime` finding, refused by `--strict`.
+
+use std::collections::HashSet;
 
 use serde_yaml::Value;
+
+use super::{Finding, RULE_LOCAL_RUNTIME};
+
+/// Every bracket-form reference to a result alias (`steps[...]`, or
+/// `<known-step>['data']`, folded to `steps.<x>` / `<step>.data`) inside a
+/// `{{ }}` expression of each workflow step, once per step and reference.
+pub(super) fn bracket_alias_findings(workflow: &[Value], step_names: &HashSet<String>) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for (i, step) in workflow.iter().enumerate() {
+        let Some(map) = step.as_mapping() else { continue };
+        let Some(label) = map.get(Value::from("step")).and_then(Value::as_str) else {
+            continue;
+        };
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut leaves = Vec::new();
+        strings(step, &format!("workflow[{i}]"), &mut leaves);
+        for (path, text) in leaves {
+            for expr in expressions(text) {
+                for (folded, raw) in references(expr) {
+                    if raw == folded || !is_result_alias(&folded, step_names) || !seen.insert(raw.to_string()) {
+                        continue;
+                    }
+                    out.push(Finding {
+                        rule: RULE_LOCAL_RUNTIME,
+                        step: Some(label.to_string()),
+                        path: path.clone(),
+                        message: format!(
+                            "`{raw}`: the local runtime binds the server's result aliases only in dotted form, \
+                             so this bracket form stays unresolved text. Write `{folded}`, or run it with \
+                             `--runtime distributed`"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether a dotted reference is a server result alias: `steps.<x>...` or
+/// `<known-step>.data...`.
+fn is_result_alias(reference: &str, step_names: &HashSet<String>) -> bool {
+    let mut parts = reference.split('.');
+    let (Some(head), Some(second)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    head == "steps" || (second == "data" && step_names.contains(head))
+}
 
 /// Every string leaf (map values and sequence items) with its path, plus
 /// every map KEY that holds a `{{ }}` template: both runtimes render
@@ -58,6 +110,11 @@ pub(super) fn expressions(text: &str) -> Vec<&str> {
 /// #3).  A name right after a `.` or `|` (attribute access on a literal, a
 /// filter) is not a reference head.
 pub(super) fn identifiers(expr: &str) -> Vec<String> {
+    references(expr).into_iter().map(|(folded, _)| folded).collect()
+}
+
+/// [`identifiers`], each with the text it was folded from.
+fn references(expr: &str) -> Vec<(String, &str)> {
     let bytes = expr.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -96,7 +153,8 @@ pub(super) fn identifiers(expr: &str) -> Vec<String> {
             }
             let prev = expr[..start].trim_end().as_bytes().last().copied();
             if !matches!(prev, Some(b'.') | Some(b'|')) {
-                out.push(reference.trim_end_matches('.').to_string());
+                let raw = expr[start..i].trim_end_matches('.');
+                out.push((reference.trim_end_matches('.').to_string(), raw));
             }
             continue;
         }
@@ -136,5 +194,42 @@ mod tests {
             identifiers(r#" steps["fetch"].status ~ fetch['data'].id ~ steps[ 'a' ]['b'] ~ xs[0].data ~ m[k] "#),
             vec!["steps.fetch.status", "fetch.data.id", "steps.a.b", "xs", "m", "k"]
         );
+    }
+
+    /// noetl/cli#131 review r1 #1: only the bracket form of a result alias is
+    /// a finding; the dotted form is bound locally.
+    #[test]
+    fn only_bracket_form_aliases_are_reported() {
+        let steps: Vec<Value> = serde_yaml::from_str(
+            r#"
+- step: s
+  tool:
+    kind: shell
+    command: "{{ steps['fetch'].status }} {{ fetch[\"data\"].id }} {{ steps.fetch.status }} {{ fetch.data.id }}"
+  next:
+    - step: s
+      when: "{{ steps[\"fetch\"] and fetch['status'] and m['data'] and steps['fetch'].status }}"
+"#,
+        )
+        .unwrap();
+        let names: HashSet<String> = ["fetch", "s"].iter().map(|s| s.to_string()).collect();
+        let got: Vec<(String, String)> = bracket_alias_findings(&steps, &names)
+            .into_iter()
+            .map(|f| (f.path, f.message))
+            .collect();
+        let refs: Vec<(&str, &str)> = got
+            .iter()
+            .map(|(p, m)| (p.as_str(), m.split('`').nth(1).unwrap()))
+            .collect();
+        assert_eq!(
+            refs,
+            vec![
+                ("workflow[0].tool.command", "steps['fetch'].status"),
+                ("workflow[0].tool.command", "fetch[\"data\"].id"),
+                ("workflow[0].next[0].when", "steps[\"fetch\"]"),
+            ],
+            "{got:#?}"
+        );
+        assert!(got[0].1.contains("Write `steps.fetch.status`"), "{got:#?}");
     }
 }

@@ -260,7 +260,10 @@ key of the shared grammar and is accepted without a warning.
   (`k`, `workload.k`, `ctx.k`), `set` / target-`args` keys, loop bindings and
   step results as `<step>.result`, `<step>.<field>` and, as on the server,
   `steps.<step>` / `steps.<step>.<field>` and (for an object result without
-  its own `data` field) `<step>.data` / `<step>.data.<field>`. A name it does not
+  its own `data` field) `<step>.data` / `<step>.data.<field>`. The aliases
+  are bound in dotted form only: a bracket form (`steps["fetch"].status`,
+  `fetch['data'].id`) is a `local_runtime` warning, and `--strict` refuses
+  it. A name it does not
   bind is left as literal text, not an error, except in a `when:` guard:
   there `{{ name }}` / `{{ a.b }}` that nothing binds is undefined and renders
   empty, so the guard is false, as on the server. A guard naming something

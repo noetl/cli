@@ -355,6 +355,86 @@ fn server_result_aliases_render_locally() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// noetl/cli#131 review r1 #1: the local renderer binds the result aliases
+/// in dotted form only, so a bracket-form reference (`steps["start"].id`,
+/// `start['data'].id`) is one `local_runtime` finding per reference, for
+/// `run` and `dsl validate --runtime local`, and `--strict` refuses it
+/// before any step runs.  The dotted forms stay quiet (test above).
+#[test]
+fn bracket_form_result_aliases_are_findings() {
+    let dir = scratch("bracket-aliases");
+    let mut yaml = header("dialect_bracket_aliases", &dir);
+    yaml.push_str("  - step: start\n");
+    yaml.push_str(&touch("STARTED"));
+    yaml.push_str(
+        r#"    next:
+      - step: use
+        when: "{{ steps['start'] }}"
+  - step: use
+    tool:
+      kind: shell
+      cmds:
+        - echo "{{ steps["start"].id }} {{ start['data'].id }} {{ steps.start.id }}"
+"#,
+    );
+    let pb = dir.join("playbook.yaml");
+    std::fs::write(&pb, yaml).unwrap();
+    let pb_s = pb.to_str().unwrap();
+    let wanted = ["`steps['start']`", "`steps[\"start\"].id`", "`start['data'].id`"];
+
+    let out = noetl_run(&dir, &pb, &[], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run failed:\n{stderr}");
+    let lines = dialect_lines(&stderr);
+    assert_eq!(lines.len(), 3, "{stderr}");
+    for (line, want) in lines.iter().zip(wanted) {
+        assert!(
+            line.contains(want) && line.contains("only in dotted form"),
+            "{want}: {stderr}"
+        );
+    }
+
+    std::fs::remove_file(dir.join("STARTED")).ok();
+    let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
+    assert!(stderr.contains("refuses 3 construct(s)"), "{stderr}");
+    assert!(!dir.join("STARTED").exists(), "a step ran before the strict check");
+
+    let val = noetl_validate(&dir, &["--json", pb_s]);
+    assert!(val.status.success(), "{}", String::from_utf8_lossy(&val.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&val.stdout).unwrap();
+    let messages: Vec<&str> = v[0]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["rule"] == "local_runtime")
+        .map(|w| w["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(messages.len(), 3, "{v:#}");
+    for (message, want) in messages.iter().zip(wanted) {
+        assert!(message.contains(want), "{want}: {v:#}");
+    }
+
+    let val = noetl_validate(&dir, &["--strict", pb_s]);
+    let val_out = String::from_utf8_lossy(&val.stdout);
+    assert!(!val.status.success(), "validate --strict accepted it:\n{val_out}");
+    assert!(val_out.contains("strict mode refuses 3 warning(s)"), "{val_out}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `noetl dsl validate --runtime local`, isolated like [`noetl_run`].
+fn noetl_validate(dir: &Path, extra: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_noetl"))
+        .args(["dsl", "validate", "--runtime", "local"])
+        .args(extra)
+        .env("HOME", dir)
+        .env("NOETL_LOCAL_DIR", dir.join("local"))
+        .env_remove("NOETL_LOCAL_STRICT")
+        .output()
+        .expect("noetl binary runs")
+}
+
 /// Owner decision P12c: a guard naming what the server binds but the local
 /// runtime does not still evaluates as empty (false) locally, but is one
 /// `local_runtime` finding, and `--strict` refuses it before any step runs.
