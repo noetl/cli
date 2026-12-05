@@ -2,7 +2,7 @@
 //!
 //! The playbook document itself (envelope, steps, `next`, loops, `set`) is
 //! parsed and validated by the server's `noetl-orchestrate-core` crate since
-//! 0.17.0 (plan issue #6, "one playbook language"); this crate's former
+//! 0.19.0 (plan issue #6, "one playbook language"); this crate's former
 //! document model is gone.  What remains is what the local runtime needs on
 //! top of the core model:
 //!

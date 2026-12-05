@@ -253,6 +253,12 @@ key of the shared grammar and is accepted without a warning.
 
 #### Known differences
 
+Most of these are tracked as follow-ups: template parity ([#130](https://github.com/noetl/cli/issues/130)),
+the `steps.<name>` / `<step>.data` aliases ([#131](https://github.com/noetl/cli/issues/131)), names the server
+binds in guards ([#132](https://github.com/noetl/cli/issues/132)), tool result shapes
+([#133](https://github.com/noetl/cli/issues/133)) and the `case:` `else` routing
+([#129](https://github.com/noetl/cli/issues/129)).
+
 - Templates are rendered by the CLI's own `{{ ... }}` renderer, not
   minijinja. Filters and expressions beyond plain lookups, comparisons and
   `in` may render differently. Parity is planned as a follow-up.
