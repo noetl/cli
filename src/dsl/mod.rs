@@ -321,6 +321,7 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
     if let Some(root) = doc.as_mapping_mut() {
         if let Some(ex) = root.remove("executor") {
             changed = true;
+            unknown_executor_keys(&ex, &mut warnings);
             if !ex.is_null() {
                 match serde_yaml::from_value::<Executor>(ex) {
                     Ok(e) => executor = Some(e),
@@ -468,7 +469,7 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
             }
 
             // tool decode (single or pipeline), local-only kinds -> noop placeholder
-            match decode_step_tool(&label, &path, tool_val, &local_only, &mut changed) {
+            match decode_step_tool(&label, &path, tool_val, &local_only, &mut changed, &mut warnings) {
                 Ok((t, mut bad)) => {
                     unsupported.append(&mut bad);
                     tools.insert(label.clone(), t);
@@ -664,6 +665,7 @@ fn decode_step_tool(
     tool_val: &mut Value,
     local_only: &[String],
     changed: &mut bool,
+    warnings: &mut Vec<Finding>,
 ) -> Result<(LocalStepTool, Vec<StepKind>), Vec<String>> {
     let mut errors = Vec::new();
     let mut unsupported = Vec::new();
@@ -671,6 +673,9 @@ fn decode_step_tool(
         Value::Mapping(_) => {
             refuse_flow_control(label, &format!("{path}.tool"), tool_val, &mut errors);
             let kind = kind_of(tool_val);
+            if local_only.contains(&kind) {
+                unknown_local_tool_keys(label, &format!("{path}.tool"), tool_val, &kind, &[], warnings);
+            }
             let tool = decode_tool(label, &format!("{path}.tool"), tool_val, &mut errors);
             if let Some(Tool::Unsupported) = &tool {
                 if kind != "noop" {
@@ -740,6 +745,9 @@ fn decode_step_tool(
                     }
                 };
                 let kind = kind_of(spec);
+                if local_only.contains(&kind) {
+                    unknown_local_tool_keys(label, &ipath, spec, &kind, &["name", "set"], warnings);
+                }
                 let tool = decode_tool(label, &ipath, spec, &mut errors);
                 if let Some(Tool::Unsupported) = &tool {
                     if kind != "noop" {
@@ -772,6 +780,130 @@ fn decode_step_tool(
             "step '{label}': {path}.tool must be a tool map or a pipeline list, got {}",
             describe_yaml(other)
         )]),
+    }
+}
+
+// Keys of the CLI-only constructs the shim takes out before the core parse.
+// The core never sees them, so it cannot warn about a typo inside them; these
+// lists do, with the core's rule id (`unknown_key`) and wording. Kept equal to
+// the fields of the typed models in `noetl_executor::playbook`
+// (`Executor`, `ExecutorSpec`, `ExecutorRequires`, `Tool::{Provider, Auth,
+// Sink}`, `SinkTarget`).
+const EXECUTOR_KEYS: &[&str] = &["profile", "version", "requires", "spec"];
+const EXECUTOR_SPEC_KEYS: &[&str] = &["entry_step", "final_step", "no_next_is_error", "policy"];
+const EXECUTOR_REQUIRES_KEYS: &[&str] = &["tools", "features"];
+const PROVIDER_TOOL_KEYS: &[&str] = &[
+    "kind",
+    "provider",
+    "runtime",
+    "action",
+    "service",
+    "dry_run",
+    "input",
+    "poll",
+    "endpoint",
+    "stack",
+    "confirm",
+    "reconcile",
+    "known_desired",
+    "guard",
+    "auth",
+];
+const AUTH_TOOL_KEYS: &[&str] = &["kind", "provider", "scopes", "project"];
+const SINK_TOOL_KEYS: &[&str] = &["kind", "target", "format"];
+
+/// Push one `unknown_key` finding per key of `map` outside `known` (and
+/// `also`), worded like the core's.
+fn unknown_keys_in(
+    map: &Mapping,
+    known: &[&str],
+    also: &[&str],
+    path: &str,
+    what: &str,
+    step: Option<&str>,
+    out: &mut Vec<Finding>,
+) {
+    for k in map.keys() {
+        let name = k.as_str().map_or_else(|| describe_yaml(k), str::to_string);
+        if known.contains(&name.as_str()) || also.contains(&name.as_str()) {
+            continue;
+        }
+        let full = if path.is_empty() {
+            name
+        } else {
+            format!("{path}.{name}")
+        };
+        out.push(Finding {
+            rule: noetl_orchestrate_core::parse::RULE_UNKNOWN_KEY,
+            step: step.map(str::to_string),
+            path: full.clone(),
+            message: format!(
+                "unknown key '{full}' is ignored (not part of the CLI-only {what}). Known keys here: {}",
+                known.join(", ")
+            ),
+        });
+    }
+}
+
+/// Unknown keys in the CLI-only top-level `executor:` block.
+fn unknown_executor_keys(ex: &Value, out: &mut Vec<Finding>) {
+    let Some(m) = ex.as_mapping() else { return };
+    unknown_keys_in(m, EXECUTOR_KEYS, &[], "executor", "`executor` block", None, out);
+    if let Some(spec) = m.get("spec").and_then(Value::as_mapping) {
+        unknown_keys_in(
+            spec,
+            EXECUTOR_SPEC_KEYS,
+            &[],
+            "executor.spec",
+            "`executor` block",
+            None,
+            out,
+        );
+    }
+    if let Some(req) = m.get("requires").and_then(Value::as_mapping) {
+        unknown_keys_in(
+            req,
+            EXECUTOR_REQUIRES_KEYS,
+            &[],
+            "executor.requires",
+            "`executor` block",
+            None,
+            out,
+        );
+    }
+}
+
+/// Unknown keys in a CLI-only tool spec (`provider`, `auth`, `sink`). `also`
+/// holds the pipeline task keys (`name`, `set`).
+fn unknown_local_tool_keys(label: &str, path: &str, spec: &Value, kind: &str, also: &[&str], out: &mut Vec<Finding>) {
+    let Some(m) = spec.as_mapping() else { return };
+    let what = format!("`kind: {kind}` tool");
+    let known = match kind {
+        "provider" => PROVIDER_TOOL_KEYS,
+        "auth" => AUTH_TOOL_KEYS,
+        "sink" => SINK_TOOL_KEYS,
+        _ => return,
+    };
+    unknown_keys_in(m, known, also, path, &what, Some(label), out);
+    if kind == "sink" {
+        if let Some(target) = m.get("target").and_then(Value::as_mapping) {
+            let target_keys: &[&str] = match target.get("type").and_then(Value::as_str) {
+                Some("file") => &["type", "path"],
+                Some("duckdb") => &["type", "db", "table"],
+                Some("gcs") => &["type", "bucket", "path"],
+                // An unknown type is a decode error already.
+                _ => return,
+            };
+            unknown_keys_in(
+                target,
+                target_keys,
+                &[],
+                &format!("{path}.target"),
+                &what,
+                Some(label),
+                out,
+            );
+        }
     }
 }
 

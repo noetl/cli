@@ -907,6 +907,76 @@ fn dsl_validate_local_vs_distributed_verdicts() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Review r1: the shim takes `executor:` and the CLI-only tool specs out
+/// before the core parse, so the core cannot see a typo inside them.  The
+/// shim reports unknown keys there itself, with the path, as warnings
+/// (errors under --strict).
+#[test]
+fn unknown_keys_in_cli_only_constructs_are_findings_with_their_path() {
+    let dir = scratch("cli-only-unknown");
+    let pb = write(
+        &dir,
+        r#"executor:
+  profile: local
+  specc: { entry_step: start }
+  spec: { entry_stepp: start }
+  requires: { tool: [shell] }
+workflow:
+  - step: start
+    tool: { kind: auth, provider: gcp, scope: [x] }
+    next: out
+  - step: out
+    tool:
+      kind: sink
+      formt: json
+      target: { type: file, path: out.json, mode: append }
+    next: piped
+  - step: piped
+    tool:
+      - name: p
+        kind: provider
+        provider: gcp
+        action: noop
+        dryrun: true
+"#,
+    );
+    let out = noetl(&dir, &["dsl", "validate", "--json", pb.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let paths: Vec<&str> = v[0]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["rule"] == "unknown_key")
+        .map(|w| w["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "executor.specc",
+            "executor.spec.entry_stepp",
+            "executor.requires.tool",
+            "workflow[0].tool.scope",
+            "workflow[1].tool.formt",
+            "workflow[1].tool.target.mode",
+            "workflow[2].tool[0].dryrun",
+        ],
+        "{v:#}"
+    );
+    let msgs = v[0]["warnings"].to_string();
+    assert!(
+        msgs.contains("unknown key 'workflow[1].tool.formt' is ignored"),
+        "{msgs}"
+    );
+
+    let out = noetl(&dir, &["dsl", "validate", "--strict", pb.to_str().unwrap()]);
+    assert!(
+        !out.status.success(),
+        "--strict refuses unknown keys in CLI-only constructs"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn dsl_validate_walks_directories_for_playbooks_only() {
     let dir = scratch("validate-dir");
