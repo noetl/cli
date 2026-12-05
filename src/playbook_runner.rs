@@ -149,6 +149,13 @@ impl PlaybookRunner {
         self
     }
 
+    /// Print a verbose progress line?  `--verbose` asks for them, but quiet
+    /// (`--json`, `noetl.run()`) wins: the CLI accepts `--json --verbose`,
+    /// and quiet means no human-readable output on stderr at all.
+    fn chatty(&self) -> bool {
+        self.verbose && !self.quiet
+    }
+
     pub fn with_target(mut self, target: Option<String>) -> Self {
         self.target = target;
         self
@@ -230,8 +237,10 @@ impl PlaybookRunner {
         let local_caps = RuntimeCapabilities::local();
         let report = validate_capabilities(name, playbook.executor.as_ref(), &local_caps)?;
 
-        for warning in &report.warnings {
-            eprintln!("Warning: {}", warning);
+        if !self.quiet {
+            for warning in &report.warnings {
+                eprintln!("Warning: {}", warning);
+            }
         }
 
         if let Some(err) = report.errors.first() {
@@ -296,7 +305,7 @@ impl PlaybookRunner {
         }
 
         if let Some(executor) = &playbook.executor {
-            if self.verbose {
+            if self.chatty() {
                 eprintln!("   Executor Profile: {}", executor.profile);
                 eprintln!("   Executor Version: {}", executor.version);
             }
@@ -355,14 +364,14 @@ impl PlaybookRunner {
         // Execute final_step if configured and not already executed
         if let Some(final_step_name) = &final_step {
             if final_step_name != &starting_step {
-                if self.verbose {
+                if self.chatty() {
                     eprintln!("\n📍 Running final step: {}", final_step_name);
                 }
                 self.execute_step(&playbook, final_step_name, &mut context)?;
             }
         }
 
-        if self.verbose && !self.quiet {
+        if self.chatty() {
             eprintln!("✅ Playbook execution completed successfully");
         }
 
@@ -439,7 +448,7 @@ impl PlaybookRunner {
             let is_enabled = self.evaluate_condition(&rendered_guard, context)?;
 
             if !is_enabled {
-                if self.verbose {
+                if self.chatty() {
                     eprintln!(
                         "\n⏭️  Step '{}' skipped (when guard: {}); following its next",
                         step_name, when_guard
@@ -517,7 +526,7 @@ impl PlaybookRunner {
         // Execute next steps only if no case matched or no case defined
         if !case_matched {
             let transitions = self.evaluate_next(step, context)?;
-            if transitions.len() > 1 && self.verbose {
+            if transitions.len() > 1 && self.chatty() {
                 let names: Vec<&str> = transitions.iter().map(|t| t.step.as_str()).collect();
                 eprintln!("   ⚡ Fan-out to {} steps: {:?}", names.len(), names);
             }
@@ -618,7 +627,7 @@ impl PlaybookRunner {
             .with_context(|| format!("loop step '{}': `in:` is required", step.step))?;
         let items = self.loop_items(&step.step, in_expr, context)?;
         let total = items.len();
-        if self.verbose {
+        if self.chatty() {
             eprintln!("   🔁 Loop over {} item(s) as `{}`", total, lp.iterator);
         }
         let mut results = Vec::with_capacity(total);
@@ -716,7 +725,7 @@ impl PlaybookRunner {
         let mut saved = Saved::default();
         let mut outcome: Result<()> = Ok(());
         for task in tasks {
-            if self.verbose {
+            if self.chatty() {
                 eprintln!("   ▸ task {}", task.label);
             }
             let r = match self.execute_tool(&task.tool, context) {
@@ -895,7 +904,7 @@ impl PlaybookRunner {
                 }
             }
         }
-        if out.is_empty() && step.next.is_some() && self.verbose {
+        if out.is_empty() && step.next.is_some() && self.chatty() {
             eprintln!("   ⏹️  Branch terminated (no matching transition)");
         }
         Ok(out)
@@ -909,7 +918,7 @@ impl PlaybookRunner {
             }
             None => true,
         };
-        if self.verbose {
+        if self.chatty() {
             match (fires, when) {
                 (true, Some(c)) => eprintln!("   ✓ Route matched: {} ({})", target, c),
                 (true, None) => eprintln!("   ✓ Route: {} (default)", target),
@@ -930,7 +939,7 @@ impl PlaybookRunner {
         context: &mut ExecutionContext,
     ) -> Result<bool> {
         let mut case_matched = false;
-        if self.verbose {
+        if self.chatty() {
             eprintln!("   Evaluating {} case conditions...", cases.len());
         }
         for case in cases {
@@ -949,13 +958,13 @@ impl PlaybookRunner {
                 }
             };
 
-            if self.verbose && !condition_result {
+            if self.chatty() && !condition_result {
                 eprintln!("   ✗ {}", condition_display);
             }
 
             if condition_result {
                 case_matched = true;
-                if self.verbose {
+                if self.chatty() {
                     eprintln!("   ✓ Condition matched: {}", condition_display);
                 }
 
@@ -977,7 +986,7 @@ impl PlaybookRunner {
                 self.execute_case_routes(playbook, routes, context, NextMode::Exclusive)?;
                 break;
             } else if let Some(else_steps) = &case.else_steps {
-                if self.verbose {
+                if self.chatty() {
                     eprintln!("   ✗ Condition not matched, executing else branch");
                 }
                 self.execute_case_routes(playbook, else_steps, context, NextMode::Exclusive)?;
@@ -1135,7 +1144,7 @@ impl PlaybookRunner {
                 // expanded values.
                 let rendered_url = self.render_template(url, context)?;
 
-                if self.verbose {
+                if self.chatty() {
                     eprintln!("   HTTP {} {}", method, rendered_url);
                 }
 
@@ -1187,7 +1196,7 @@ impl PlaybookRunner {
                         &bridge_ctx,
                     ))
                 })?;
-                if self.verbose {
+                if self.chatty() {
                     if let Some(ref r) = outcome.result {
                         let preview = if r.len() > 200 {
                             format!("{}... ({} bytes)", &r[..200], r.len())
@@ -1225,7 +1234,7 @@ impl PlaybookRunner {
                 refuse_remote_reference(&rendered_path)?;
                 let playbook_path = self.resolve_playbook_path(&rendered_path)?;
 
-                if self.verbose {
+                if self.chatty() {
                     eprintln!("   Executing sub-playbook: {}", playbook_path.display());
                 }
 
@@ -1275,7 +1284,7 @@ impl PlaybookRunner {
                 let rendered_db = self.render_template(db, context)?;
                 let db_path = self.resolve_duckdb_path(&rendered_db)?;
 
-                if self.verbose {
+                if self.chatty() {
                     eprintln!("   DuckDB: {}", db_path.display());
                 }
 
@@ -1337,7 +1346,7 @@ impl PlaybookRunner {
                 // dispatch arm bails to make misuse loud.  See the
                 // executor-crate-architecture wiki page for the
                 // architectural rationale.
-                if self.verbose {
+                if self.chatty() {
                     eprintln!("   Auth: provider={}", provider);
                 }
 
@@ -1392,7 +1401,7 @@ impl PlaybookRunner {
                         let rendered_path = self.render_template(path, context)?;
                         let file_path = self.resolve_sink_path(&rendered_path)?;
 
-                        if self.verbose {
+                        if self.chatty() {
                             eprintln!("   Sink to file: {}", file_path.display());
                         }
 
@@ -1408,7 +1417,7 @@ impl PlaybookRunner {
                         let rendered_table = self.render_template(table, context)?;
                         let db_path = self.resolve_duckdb_path(&rendered_db)?;
 
-                        if self.verbose {
+                        if self.chatty() {
                             eprintln!("   Sink to DuckDB: {} -> {}", db_path.display(), rendered_table);
                         }
 
@@ -1420,7 +1429,7 @@ impl PlaybookRunner {
                         let rendered_path = self.render_template(path, context)?;
                         let gcs_uri = format!("gs://{}/{}", rendered_bucket, rendered_path);
 
-                        if self.verbose {
+                        if self.chatty() {
                             eprintln!("   Sink to GCS: {}", gcs_uri);
                         }
 
@@ -1449,7 +1458,7 @@ impl PlaybookRunner {
                 }
                 let rendered_code = self.render_template(code, context)?;
 
-                if self.verbose {
+                if self.chatty() {
                     eprintln!("   🦀 Executing Rhai script");
                 }
 
@@ -1544,7 +1553,7 @@ impl PlaybookRunner {
                     None => None,
                 };
 
-                if self.verbose {
+                if self.chatty() {
                     eprintln!("   ☁️  Executing provider action: {}", action);
                 }
 
@@ -1700,7 +1709,7 @@ impl PlaybookRunner {
                     ))
                 })?;
 
-                if self.verbose {
+                if self.chatty() {
                     eprintln!(
                         "   🤖 Agent: {} ({} tools)",
                         session.config().model,
@@ -1715,7 +1724,7 @@ impl PlaybookRunner {
 
                     match turn {
                         noetl_tools::tools::AgentTurn::Final(value) => {
-                            if self.verbose {
+                            if self.chatty() {
                                 eprintln!("   Agent finished after {} turn(s)", session.turns());
                             }
                             return Ok(Some(serde_json::to_string(&value)?));
@@ -1771,7 +1780,7 @@ impl PlaybookRunner {
                     on_provider_error: opt(on_provider_error)?,
                     protocol_version: opt(protocol_version)?,
                 };
-                if self.verbose {
+                if self.chatty() {
                     eprintln!(
                         "   🔌 MCP {} {}",
                         match &rendered_tool {
@@ -1857,7 +1866,7 @@ impl PlaybookRunner {
             }
         }
 
-        if self.verbose {
+        if self.chatty() {
             eprintln!("   🔧 Agent tool `{}` → {}", call.name, playbook_path.display());
         }
 

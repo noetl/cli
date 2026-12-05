@@ -994,6 +994,79 @@ fn dsl_validate_walks_directories_for_playbooks_only() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Review r1: quiet (`--json`) wins over `--verbose`.  Loops, pipelines,
+/// routing, fan-out, a skipped step, a sub-playbook and dialect findings all
+/// stay off stderr; the one `runtime:` provenance line is all there is, and
+/// stdout is only the JSON outcome.
+#[test]
+fn json_with_verbose_keeps_stderr_free_of_progress() {
+    let dir = scratch("json-verbose");
+    let child = dir.join("child.yaml");
+    std::fs::write(
+        &child,
+        format!(
+            "{HEAD}workflow:\n  - step: start\n    vars: {{ v: x }}\n    tool: {{ kind: shell, cmds: [echo child] }}\n"
+        ),
+    )
+    .unwrap();
+    let pb = write(
+        &dir,
+        &format!(
+            r#"workflow:
+  - step: start
+    loop: {{ in: "[1, 2]", iterator: n, spec: {{ mode: parallel }} }}
+    tool: {{ kind: shell, cmds: ["echo {{{{ n }}}}"] }}
+    next:
+      spec: {{ mode: inclusive }}
+      arcs:
+        - step: piped
+        - step: gated
+          when: "{{{{ 1 == 1 }}}}"
+        - step: never
+          when: "{{{{ 1 == 2 }}}}"
+  - step: piped
+    tool:
+      - {{ name: one, kind: shell, cmds: [echo 1] }}
+      - {{ name: two, kind: shell, cmds: [echo 2] }}
+  - step: gated
+    when: "{{{{ false }}}}"
+    tool: {{ kind: noop }}
+    next: sub
+  - step: sub
+    tool: {{ kind: playbook, path: "{child}", return_result: true }}
+  - step: never
+    tool: {{ kind: noop }}
+"#,
+            child = child.display()
+        ),
+    );
+    let out = noetl(
+        &dir,
+        &["run", "-r", "local", "--json", "--verbose", pb.to_str().unwrap()],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(
+        stderr, "runtime: local (--runtime flag)\n",
+        "quiet stderr with --verbose"
+    );
+    let outcome: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is only the JSON outcome");
+    assert_eq!(outcome["status"], "ok");
+    assert_eq!(
+        outcome["executed_steps"],
+        serde_json::json!(["start", "piped", "sub"]),
+        "{outcome:#}"
+    );
+
+    // Without --json, --verbose does print progress (the gate is quiet, not
+    // verbose).
+    let out = noetl(&dir, &["run", "-r", "local", "--verbose", pb.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Loop over 2 item(s)"), "{stderr}");
+    assert!(stderr.contains("skipped (when guard"), "{stderr}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Review r1: a directory with one valid playbook and one broken file must
 /// not pass.  Malformed or unreadable YAML is an invalid verdict (non-zero
 /// exit), not "not a playbook"; well-formed non-playbook YAML (including a
