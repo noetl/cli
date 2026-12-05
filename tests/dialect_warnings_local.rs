@@ -377,17 +377,18 @@ fn server_valid_router_shapes_warn_by_default_and_fail_under_strict() {
         (
             "non-map-arc-args",
             "    next:\n      arcs:\n        - step: done\n          args: [1]\n",
-            "`args` on the router arc 'done' is not a map",
+            // Since the shared core (PR 4) these are the server's own warnings.
+            "next.arcs[0].args is ignored",
         ),
         (
             "unknown-arc-key",
             "    next:\n      arcs:\n        - step: done\n          condition: x\n",
-            "unknown key `next.arcs[0].condition`",
+            "unknown key 'workflow[0].next.arcs[0].condition'",
         ),
         (
             "misspelled-target-when",
             "    next:\n      - step: done\n        whem: \"{{ false }}\"\n",
-            "unknown key `next[0].whem`",
+            "unknown key 'workflow[0].next[0].whem'",
         ),
     ] {
         let dir = scratch(case);

@@ -352,10 +352,12 @@ async fn a_typo_beside_a_valid_step_is_refused_before_any_side_effect() {
         let dir = scratch(case);
         let pb = playbook_with_bad_then(&dir, then_yaml);
         let msg = run_err(pb.clone());
-        assert!(msg.contains("Failed to parse playbook YAML"), "{case}: {msg}");
+        // Since the shared core loader (plan issue #6 PR 4) the wording is
+        // "<file>: the playbook does not load: step '<name>': <path>: ...".
+        assert!(msg.contains("the playbook does not load"), "{case}: {msg}");
         assert!(msg.contains(&pb.display().to_string()), "{case}: {msg}");
         assert!(msg.contains("workflow[1].case[1]"), "{case}: no path in: {msg}");
-        assert!(msg.contains("(step 'route')"), "{case}: no step name in: {msg}");
+        assert!(msg.contains("step 'route'"), "{case}: no step name in: {msg}");
         assert!(msg.contains(needle), "{case}: missing `{needle}` in: {msg}");
         assert!(!dir.join("STARTED").exists(), "{case}: a step ran before the error");
         assert!(!dir.join("DONE").exists(), "{case}: the typo'd route ran");

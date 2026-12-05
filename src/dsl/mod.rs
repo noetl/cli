@@ -68,6 +68,9 @@ pub const RULE_DEPRECATED: &str = "deprecated";
 pub const RULE_LOCAL_RUNTIME: &str = "local_runtime";
 /// Rule id of a finding about a CLI-only construct the server ignores.
 pub const RULE_CLI_ONLY: &str = "cli_only";
+/// Rule id of a finding about a server-valid construct that does nothing,
+/// here and on the server (e.g. a router map with no `arcs`).
+pub const RULE_NO_EFFECT: &str = "no_effect";
 
 /// Where the deprecation window ends, for messages.
 pub const REMOVAL_NOT_BEFORE: &str = "6.7.0";
@@ -435,6 +438,16 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                     errors.push(format!(
                         "step '{label}': `next:` is not a form the playbook grammar accepts: {why}"
                     ));
+                } else if next.as_mapping().is_some_and(|m| !m.contains_key("arcs")) {
+                    warnings.push(Finding {
+                        rule: RULE_NO_EFFECT,
+                        step: Some(label.clone()),
+                        path: format!("{path}.next"),
+                        message: "`next` is a router map with no `arcs`, so the step routes nowhere (the server \
+                                  reads it the same way). For one target write `next: <step>` or \
+                                  `next: [{step: <step>}]`"
+                            .to_string(),
+                    });
                 }
             }
 
@@ -584,8 +597,7 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                     rule: RULE_LOCAL_RUNTIME,
                     step: Some(step.step.clone()),
                     path: format!("{path}.loop.spec.mode"),
-                    message: "`mode: parallel` runs sequentially locally (in order; `max_in_flight` is ignored)"
-                        .to_string(),
+                    message: "`mode: parallel` runs sequentially locally, one item after another, in order".to_string(),
                 }),
                 LoopMode::Sequential => {}
             }
@@ -974,14 +986,10 @@ pub(crate) fn check_next_shape(value: &Value) -> Result<(), String> {
             let arcs = match map.get("arcs") {
                 Some(Value::Sequence(a)) => a,
                 Some(other) => return Err(format!("`arcs` must be a list, got {}", describe_yaml(other))),
-                None => {
-                    let keys: Vec<String> = map.keys().filter_map(|k| k.as_str().map(str::to_string)).collect();
-                    return Err(format!(
-                        "a map must be the router form `{{spec: ..., arcs: [...]}}`; it has no `arcs` (keys: {}). \
-                         For one target write `next: <step>` or `next: [{{step: <step>}}]`",
-                        keys.join(", ")
-                    ));
-                }
+                // A router with no `arcs` is valid on the server
+                // (`NextRouter.arcs` defaults to empty) and routes nowhere;
+                // `load_local` reports it as a finding.
+                None => return Ok(()),
             };
             for (i, arc) in arcs.iter().enumerate() {
                 let at = format!("arcs[{i}]");
@@ -1139,7 +1147,6 @@ mod tests {
                 "only plain `{step: <name>}` targets",
             ),
             ("[{then: [{step: a}]}]", "without a `when` string"),
-            ("{step: a}", "no `arcs`"),
             ("{arcs: [{step: a, when: 1}]}", "arcs[0].when"),
         ] {
             let err = load(&format!(
@@ -1148,6 +1155,23 @@ mod tests {
             .unwrap_err();
             assert!(err.to_string().contains(needle), "{next}: {err}");
         }
+    }
+
+    /// A router map with no `arcs` is server-valid (it routes nowhere), so it
+    /// loads, with a finding (fix/local-dialect-loud-ignores semantics).
+    #[test]
+    fn router_without_arcs_loads_with_a_finding() {
+        let pb = load(
+            "workflow:\n  - step: start\n    tool: {kind: noop}\n    next: {step: a}\n  - step: a\n    tool: {kind: noop}\n",
+        )
+        .expect("server-valid");
+        assert!(
+            pb.warnings
+                .iter()
+                .any(|w| w.rule == RULE_NO_EFFECT && w.message.contains("router map with no `arcs`")),
+            "{:?}",
+            pb.warnings
+        );
     }
 
     #[test]
