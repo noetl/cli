@@ -309,6 +309,107 @@ async fn target_list_follows_step_next_mode_and_merges_args() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Review r1: fan-out branches get their own copy of the context, as on the
+/// server (it clones the producer context per transition).  Target `args`,
+/// arc `set` and a branch's step `set` do not reach a sibling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fan_out_branches_do_not_see_each_others_bindings() {
+    let dir = scratch("fan-out-isolation");
+    let router = write(
+        &dir,
+        r#"workflow:
+  - step: start
+    tool: { kind: shell, cmds: [echo s] }
+    next:
+      spec: { mode: inclusive }
+      arcs:
+        - step: a
+          set: { from_arc: A }
+        - step: b
+  - step: a
+    tool: { kind: shell, cmds: ["echo a {{ from_arc }}"] }
+    set: { from_a: yes }
+  - step: b
+    tool: { kind: shell, cmds: ["echo b [{{ from_arc }}] [{{ from_a }}]"] }
+"#,
+    );
+    let o = run_ok(router);
+    assert_eq!(o.executed_steps, vec!["start", "a", "b"]);
+    assert_eq!(result(&o, "a"), "a A", "the arc `set` reaches its own target");
+    assert_eq!(result(&o, "b"), "b [{{ from_arc }}] [{{ from_a }}]");
+
+    let targets = write(
+        &dir,
+        r#"workflow:
+  - step: start
+    spec: { next_mode: inclusive }
+    tool: { kind: shell, cmds: [echo s] }
+    next:
+      - step: a
+        args: { k: one }
+      - step: b
+  - step: a
+    tool: { kind: shell, cmds: ["echo a {{ k }}"] }
+  - step: b
+    tool: { kind: shell, cmds: ["echo b [{{ k }}] [{{ args.k }}]"] }
+"#,
+    );
+    let o = run_ok(targets);
+    assert_eq!(result(&o, "a"), "a one");
+    assert_eq!(result(&o, "b"), "b [{{ k }}] [{{ args.k }}]");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Review r1: a step whose `when` is false is skipped and its own `next` is
+/// followed, taking the first matching transition only (orchestrate-core's
+/// enable-guard chain), with that transition's args applied.  The skipped
+/// step's `set` is not applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_false_step_when_follows_the_skipped_steps_next() {
+    let dir = scratch("when-false");
+    let pb = write(
+        &dir,
+        r#"workflow:
+  - step: start
+    tool: { kind: shell, cmds: [echo s] }
+    next: gated
+  - step: gated
+    when: "{{ 1 == 2 }}"
+    spec: { next_mode: inclusive }
+    tool: { kind: shell, cmds: [echo gated] }
+    set: { leaked: yes }
+    next:
+      - step: never
+        when: "{{ 1 == 2 }}"
+      - step: after
+        args: { via: skip }
+      - step: other
+  - step: after
+    tool: { kind: shell, cmds: ["echo after-{{ via }}-[{{ leaked }}]"] }
+  - step: other
+    tool: { kind: shell, cmds: [echo other] }
+  - step: never
+    tool: { kind: shell, cmds: [echo never] }
+"#,
+    );
+    let o = run_ok(pb);
+    assert_eq!(
+        o.executed_steps,
+        vec!["start", "after"],
+        "first match only, gated skipped"
+    );
+    assert_eq!(result(&o, "after"), "after-skip-[{{ leaked }}]");
+
+    // No matching transition after the skip ends the branch.
+    let pb = write(
+        &dir,
+        "workflow:\n  - step: start\n    tool: { kind: shell, cmds: [echo s] }\n    next: gated\n  - step: gated\n    when: \"{{ false }}\"\n    tool: { kind: shell, cmds: [echo g] }\n",
+    );
+    let o = run_ok(pb);
+    assert_eq!(o.executed_steps, vec!["start"]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // --------------------------------------------------------------------------
 // Step `args` (review r1 BLOCKER): the tool's input, as on the server
 // --------------------------------------------------------------------------

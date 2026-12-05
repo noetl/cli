@@ -211,9 +211,16 @@ file. A `$schema:` key naming either URL is accepted without a warning.
 - Templates are rendered by the CLI's own `{{ ... }}` renderer, not
   minijinja. Filters and expressions beyond plain lookups, comparisons and
   `in` may render differently. Parity is planned as a follow-up.
-- When a step's `when:` is false, the local runtime ends that branch. The
-  server follows the skipped step's `next`.
-- Inclusive fan-out branches run one after another and share one context.
+- Fan-out branches run one after another, not in parallel, and a step
+  reached by two branches (a diamond) runs twice; the server runs it once.
+  Each branch gets its own copy of the context, as on the server, so target
+  `args`, arc `set` and a branch's step `set` never reach a sibling.
+
+When a step's `when:` is false, the step is skipped (no tool, no `set`) and
+its own `next` is followed, taking the first matching transition only, as on
+the server. Step `args:` is the tool's input, as on the server: a `playbook`,
+`mcp` or `rhai` tool that sets no input of its own gets it; other kinds and
+tool pipelines do not read it (a `warning[dialect]` says so).
 
 ### Server Management
 

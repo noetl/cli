@@ -440,9 +440,22 @@ impl PlaybookRunner {
 
             if !is_enabled {
                 if self.verbose {
-                    eprintln!("\n⏭️  Step '{}' skipped (when guard: {})", step_name, when_guard);
+                    eprintln!(
+                        "\n⏭️  Step '{}' skipped (when guard: {}); following its next",
+                        step_name, when_guard
+                    );
                 }
-                // Step is disabled - do not execute, branch terminates here
+                // Server semantics (orchestrate-core `orchestrator.rs`, the
+                // `step.when` enable-guard chain): the skipped step does not
+                // run and applies no `set`, but its own `next` is followed,
+                // taking the FIRST matching transition only ("once we've
+                // decided to skip, we've already committed to the single-path
+                // chain"), with that transition's args / arc `set` applied.
+                // No matching transition ends the branch.
+                if let Some(t) = self.evaluate_next(step, context)?.into_iter().next() {
+                    self.apply_transition(&t, context);
+                    self.execute_step(playbook, &t.step, context)?;
+                }
                 return Ok(());
             }
         }
@@ -508,26 +521,51 @@ impl PlaybookRunner {
                 let names: Vec<&str> = transitions.iter().map(|t| t.step.as_str()).collect();
                 eprintln!("   ⚡ Fan-out to {} steps: {:?}", names.len(), names);
             }
-            // Branches run one after the other in one context (the local
-            // runtime is sequential); every arc's `set` was rendered against
-            // this step's context before the first branch ran.
-            for t in transitions {
-                if let Some(args) = &t.args {
-                    let mut keys: Vec<&String> = args.keys().collect();
-                    keys.sort();
-                    for key in keys {
-                        let value = json_to_text(&args[key]);
-                        context.set_variable(format!("args.{}", key), value.clone());
-                        context.set_variable(key.clone(), value);
+            // Every arc's `set` was rendered against this step's context
+            // before the first branch runs.
+            match transitions.len() {
+                // No transition = branch termination (leaf step).
+                0 => {}
+                // One transition continues the chain in this context.
+                1 => {
+                    let t = &transitions[0];
+                    self.apply_transition(t, context);
+                    self.execute_step(playbook, &t.step, context)?;
+                }
+                // Fan-out: the server clones the producing step's context per
+                // transition (orchestrate-core `orchestrator.rs`,
+                // `step_context = context.clone()`), so one branch's target
+                // `args`, arc `set` and step `set` never reach a sibling.  The
+                // local runtime runs the branches one after another, each on
+                // its own copy of the variables; only the run bookkeeping
+                // (step results, executed order, last result) is merged back.
+                _ => {
+                    for t in &transitions {
+                        let mut branch = context.fork();
+                        self.apply_transition(t, &mut branch);
+                        self.execute_step(playbook, &t.step, &mut branch)?;
+                        context.absorb_outcome(branch);
                     }
                 }
-                apply_set(context, &t.set);
-                self.execute_step(playbook, &t.step, context)?;
             }
-            // No transition = branch termination (leaf step)
         }
 
         Ok(())
+    }
+
+    /// Apply a fired transition to the context its target runs in: target
+    /// `args` as plain keys (and `args.<key>`), then the arc's rendered `set`.
+    fn apply_transition(&self, t: &Transition, context: &mut ExecutionContext) {
+        if let Some(args) = &t.args {
+            let mut keys: Vec<&String> = args.keys().collect();
+            keys.sort();
+            for key in keys {
+                let value = json_to_text(&args[key]);
+                context.set_variable(format!("args.{}", key), value.clone());
+                context.set_variable(key.clone(), value);
+            }
+        }
+        apply_set(context, &t.set);
     }
 
     /// One execution of a step's body: CLI-only step `input`, then the tool
@@ -2244,6 +2282,30 @@ impl ExecutionContext {
             executed_steps: Vec::new(),
             last_result_step: None,
         }
+    }
+
+    /// A copy for one fan-out branch: its own variables, and the run
+    /// bookkeeping so far (so `executed_steps` keeps first-run order).
+    fn fork(&self) -> Self {
+        Self {
+            variables: self.variables.clone(),
+            step_results: self.step_results.clone(),
+            executed_steps: self.executed_steps.clone(),
+            last_result_step: self.last_result_step.clone(),
+        }
+    }
+
+    /// Take back a finished branch's run bookkeeping (results, executed
+    /// order, last result), but not its variables: what a branch bound stays
+    /// in that branch.
+    fn absorb_outcome(&mut self, branch: Self) {
+        for name in branch.executed_steps {
+            if !self.executed_steps.contains(&name) {
+                self.executed_steps.push(name);
+            }
+        }
+        self.step_results = branch.step_results;
+        self.last_result_step = branch.last_result_step;
     }
 
     /// Result of the most recently completed step, if any.
