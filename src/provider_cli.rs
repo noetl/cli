@@ -25,7 +25,7 @@
 //!   `Tool::Provider` step — the same builder the worker dispatch uses.
 
 use anyhow::{bail, Context, Result};
-use noetl_executor::playbook::{Playbook, Tool};
+use noetl_executor::playbook::Tool;
 use noetl_executor::tools_bridge::to_tools_config;
 use noetl_tools::context::ExecutionContext as ToolsExecutionContext;
 use noetl_tools::registry::{AuthConfig, AuthType, Tool as ToolsRegistryTool, ToolConfig};
@@ -416,12 +416,17 @@ async fn adopt(
 /// Parse a playbook and lift out its `kind: provider` steps.
 fn load_resources(path: &Path) -> Result<Vec<DeclaredResource>> {
     let content = std::fs::read_to_string(path).with_context(|| format!("reading playbook {}", path.display()))?;
-    let pb: Playbook =
-        serde_yaml::from_str(&content).with_context(|| format!("parsing playbook {}", path.display()))?;
+    // The same loader `noetl run --runtime local` uses (shared core parse +
+    // local transition shim); `provider` is a CLI-only kind it keeps.
+    let mut pb = crate::dsl::load_local(&content)
+        .map_err(|rej| anyhow::anyhow!("parsing playbook {}: {}", path.display(), rej))?;
     let mut out = Vec::new();
-    for step in pb.workflow {
-        if let Some(tool @ Tool::Provider { .. }) = step.tool {
-            out.push(DeclaredResource { step: step.step, tool });
+    for step in &pb.core.workflow {
+        if let Some(crate::dsl::LocalStepTool::Single(tool @ Tool::Provider { .. })) = pb.tools.remove(&step.step) {
+            out.push(DeclaredResource {
+                step: step.step.clone(),
+                tool,
+            });
         }
     }
     if out.is_empty() {

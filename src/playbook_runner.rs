@@ -1,46 +1,29 @@
 use anyhow::{Context, Result};
 #[cfg(feature = "duckdb-integration")]
 use duckdb::{params, Connection};
-// `Deserialize` / `Serialize` derive macros come in through the
-// `pub use noetl_executor::playbook::*` block below; no direct use
-// in this file after R-1.1 PR-2b's extraction.  The `rhai::*` /
-// `BufRead*` / `Arc` / `Mutex` imports left after R-1.1 PR-2c-3
-// (rhai deletion) and PR-2c-4 (shell deletion) are scrubbed below;
-// remaining tools still need them (PR-2c-5 onwards continues
-// trimming).
-#[allow(unused_imports)]
-use serde::{Deserialize, Serialize};
 use serde_yaml;
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(not(feature = "duckdb-integration"))]
+use std::path::Path;
+use std::path::PathBuf;
+
+use crate::dsl::{self, LocalPlaybook, LocalStepTool};
+use noetl_orchestrate_core::playbook::{NextSpec, Step};
+
 // ---------------------------------------------------------------------------
-// YAML playbook types (R-1.1 PR-2a, see Appendix H of the global hybrid
-// cloud blueprint).
+// Playbook model (plan issue #6, "one playbook language").
 // ---------------------------------------------------------------------------
 //
-// The Pydantic-like types that used to live here (Playbook, Executor,
-// Step, NextFormat, Tool, AuthConfig, SinkTarget, CmdsList, NextStep,
-// LoopConfig, RuntimeCapabilities, and their impls) moved to
-// `noetl-executor::playbook` so the same data model serves both the
-// CLI's local-mode runner and the worker's NATS-mode runner (R-1.3).
-//
-// Field accessors and trait derives are preserved verbatim; the only
-// difference is that types/fields that were private to this file are
-// now `pub` in the executor crate so the impl below can reach them
-// across the crate boundary.  No behaviour change.
-//
-// `#[allow(unused_imports)]` because some types (helpers used via
-// `#[serde(default = "..")]` attributes inside the executor crate, and
-// types not referenced by name in this file's impl block) get pulled in
-// for completeness.  R-1.1 PR-2b extracts the parser logic and most of
-// these become actively used; for now the allow keeps the re-export
-// glob clean and the impl below stable.
-#[allow(unused_imports)]
+// The structure of a playbook (steps, routing, loops, `set`) is the server's
+// model, `noetl_orchestrate_core::playbook`, parsed and validated by the
+// server's own parser through `crate::dsl::load_local`.  What only the local
+// runtime needs stays local: the typed tool configs (`Tool`, ...), the
+// deprecated `case:` types and the CLI-only `executor:` block, all in
+// `noetl_executor::playbook`.
 pub use noetl_executor::playbook::{
-    default_duckdb_path, default_method, default_profile, default_version, AuthConfig, CaseCondition, CmdsList,
-    Executor, ExecutorRequires, ExecutorSpec, LoopConfig, Metadata, NextArc, NextFormat, NextMode, NextRouterSpec,
-    NextStep, Playbook, RuntimeCapabilities, SinkFormat, SinkTarget, Step, StepSpec, ThenBlock, Tool, WhenCondition,
+    AuthConfig, CaseCondition, CmdsList, Executor, ExecutorRequires, ExecutorSpec, NextStep, RuntimeCapabilities,
+    SinkFormat, SinkTarget, ThenBlock, Tool, WhenCondition,
 };
 
 /// Structured outcome of a local playbook run.
@@ -72,6 +55,39 @@ pub struct RunOutcome {
     pub error: Option<String>,
 }
 
+/// Routing mode of a `next:` block (server: `evaluator::NextMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NextMode {
+    /// First matching transition wins (default).
+    #[default]
+    Exclusive,
+    /// Every matching transition fires.
+    Inclusive,
+}
+
+impl NextMode {
+    /// `inclusive` (any case) is inclusive; everything else is exclusive,
+    /// exactly like the server.
+    pub fn parse(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("inclusive") {
+            NextMode::Inclusive
+        } else {
+            NextMode::Exclusive
+        }
+    }
+}
+
+/// One transition that fired, ready to run.
+struct Transition {
+    step: String,
+    /// List-form target `args`: merged into the context as plain keys (no
+    /// rendering), like the server's `with_params`.
+    args: Option<HashMap<String, serde_json::Value>>,
+    /// Router-arc `set`, already rendered against the producing step's
+    /// context: `(key, value)` pairs, scope prefix still on the key.
+    set: Vec<(String, String)>,
+}
+
 pub struct PlaybookRunner {
     playbook_path: PathBuf,
     variables: HashMap<String, String>,
@@ -81,10 +97,9 @@ pub struct PlaybookRunner {
     /// When true, suppress all human-readable progress output (even
     /// stderr).  JSON output on stdout via `emit_json` is unaffected.
     quiet: bool,
-    /// When true, every load-time dialect warning (see
-    /// [`crate::local_dialect`]) is an error instead, raised before any step
-    /// runs.  `NOETL_LOCAL_STRICT=1` has the same effect.  Propagated to
-    /// sub-playbooks.
+    /// When true, every load-time dialect warning (see [`crate::dsl`]) is an
+    /// error instead, raised before any step runs.  `NOETL_LOCAL_STRICT=1`
+    /// has the same effect.  Propagated to sub-playbooks.
     strict: bool,
     /// When true, after `run()` completes the runner serialises a
     /// `RunOutcome` to stdout as JSON. Combined with `quiet=true` this
@@ -151,20 +166,32 @@ impl PlaybookRunner {
         self
     }
 
-    /// Load-time checks that run after the playbook deserializes and before
-    /// any step runs:
-    ///
-    /// 1. every step's `next:` must be a form the runner can route (a value it
-    ///    cannot interpret used to be dropped, ending the branch silently),
-    ///    and every target it names must be a step of this playbook;
-    /// 2. every case `then:` / `else:` route, at every depth, must route
-    ///    somewhere and must not ask for `pipe` ([`case_then_errors`]);
-    /// 3. dialect findings ([`crate::local_dialect::check`]) are printed as
-    ///    `warning[dialect]:` lines (unless `quiet`), or refused in strict mode.
-    fn check_dialect(&self, playbook: &Playbook, content: &str) -> Result<()> {
-        use crate::local_dialect;
+    pub fn with_emit_json(mut self, emit_json: bool) -> Self {
+        self.emit_json = emit_json;
+        self
+    }
 
-        let then_errors = case_then_errors(playbook);
+    /// Load the playbook through the shared core ([`crate::dsl::load_local`])
+    /// and apply the load-time checks, before any step runs:
+    ///
+    /// 1. the core parse and validation, the local transition shim and the
+    ///    local runtime's limits (all errors at once);
+    /// 2. every case `then:` must route somewhere and must not ask for `pipe`
+    ///    ([`case_then_errors`]);
+    /// 3. findings are printed as `warning[dialect]:` lines (unless `quiet`),
+    ///    or refused in strict mode.
+    fn load(&self, content: &str) -> Result<LocalPlaybook> {
+        use crate::local_dialect::{strict_from_env, ERROR_PREFIX, STRICT_ENV, WARNING_PREFIX};
+
+        let playbook = dsl::load_local(content).map_err(|rej| {
+            anyhow::anyhow!(
+                "{}: the playbook does not load: {}",
+                self.playbook_path.display(),
+                rej.to_string()
+            )
+        })?;
+
+        let then_errors = case_then_errors(&playbook);
         if !then_errors.is_empty() {
             let lines: Vec<String> = then_errors.iter().map(|e| format!("  {e}")).collect();
             anyhow::bail!(
@@ -175,99 +202,50 @@ impl PlaybookRunner {
             );
         }
 
-        let step_names: std::collections::HashSet<&str> = playbook.workflow.iter().map(|s| s.step.as_str()).collect();
-        for step in &playbook.workflow {
-            if let Some(next) = &step.next {
-                let next = NextFormat::parse(next).map_err(|why| {
-                    anyhow::anyhow!(
-                        "{}: step '{}' has a `next:` the local runtime cannot route: {}",
-                        self.playbook_path.display(),
-                        step.step,
-                        why
-                    )
-                })?;
-                // Every target must name a step, checked before any step runs
-                // (the server's parse-time `validate_next_refs`, same wording).
-                if let Some((target, where_)) = next.targets().into_iter().find(|(t, _)| !step_names.contains(t)) {
-                    anyhow::bail!(
-                        "{}: Step '{}' references unknown step '{}' in {}",
-                        self.playbook_path.display(),
-                        step.step,
-                        target,
-                        where_
-                    );
-                }
-            }
-        }
-
-        let raw: serde_yaml::Value = serde_yaml::from_str(content).unwrap_or(serde_yaml::Value::Null);
-        let findings = local_dialect::check(&raw);
+        let findings = &playbook.warnings;
         if findings.is_empty() {
-            return Ok(());
+            return Ok(playbook);
         }
-        if self.strict || local_dialect::strict_from_env() {
+        if self.strict || strict_from_env() {
             let lines: Vec<String> = findings.iter().map(|f| format!("  {f}")).collect();
             anyhow::bail!(
-                "{} {}: strict mode (--strict / {}=1) refuses {} construct(s) the local runtime ignores or the \
-                 server does not accept:\n{}",
-                local_dialect::ERROR_PREFIX,
+                "{} {}: strict mode (--strict / {}=1) refuses {} construct(s) the local runtime runs differently \
+                 or the server does not accept:\n{}",
+                ERROR_PREFIX,
                 self.playbook_path.display(),
-                local_dialect::STRICT_ENV,
+                STRICT_ENV,
                 findings.len(),
                 lines.join("\n")
             );
         }
         if !self.quiet {
-            for f in &findings {
-                eprintln!(
-                    "{} {}: {}",
-                    local_dialect::WARNING_PREFIX,
-                    self.playbook_path.display(),
-                    f
-                );
+            for f in findings {
+                eprintln!("{} {}: {}", WARNING_PREFIX, self.playbook_path.display(), f);
             }
         }
-        Ok(())
+        Ok(playbook)
     }
 
-    pub fn with_emit_json(mut self, emit_json: bool) -> Self {
-        self.emit_json = emit_json;
-        self
-    }
-
-    // NOTE: an earlier draft of this commit added a `say()` helper
-    // that gated all stderr prints on `!self.quiet`. Inlining the
-    // check at each call site turned out simpler (and avoided the
-    // dead-code warning when callers used `eprintln!` directly).
-    // Kept as a comment marker for future contributors who might
-    // re-introduce the helper.
-
-    /// Validate playbook requirements against local runtime capabilities
-    fn validate_capabilities(&self, playbook: &Playbook) -> Result<()> {
-        // R-1.1 PR-2b: validation logic extracted to
-        // noetl_executor::capabilities::validate_capabilities.  The
-        // pure function returns a ValidationReport; this CLI
-        // adapter formats the report against the CLI's playbook_path
-        // for human-readable error messages.
+    /// Validate the `executor:` block's requirements against the local
+    /// runtime's capabilities.
+    fn validate_capabilities(&self, playbook: &LocalPlaybook) -> Result<()> {
         use noetl_executor::capabilities::{validate_capabilities, ValidationError};
 
+        let name = playbook.core.name();
         let local_caps = RuntimeCapabilities::local();
-        let report = validate_capabilities(playbook, &local_caps)?;
+        let report = validate_capabilities(name, playbook.executor.as_ref(), &local_caps)?;
 
-        // CLI-side: warnings go to stderr.
         for warning in &report.warnings {
             eprintln!("Warning: {}", warning);
         }
 
-        // CLI-side: first error short-circuits with a formatted message
-        // (matches pre-extraction behaviour).
         if let Some(err) = report.errors.first() {
             match err {
                 ValidationError::IncompatibleProfile { required } => {
                     anyhow::bail!(
                         "Playbook '{}' requires {} runtime (executor.profile: {})\n\
                          Use: noetl run {} --runtime {}",
-                        playbook.metadata.name,
+                        name,
                         required,
                         required,
                         self.playbook_path.display(),
@@ -279,7 +257,7 @@ impl PlaybookRunner {
                         "Playbook '{}' requires tool '{}' which is not supported by local runtime.\n\
                          Supported tools: {:?}\n\
                          Consider using: noetl run {} --runtime distributed",
-                        playbook.metadata.name,
+                        name,
                         tool,
                         supported,
                         self.playbook_path.display(),
@@ -290,7 +268,7 @@ impl PlaybookRunner {
                         "Playbook '{}' requires feature '{}' which is not supported by local runtime.\n\
                          Supported features: {:?}\n\
                          Consider using: noetl run {} --runtime distributed",
-                        playbook.metadata.name,
+                        name,
                         feature,
                         supported,
                         self.playbook_path.display(),
@@ -308,27 +286,18 @@ impl PlaybookRunner {
         let started_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let started_instant = std::time::Instant::now();
 
-        // Load and parse playbook
-        let content = fs::read_to_string(&self.playbook_path).context("Failed to read playbook file")?;
-
-        let playbook = parse_playbook(&content, &self.playbook_path)?;
-
-        // Unroutable `next:` is an error; constructs this runtime ignores (or
-        // the server rejects) are warnings, or errors in strict mode.  Runs for
+        // Load, parse and validate with the shared core.  Runs for
         // sub-playbooks too: they go through this same `run()`.
-        self.check_dialect(&playbook, &content)?;
+        let content = fs::read_to_string(&self.playbook_path).context("Failed to read playbook file")?;
+        let playbook = self.load(&content)?;
 
         // Validate playbook against local runtime capabilities
         self.validate_capabilities(&playbook)?;
-        // Refuse, before any step runs, a step whose tool kind this runtime
-        // cannot execute. Until this check such steps were skipped with a
-        // stderr note and the run still ended `ok` (noetl/ai-meta#539 build
-        // plan item 2).
-        reject_unsupported_kinds(&playbook, &content, &self.playbook_path)?;
 
+        let name = playbook.core.name().to_string();
         if !self.quiet {
-            eprintln!("📋 Running playbook: {}", playbook.metadata.name);
-            eprintln!("   API Version: {}", playbook.api_version);
+            eprintln!("📋 Running playbook: {}", name);
+            eprintln!("   API Version: {}", playbook.core.api_version);
         }
 
         if let Some(executor) = &playbook.executor {
@@ -340,16 +309,20 @@ impl PlaybookRunner {
 
         // Initialize execution context with workload variables
         let mut context = ExecutionContext::new();
-        if let Some(workload) = &playbook.workload {
+        if let Some(serde_json::Value::Object(workload)) = &playbook.core.workload {
             for (key, value) in workload {
-                // Convert YAML value to plain string (not YAML formatted)
+                // Scalars as plain strings; nested values keep their
+                // historical YAML text form under `workload.<key>`, and their
+                // fields are also reachable as `workload.<key>.<field>`.
                 let value_str = match value {
-                    serde_yaml::Value::String(s) => s.clone(),
-                    serde_yaml::Value::Number(n) => n.to_string(),
-                    serde_yaml::Value::Bool(b) => b.to_string(),
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Number(n) => n.to_string(),
+                    serde_json::Value::Bool(b) => b.to_string(),
                     other => serde_yaml::to_string(other)?.trim().to_string(),
                 };
-                context.set_variable(format!("workload.{}", key), value_str);
+                let k = format!("workload.{}", key);
+                context.bind_children(&k, value, 0);
+                context.set_variable(k, value_str);
             }
         }
 
@@ -368,51 +341,18 @@ impl PlaybookRunner {
             context.set_variable(var_key, value.clone());
         }
 
-        // Determine starting step using canonical rules:
-        // 1. Command-line target overrides everything
-        // 2. executor.spec.entry_step if configured
-        // 3. Default: workflow[0].step (first step in workflow array)
-        let starting_step = if let Some(target) = &self.target {
-            target.clone()
-        } else if let Some(executor) = &playbook.executor {
-            if let Some(spec) = &executor.spec {
-                if let Some(entry) = &spec.entry_step {
-                    entry.clone()
-                } else {
-                    // Default to first workflow step
-                    playbook
-                        .workflow
-                        .first()
-                        .map(|s| s.step.clone())
-                        .unwrap_or_else(|| "start".to_string())
-                }
-            } else {
-                // Default to first workflow step
-                playbook
-                    .workflow
-                    .first()
-                    .map(|s| s.step.clone())
-                    .unwrap_or_else(|| "start".to_string())
-            }
-        } else {
-            // Default to first workflow step
-            playbook
-                .workflow
-                .first()
-                .map(|s| s.step.clone())
-                .unwrap_or_else(|| "start".to_string())
-        };
+        // Entry step: --target > a step named `start` >
+        // executor.spec.entry_step > workflow[0].
+        let starting_step = playbook
+            .entry_step(self.target.as_deref())
+            .unwrap_or_else(|| "start".to_string());
 
         if self.target.is_some() && !self.quiet {
             eprintln!("🎯 Target: {}", starting_step);
         }
 
         // Track final_step for post-quiescence execution
-        let final_step = playbook
-            .executor
-            .as_ref()
-            .and_then(|e| e.spec.as_ref())
-            .and_then(|s| s.final_step.clone());
+        let final_step = playbook.final_step();
 
         // Execute workflow starting from the entry step
         self.execute_step(&playbook, &starting_step, &mut context)?;
@@ -452,7 +392,7 @@ impl PlaybookRunner {
 
         let outcome = RunOutcome {
             status: "ok".to_string(),
-            playbook_name: playbook.metadata.name.clone(),
+            playbook_name: name,
             playbook_path: self.playbook_path.display().to_string(),
             started_at,
             completed_at,
@@ -485,12 +425,11 @@ impl PlaybookRunner {
         Ok(outcome)
     }
 
-    fn execute_step(&self, playbook: &Playbook, step_name: &str, context: &mut ExecutionContext) -> Result<()> {
+    fn execute_step(&self, playbook: &LocalPlaybook, step_name: &str, context: &mut ExecutionContext) -> Result<()> {
         // Find the step
         let step = playbook
-            .workflow
-            .iter()
-            .find(|s| s.step == step_name)
+            .core
+            .get_step(step_name)
             .context(format!("Step '{}' not found", step_name))?;
 
         // Terminal "end" step - no-op for backwards compatibility
@@ -499,7 +438,7 @@ impl PlaybookRunner {
         }
 
         // Evaluate step.when enablement guard (canonical v2)
-        if let Some(when_guard) = &step.when_guard {
+        if let Some(when_guard) = &step.when {
             // Render template first, then evaluate
             let rendered_guard = self.render_template(when_guard, context)?;
             let is_enabled = self.evaluate_condition(&rendered_guard, context)?;
@@ -524,8 +463,83 @@ impl PlaybookRunner {
             }
         }
 
-        // DSL v2: Process step.input and merge into context as input.* variables
-        if let Some(input_map) = &step.input {
+        // Run the step body: once, or once per loop item.
+        let step_result: Option<String> = match &step.r#loop {
+            None => self.run_step_body(playbook, step, context)?,
+            Some(lp) => self.run_loop(playbook, step, lp, context)?,
+        };
+        if let Some(result_json) = &step_result {
+            context.set_step_result(step_name.to_string(), result_json.clone());
+        }
+
+        // Step `vars` (deprecated; the server ignores it, the local runtime
+        // still applies it during the transition window): the result is
+        // available as `result` for JSON path access.
+        if let Some(vars) = &step.vars {
+            let result_json: Option<serde_json::Value> =
+                step_result.as_ref().and_then(|s| serde_json::from_str(s).ok());
+            let mut keys: Vec<&String> = vars.keys().collect();
+            keys.sort();
+            for key in keys {
+                let template = json_template(&vars[key]);
+                // Handle result.* JSON path expressions
+                let value = if template.contains("result.") || template.contains("result[") {
+                    self.render_template_with_result(&template, context, result_json.as_ref())?
+                } else {
+                    self.render_template(&template, context)?
+                };
+                context.set_variable(format!("vars.{}", key), value);
+            }
+        }
+
+        // Step `set` (server semantics): values rendered against the
+        // completing step's context, with the step's result as `output`
+        // (and `result`), then written with the scope prefix stripped.
+        if let Some(set_vars) = &step.set_vars {
+            let rendered = self.render_set(set_vars, step_result.as_deref(), context)?;
+            apply_set(context, &rendered);
+        }
+
+        // Deprecated `case:` blocks (evaluated before `next`).
+        let mut case_matched = false;
+        if let Some(cases) = playbook.cases.get(step_name) {
+            case_matched = self.route_cases(playbook, step_name, cases, context)?;
+        }
+
+        // Execute next steps only if no case matched or no case defined
+        if !case_matched {
+            let transitions = self.evaluate_next(step, context)?;
+            if transitions.len() > 1 && self.verbose {
+                let names: Vec<&str> = transitions.iter().map(|t| t.step.as_str()).collect();
+                eprintln!("   ⚡ Fan-out to {} steps: {:?}", names.len(), names);
+            }
+            // Branches run one after the other in one context (the local
+            // runtime is sequential); every arc's `set` was rendered against
+            // this step's context before the first branch ran.
+            for t in transitions {
+                if let Some(args) = &t.args {
+                    let mut keys: Vec<&String> = args.keys().collect();
+                    keys.sort();
+                    for key in keys {
+                        let value = json_to_text(&args[key]);
+                        context.set_variable(format!("args.{}", key), value.clone());
+                        context.set_variable(key.clone(), value);
+                    }
+                }
+                apply_set(context, &t.set);
+                self.execute_step(playbook, &t.step, context)?;
+            }
+            // No transition = branch termination (leaf step)
+        }
+
+        Ok(())
+    }
+
+    /// One execution of a step's body: CLI-only step `input`, then the tool
+    /// (one tool, or a pipeline).
+    fn run_step_body(&self, playbook: &LocalPlaybook, step: &Step, context: &mut ExecutionContext) -> Result<Option<String>> {
+        // CLI-only step-level `input:` -> `input.*` variables.
+        if let Some(input_map) = playbook.step_input.get(&step.step) {
             for (key, value_yaml) in input_map {
                 let template = match value_yaml {
                     serde_yaml::Value::String(s) => s.clone(),
@@ -534,186 +548,411 @@ impl PlaybookRunner {
                     other => serde_yaml::to_string(other)?.trim().to_string(),
                 };
                 let value = self.render_template(&template, context)?;
+                let key = key.as_str().map(str::to_string).unwrap_or_else(|| format!("{key:?}"));
                 context.set_variable(format!("input.{}", key), value);
             }
         }
 
-        // Execute the tool and capture result
-        let step_result: Option<String> = if let Some(tool) = &step.tool {
-            let result = self.execute_tool(tool, context)?;
+        match playbook.tools.get(&step.step) {
+            None => Ok(None),
+            Some(LocalStepTool::Single(tool)) => self.execute_tool(tool, context),
+            Some(LocalStepTool::Pipeline(tasks)) => self.run_pipeline(&step.step, tasks, context),
+        }
+    }
 
-            // Store step result for reference in templates
-            if let Some(result_json) = &result {
-                context.set_step_result(step_name.to_string(), result_json.clone());
+    /// A `loop:` step (server semantics, sequential): the body runs once per
+    /// item with the iterator bound as `<iterator>` and `iter.<iterator>`,
+    /// and the position as `iter._index` / `_index` and `iter._total` /
+    /// `_total`.  The step's result is the list of per-iteration results, in
+    /// order (`null` for an iteration without a result).  `mode: parallel`
+    /// runs the same way, in order (a load-time finding says so); `cursor` is
+    /// refused at load time.
+    fn run_loop(
+        &self,
+        playbook: &LocalPlaybook,
+        step: &Step,
+        lp: &noetl_orchestrate_core::playbook::Loop,
+        context: &mut ExecutionContext,
+    ) -> Result<Option<String>> {
+        let in_expr = lp
+            .in_expr
+            .as_deref()
+            .with_context(|| format!("loop step '{}': `in:` is required", step.step))?;
+        let items = self.loop_items(&step.step, in_expr, context)?;
+        let total = items.len();
+        if self.verbose {
+            eprintln!("   🔁 Loop over {} item(s) as `{}`", total, lp.iterator);
+        }
+        let mut results = Vec::with_capacity(total);
+        for (index, item) in items.iter().enumerate() {
+            let mut saved = Saved::default();
+            let bind = |ctx: &mut ExecutionContext, saved: &mut Saved, key: &str, v: &serde_json::Value| {
+                ctx.bind_tracked(key, v, saved);
+            };
+            bind(context, &mut saved, &lp.iterator, item);
+            bind(context, &mut saved, &format!("iter.{}", lp.iterator), item);
+            for (k, v) in [("_index", index), ("_total", total)] {
+                let v = serde_json::json!(v);
+                bind(context, &mut saved, k, &v);
+                bind(context, &mut saved, &format!("iter.{k}"), &v);
             }
-            result
-        } else {
-            None
-        };
+            let outcome = self.run_step_body(playbook, step, context);
+            context.restore(saved);
+            let r = outcome.with_context(|| format!("loop step '{}': iteration {}", step.step, index))?;
+            results.push(match r {
+                Some(s) => serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s)),
+                None => serde_json::Value::Null,
+            });
+        }
+        Ok(Some(serde_json::Value::Array(results).to_string()))
+    }
 
-        // Handle vars extraction - make result available as "result" for JSON path access
-        if let Some(vars) = &step.vars {
-            // Parse step result as JSON for path access
-            let result_json: Option<serde_json::Value> =
-                step_result.as_ref().and_then(|s| serde_json::from_str(s).ok());
-
-            for (key, template) in vars {
-                // Handle result.* JSON path expressions
-                let value = if template.contains("result.") || template.contains("result[") {
-                    self.render_template_with_result(template, context, result_json.as_ref())?
+    /// The items of a loop's `in:` expression, mirroring the server's
+    /// `ConditionEvaluator::evaluate_loop`: a list as-is, a map as
+    /// `[{key, value}, ...]`, a number `n` as `0..n`, a string that is not
+    /// JSON split on commas and newlines; `null` / a boolean / an unresolved
+    /// reference is an error.
+    fn loop_items(&self, step_name: &str, in_expr: &str, context: &ExecutionContext) -> Result<Vec<serde_json::Value>> {
+        let rendered = self.render_template(in_expr, context)?;
+        let text = rendered.trim();
+        // A literal inside braces (`{{ [1, 2] }}`) is not a variable the
+        // renderer knows, so it comes back untouched: read the literal.
+        let text = match text.strip_prefix("{{").and_then(|t| t.strip_suffix("}}")) {
+            Some(inner) => {
+                let inner = inner.trim();
+                if inner.starts_with('[') || inner.starts_with('{') || inner.parse::<f64>().is_ok() {
+                    inner
                 } else {
-                    self.render_template(template, context)?
-                };
-                context.set_variable(format!("vars.{}", key), value);
+                    anyhow::bail!(
+                        "loop step '{step_name}': Loop expression '{in_expr}' references `{inner}`, which is not \
+                         defined (the local runtime renders `in:` with its own template engine)"
+                    );
+                }
             }
+            None => text,
+        };
+        if text.contains("{{") {
+            anyhow::bail!("loop step '{step_name}': Loop expression '{in_expr}' did not resolve (got `{text}`)");
         }
+        let value: serde_json::Value = match serde_json::from_str(text) {
+            Ok(v) => v,
+            Err(_) => match serde_yaml::from_str::<serde_yaml::Value>(text) {
+                Ok(y @ (serde_yaml::Value::Sequence(_) | serde_yaml::Value::Mapping(_))) => {
+                    serde_json::to_value(y).unwrap_or(serde_json::Value::String(text.to_string()))
+                }
+                _ => serde_json::Value::String(text.to_string()),
+            },
+        };
+        match value {
+            serde_json::Value::Array(a) => Ok(a),
+            serde_json::Value::Object(m) => Ok(m
+                .into_iter()
+                .map(|(k, v)| serde_json::json!({"key": k, "value": v}))
+                .collect()),
+            serde_json::Value::String(s) => Ok(s
+                .split([',', '\n'])
+                .map(|i| i.trim())
+                .filter(|i| !i.is_empty())
+                .map(|i| serde_json::Value::String(i.to_string()))
+                .collect()),
+            serde_json::Value::Number(n) => Ok((0..n.as_u64().unwrap_or(0)).map(|i| serde_json::json!(i)).collect()),
+            other => anyhow::bail!(
+                "loop step '{step_name}': Loop expression '{in_expr}' did not evaluate to an iterable (got {})",
+                if other.is_null() { "null" } else { "boolean" }
+            ),
+        }
+    }
 
-        // Handle case conditions (evaluate before next)
-        let mut case_matched = false;
-        if let Some(cases) = &step.case {
+    /// A tool pipeline (`tool: [...]`), like the worker's `task_sequence`:
+    /// tasks run in order; each task's result is visible to the later ones as
+    /// `{{ <label> }}` / `{{ <label>.<field> }}`; a task's `set:` (rendered
+    /// with its result as `output`) is visible to the later tasks.  Neither
+    /// outlives the step.  The step's result is `{<label>: <result>, ...}`.
+    fn run_pipeline(&self, step_name: &str, tasks: &[dsl::PipelineTask], context: &mut ExecutionContext) -> Result<Option<String>> {
+        let mut labeled = serde_json::Map::new();
+        let mut saved = Saved::default();
+        let mut outcome: Result<()> = Ok(());
+        for task in tasks {
             if self.verbose {
-                eprintln!("   Evaluating {} case conditions...", cases.len());
+                eprintln!("   ▸ task {}", task.label);
             }
-            for case in cases {
-                let (condition_result, condition_display) = match &case.when {
-                    WhenCondition::Rhai { rhai } => {
-                        // Evaluate Rhai expression
-                        let result = self.evaluate_rhai_condition(rhai, context)?;
-                        (
-                            result,
-                            format!("rhai: {}...", rhai.chars().take(40).collect::<String>()),
-                        )
+            let r = match self.execute_tool(&task.tool, context) {
+                Ok(r) => r,
+                Err(e) => {
+                    outcome = Err(e.context(format!("step '{}': pipeline task '{}'", step_name, task.label)));
+                    break;
+                }
+            };
+            let value = match r {
+                Some(s) => serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s)),
+                None => serde_json::Value::Null,
+            };
+            labeled.insert(task.label.clone(), value.clone());
+            context.bind_tracked(&task.label, &value, &mut saved);
+            if let Some(set) = &task.set {
+                let set: HashMap<String, serde_json::Value> = set
+                    .iter()
+                    .filter_map(|(k, v)| Some((k.as_str()?.to_string(), serde_json::to_value(v).ok()?)))
+                    .collect();
+                let text = value.to_string();
+                match self.render_set(&set, Some(&text), context) {
+                    Ok(rendered) => {
+                        for (k, v) in rendered {
+                            context.bind_str_tracked(&k, &v, &mut saved);
+                        }
                     }
-                    WhenCondition::Simple { when } => {
-                        // Render template first, then evaluate condition
-                        let rendered_condition = self.render_template(when, context)?;
-                        let result = self.evaluate_condition(&rendered_condition, context)?;
-                        (result, when.clone())
+                    Err(e) => {
+                        outcome = Err(e);
+                        break;
+                    }
+                }
+            }
+        }
+        context.restore(saved);
+        outcome?;
+        Ok(Some(serde_json::Value::Object(labeled).to_string()))
+    }
+
+    /// Render a `set:` block: each value is a template (or a structure of
+    /// templates) rendered against the context, with `result` / `output`
+    /// bound to the producing result.  Returns `(key, rendered)` pairs in key
+    /// order; the scope prefix stays on the key.
+    fn render_set(
+        &self,
+        set_vars: &HashMap<String, serde_json::Value>,
+        result: Option<&str>,
+        context: &mut ExecutionContext,
+    ) -> Result<Vec<(String, String)>> {
+        let result_json: Option<serde_json::Value> =
+            result.map(|s| serde_json::from_str(s).unwrap_or_else(|_| serde_json::Value::String(s.to_string())));
+        let mut saved = Saved::default();
+        if let Some(out) = &result_json {
+            context.bind_tracked("output", out, &mut saved);
+            if out.is_object() && out.get("data").is_none() {
+                context.bind_tracked("output.data", out, &mut saved);
+            }
+        }
+        let mut keys: Vec<&String> = set_vars.keys().collect();
+        keys.sort();
+        let mut out = Vec::with_capacity(keys.len());
+        let mut failure = None;
+        for key in keys {
+            match self.render_json_value(&set_vars[key], context, result_json.as_ref()) {
+                Ok(v) => out.push((key.clone(), json_to_text(&v))),
+                Err(e) => {
+                    failure = Some(e.context(format!("set: cannot render `{key}`")));
+                    break;
+                }
+            }
+        }
+        context.restore(saved);
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
+    }
+
+    /// Render every string leaf of a JSON value.
+    fn render_json_value(
+        &self,
+        value: &serde_json::Value,
+        context: &ExecutionContext,
+        result: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        Ok(match value {
+            serde_json::Value::String(s) => serde_json::Value::String(self.render_template_with_result(s, context, result)?),
+            serde_json::Value::Array(a) => serde_json::Value::Array(
+                a.iter()
+                    .map(|v| self.render_json_value(v, context, result))
+                    .collect::<Result<_>>()?,
+            ),
+            serde_json::Value::Object(m) => {
+                let mut o = serde_json::Map::new();
+                for (k, v) in m {
+                    o.insert(k.clone(), self.render_json_value(v, context, result)?);
+                }
+                serde_json::Value::Object(o)
+            }
+            other => other.clone(),
+        })
+    }
+
+    /// Evaluate a step's `next:` with the server's rules
+    /// (`evaluator::evaluate_next_transitions`):
+    /// - `next: name` / `next: [a, b]`: every name fires;
+    /// - `next: [{step, when, args}]`: mode from `step.spec.next_mode`;
+    ///   `args` are merged into the target's context as plain keys;
+    /// - `next: {spec: {mode}, arcs: [{step, when, set}]}`: mode from the
+    ///   router's `spec.mode`, else `step.spec.next_mode`; `set` is rendered
+    ///   against this step's context and applied before the target runs.
+    ///
+    /// Exclusive: the first match wins.  Inclusive: every match fires.
+    fn evaluate_next(&self, step: &Step, context: &mut ExecutionContext) -> Result<Vec<Transition>> {
+        let step_mode = step
+            .spec
+            .as_ref()
+            .and_then(|s| s.next_mode.as_deref())
+            .map(NextMode::parse)
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        match &step.next {
+            None => {}
+            Some(NextSpec::Single(name)) => out.push(Transition {
+                step: name.clone(),
+                args: None,
+                set: Vec::new(),
+            }),
+            Some(NextSpec::List(names)) => {
+                for name in names {
+                    out.push(Transition {
+                        step: name.clone(),
+                        args: None,
+                        set: Vec::new(),
+                    });
+                }
+            }
+            Some(NextSpec::Targets(targets)) => {
+                for t in targets {
+                    if self.transition_fires(&t.step, t.when.as_deref(), context)? {
+                        out.push(Transition {
+                            step: t.step.clone(),
+                            args: t.args.clone(),
+                            set: Vec::new(),
+                        });
+                        if step_mode == NextMode::Exclusive {
+                            break;
+                        }
+                    }
+                }
+            }
+            Some(NextSpec::Router(router)) => {
+                let mode = router
+                    .spec
+                    .as_ref()
+                    .and_then(|s| s.mode.as_deref())
+                    .map(NextMode::parse)
+                    .unwrap_or(step_mode);
+                for arc in &router.arcs {
+                    if self.transition_fires(&arc.step, arc.when.as_deref(), context)? {
+                        let set = match &arc.set_vars {
+                            Some(s) => self.render_set(s, None, context)?,
+                            None => Vec::new(),
+                        };
+                        out.push(Transition {
+                            step: arc.step.clone(),
+                            args: None,
+                            set,
+                        });
+                        if mode == NextMode::Exclusive {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if out.is_empty() && step.next.is_some() && self.verbose {
+            eprintln!("   ⏹️  Branch terminated (no matching transition)");
+        }
+        Ok(out)
+    }
+
+    fn transition_fires(&self, target: &str, when: Option<&str>, context: &ExecutionContext) -> Result<bool> {
+        let fires = match when {
+            Some(condition) => {
+                let rendered = self.render_template(condition, context)?;
+                self.evaluate_condition(&rendered, context)?
+            }
+            None => true,
+        };
+        if self.verbose {
+            match (fires, when) {
+                (true, Some(c)) => eprintln!("   ✓ Route matched: {} ({})", target, c),
+                (true, None) => eprintln!("   ✓ Route: {} (default)", target),
+                (false, Some(c)) => eprintln!("   ✗ Route skipped: {} ({})", target, c),
+                (false, None) => {}
+            }
+        }
+        Ok(fires)
+    }
+
+    /// Deprecated `case:` blocks.  Returns whether a case matched (a matched
+    /// case suppresses the step's own `next:`).
+    fn route_cases(
+        &self,
+        playbook: &LocalPlaybook,
+        step_name: &str,
+        cases: &[CaseCondition],
+        context: &mut ExecutionContext,
+    ) -> Result<bool> {
+        let mut case_matched = false;
+        if self.verbose {
+            eprintln!("   Evaluating {} case conditions...", cases.len());
+        }
+        for case in cases {
+            let (condition_result, condition_display) = match &case.when {
+                WhenCondition::Rhai { rhai } => {
+                    let result = self.evaluate_rhai_condition(rhai, context)?;
+                    (
+                        result,
+                        format!("rhai: {}...", rhai.chars().take(40).collect::<String>()),
+                    )
+                }
+                WhenCondition::Simple { when } => {
+                    let rendered_condition = self.render_template(when, context)?;
+                    let result = self.evaluate_condition(&rendered_condition, context)?;
+                    (result, when.clone())
+                }
+            };
+
+            if self.verbose && !condition_result {
+                eprintln!("   ✗ {}", condition_display);
+            }
+
+            if condition_result {
+                case_matched = true;
+                if self.verbose {
+                    eprintln!("   ✓ Condition matched: {}", condition_display);
+                }
+
+                // Route the matched case.  The shape was checked when the
+                // playbook loaded (typed `ThenBlock`, then
+                // `case_then_errors`): non-empty, no `pipe`.
+                let routes = match &case.then {
+                    ThenBlock::List(steps) => steps.as_slice(),
+                    ThenBlock::Single(single) => {
+                        if single.pipe.is_some() {
+                            anyhow::bail!(
+                                "step '{}': case `then: {{pipe: ...}}` needs the distributed runtime",
+                                step_name
+                            );
+                        }
+                        single.next.as_slice()
                     }
                 };
-
-                if self.verbose && !condition_result {
-                    eprintln!("   ✗ {}", condition_display);
+                self.execute_case_routes(playbook, routes, context, NextMode::Exclusive)?;
+                break;
+            } else if let Some(else_steps) = &case.else_steps {
+                if self.verbose {
+                    eprintln!("   ✗ Condition not matched, executing else branch");
                 }
-
-                if condition_result {
-                    case_matched = true;
-                    if self.verbose {
-                        eprintln!("   ✓ Condition matched: {}", condition_display);
-                    }
-
-                    // Route the matched case.  The shape was checked when the
-                    // playbook loaded (typed `ThenBlock`, then
-                    // `case_then_errors`): non-empty, no `pipe`.
-                    let routes = match &case.then {
-                        ThenBlock::List(steps) => steps.as_slice(),
-                        ThenBlock::Single(single) => {
-                            if single.pipe.is_some() {
-                                anyhow::bail!(
-                                    "step '{}': case `then: {{pipe: ...}}` needs the distributed runtime",
-                                    step_name
-                                );
-                            }
-                            single.next.as_slice()
-                        }
-                    };
-                    self.execute_next_steps(playbook, routes, context)?;
-                    break;
-                } else if let Some(else_steps) = &case.else_steps {
-                    if self.verbose {
-                        eprintln!("   ✗ Condition not matched, executing else branch");
-                    }
-                    self.execute_next_steps(playbook, else_steps, context)?;
-                    break;
-                }
+                self.execute_case_routes(playbook, else_steps, context, NextMode::Exclusive)?;
+                break;
             }
         }
-
-        // Execute next steps only if no case matched or no case defined
-        if !case_matched {
-            if let Some(next_value) = &step.next {
-                // Parse next as the v10 router, the legacy array, or bare step
-                // names.  `check_dialect` already refused an unroutable value
-                // at load time; the error here only guards a direct caller.
-                let next_format = NextFormat::parse(next_value)
-                    .map_err(|why| anyhow::anyhow!("step '{}': cannot route `next:`: {}", step_name, why))?;
-                match next_format {
-                    NextFormat::Steps(names) => {
-                        // Bare names are unconditional transitions to every
-                        // name (server: NextSpec::Single/List, whatever the
-                        // next_mode).  Locally they take exactly the path of
-                        // an inclusive list of `{step: name}` targets: one
-                        // after another, in the same context, and a step
-                        // reached twice (a diamond) runs twice.  The server
-                        // runs branches in parallel and de-duplicates; that
-                        // parity is plan issue #6 PR 4 (shared core).
-                        let targets: Vec<NextStep> = names
-                            .into_iter()
-                            .map(|step| NextStep::Canonical {
-                                step,
-                                when_condition: None,
-                                args: None,
-                            })
-                            .collect();
-                        self.execute_next_steps_with_mode(playbook, &targets, context, &NextMode::Inclusive)?;
-                    }
-                    NextFormat::Router { spec, arcs } => {
-                        // V10 router format: get mode from router.spec
-                        let next_mode = spec
-                            .as_ref()
-                            .and_then(|s| s.mode.as_ref())
-                            .map(|m| {
-                                if m == "inclusive" {
-                                    NextMode::Inclusive
-                                } else {
-                                    NextMode::Exclusive
-                                }
-                            })
-                            .unwrap_or(NextMode::Exclusive);
-
-                        self.execute_router_arcs(playbook, &arcs, context, &next_mode)?;
-                    }
-                    NextFormat::Array(next_steps) => {
-                        // Legacy array format: get next_mode from step spec
-                        let next_mode = step
-                            .spec
-                            .as_ref()
-                            .and_then(|s| s.next_mode.clone())
-                            .unwrap_or(NextMode::Exclusive);
-
-                        self.execute_next_steps_with_mode(playbook, &next_steps, context, &next_mode)?;
-                    }
-                }
-            }
-            // No next section = branch termination (leaf step)
-        }
-
-        Ok(())
+        Ok(case_matched)
     }
 
-    /// Execute next steps with canonical routing semantics
-    /// next_mode: exclusive (first match) or inclusive (all matches)
-    fn execute_next_steps(
+    /// Routes inside a deprecated `case:` block (`then:` / `else:`), with the
+    /// legacy route forms they allow.
+    fn execute_case_routes(
         &self,
-        playbook: &Playbook,
+        playbook: &LocalPlaybook,
         next_steps: &[NextStep],
         context: &mut ExecutionContext,
+        next_mode: NextMode,
     ) -> Result<()> {
-        self.execute_next_steps_with_mode(playbook, next_steps, context, &NextMode::Exclusive)
-    }
+        let mut matched: Vec<(String, Option<HashMap<String, serde_yaml::Value>>)> = Vec::new();
 
-    /// Execute next steps with specified routing mode
-    fn execute_next_steps_with_mode(
-        &self,
-        playbook: &Playbook,
-        next_steps: &[NextStep],
-        context: &mut ExecutionContext,
-        next_mode: &NextMode,
-    ) -> Result<()> {
-        let mut matched_steps: Vec<String> = Vec::new();
-        let mut matched_args: Vec<Option<HashMap<String, serde_yaml::Value>>> = Vec::new();
-
-        // Evaluate conditions and collect matching steps
         for next in next_steps {
             match next {
                 NextStep::Canonical {
@@ -721,167 +960,45 @@ impl PlaybookRunner {
                     when_condition,
                     args,
                 } => {
-                    // Canonical v2 format: evaluate when condition if present
-                    let matches = if let Some(condition) = when_condition {
-                        let rendered = self.render_template(condition, context)?;
-                        self.evaluate_condition(&rendered, context)?
-                    } else {
-                        // No when condition = always matches (default arc)
-                        true
-                    };
-
-                    if matches {
-                        if self.verbose {
-                            if let Some(cond) = when_condition {
-                                eprintln!("   ✓ Route matched: {} ({})", step, cond);
-                            } else {
-                                eprintln!("   ✓ Route: {} (default)", step);
-                            }
-                        }
-
-                        matched_steps.push(step.clone());
-                        matched_args.push(args.clone());
-
-                        // In exclusive mode, stop at first match
-                        if matches!(next_mode, NextMode::Exclusive) {
+                    if self.transition_fires(step, when_condition.as_deref(), context)? {
+                        matched.push((step.clone(), args.clone()));
+                        if next_mode == NextMode::Exclusive {
                             break;
-                        }
-                    } else if self.verbose {
-                        if let Some(cond) = when_condition {
-                            eprintln!("   ✗ Route skipped: {} ({})", step, cond);
                         }
                     }
                 }
                 NextStep::Conditional { when, then } => {
-                    // Legacy conditional format
                     if let Some(condition) = when {
                         let rendered = self.render_template(condition, context)?;
                         if self.evaluate_condition(&rendered, context)? {
-                            self.execute_next_steps_with_mode(playbook, then, context, next_mode)?;
-                            if matches!(next_mode, NextMode::Exclusive) {
+                            self.execute_case_routes(playbook, then, context, next_mode)?;
+                            if next_mode == NextMode::Exclusive {
                                 return Ok(());
                             }
                         }
                     }
                 }
                 NextStep::NextAction { next } => {
-                    // Legacy { next: [...] } format
-                    self.execute_next_steps_with_mode(playbook, next, context, next_mode)?;
+                    self.execute_case_routes(playbook, next, context, next_mode)?;
                     return Ok(());
                 }
             }
         }
 
-        // Branch termination: no matches = branch ends
-        if matched_steps.is_empty() {
-            if self.verbose && !next_steps.is_empty() {
-                eprintln!("   ⏹️  Branch terminated (no matching routes)");
-            }
-            return Ok(());
-        }
-
-        // Log fan-out in inclusive mode
-        if matches!(next_mode, NextMode::Inclusive) && matched_steps.len() > 1 && self.verbose {
-            eprintln!("   ⚡ Fan-out to {} steps: {:?}", matched_steps.len(), matched_steps);
-        }
-
-        // Execute matched steps
-        for (i, step_name) in matched_steps.iter().enumerate() {
-            // Apply args to context if present
-            if let Some(Some(args)) = matched_args.get(i) {
+        for (step_name, args) in matched {
+            if let Some(args) = args {
                 for (key, value) in args {
                     let value_str = match value {
                         serde_yaml::Value::String(s) => s.clone(),
                         serde_yaml::Value::Number(n) => n.to_string(),
                         serde_yaml::Value::Bool(b) => b.to_string(),
-                        other => serde_yaml::to_string(other)?.trim().to_string(),
+                        other => serde_yaml::to_string(&other)?.trim().to_string(),
                     };
                     context.set_variable(format!("args.{}", key), value_str);
                 }
             }
-
-            self.execute_step(playbook, step_name, context)?;
+            self.execute_step(playbook, &step_name, context)?;
         }
-
-        Ok(())
-    }
-
-    /// Execute v10 router arcs with specified routing mode
-    fn execute_router_arcs(
-        &self,
-        playbook: &Playbook,
-        arcs: &[NextArc],
-        context: &mut ExecutionContext,
-        next_mode: &NextMode,
-    ) -> Result<()> {
-        let mut matched_steps: Vec<String> = Vec::new();
-        let mut matched_args: Vec<Option<HashMap<String, serde_yaml::Value>>> = Vec::new();
-
-        // Evaluate conditions and collect matching arcs
-        for arc in arcs {
-            // Evaluate when condition if present
-            let matches = if let Some(condition) = &arc.when_condition {
-                let rendered = self.render_template(condition, context)?;
-                self.evaluate_condition(&rendered, context)?
-            } else {
-                // No when condition = always matches (default arc)
-                true
-            };
-
-            if matches {
-                if self.verbose {
-                    if let Some(cond) = &arc.when_condition {
-                        eprintln!("   ✓ Arc matched: {} ({})", arc.step, cond);
-                    } else {
-                        eprintln!("   ✓ Arc: {} (default)", arc.step);
-                    }
-                }
-
-                matched_steps.push(arc.step.clone());
-                matched_args.push(arc.args.clone());
-
-                // In exclusive mode, stop at first match
-                if matches!(next_mode, NextMode::Exclusive) {
-                    break;
-                }
-            } else if self.verbose {
-                if let Some(cond) = &arc.when_condition {
-                    eprintln!("   ✗ Arc skipped: {} ({})", arc.step, cond);
-                }
-            }
-        }
-
-        // Branch termination: no matches = branch ends
-        if matched_steps.is_empty() {
-            if self.verbose && !arcs.is_empty() {
-                eprintln!("   ⏹️  Branch terminated (no matching arcs)");
-            }
-            return Ok(());
-        }
-
-        // Log fan-out in inclusive mode
-        if matches!(next_mode, NextMode::Inclusive) && matched_steps.len() > 1 && self.verbose {
-            eprintln!("   ⚡ Fan-out to {} steps: {:?}", matched_steps.len(), matched_steps);
-        }
-
-        // Execute matched steps
-        for (i, step_name) in matched_steps.iter().enumerate() {
-            // Apply args to context if present
-            if let Some(Some(args)) = matched_args.get(i) {
-                for (key, value) in args {
-                    let value_str = match value {
-                        serde_yaml::Value::String(s) => s.clone(),
-                        serde_yaml::Value::Number(n) => n.to_string(),
-                        serde_yaml::Value::Bool(b) => b.to_string(),
-                        other => serde_yaml::to_string(other)?.trim().to_string(),
-                    };
-                    context.set_variable(format!("args.{}", key), value_str);
-                }
-            }
-
-            self.execute_step(playbook, step_name, context)?;
-        }
-
         Ok(())
     }
 
@@ -1921,52 +2038,6 @@ fn refuse_remote_reference(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Kinds that parse as [`Tool::Unsupported`] on purpose: they do nothing, so
-/// skipping them IS running them.
-const NOOP_KINDS: &[&str] = &["noop"];
-
-/// For the error message only. The check itself asks the [`Tool`] enum, so this
-/// list cannot make a kind pass or fail.
-const LOCAL_KINDS_FOR_MESSAGE: &str = "shell, http, playbook, duckdb, auth, sink, rhai, provider, agent, mcp, noop";
-
-/// Deserialize a playbook, naming WHERE a parse error is.
-///
-/// serde_yaml alone reports a line and column; wrapping it with
-/// `serde_path_to_error` adds the document path (`workflow[3].case[0]`) and,
-/// when the path is inside a step, that step's name read back from the raw
-/// document (the typed step never got built).
-fn parse_playbook(content: &str, path: &Path) -> Result<Playbook> {
-    let deserializer = serde_yaml::Deserializer::from_str(content);
-    serde_path_to_error::deserialize(deserializer).map_err(|err| {
-        let at = err.path().to_string();
-        let step = step_name_at(content, err.path());
-        let inner = err.into_inner();
-        let location = match (at.as_str(), step) {
-            (".", _) => String::new(),
-            (at, Some(step)) => format!(" at {at} (step '{step}')"),
-            (at, None) => format!(" at {at}"),
-        };
-        anyhow::anyhow!(inner).context(format!("Failed to parse playbook YAML {}{}", path.display(), location))
-    })
-}
-
-/// The `step:` name of the workflow entry a parse-error path points into.
-fn step_name_at(content: &str, at: &serde_path_to_error::Path) -> Option<String> {
-    use serde_path_to_error::Segment;
-    let mut segments = at.iter();
-    match (segments.next(), segments.next()) {
-        (Some(Segment::Map { key }), Some(Segment::Seq { index })) if key == "workflow" => {
-            let raw: serde_yaml::Value = serde_yaml::from_str(content).ok()?;
-            raw.get("workflow")?
-                .get(*index)?
-                .get("step")?
-                .as_str()
-                .map(str::to_string)
-        }
-        _ => None,
-    }
-}
-
 /// Problems in case `then:` / `else:` blocks the local runtime cannot run, one
 /// message per problem (not per block), each naming the step, the case index
 /// and the path of the route inside it.
@@ -1982,7 +2053,7 @@ fn step_name_at(content: &str, at: &serde_path_to_error::Path) -> Option<String>
 ///   reading requires `when`; this is the backstop);
 /// - `pipe` needs the distributed runtime, and skipping it while reporting the
 ///   run as `ok` would hide work that never happened.
-pub(crate) fn case_then_errors(playbook: &Playbook) -> Vec<String> {
+pub(crate) fn case_then_errors(playbook: &LocalPlaybook) -> Vec<String> {
     const EMPTY: &str = "an empty list routes nowhere; list at least one route";
 
     fn route(route: &NextStep, at: &str, errors: &mut Vec<String>) {
@@ -2008,8 +2079,11 @@ pub(crate) fn case_then_errors(playbook: &Playbook) -> Vec<String> {
     }
 
     let mut errors = Vec::new();
-    for step in &playbook.workflow {
-        for (i, case) in step.case.iter().flatten().enumerate() {
+    for step in &playbook.core.workflow {
+        let Some(cases) = playbook.cases.get(&step.step) else {
+            continue;
+        };
+        for (i, case) in cases.iter().enumerate() {
             let at = format!("step '{}': case[{i}]", step.step);
             match &case.then {
                 ThenBlock::List(list) => routes(list, &format!("{at}.then"), &mut errors),
@@ -2035,80 +2109,40 @@ pub(crate) fn case_then_errors(playbook: &Playbook) -> Vec<String> {
     errors
 }
 
-/// Fail when any workflow step uses a tool kind the local runtime cannot run.
-///
-/// The [`Tool`] enum decides: a step whose tool deserialized to
-/// [`Tool::Unsupported`] (`#[serde(other)]`) has a kind no local arm handles.
-/// Its kind name is read back from the raw document, by step index, because
-/// `serde(other)` drops it. Every offending step is listed, not just the first,
-/// so one run shows everything a playbook would need to move to a cluster.
-fn reject_unsupported_kinds(playbook: &Playbook, content: &str, path: &Path) -> Result<()> {
-    let raw: serde_yaml::Value = serde_yaml::from_str(content).unwrap_or(serde_yaml::Value::Null);
-    let raw_steps = raw.get("workflow").and_then(|w| w.as_sequence());
-    let offending: Vec<(String, String)> = playbook
-        .workflow
-        .iter()
-        .enumerate()
-        .filter(|(_, step)| matches!(step.tool, Some(Tool::Unsupported)))
-        .map(|(i, step)| {
-            let kind = raw_steps
-                .and_then(|s| s.get(i))
-                .and_then(|s| s.get("tool"))
-                .and_then(|t| t.get("kind"))
-                .and_then(|k| k.as_str())
-                .unwrap_or("<missing>")
-                .to_string();
-            (step.step.clone(), kind)
-        })
-        .filter(|(_, kind)| !NOOP_KINDS.contains(&kind.as_str()))
-        .chain(playbook.workflow.iter().filter_map(|step| match &step.tool {
-            // `server: mcp/<path>` with no endpoint names a catalog `kind: Mcp`
-            // resource, which only the cluster can resolve. Refuse it here
-            // rather than fail mid-run, unless an endpoint env var covers it.
-            Some(Tool::Mcp {
-                endpoint: None,
-                server: Some(server),
-                ..
-            }) if server.starts_with("mcp/") && !mcp_endpoint_env_set(server) => {
-                Some((step.step.clone(), format!("mcp` with catalog server `{server}")))
-            }
-            _ => None,
-        }))
-        .collect();
-    if offending.is_empty() {
-        return Ok(());
+/// Apply rendered `set:` mutations with the server's scope rule
+/// (`state::apply_set_mutations`): `ctx.x`, `iter.x` and `step.x` write the
+/// bare key `x`; any other key (bare, or dotted with another prefix) is
+/// written as-is.  The value is also bound as `ctx.<bare>`, because the
+/// server's templates see the whole context as `ctx` (`{{ ctx.x }}`).
+fn apply_set(context: &mut ExecutionContext, rendered: &[(String, String)]) {
+    for (key, value) in rendered {
+        let bare = match key.split_once('.') {
+            Some(("ctx" | "iter" | "step", bare)) => bare.to_string(),
+            _ => key.clone(),
+        };
+        context.bind_str(&format!("ctx.{bare}"), value);
+        context.bind_str(&bare, value);
     }
-    let lines: Vec<String> = offending
-        .iter()
-        .map(|(step, kind)| format!("  step `{step}`: kind `{kind}`"))
-        .collect();
-    anyhow::bail!(
-        "Playbook '{}' uses tool kinds the local runtime cannot run:\n{}\n\
-         Local tool kinds: {}.\n\
-         Run it on a cluster instead: noetl run {} --runtime distributed",
-        playbook.metadata.name,
-        lines.join("\n"),
-        LOCAL_KINDS_FOR_MESSAGE,
-        path.display(),
-    )
 }
 
-/// Is an endpoint for this MCP server name set in the environment (the same
-/// lookup noetl-tools' `McpTool` performs)?
-fn mcp_endpoint_env_set(server: &str) -> bool {
-    let slug: String = server
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() {
-                c.to_ascii_uppercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    [format!("NOETL_MCP_{slug}_ENDPOINT"), "NOETL_MCP_URL".to_string()]
-        .iter()
-        .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+/// A template string from a YAML/JSON value: strings as-is, anything else as
+/// JSON text.
+fn json_template(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// The text the local runtime's string context holds for a JSON value.
+fn json_to_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// Break `{{` in a value that came from model output so the sub-playbook's
@@ -2159,6 +2193,28 @@ fn child_result(outcome: &RunOutcome, result_step: Option<&str>) -> Result<Optio
     }
 }
 
+/// Variables a scoped binding replaced, to put back afterwards (`None`: the
+/// key did not exist).
+#[derive(Default)]
+struct Saved(Vec<(String, Option<String>)>);
+
+/// How deep [`ExecutionContext::bind_children`] descends into a JSON object.
+const BIND_DEPTH: usize = 4;
+
+/// The keys [`ExecutionContext::bind_children`] writes for `value`.
+fn child_keys(key: &str, value: &serde_json::Value, depth: usize, out: &mut Vec<String>) {
+    if depth >= BIND_DEPTH {
+        return;
+    }
+    if let serde_json::Value::Object(map) = value {
+        for (k, v) in map {
+            let child = format!("{key}.{k}");
+            out.push(child.clone());
+            child_keys(&child, v, depth + 1, out);
+        }
+    }
+}
+
 struct ExecutionContext {
     variables: HashMap<String, String>,
     step_results: HashMap<String, String>,
@@ -2194,6 +2250,78 @@ impl ExecutionContext {
         self.variables.insert(key, value);
     }
 
+    /// Bind `key` to a JSON value: the key holds its text, and an object's
+    /// fields are also bound as `key.<field>` (recursively, a few levels), so
+    /// the string templates can reach `{{ item.id }}` the way the server's
+    /// Jinja context does.
+    fn bind(&mut self, key: &str, value: &serde_json::Value) {
+        self.variables.insert(key.to_string(), json_to_text(value));
+        self.bind_children(key, value, 0);
+    }
+
+    /// Bind only an object's fields as `key.<field>`.
+    fn bind_children(&mut self, key: &str, value: &serde_json::Value, depth: usize) {
+        if depth >= BIND_DEPTH {
+            return;
+        }
+        if let serde_json::Value::Object(map) = value {
+            for (k, v) in map {
+                let child = format!("{key}.{k}");
+                self.variables.insert(child.clone(), json_to_text(v));
+                self.bind_children(&child, v, depth + 1);
+            }
+        }
+    }
+
+    /// Bind `key` to rendered text; text holding a JSON object also binds its
+    /// fields.
+    fn bind_str(&mut self, key: &str, text: &str) {
+        self.variables.insert(key.to_string(), text.to_string());
+        if text.trim_start().starts_with('{') {
+            if let Ok(v @ serde_json::Value::Object(_)) = serde_json::from_str::<serde_json::Value>(text) {
+                self.bind_children(key, &v, 0);
+            }
+        }
+    }
+
+    /// [`Self::bind`], remembering what it replaced in `saved`.
+    fn bind_tracked(&mut self, key: &str, value: &serde_json::Value, saved: &mut Saved) {
+        let mut keys = vec![key.to_string()];
+        child_keys(key, value, 0, &mut keys);
+        self.remember(keys, saved);
+        self.bind(key, value);
+    }
+
+    /// [`Self::bind_str`], remembering what it replaced in `saved`.
+    fn bind_str_tracked(&mut self, key: &str, text: &str, saved: &mut Saved) {
+        let mut keys = vec![key.to_string()];
+        if let Ok(v @ serde_json::Value::Object(_)) = serde_json::from_str::<serde_json::Value>(text) {
+            child_keys(key, &v, 0, &mut keys);
+        }
+        self.remember(keys, saved);
+        self.bind_str(key, text);
+    }
+
+    /// Save the current value of each key not saved yet.
+    fn remember(&self, keys: Vec<String>, saved: &mut Saved) {
+        for k in keys {
+            if !saved.0.iter().any(|(s, _)| s == &k) {
+                let old = self.variables.get(&k).cloned();
+                saved.0.push((k, old));
+            }
+        }
+    }
+
+    /// Put back what a scoped binding replaced.
+    fn restore(&mut self, saved: Saved) {
+        for (k, old) in saved.0.into_iter().rev() {
+            match old {
+                Some(v) => self.variables.insert(k, v),
+                None => self.variables.remove(&k),
+            };
+        }
+    }
+
     fn set_step_result(&mut self, step_name: String, result: String) {
         // Track the first-time execution of this step. set_step_result
         // is called per-step at most once in normal flow; if it gets
@@ -2201,6 +2329,21 @@ impl ExecutionContext {
         // first occurrence for the outcome's executed_steps order.
         if !self.executed_steps.iter().any(|s| s == &step_name) {
             self.executed_steps.push(step_name.clone());
+        }
+        // A JSON object result's fields are reachable as `<step>.<field>`
+        // (the server's `{{ step_name.field }}`); `<step>.result` stays the
+        // whole result.
+        if result.trim_start().starts_with('{') {
+            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&result) {
+                for (k, v) in &map {
+                    if k == "result" {
+                        continue;
+                    }
+                    let key = format!("{step_name}.{k}");
+                    self.variables.insert(key.clone(), json_to_text(v));
+                    self.bind_children(&key, v, 1);
+                }
+            }
         }
         self.step_results.insert(step_name.clone(), result.clone());
         self.last_result_step = Some(step_name.clone());
@@ -2332,162 +2475,51 @@ mod tests {
     }
 
     #[test]
-    fn test_next_mode_default() {
-        // NextMode should default to Exclusive
-        let mode = NextMode::default();
-        assert!(matches!(mode, NextMode::Exclusive));
+    fn next_mode_parses_like_the_server() {
+        assert_eq!(NextMode::default(), NextMode::Exclusive);
+        assert_eq!(NextMode::parse("inclusive"), NextMode::Inclusive);
+        assert_eq!(NextMode::parse("INCLUSIVE"), NextMode::Inclusive);
+        assert_eq!(NextMode::parse("exclusive"), NextMode::Exclusive);
+        assert_eq!(NextMode::parse("anything"), NextMode::Exclusive);
     }
 
     #[test]
-    fn test_executor_spec_parsing() {
-        let yaml = r#"
-            entry_step: "custom_start"
-            final_step: "cleanup"
-            no_next_is_error: true
-        "#;
-
-        let spec: ExecutorSpec = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(spec.entry_step, Some("custom_start".to_string()));
-        assert_eq!(spec.final_step, Some("cleanup".to_string()));
-        assert_eq!(spec.no_next_is_error, Some(true));
-    }
-
-    #[test]
-    fn test_step_spec_parsing() {
-        let yaml = r#"
-            next_mode: inclusive
-        "#;
-
-        let spec: StepSpec = serde_yaml::from_str(yaml).unwrap();
-        assert!(matches!(spec.next_mode, Some(NextMode::Inclusive)));
-    }
-
-    #[test]
-    fn test_canonical_next_step_parsing() {
-        let yaml = r#"
-            step: process_data
-            when: "{{ workload.enabled }}"
-        "#;
-
-        let next: NextStep = serde_yaml::from_str(yaml).unwrap();
-        match next {
-            NextStep::Canonical {
-                step, when_condition, ..
-            } => {
-                assert_eq!(step, "process_data");
-                assert_eq!(when_condition, Some("{{ workload.enabled }}".to_string()));
-            }
-            _ => panic!("Expected Canonical variant"),
+    fn set_scopes_strip_ctx_iter_step_only() {
+        let mut ctx = ExecutionContext::new();
+        apply_set(
+            &mut ctx,
+            &[
+                ("ctx.a".into(), "1".into()),
+                ("iter.b".into(), "2".into()),
+                ("step.c".into(), "3".into()),
+                ("d".into(), "4".into()),
+                ("other.e".into(), "5".into()),
+            ],
+        );
+        for (k, v) in [("a", "1"), ("b", "2"), ("c", "3"), ("d", "4"), ("other.e", "5"), ("ctx.a", "1")] {
+            assert_eq!(ctx.variables.get(k).map(String::as_str), Some(v), "{k}");
         }
+        assert!(!ctx.variables.contains_key("e"), "an unknown scope is not stripped");
     }
 
     #[test]
-    fn test_canonical_next_step_with_args() {
-        let yaml = r#"
-            step: transform
-            when: "{{ vars.ready }}"
-            args:
-              source: input.json
-              target: output.json
-        "#;
-
-        let next: NextStep = serde_yaml::from_str(yaml).unwrap();
-        match next {
-            NextStep::Canonical {
-                step,
-                when_condition,
-                args,
-            } => {
-                assert_eq!(step, "transform");
-                assert_eq!(when_condition, Some("{{ vars.ready }}".to_string()));
-                assert!(args.is_some());
-                let args = args.unwrap();
-                assert!(args.contains_key("source"));
-                assert!(args.contains_key("target"));
-            }
-            _ => panic!("Expected Canonical variant"),
-        }
+    fn scoped_bindings_are_restored() {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_variable("item".into(), "outer".into());
+        let mut saved = Saved::default();
+        ctx.bind_tracked("item", &serde_json::json!({"id": 7}), &mut saved);
+        assert_eq!(ctx.variables["item.id"], "7");
+        ctx.restore(saved);
+        assert_eq!(ctx.variables["item"], "outer");
+        assert!(!ctx.variables.contains_key("item.id"));
     }
 
     #[test]
-    fn test_step_with_when_guard_parsing() {
-        let yaml = r#"
-            step: conditional_step
-            when: "{{ workload.enabled == 'true' }}"
-            desc: A step that only runs when enabled
-            tool:
-              kind: shell
-              cmds:
-                - echo "running"
-        "#;
-
-        let step: Step = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(step.step, "conditional_step");
-        assert_eq!(step.when_guard, Some("{{ workload.enabled == 'true' }}".to_string()));
-        assert!(step.desc.is_some());
-    }
-
-    #[test]
-    fn test_playbook_entry_step_resolution() {
-        let yaml = r#"
-            apiVersion: noetl.io/v2
-            kind: Playbook
-            metadata:
-              name: test_entry
-            workflow:
-              - step: first_step
-                desc: First step in workflow
-                tool:
-                  kind: shell
-                  cmds:
-                    - echo "first"
-              - step: second_step
-                desc: Second step
-                tool:
-                  kind: shell
-                  cmds:
-                    - echo "second"
-        "#;
-
-        let playbook: Playbook = serde_yaml::from_str(yaml).unwrap();
-
-        // Default entry should be workflow[0]
-        let entry = playbook.workflow.first().map(|s| s.step.clone());
-        assert_eq!(entry, Some("first_step".to_string()));
-    }
-
-    #[test]
-    fn test_playbook_with_executor_entry_step() {
-        let yaml = r#"
-            apiVersion: noetl.io/v2
-            kind: Playbook
-            metadata:
-              name: test_entry_override
-            executor:
-              profile: local
-              spec:
-                entry_step: custom_entry
-            workflow:
-              - step: first_step
-                tool:
-                  kind: shell
-                  cmds:
-                    - echo "first"
-              - step: custom_entry
-                tool:
-                  kind: shell
-                  cmds:
-                    - echo "custom entry"
-        "#;
-
-        let playbook: Playbook = serde_yaml::from_str(yaml).unwrap();
-
-        // Entry should be from executor.spec.entry_step
-        let entry = playbook
-            .executor
-            .as_ref()
-            .and_then(|e| e.spec.as_ref())
-            .and_then(|s| s.entry_step.clone());
-        assert_eq!(entry, Some("custom_entry".to_string()));
+    fn object_results_expose_their_fields() {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("check".into(), r#"{"ok": true, "result": "x", "n": {"m": 1}}"#.into());
+        assert_eq!(ctx.variables["check.ok"], "true");
+        assert_eq!(ctx.variables["check.n.m"], "1");
+        assert!(ctx.variables["check.result"].starts_with('{'), "<step>.result stays the whole result");
     }
 }

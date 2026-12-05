@@ -1,11 +1,14 @@
-//! The local runtime stops ignoring things silently (plan issue #6, PR 1).
+//! The local runtime stops ignoring things silently (plan issue #6, PR 1;
+//! updated for the shared core parser, PR 4).
 //!
 //! - A bare `next: name` (and `next: [a, b]`) routes, as on the server.
-//! - A `next:` the server rejects too is a load-time error naming the step.
-//! - `loop`, step `set`, arc `set`, router-arc `args`, `case`, step `vars` and
-//!   server-valid but odd router shapes each print one `warning[dialect]:`
-//!   line naming the step, suppressed by quiet (`--json`), and refused before
-//!   any step runs in strict mode (`--strict` or `NOETL_LOCAL_STRICT=1`).
+//! - A `next:` the grammar does not accept is a load-time error naming the step.
+//! - Constructs the server ignores or rejects (router-arc `args`, `case`, step
+//!   `vars`) each print one `warning[dialect]:` line naming the step,
+//!   suppressed by quiet (`--json`), and refused before any step runs in strict
+//!   mode (`--strict` or `NOETL_LOCAL_STRICT=1`).  `loop` and step / arc `set`
+//!   are no longer findings: the local runtime runs them with server semantics
+//!   (tests/dialect_parity_local.rs).
 //!
 //! Warnings are asserted on the real binary's stderr; routing and errors run
 //! in-process.
@@ -135,19 +138,7 @@ fn each_warning_fires_once_with_its_step_name() {
 
     let lines = dialect_lines(&stderr);
     let expected = [
-        ("start", "step `set` is ignored by the local runtime"),
-        (
-            "start",
-            "`args` on the router arc 'looped' works locally, but the server ignores args on router arcs",
-        ),
-        (
-            "start",
-            "`set` on the router arc 'looped' is ignored by the local runtime (the server applies it)",
-        ),
-        (
-            "looped",
-            "`loop` is not executed by the local runtime yet; the step runs once",
-        ),
+        ("start", "next.arcs[0].args is ignored. Use 'set:' on the arc"),
         ("looped", "step `vars` is ignored by the server; use `set`"),
         (
             "looped",
@@ -198,8 +189,8 @@ fn strict_env_refuses_before_any_step_runs() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
     assert!(stderr.contains("error[dialect]:"), "{stderr}");
-    assert!(stderr.contains("refuses 6 construct(s)"), "{stderr}");
-    assert!(stderr.contains("step 'looped': `loop` is not executed"), "{stderr}");
+    assert!(stderr.contains("refuses 3 construct(s)"), "{stderr}");
+    assert!(stderr.contains("step 'looped': `case:` is rejected"), "{stderr}");
     assert!(
         !dir.join("STARTED").exists(),
         "the first step ran before the strict check"
@@ -233,7 +224,7 @@ fn strict_builder_refuses_in_process_even_when_quiet() {
         .expect_err("strict mode refuses the playbook");
     let msg = format!("{err:#}");
     assert!(msg.contains("error[dialect]:"), "{msg}");
-    assert!(msg.contains("step 'start': step `set` is ignored"), "{msg}");
+    assert!(msg.contains("step 'start': next.arcs[0].args is ignored"), "{msg}");
     assert!(!dir.join("STARTED").exists());
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -243,7 +234,7 @@ fn sub_playbook_findings_are_reported_against_the_child() {
     let dir = scratch("child");
     let child = dir.join("child.yaml");
     let mut child_yaml = header("dialect_child", &dir);
-    child_yaml.push_str("  - step: start\n    loop:\n      in: \"{{ workload.items }}\"\n      iterator: it\n");
+    child_yaml.push_str("  - step: start\n    vars:\n      v: x\n");
     child_yaml.push_str(&touch("CHILD"));
     std::fs::write(&child, child_yaml).unwrap();
 
@@ -261,7 +252,7 @@ fn sub_playbook_findings_are_reported_against_the_child() {
     let lines = dialect_lines(&stderr);
     assert_eq!(lines.len(), 1, "{stderr}");
     assert!(lines[0].contains(&child.display().to_string()), "{}", lines[0]);
-    assert!(lines[0].contains("step 'start': `loop`"), "{}", lines[0]);
+    assert!(lines[0].contains("step 'start': step `vars`"), "{}", lines[0]);
     assert!(dir.join("CHILD").exists());
 
     // Strict mode reaches the child too.
@@ -464,7 +455,7 @@ async fn malformed_next_is_a_load_time_error_naming_the_step() {
             .expect_err("malformed next must not load");
         let msg = format!("{err:#}");
         assert!(msg.contains("step 'start'"), "{case}: {msg}");
-        assert!(msg.contains("cannot route"), "{case}: {msg}");
+        assert!(msg.contains("is not a form the playbook grammar accepts"), "{case}: {msg}");
         assert!(
             !dir.join("STARTED").exists(),
             "{case}: a step ran before the load-time error"

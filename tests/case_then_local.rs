@@ -452,10 +452,12 @@ async fn malformed_then_is_a_parse_error_at_its_path() {
         let dir = scratch(case);
         let pb = playbook_with_bad_then(&dir, then_yaml);
         let msg = run_err(pb.clone());
-        assert!(msg.contains("Failed to parse playbook YAML"), "{case}: {msg}");
+        // The shared loader (plan issue #6) names the file, the document
+        // path and the step.
+        assert!(msg.contains("the playbook does not load"), "{case}: {msg}");
         assert!(msg.contains(&pb.display().to_string()), "{case}: {msg}");
         assert!(msg.contains("workflow[1].case[1]"), "{case}: no path in: {msg}");
-        assert!(msg.contains("(step 'route')"), "{case}: no step name in: {msg}");
+        assert!(msg.contains("step 'route'"), "{case}: no step name in: {msg}");
         assert!(msg.contains(needle), "{case}: missing `{needle}` in: {msg}");
         assert!(
             !dir.join("STARTED").exists(),

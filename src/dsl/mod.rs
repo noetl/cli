@@ -100,10 +100,14 @@ pub struct Finding {
 
 impl fmt::Display for Finding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Core messages already start with `Step '<name>':`; print them with
+        // the CLI's lowercase `step '<name>':` so every line reads the same.
+        if let Some(rest) = self.message.strip_prefix("Step '") {
+            return write!(f, "step '{rest}");
+        }
         match &self.step {
-            // Core messages already start with `Step '<name>':`.
-            Some(step) if !self.message.starts_with("Step '") => write!(f, "step '{}': {}", step, self.message),
-            _ => write!(f, "{}", self.message),
+            Some(step) => write!(f, "step '{}': {}", step, self.message),
+            None => write!(f, "{}", self.message),
         }
     }
 }
