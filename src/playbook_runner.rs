@@ -1787,18 +1787,26 @@ impl PlaybookRunner {
                     eprintln!("   HTTP {} {}", method, rendered_url);
                 }
 
+                // Keys are rendered too, as by the server's command builder
+                // (core `TemplateRenderer::render_value`).
                 let mut rendered_headers = HashMap::with_capacity(headers.len());
                 for (k, v) in headers {
-                    rendered_headers.insert(k.clone(), self.render_template(v, context)?);
+                    rendered_headers.insert(self.render_template(k, context)?, self.render_template(v, context)?);
                 }
                 let mut rendered_params = HashMap::with_capacity(params.len());
                 for (k, v) in params {
-                    rendered_params.insert(k.clone(), self.render_template(v, context)?);
+                    rendered_params.insert(self.render_template(k, context)?, self.render_template(v, context)?);
                 }
-                // A structured body (object / array / scalar) has each string
-                // leaf rendered once; a string body is rendered as before.
+                // The body renders like the server's (review r10 #3): keys
+                // rendered, each string leaf rendered once and typed
+                // (`"{{ count }}"` bound to 3 is the number 3, `"true"` a
+                // boolean, a JSON container text the container).
                 let rendered_body = match body {
-                    Some(b) => Some(self.render_json_leaves(b, context)?),
+                    Some(b) => Some(noetl_executor::template::render_value(
+                        b,
+                        &context.variables,
+                        &context.step_results,
+                    )?),
                     None => None,
                 };
 
@@ -2295,11 +2303,11 @@ impl PlaybookRunner {
                         None => None,
                     },
                     tools: match tools {
-                        Some(t) => Some(self.render_yaml_value(t, context)?),
+                        Some(t) => Some(self.render_yaml_typed(t, context)?),
                         None => None,
                     },
                     auth: match auth {
-                        Some(a) => Some(self.render_yaml_value(a, context)?),
+                        Some(a) => Some(self.render_yaml_typed(a, context)?),
                         None => None,
                     },
                     claude_bin: match claude_bin {
@@ -2329,19 +2337,19 @@ impl PlaybookRunner {
                     },
                     prompt_cache: *prompt_cache,
                     mcp_servers: match mcp_servers {
-                        Some(v) => Some(self.render_yaml_value(v, context)?),
+                        Some(v) => Some(self.render_yaml_typed(v, context)?),
                         None => None,
                     },
                     agents: match agents {
-                        Some(v) => Some(self.render_yaml_value(v, context)?),
+                        Some(v) => Some(self.render_yaml_typed(v, context)?),
                         None => None,
                     },
                     remote: match remote {
-                        Some(v) => Some(self.render_yaml_value(v, context)?),
+                        Some(v) => Some(self.render_yaml_typed(v, context)?),
                         None => None,
                     },
                     input: match input {
-                        Some(v) => Some(self.render_yaml_value(v, context)?),
+                        Some(v) => Some(self.render_yaml_typed(v, context)?),
                         None => None,
                     },
                 };
@@ -2416,7 +2424,7 @@ impl PlaybookRunner {
                     v.as_ref().map(|s| self.render_template(s, context)).transpose()
                 };
                 let yaml = |v: &Option<serde_yaml::Value>| -> Result<Option<serde_yaml::Value>> {
-                    v.as_ref().map(|y| self.render_yaml_value(y, context)).transpose()
+                    v.as_ref().map(|y| self.render_yaml_typed(y, context)).transpose()
                 };
                 let rendered_tool = Tool::Mcp {
                     endpoint: opt(endpoint)?,
@@ -2569,6 +2577,19 @@ impl PlaybookRunner {
         }
     }
 
+    /// Render a structured block of a server tool kind (`agent`, `mcp`) the
+    /// way the server's command builder does (core
+    /// `TemplateRenderer::render_value`, review r10 #3): keys rendered, string
+    /// leaves rendered once and typed.  A block that is not JSON-shaped (a
+    /// tagged value, a complex key) keeps [`Self::render_yaml_value`].
+    fn render_yaml_typed(&self, value: &serde_yaml::Value, context: &ExecutionContext) -> Result<serde_yaml::Value> {
+        let Ok(json) = serde_json::to_value(value) else {
+            return self.render_yaml_value(value, context);
+        };
+        let rendered = noetl_executor::template::render_value(&json, &context.variables, &context.step_results)?;
+        Ok(serde_yaml::to_value(rendered)?)
+    }
+
     // R-1.1 PR-2c-3: the rhai_to_json_string / json_to_rhai forwarders
     // that lived here were used only by execute_rhai_script (now
     // deleted) and rhai_http_request (now deleted), so they came out
@@ -2694,27 +2715,6 @@ impl PlaybookRunner {
     fn render_template(&self, template: &str, context: &ExecutionContext) -> Result<String> {
         // R-1.1 PR-2b: body extracted to noetl_executor::template.
         noetl_executor::template::render_template(template, &context.variables, &context.step_results)
-    }
-
-    /// Render every string leaf of a JSON value once (keys and non-string
-    /// scalars are kept as written).
-    fn render_json_leaves(&self, value: &serde_json::Value, context: &ExecutionContext) -> Result<serde_json::Value> {
-        use serde_json::Value as J;
-        Ok(match value {
-            J::String(s) => J::String(self.render_template(s, context)?),
-            J::Array(items) => J::Array(
-                items
-                    .iter()
-                    .map(|v| self.render_json_leaves(v, context))
-                    .collect::<Result<_>>()?,
-            ),
-            J::Object(map) => J::Object(
-                map.iter()
-                    .map(|(k, v)| Ok((k.clone(), self.render_json_leaves(v, context)?)))
-                    .collect::<Result<_>>()?,
-            ),
-            other => other.clone(),
-        })
     }
 
     /// Render template with access to JSON result via result.path notation
