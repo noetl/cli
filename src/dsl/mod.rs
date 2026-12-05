@@ -19,7 +19,9 @@
 //!    - the top-level `executor:` block (CLI-only: `profile`, `requires`,
 //!      `spec.entry_step`, `spec.final_step`) goes to
 //!      [`LocalPlaybook::executor`];
-//!    - step-level `input:` (CLI-only) goes to [`LocalPlaybook::step_input`];
+//!    - step-level `input:` (CLI-only, deprecated alias of step `args:`;
+//!      removed in CLI 9.0.0) goes to [`LocalPlaybook::step_input`] and, when
+//!      the step has no `args`, is handed to the tool like step `args`;
 //!    - a step without `tool:` is treated as `kind: noop` (deprecated);
 //!    - a workflow without a step named `start` gets a synthetic noop `start`
 //!      that routes to the entry step, only so the core validator accepts the
@@ -30,10 +32,11 @@
 //!      they stay CLI-only. The core sees a `noop` placeholder; the full
 //!      config is kept in [`LocalPlaybook::tools`].
 //!
-//!    Step `args:` (canonical) stays in the document and, as on the server,
-//!    becomes the tool's own input when the tool sets none ([`bind_step_args`];
-//!    a finding where no tool reads it). Step `input:` is not an alias of it:
-//!    it binds `input.<key>` template variables, which `args` never did.
+//!    Step `args:` (canonical) stays in the document and, as on the worker,
+//!    becomes the tool's own `args` / input when the tool sets none, for every
+//!    kind but `container` ([`bind_step_args`]; a finding where the tool does
+//!    not read it). During the window step `input:` also binds `input.<key>`
+//!    template variables, which `args` never did.
 //!
 //!    Step `vars:` is left in the document: the core parses and ignores it
 //!    (server semantics) and the local runtime still applies it during the
@@ -416,22 +419,30 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                 }
             }
 
-            // input: (CLI-only, step level)
+            // input: (CLI-only, step level): a deprecated alias of step
+            // `args` (the tool's input). During the window it still binds
+            // `input.<key>` template variables too, so nothing breaks.
+            let mut input_alias: Option<Value> = None;
             if let Some(input) = map.remove("input") {
                 changed = true;
                 match input {
                     Value::Null => {}
                     Value::Mapping(m) => {
                         warnings.push(Finding {
-                            rule: RULE_CLI_ONLY,
+                            rule: RULE_DEPRECATED,
                             step: Some(label.clone()),
                             path: format!("{path}.input"),
-                            message: "step-level `input` is applied by the local runtime only; the server ignores \
-                                      it. It binds `input.<key>` template variables for the step, which step \
-                                      `args` does not do (step `args` is the tool's input). Put inputs on the tool \
-                                      (`tool: {input: ...}`) or write variables with `set`"
-                                .to_string(),
+                            message: format!(
+                                "step-level `input:` is a deprecated alias of step `args:` and the server ignores \
+                                 it; rename it to `args:`. Locally it is handed to the tool like step `args` (when \
+                                 the step has no `args`), and it still binds `input.<key>` template variables; \
+                                 templates should read the values another way (a tool input, or `set`). \
+                                 Deprecated: it {REMOVAL}"
+                            ),
                         });
+                        if !map.contains_key("args") {
+                            input_alias = Some(Value::Mapping(m.clone()));
+                        }
                         step_input.insert(label.clone(), m);
                     }
                     other => errors.push(format!(
@@ -505,11 +516,17 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                 }
             }
 
-            // step args: the tool's input, with the server's semantics
+            // step args (or the deprecated step `input` alias): the tool's
+            // `args`, with the worker's semantics
             let step_args = map.get("args").cloned();
             let tool_val = map.get_mut("tool").expect("tool was inserted above");
-            if let Some(args @ Value::Mapping(_)) = &step_args {
-                if let Some(finding) = bind_step_args(&label, &path, args, tool_val, &mut changed) {
+            let bound = match (&step_args, &input_alias) {
+                (Some(args @ Value::Mapping(_)), _) => Some(("args", args)),
+                (None, Some(input)) => Some(("input", input)),
+                _ => None,
+            };
+            if let Some((field, args)) = bound {
+                if let Some(finding) = bind_step_args(&label, &path, field, args, tool_val, &mut changed) {
                     warnings.push(finding);
                 }
             }
@@ -1074,60 +1091,102 @@ fn unknown_local_tool_keys(label: &str, path: &str, spec: &Value, kind: &str, al
     }
 }
 
-/// Step-level `args:` with the server's semantics.
+/// Where step `args:` goes, with the worker's semantics.
 ///
-/// The server does not render step `args` into the context: it ships the map
-/// with the command (`command.issued` `context.args`), and the worker copies
-/// it into the tool config as the tool's own `args` (its input; `input:` is
-/// the same `ToolSpec` field) when the tool does not set one (noetl/worker
-/// `executor/command.rs`). The tool then renders and reads it like an input it
-/// declared itself. So, locally:
+/// The server does not render step `args` into the template context: it ships
+/// the raw map with the command (`command.issued` `context.args`; noetl/server
+/// `handlers/execute.rs::persist_engine_command`), and the worker copies it
+/// into the tool config as the tool's own `args` for EVERY tool kind except
+/// those that read `args` as a container command line (`kind: container`,
+/// `tool_kind_treats_args_as_argv`), when the tool config has no `args` of its
+/// own (a tool's `input:` is the same `ToolSpec` field, so it counts; noetl/worker
+/// `executor/command.rs`). Each noetl-tools tool then reads that field with its
+/// own meaning, after rendering it with the step's template context (which has
+/// no `args` variable, on the worker or here). So, locally:
 ///
-/// - a single tool with an input map and none of its own gets the step `args`
-///   as that input: `kind: playbook` (`input`, the child's workload), `kind:
-///   mcp` (`arguments`), `kind: rhai` (`args`, values as strings, the local
-///   rhai tool's type);
+/// - a tool whose noetl-tools config reads `args` gets the step `args` there:
+///   `kind: playbook` (`input`, the child's workload), `kind: mcp`
+///   (`arguments`), `kind: rhai` (`args`, values as strings, the rhai tool's
+///   type), `kind: agent` (`input`; noetl-tools `AgentConfig.input` has
+///   `alias = "args"`, so it is the remote agent's input, and a non-empty one
+///   on another framework is the tool's own configuration error, as on the
+///   worker);
 /// - a tool that sets its own input keeps it, and the step `args` is ignored,
-///   as on the server (finding);
-/// - kinds with no input map (`shell`, `http`, `duckdb`, ...) and tool
-///   pipelines (`task_sequence` reads each task's own `input:`) do not read it,
-///   here or on the server (finding).
+///   as on the worker (finding);
+/// - kinds whose config has no `args` field (`shell`, `http`, `duckdb`, ...)
+///   receive it on the worker and drop it, and a tool pipeline's
+///   `task_sequence` reads each task's own `input:`, not the envelope `args`,
+///   so nothing reads it there or here (finding);
+/// - `kind: container` reads `args` as argv, so the worker never injects step
+///   `args` into it (finding; the local runtime does not run containers).
+///
+/// `field` is the step key the map came from: `args`, or the deprecated
+/// CLI-only step `input:` alias (see [`load_local`]), which is bound
+/// silently where a tool reads it and never reports "not read" (the local
+/// runtime still binds it as `input.<key>` during the window).
 ///
 /// Returns the finding, if any. Mutates `tool_val` (and sets `changed`) only
-/// when the step `args` becomes the tool's input.
-fn bind_step_args(label: &str, path: &str, args: &Value, tool_val: &mut Value, changed: &mut bool) -> Option<Finding> {
-    let no_effect = |message: String| Finding {
-        rule: RULE_NO_EFFECT,
-        step: Some(label.to_string()),
-        path: format!("{path}.args"),
-        message,
+/// when the map becomes the tool's input.
+fn bind_step_args(
+    label: &str,
+    path: &str,
+    field: &str,
+    args: &Value,
+    tool_val: &mut Value,
+    changed: &mut bool,
+) -> Option<Finding> {
+    let alias = field != "args";
+    let no_effect = |message: String| {
+        (!alias).then(|| Finding {
+            rule: RULE_NO_EFFECT,
+            step: Some(label.to_string()),
+            path: format!("{path}.{field}"),
+            message,
+        })
     };
     let Value::Mapping(tool) = tool_val else {
-        return Some(no_effect(
-            "step `args` does not reach the tasks of a tool pipeline (here and on the server); give each task its \
-             own `input:`"
+        return no_effect(
+            "step `args` is not read by a tool pipeline: the worker hands it to the pipeline as its `args`, but \
+             `task_sequence` reads each task's own `input:`, not that field (same here). Give each task its own \
+             `input:`"
                 .to_string(),
-        ));
+        );
     };
     let kind = tool.get("kind").and_then(Value::as_str).unwrap_or_default().to_string();
     // (field the input goes to, fields that already count as the tool's input)
-    let (field, own): (&str, &[&str]) = match kind.as_str() {
+    let (target, own): (&str, &[&str]) = match kind.as_str() {
         "playbook" => ("input", &["input", "args"]),
         "mcp" => ("arguments", &["arguments", "args"]),
         "rhai" => ("args", &["args"]),
+        "agent" => ("input", &["input", "args"]),
+        "container" => {
+            return no_effect(
+                "step `args` never reaches a `kind: container` tool: for containers `args` is the command line \
+                 (argv), so the worker does not inject the step `args` map into it. Set the container's own \
+                 `args:` list"
+                    .to_string(),
+            )
+        }
+        "provider" | "auth" | "sink" => {
+            return no_effect(format!(
+                "step `args` is not read by `kind: {kind}` (a CLI-only kind): its config has no `args` field, and \
+                 templates do not see `args`. Reference the values in the tool directly, or write them with `set` \
+                 on an earlier step"
+            ))
+        }
         _ => {
-            return Some(no_effect(format!(
-                "step `args` is not read by `kind: {kind}` (here and on the server): the step `args` map becomes \
-                 the tool's input, and this kind takes none. Reference the values in the tool directly, or write \
-                 them with `set` on an earlier step"
-            )))
+            return no_effect(format!(
+                "step `args` is not read by `kind: {kind}`: the worker hands it to the tool as its `args`, but this \
+                 kind's config has no `args` field, and templates do not see `args` (same here). Reference the \
+                 values in the tool directly, or write them with `set` on an earlier step"
+            ))
         }
     };
     if let Some(have) = own.iter().find(|k| tool.contains_key(**k)) {
-        return Some(no_effect(format!(
-            "step `args` is ignored because the tool sets its own `{have}` (the server does the same); merge them \
+        return no_effect(format!(
+            "step `args` is ignored because the tool sets its own `{have}` (the worker does the same); merge them \
              into the tool's `{have}`"
-        )));
+        ));
     }
     let value = if kind == "rhai" {
         let mut m = Mapping::new();
@@ -1145,7 +1204,7 @@ fn bind_step_args(label: &str, path: &str, args: &Value, tool_val: &mut Value, c
     } else {
         args.clone()
     };
-    tool.insert(key(field), value);
+    tool.insert(key(target), value);
     *changed = true;
     None
 }
@@ -1874,6 +1933,44 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Codex r4 finding 2: step `args` goes where the worker puts it. `agent`
+    /// reads it as `input` (noetl-tools `AgentConfig.input`, alias `args`).
+    #[test]
+    fn step_args_become_the_agent_input() {
+        let pb = load(
+            "workflow:\n  - step: start\n    args: {k: v}\n    tool: {kind: agent, framework: remote, remote: {endpoint: 'http://x'}}\n",
+        )
+        .unwrap();
+        assert!(pb.warnings.is_empty(), "{:?}", pb.warnings);
+        match &pb.tools["start"] {
+            LocalStepTool::Single {
+                tool: Tool::Agent { input: Some(input), .. },
+                ..
+            } => assert_eq!(input.get("k").and_then(Value::as_str), Some("v")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The worker never injects step `args` into `kind: container` (there
+    /// `args` is argv: `tool_kind_treats_args_as_argv`), so neither does the
+    /// shim: a finding, and the tool is untouched.
+    #[test]
+    fn step_args_never_reach_a_container_tool() {
+        let args: Value = serde_yaml::from_str("{k: v}").unwrap();
+        let mut tool: Value = serde_yaml::from_str("{kind: container, image: busybox}").unwrap();
+        let before = tool.clone();
+        let mut changed = false;
+        let f = bind_step_args("s", "workflow[0]", "args", &args, &mut tool, &mut changed)
+            .expect("a finding for container");
+        assert!(f.message.contains("argv"), "{}", f.message);
+        assert_eq!(f.path, "workflow[0].args");
+        assert!(!changed);
+        assert_eq!(tool, before);
+
+        // The deprecated step `input:` alias never reports "not read".
+        assert!(bind_step_args("s", "workflow[0]", "input", &args, &mut tool, &mut changed).is_none());
     }
 
     #[test]

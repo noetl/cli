@@ -176,7 +176,8 @@ warning[dialect]: ./flow.yaml: step 'route': `case:` is rejected by the server a
 | no step named `start` | deprecated | starts at `executor.spec.entry_step`, else `workflow[0]` | a `start` step |
 | a step without `tool:` | deprecated | runs as `kind: noop` | `tool: {kind: noop}` |
 | `next: [{when, then: [...]}]` | deprecated | runs as the equivalent router | `next: {arcs: [{step, when}]}` |
-| `provider`, `auth`, `sink` tool kinds, step `input:`, root `executor:` | CLI-only, not deprecated | supported | — (`noetl dsl validate --runtime distributed` reports the three kinds as errors, and step `input:` / root `executor:` as unknown-key warnings, errors under `--strict`) |
+| step `input:` | deprecated | an alias of step `args:`; still binds `input.<key>` through 8.x | step `args:` |
+| `provider`, `auth`, `sink` tool kinds, root `executor:` | CLI-only, not deprecated | supported | — (`noetl dsl validate --runtime distributed` reports the three kinds as errors, and root `executor:` as an unknown-key warning, an error under `--strict`) |
 
 **Deprecation timeline.** The deprecated constructs keep working, with the
 warning, through 8.x. They will be removed in 9.0.0 (the next major release,
@@ -265,9 +266,30 @@ key of the shared grammar and is accepted without a warning.
 
 When a step's `when:` is false, the step is skipped (no tool, no `set`) and
 its own `next` is followed, taking the first matching transition only, as on
-the server. Step `args:` is the tool's input, as on the server: a `playbook`,
-`mcp` or `rhai` tool that sets no input of its own gets it; other kinds and
-tool pipelines do not read it (a `warning[dialect]` says so).
+the server.
+
+Step `args:` follows the worker. The worker copies the step `args` map into
+the config of every tool that sets no `args` / `input` of its own, and each
+tool reads that field in its own way. The one exception is `kind: container`:
+there `args` is the command line (argv), so the worker never injects it. Step
+`args` is not a template variable on the worker either (`{{ args.k }}` does
+not resolve), and the same holds locally.
+
+| Tool kind | What step `args:` does (worker and local) |
+|---|---|
+| `playbook` | becomes the child's input (its workload) |
+| `mcp` | becomes the call's `arguments` |
+| `rhai` | becomes the script's `args` (values as strings) |
+| `agent` | becomes `input`: the remote agent's input for `framework: remote`; a non-empty one on another framework is the agent tool's configuration error |
+| `shell`, `http`, `duckdb`, `provider`, `auth`, `sink` | passed to the tool, which has no `args` field, so nothing reads it (`warning[dialect]`) |
+| a tool pipeline | passed to `task_sequence`, which reads each task's own `input:`, not this field (`warning[dialect]`) |
+| `container` | never injected (`args` is argv); `warning[dialect]` (the local runtime does not run containers) |
+| any tool with its own `args` / `input` | the tool's own value wins; `warning[dialect]` |
+
+Step-level `input:` (CLI-only) is a deprecated alias of step `args:` and is
+removed in 9.0.0. Until then it is handed to the tool like step `args` (when
+the step has no `args`), it still binds `input.<key>` template variables, and
+each use prints a `warning[dialect]`.
 
 ### Running the NoETL Server and Worker
 

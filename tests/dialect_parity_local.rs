@@ -506,11 +506,87 @@ workflow:
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Where the server does not read step `args` (a kind with no input, a tool
-/// that sets its own input, a pipeline), the local runtime does not either,
-/// and says so instead of dropping it silently.  `--strict` refuses it.
+/// The worker copies step `args` into the tool config as the tool's `args`
+/// for every kind but `container` (noetl/worker `executor/command.rs`,
+/// `tool_kind_treats_args_as_argv`), and each noetl-tools tool reads that
+/// field with its own meaning.  `kind: agent` reads it as `input`
+/// (`AgentConfig.input`, `alias = "args"`): the remote agent's input.  Here
+/// too, rendered with the step's context, as the worker renders the config.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn step_args_the_tool_does_not_read_are_findings() {
+async fn step_args_become_the_agent_input_as_on_the_worker() {
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/agents/send"))
+        .and(body_partial_json(serde_json::json!({
+            "agent": "echo",
+            "input": { "k": "from-step-world", "n": 3 }
+        })))
+        .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({ "task_id": "t1" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/agents/tasks/t1"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "completed", "result": "ok" })),
+        )
+        .mount(&server)
+        .await;
+
+    let dir = scratch("step-args-agent");
+    let pb = write(
+        &dir,
+        &format!(
+            r#"workload:
+  who: world
+workflow:
+  - step: start
+    args:
+      k: "from-step-{{{{ workload.who }}}}"
+      n: 3
+    tool:
+      kind: agent
+      framework: remote
+      remote: {{ endpoint: "{uri}", protocol: noetl, agent: echo }}
+"#,
+            uri = server.uri()
+        ),
+    );
+    let out = noetl(&dir, &["run", "-r", "local", pb.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        dialect_lines(&stderr).is_empty(),
+        "the agent reads step args: no finding\n{stderr}"
+    );
+    server.verify().await;
+
+    // On another framework a non-empty `input` is the agent tool's own
+    // configuration error, as on the worker: proof the args reached it.
+    let pb = write(
+        &dir,
+        "workflow:\n  - step: start\n    args: {k: v}\n    tool: {kind: agent, framework: claude, model: m, prompt: p}\n",
+    );
+    let err = run_err(pb);
+    assert!(
+        err.contains("`remote:` / `input:` belong to `framework: remote`"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Kinds whose noetl-tools config has no `args` field (`shell`, `http`,
+/// `duckdb`) receive the step `args` on the worker and drop it; a pipeline's
+/// `task_sequence` reads each task's own `input:`, not the envelope `args`;
+/// a tool with its own input keeps it.  Templates see no `args` variable on
+/// the worker (its render context is the server's `render_context` plus the
+/// `ctx`/`workload` shims), so `{{ args.k }}` stays unresolved here too.  The
+/// local runtime does the same and says so; `--strict` refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_args_a_tool_does_not_read_follow_the_worker_and_are_findings() {
     let dir = scratch("step-args-unread");
     let child = dir.join("child.yaml");
     std::fs::write(
@@ -526,7 +602,7 @@ async fn step_args_the_tool_does_not_read_are_findings() {
             r#"workflow:
   - step: start
     args: {{ k: from-step }}
-    tool: {{ kind: shell, cmds: ["echo [{{{{ k }}}}]"] }}
+    tool: {{ kind: shell, cmds: ["echo [{{{{ k }}}}][{{{{ args.k }}}}]"] }}
     next: own
   - step: own
     args: {{ k: from-step }}
@@ -552,7 +628,8 @@ async fn step_args_the_tool_does_not_read_are_findings() {
     let lines = dialect_lines(&stderr);
     assert_eq!(lines.len(), 3, "{stderr}");
     assert!(
-        lines[0].contains("step 'start': step `args` is not read by `kind: shell`"),
+        lines[0].contains("step 'start': step `args` is not read by `kind: shell`")
+            && lines[0].contains("the worker hands it to the tool as its `args`"),
         "{stderr}"
     );
     assert!(
@@ -560,19 +637,90 @@ async fn step_args_the_tool_does_not_read_are_findings() {
         "{stderr}"
     );
     assert!(
-        lines[2].contains("step 'piped': step `args` does not reach the tasks of a tool pipeline"),
+        lines[2].contains("step 'piped': step `args` is not read by a tool pipeline"),
         "{stderr}"
     );
 
-    // Behaviour matches the server: nothing reads the step args.
     let o = run_ok(pb.clone());
-    assert_eq!(result(&o, "start"), "[{{ k }}]");
+    assert_eq!(result(&o, "start"), "[{{ k }}][{{ args.k }}]");
     assert_eq!(result(&o, "own"), "from-tool");
     let piped: serde_json::Value = serde_json::from_str(result(&o, "piped")).unwrap();
     assert_eq!(piped, serde_json::json!({"only": "[{{ k }}]"}));
 
     let out = noetl(&dir, &["run", "-r", "local", "--strict", pb.to_str().unwrap()]);
     assert!(!out.status.success());
+
+    // http and duckdb: the same finding (load time; nothing runs).
+    let other = dir.join("other.yaml");
+    std::fs::write(
+        &other,
+        format!(
+            "{HEAD}workflow:\n  - step: start\n    args: {{k: v}}\n    tool: {{kind: http, url: \"http://127.0.0.1:9/\"}}\n    next: db\n  - step: db\n    args: {{k: v}}\n    tool: {{kind: duckdb, query: \"select 1\"}}\n"
+        ),
+    )
+    .unwrap();
+    let out = noetl(
+        &dir,
+        &["dsl", "validate", "--runtime", "local", other.to_str().unwrap()],
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    for kind in ["http", "duckdb"] {
+        assert!(
+            text.contains(&format!("step `args` is not read by `kind: {kind}`")),
+            "{kind}:\n{text}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// CLI-only step `input:` is a deprecated alias of step `args:` (removed in
+/// 9.0.0): it reaches a tool that reads `args` (here the child playbook's
+/// workload) and, during the window, still binds `input.<key>`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_input_is_a_deprecated_alias_of_step_args() {
+    let dir = scratch("step-input-alias");
+    let child = dir.join("child.yaml");
+    std::fs::write(
+        &child,
+        format!(
+            "{HEAD}workload:\n  k: default\nworkflow:\n  - step: start\n    tool: {{ kind: shell, cmds: [\"echo {{{{ workload.k }}}}\"] }}\n"
+        ),
+    )
+    .unwrap();
+    let pb = write(
+        &dir,
+        &format!(
+            r#"workflow:
+  - step: start
+    input: {{ k: from-input }}
+    tool:
+      kind: playbook
+      path: "{child}"
+      return_result: true
+    next: legacy
+  - step: legacy
+    input: {{ k: bound }}
+    tool: {{ kind: shell, cmds: ["echo {{{{ input.k }}}}"] }}
+"#,
+            child = child.display()
+        ),
+    );
+    let o = run_ok(pb.clone());
+    assert_eq!(result(&o, "start"), "from-input");
+    assert_eq!(result(&o, "legacy"), "bound");
+
+    let out = noetl(&dir, &["run", "-r", "local", pb.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let lines = dialect_lines(&stderr);
+    // One deprecation per step; the alias never adds a "not read" finding.
+    assert_eq!(lines.len(), 2, "{stderr}");
+    for l in &lines {
+        assert!(
+            l.contains("step-level `input:` is a deprecated alias of step `args:`")
+                && l.contains("will be removed in 9.0.0"),
+            "{l}"
+        );
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 
