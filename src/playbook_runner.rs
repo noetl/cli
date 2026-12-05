@@ -1031,7 +1031,9 @@ impl PlaybookRunner {
             context.set_step_result(step_name.to_string(), result_json.clone());
         }
         // The server builds a fresh guard context for this completion: what
-        // the previous transition wrote no longer outranks it.
+        // the previous transition wrote no longer outranks it, and a durable
+        // `set:` value it overlaid is the one later guards see again.
+        context.restore_durable();
         context.immediate.clear();
         {
             let mut st = self.join_state();
@@ -1065,7 +1067,7 @@ impl PlaybookRunner {
         // (and `result`), then written with the scope prefix stripped.
         if let Some(set_vars) = &step.set_vars {
             let rendered = self.render_set(set_vars, step_result.as_deref(), context)?;
-            apply_set(context, &rendered);
+            apply_set(context, &rendered, true);
         }
 
         // Deprecated `case:` blocks (evaluated before `next`).
@@ -1149,12 +1151,13 @@ impl PlaybookRunner {
             let mut keys: Vec<&String> = args.keys().collect();
             keys.sort();
             for key in keys {
+                context.save_durable(key);
                 context.bind(key, &args[key]);
                 context.bind(&format!("ctx.{key}"), &args[key]);
                 context.immediate.insert(key.clone());
             }
         }
-        apply_set(context, &t.set);
+        apply_set(context, &t.set, false);
     }
 
     /// One execution of a step's body: CLI-only step `input`, then the tool
@@ -3003,18 +3006,28 @@ fn loop_value(text: &str) -> serde_json::Value {
 /// bare key `x`; any other key (bare, or dotted with another prefix) is
 /// written as-is.  The value is also bound as `ctx.<bare>`, because the
 /// server's templates see the whole context as `ctx` (`{{ ctx.x }}`).
-fn apply_set(context: &mut ExecutionContext, rendered: &[(String, String)]) {
+///
+/// A step's own `set:` is `durable`: the server persists it in the workflow
+/// context.  An arc's `set:` is not (noetl/cli#132 review r4 #2): it only
+/// overlays the target's context, and the durable value it replaced is
+/// restored when the target completes.
+fn apply_set(context: &mut ExecutionContext, rendered: &[(String, String)], durable: bool) {
     for (key, value) in rendered {
         let bare = match key.split_once('.') {
             Some(("ctx" | "iter" | "step", bare)) => bare.to_string(),
             _ => key.clone(),
         };
+        if !durable {
+            context.save_durable(&bare);
+        }
         // The value replaces the old one, descendants included.
         clear_root(&mut context.variables, &format!("ctx.{bare}"));
         clear_root(&mut context.variables, &bare);
         context.bind_str(&format!("ctx.{bare}"), value);
         context.bind_str(&bare, value);
-        context.persisted.insert(bare.clone());
+        if durable {
+            context.persisted.insert(bare.clone());
+        }
         context.immediate.insert(bare);
     }
 }
@@ -3299,6 +3312,12 @@ struct ExecutionContext {
     /// Cleared when the next step completes, where the server builds its
     /// context afresh.
     immediate: HashSet<String>,
+    /// The durable `set:` bindings a transition's target `args` or arc
+    /// `set:` overlaid, in overlay order: the name and what it and `ctx.<name>`
+    /// (descendants included) held before (noetl/cli#132 review r4 #2).
+    /// Restored when the target completes, where the server rebuilds its
+    /// context from the persisted values.
+    overlaid: Vec<(String, Vec<(String, String)>)>,
 }
 
 impl ExecutionContext {
@@ -3314,6 +3333,7 @@ impl ExecutionContext {
             workload_text: None,
             persisted: HashSet::new(),
             immediate: HashSet::new(),
+            overlaid: Vec::new(),
         }
     }
 
@@ -3331,6 +3351,7 @@ impl ExecutionContext {
             workload_text: self.workload_text.clone(),
             persisted: self.persisted.clone(),
             immediate: self.immediate.clone(),
+            overlaid: self.overlaid.clone(),
         }
     }
 
@@ -3373,6 +3394,37 @@ impl ExecutionContext {
 
     fn set_variable(&mut self, key: String, value: String) {
         self.variables.insert(key, value);
+    }
+
+    /// Before a transition overlays `name`: remember the durable `set:`
+    /// bindings it would replace (`name`, `ctx.<name>`, descendants), once
+    /// per overlay window.
+    fn save_durable(&mut self, name: &str) {
+        let durable = self
+            .persisted
+            .iter()
+            .any(|p| under_root(name, p) || under_root(p, name));
+        if !durable || self.overlaid.iter().any(|(n, _)| n == name) {
+            return;
+        }
+        let ctx_name = format!("ctx.{name}");
+        let saved = self
+            .variables
+            .iter()
+            .filter(|(k, _)| under_root(k, name) || under_root(k, &ctx_name))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        self.overlaid.push((name.to_string(), saved));
+    }
+
+    /// The target completed: put back the durable bindings its transition
+    /// overlaid, latest overlay first so an earlier, wider one wins.
+    fn restore_durable(&mut self) {
+        while let Some((name, saved)) = self.overlaid.pop() {
+            clear_root(&mut self.variables, &name);
+            clear_root(&mut self.variables, &format!("ctx.{name}"));
+            self.variables.extend(saved);
+        }
     }
 
     /// Bind `key` to a JSON value: the key holds its text, and an object's
@@ -3583,8 +3635,9 @@ impl ExecutionContext {
             } else {
                 continue;
             }
-            // A dotted `set:` key under `root` (`ctx.fetch.ok`) stays bound.
-            for key in &self.persisted {
+            // A dotted `set:` key under `root` (`ctx.fetch.ok`) stays bound,
+            // a durable one or one the current transition wrote.
+            for key in self.persisted.iter().chain(&self.immediate) {
                 if key.len() > root.len() && under_root(key, root) {
                     fresh.extend(
                         self.variables
@@ -3943,6 +3996,7 @@ workflow:
         apply_set(
             &mut ctx,
             &[("ctx.fetch".into(), "persisted".into()), ("path".into(), "set".into())],
+            true,
         );
         assert!(guard(&ctx, "{{ fetch == 'persisted' }}"));
         assert!(guard(&ctx, "{{ path == 'set' }}"));
@@ -3981,6 +4035,51 @@ workflow:
         // The next completion ends the args' precedence (they are not persisted).
         ctx.immediate.clear();
         assert!(guard(&ctx, "{{ fetch.ok and path == 'catalog/path' }}"));
+    }
+
+    /// noetl/cli#132 review r4 #2: target `args` and an arc `set:` only
+    /// overlay the target's context; once the target completes, later guards
+    /// see the durable step `set:` value again, and an arc `set:` name is not
+    /// made durable.
+    #[test]
+    fn transition_overlays_do_not_replace_durable_set_values() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let guard = |ctx: &ExecutionContext, g: &str| runner.evaluate_guard(g, ctx).unwrap();
+        let mut ctx = ExecutionContext::new();
+        apply_set(
+            &mut ctx,
+            &[
+                ("ctx.mode".into(), "persisted".into()),
+                ("ctx.cfg".into(), r#"{"a":1}"#.into()),
+            ],
+            true,
+        );
+        let mut args = HashMap::new();
+        args.insert("mode".to_string(), serde_json::json!("temporary"));
+        args.insert("cfg".to_string(), serde_json::json!({"b": 2}));
+        let t = Transition {
+            step: "next".into(),
+            args: Some(args),
+            set: vec![("ctx.cfg.c".into(), "3".into()), ("ctx.fresh".into(), "arc".into())],
+        };
+        runner.apply_transition(&t, &mut ctx);
+        assert!(guard(&ctx, "{{ mode == 'temporary' and ctx.mode == 'temporary' }}"));
+        assert!(guard(&ctx, "{{ cfg.b == 2 and cfg.c == 3 }}"));
+        assert!(!guard(&ctx, "{{ cfg.a }}"), "the durable value's fields are overlaid");
+        assert!(guard(&ctx, "{{ fresh == 'arc' }}"));
+        assert!(!ctx.persisted.contains("fresh"), "an arc `set:` is not durable");
+
+        // The target completed.
+        ctx.set_step_result("fresh".into(), r#"{"ok":true}"#.into());
+        ctx.restore_durable();
+        ctx.immediate.clear();
+        assert!(guard(&ctx, "{{ mode == 'persisted' and ctx.mode == 'persisted' }}"));
+        assert!(guard(&ctx, "{{ cfg.a == 1 }}"));
+        assert!(!guard(&ctx, "{{ cfg.b }}") && !guard(&ctx, "{{ cfg.c }}"));
+        assert!(
+            guard(&ctx, "{{ fresh.ok }}"),
+            "the step result wins over the arc `set:`"
+        );
     }
 
     /// noetl/cli#132 review r3 #2: a top-level array result (a loop step's)
@@ -4034,7 +4133,7 @@ workflow:
         assert!(guard(&ctx, "{{ workload and not workload.ok }}"));
         assert!(!guard(&ctx, "{{ workload.a }}"));
 
-        apply_set(&mut ctx, &[("ctx.x".into(), "1".into())]);
+        apply_set(&mut ctx, &[("ctx.x".into(), "1".into())], true);
         assert!(guard(&ctx, "{{ ctx.a == 1 and ctx.x == 1 }}"));
         ctx.set_step_result("ctx".into(), r#"{"y":2}"#.into());
         assert!(guard(&ctx, "{{ ctx.y == 2 }}"));
@@ -4058,7 +4157,7 @@ workflow:
         // `set:` scalar over a result object.
         ctx.set_step_result("fetch".into(), r#"{"ok":true,"n":{"m":1}}"#.into());
         assert!(guard(&ctx, "{{ fetch.ok and fetch.n.m == 1 }}"));
-        apply_set(&mut ctx, &[("ctx.fetch".into(), "false".into())]);
+        apply_set(&mut ctx, &[("ctx.fetch".into(), "false".into())], true);
         assert!(!guard(&ctx, "{{ fetch }}"));
         assert!(!guard(&ctx, "{{ fetch.ok }}"));
         assert!(!guard(&ctx, "{{ fetch.n.m }}"));
@@ -4068,15 +4167,15 @@ workflow:
         assert!(!guard(&ctx, "{{ fetch }}"));
 
         // `set:` object over object, `ctx.<name>` too.
-        apply_set(&mut ctx, &[("ctx.cfg".into(), r#"{"a":{"b":1}}"#.into())]);
+        apply_set(&mut ctx, &[("ctx.cfg".into(), r#"{"a":{"b":1}}"#.into())], true);
         assert!(guard(&ctx, "{{ cfg.a.b == 1 and ctx.cfg.a.b == 1 }}"));
-        apply_set(&mut ctx, &[("ctx.cfg".into(), r#"{"c":2}"#.into())]);
+        apply_set(&mut ctx, &[("ctx.cfg".into(), r#"{"c":2}"#.into())], true);
         assert!(guard(&ctx, "{{ cfg.c == 2 and ctx.cfg.c == 2 }}"));
         for name in ["cfg.a", "cfg.a.b", "ctx.cfg.a", "ctx.cfg.a.b"] {
             assert!(!guard(&ctx, &format!("{{{{ {name} }}}}")), "{name}");
         }
         // `set:` scalar over object under `ctx.`.
-        apply_set(&mut ctx, &[("ctx.cfg".into(), "0".into())]);
+        apply_set(&mut ctx, &[("ctx.cfg".into(), "0".into())], true);
         assert!(!guard(&ctx, "{{ cfg.c }}"));
         assert!(!guard(&ctx, "{{ ctx.cfg.c }}"));
 
@@ -4248,6 +4347,7 @@ workflow:
                 ("d".into(), "4".into()),
                 ("other.e".into(), "5".into()),
             ],
+            true,
         );
         for (k, v) in [
             ("a", "1"),

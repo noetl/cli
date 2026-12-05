@@ -673,6 +673,42 @@ fn set_and_target_args_win_over_path_and_step_results_in_guards() {
     }
 }
 
+/// noetl/cli#132 review r4 #2: target `args` and an arc `set:` only overlay
+/// the target's context.  A step `set:` is durable: once the target
+/// completes, later guards see `persisted` again, not the overlay's
+/// `temporary`, in `run`, `--strict` and `dsl validate --runtime local`.
+#[test]
+fn target_args_and_arc_set_do_not_replace_a_durable_set() {
+    let cases: [(&str, &str); 2] = [
+        (
+            "args-over-durable-set",
+            "  - step: start\n    set: {ctx.mode: persisted}\n    tool: {kind: shell, cmds: [\"echo started\"]}\n    \
+             next:\n      - step: done\n        args: {mode: temporary}\n",
+        ),
+        (
+            "arc-set-over-durable-set",
+            "  - step: start\n    set: {ctx.mode: persisted}\n    tool: {kind: shell, cmds: [\"echo started\"]}\n    \
+             next:\n      arcs:\n        - step: done\n          set: {ctx.mode: temporary}\n",
+        ),
+    ];
+    for (name, start) in cases {
+        let dir = scratch(&format!("guard-{name}"));
+        let mut yaml = header(&format!("dialect_guard_{}", name.replace('-', "_")), &dir);
+        yaml.push_str(start);
+        yaml.push_str(
+            "  - step: done\n    when: \"{{ mode == 'temporary' and ctx.mode == 'temporary' }}\"\n    next:\n      \
+             - step: after\n        when: \"{{ mode == 'persisted' and ctx.mode == 'persisted' }}\"\n",
+        );
+        yaml.push_str(&touch("DONE"));
+        yaml.push_str("  - step: after\n");
+        yaml.push_str(&touch("AFTER"));
+        let pb = dir.join("playbook.yaml");
+        std::fs::write(&pb, yaml).unwrap();
+        assert_routes(name, &dir, &pb, &[("DONE", true), ("AFTER", true)]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 /// noetl/cli#132 review r3 #2: a loop step's result is a top-level array;
 /// `{{ loop_step.0.ok }}` indexes it as on the server, in `run` and
 /// `--strict`, and `dsl validate --runtime local` is quiet.
