@@ -1185,6 +1185,37 @@ async fn pipeline_runs_in_order_with_forward_data_by_label() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Review r13: an object task result without its own `data` is also visible
+/// to later tasks as `<label>.data` (the worker's synthetic alias); a result
+/// with a real `data` keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipeline_task_result_has_the_worker_data_alias() {
+    let dir = scratch("pipeline-data");
+    let pb = write(
+        &dir,
+        r#"workflow:
+  - step: start
+    tool:
+      - name: first
+        kind: shell
+        cmds: ["echo '{\"v\": 1}'"]
+      - name: wrapped
+        kind: shell
+        cmds: ["echo '{\"data\": {\"m\": 2}}'"]
+      - name: second
+        kind: shell
+        cmds: ["echo {{ first.data.v }} {{ first.v }} {{ wrapped.data.m }}"]
+"#,
+    );
+    let o = run_ok(pb);
+    let r: serde_json::Value = serde_json::from_str(result(&o, "start")).unwrap();
+    assert_eq!(
+        r,
+        serde_json::json!({"first": {"v": 1}, "wrapped": {"data": {"m": 2}}, "second": "1 1 2"})
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Review r13: like the worker's `task_sequence`, a task's `input:` is
 /// rendered and bound before its own tool is rendered (here the `path` of a
 /// `kind: playbook` task), for that task only; `args:` is read the same way.

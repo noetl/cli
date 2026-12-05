@@ -1333,8 +1333,20 @@ impl PlaybookRunner {
                     break;
                 }
             };
-            labeled.insert(task.label.clone(), value.clone());
-            context.bind_tracked(&task.label, &value, &mut saved);
+            // Later tasks see an object result without its own `data` with a
+            // synthetic `data` self-reference too (`{{ <label>.data.x }}`),
+            // like the worker's sibling binding; the step result keeps the
+            // raw value.
+            let sibling = match &value {
+                serde_json::Value::Object(m) if !m.contains_key("data") => {
+                    let mut m = m.clone();
+                    m.insert("data".to_string(), value.clone());
+                    serde_json::Value::Object(m)
+                }
+                _ => value.clone(),
+            };
+            labeled.insert(task.label.clone(), value);
+            context.bind_tracked(&task.label, &sibling, &mut saved);
             for (k, v) in set {
                 context.bind_str_tracked(&k, &v, &mut saved);
             }
