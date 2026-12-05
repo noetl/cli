@@ -12,7 +12,7 @@
 
 use noetl::dsl::validate::{validate_str_at, Runtime};
 use noetl::PlaybookRunner;
-use noetl_orchestrate_core::parse::{parse_playbook_with, ParseOptions, RULE_IGNORED_FIELD};
+use noetl_orchestrate_core::parse::{parse_playbook_with, ParseOptions, RULE_IGNORED_FIELD, RULE_UNKNOWN_KEY};
 use noetl_orchestrate_core::playbook::NumberOrTemplate;
 use std::path::{Path, PathBuf};
 
@@ -24,41 +24,43 @@ fn fixture(name: &str) -> (PathBuf, String) {
     (path, text)
 }
 
-/// The `ignored_field` paths of a verdict, in order.
-fn ignored_paths(warnings: &[noetl::dsl::Finding]) -> Vec<&str> {
-    warnings
-        .iter()
-        .filter(|w| w.rule == RULE_IGNORED_FIELD)
-        .map(|w| w.path.as_str())
-        .collect()
+/// The complete warning set of a verdict, as `(rule, path)` in order.
+fn rule_paths(warnings: &[noetl::dsl::Finding]) -> Vec<(&str, &str)> {
+    warnings.iter().map(|w| (w.rule, w.path.as_str())).collect()
 }
 
 /// Both vendored noetl/e2e fixtures parse: the server's verdict
-/// (`--runtime distributed`) has no error, only the core's `ignored_field`
-/// warnings for the advisory numeric fields.
+/// (`--runtime distributed`) has no error, and its warnings are exactly the
+/// listed set (rule and path): the core's `ignored_field` warnings for the
+/// advisory numeric fields, plus, for state_report_synthetic_load only, an
+/// `unknown_key` warning for its `loop.spec.policy` block, a key the core's
+/// loop spec does not define. Any other warning fails the test.
 #[test]
 fn e2e_fixtures_parse_with_the_core() {
     for (name, expected) in [
         (
             "frame_heartbeat_regression.yaml",
             vec![
-                "workflow[2].loop.spec.max_in_flight",
-                "workflow[2].loop.spec.frame.max_seconds",
-                "workflow[2].loop.spec.frame.max_bytes",
-                "workflow[2].loop.spec.frame.lease_seconds",
-                "workflow[2].loop.spec.frame.heartbeat_seconds",
-                "workflow[2].loop.spec.frame.process",
+                (RULE_IGNORED_FIELD, "workflow[2].loop.spec.max_in_flight"),
+                (RULE_IGNORED_FIELD, "workflow[2].loop.spec.frame.max_seconds"),
+                (RULE_IGNORED_FIELD, "workflow[2].loop.spec.frame.max_bytes"),
+                (RULE_IGNORED_FIELD, "workflow[2].loop.spec.frame.lease_seconds"),
+                (RULE_IGNORED_FIELD, "workflow[2].loop.spec.frame.heartbeat_seconds"),
+                (RULE_IGNORED_FIELD, "workflow[2].loop.spec.frame.process"),
             ],
         ),
         (
             "state_report_synthetic_load.yaml",
-            vec!["workflow[25].loop.spec.max_in_flight"],
+            vec![
+                (RULE_UNKNOWN_KEY, "workflow[25].loop.spec.policy"),
+                (RULE_IGNORED_FIELD, "workflow[25].loop.spec.max_in_flight"),
+            ],
         ),
     ] {
         let (path, text) = fixture(name);
         let (errors, warnings) = validate_str_at(&path, &text, Runtime::Distributed, false);
         assert!(errors.is_empty(), "{name}: {errors:?}");
-        assert_eq!(ignored_paths(&warnings), expected, "{name}: {warnings:?}");
+        assert_eq!(rule_paths(&warnings), expected, "{name}: {warnings:?}");
     }
 }
 
