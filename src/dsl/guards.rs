@@ -91,7 +91,8 @@ const RUN_METADATA: &[&str] = &["execution_id", "catalog_id", "version"];
 /// name the same way: `path` from a workload key when the playbook has no
 /// `metadata.path`; and, on a step's own `next:` arcs, a name its own `set:`
 /// writes with a constant value (no `{{`) when the step cannot be skipped (no
-/// `when:`, or `when: null`): written right before the guard, it wins over
+/// `when:`, or `when: null`) and no other key of that `set:` writes the same
+/// name (review r4): written right before the guard, it wins over
 /// the run metadata in both runtimes (the runner's
 /// `ExecutionContext::immediate`).  Over-warning in `--strict` is accepted.
 ///
@@ -266,13 +267,16 @@ fn whole_namespace_field(reference: &str, workload_keys: &BTreeSet<String>) -> b
 /// The top-level names a `set:` mapping writes whole with a constant value
 /// (no `{{` anywhere in it), scope prefix `ctx.` / `iter.` / `step.` removed
 /// as the runner's `apply_set` does.  A dotted key writes a path below its
-/// root, not the root; a name a templated key also writes is left out.
+/// root, not the root; a name a templated key also writes is left out, and so
+/// is a name more than one key writes (`execution_id` and `ctx.execution_id`):
+/// the server applies those in no fixed order, so either value may win.
 fn constant_set_names(set: &Value) -> BTreeSet<String> {
     let Some(map) = set.as_mapping() else {
         return BTreeSet::new();
     };
     let mut constant = BTreeSet::new();
-    let mut templated = BTreeSet::new();
+    let mut excluded = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for (key, value) in map {
         let Some(key) = key.as_str() else { continue };
         let key = match key.split_once('.') {
@@ -282,13 +286,13 @@ fn constant_set_names(set: &Value) -> BTreeSet<String> {
         if key.contains('.') {
             continue;
         }
-        if has_template(value) {
-            templated.insert(key.to_string());
+        if !seen.insert(key.to_string()) || has_template(value) {
+            excluded.insert(key.to_string());
         } else {
             constant.insert(key.to_string());
         }
     }
-    &constant - &templated
+    &constant - &excluded
 }
 
 /// Whether a YAML value holds a `{{` anywhere (a key or a string).
@@ -551,6 +555,20 @@ mod tests {
                 "{}",
                 "- step: start\n  set: {version: 1, ctx.version: \"{{ x }}\"}\n  next: [{step: b, when: \"{{ \
                  version }}\"}]\n- step: b\n",
+                "`version`",
+            ),
+            // Nor a name several constant keys write: the server applies them
+            // in no fixed order (review r4).
+            (
+                "{}",
+                "- step: start\n  set: {execution_id: a, ctx.execution_id: b}\n  next: [{step: b, when: \"{{ \
+                 execution_id == 'a' }}\"}]\n- step: b\n",
+                "`execution_id`",
+            ),
+            (
+                "{}",
+                "- step: start\n  set: {iter.version: 1, step.version: 1}\n  next: [{step: b, when: \"{{ version \
+                 }}\"}]\n- step: b\n",
                 "`version`",
             ),
             // Target `args` on every transition into `b`: not exempt.

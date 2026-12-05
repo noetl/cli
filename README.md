@@ -302,8 +302,9 @@ binds in guards ([#132](https://github.com/noetl/cli/issues/132)), tool result s
   only two exemptions: `path` when the playbook's workload has a `path` key
   and there is no `metadata.path`; and, on a step's own `next:`, a name that
   step's `set:` writes with a constant value (no `{{ }}`) when the step
-  cannot be skipped (no `when:`, or `when: null`). A `--target` entry gets
-  no other exemption. Some of these warnings are for guards that would in
+  cannot be skipped (no `when:`, or `when: null`) and no other key of that
+  `set:` writes the same name (`execution_id` and `ctx.execution_id`). A
+  `--target` entry gets no other exemption. Some of these warnings are for guards that would in
   fact behave the same on the server; refusing them under `--strict` is
   accepted by design. The whole `ctx` / `workload` is truthy in a bare guard
   (`{{ ctx }}`, `{{ not workload }}`), but a field read through it

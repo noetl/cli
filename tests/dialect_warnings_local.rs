@@ -879,14 +879,15 @@ fn only_two_metadata_exemptions_are_quiet() {
 /// and `dsl validate --runtime local`, refused by `--strict` before any step
 /// runs, even where the local value would match (over-warning is accepted):
 /// target `args` and an arc `set:` into the guarded step, a templated own
-/// `set:`, `--set path=x` (the loader does not see run variables), and a
+/// `set:`, an own `set:` where several constant keys write the same name
+/// (`execution_id` and `ctx.execution_id`), `--set path=x` (the loader does not see run variables), and a
 /// `--target` entry.
 #[test]
 fn metadata_names_outside_the_exemptions_are_findings() {
     // (name, `start`'s `set:` line, `start`'s `next:`, `done`'s `when:`
     // line, run args, the step with the finding, the name)
     type Case<'a> = (&'a str, &'a str, &'a str, &'a str, &'a [&'a str], &'a str, &'a str);
-    let cases: [Case; 5] = [
+    let cases: [Case; 6] = [
         (
             "target-args",
             "",
@@ -909,6 +910,15 @@ fn metadata_names_outside_the_exemptions_are_findings() {
             "templated-set",
             "    set: {execution_id: \"{{ workload.items }}\"}\n",
             "    next:\n      - step: done\n        when: \"{{ execution_id }}\"\n",
+            "",
+            &[],
+            "start",
+            "`execution_id`",
+        ),
+        (
+            "constant-alias-collision",
+            "    set: {execution_id: a, ctx.execution_id: b}\n",
+            "    next:\n      - step: done\n        when: \"{{ execution_id == 'a' }}\"\n",
             "",
             &[],
             "start",
