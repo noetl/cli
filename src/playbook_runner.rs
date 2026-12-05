@@ -3331,10 +3331,12 @@ impl ExecutionContext {
                 }
             }
             self.unbind_tree("steps.data");
+            // `steps.result` is its whole result, never a `result` step's alias.
+            self.unbind_tree("steps.result");
             let others: Vec<(String, String)> = self
                 .step_results
                 .iter()
-                .filter(|(name, _)| name.as_str() != "steps")
+                .filter(|(name, _)| name.as_str() != "steps" && name.as_str() != "result")
                 .map(|(name, value)| (name.clone(), value.clone()))
                 .collect();
             for (name, value) in others {
@@ -3342,7 +3344,9 @@ impl ExecutionContext {
             }
         } else {
             self.unbind_tree(&format!("{step_name}.data"));
-            self.unbind_tree(&format!("steps.{step_name}"));
+            if step_name != "result" || !self.step_results.contains_key("steps") {
+                self.unbind_tree(&format!("steps.{step_name}"));
+            }
         }
         if let Some(serde_json::Value::Object(map)) = &object {
             for (k, v) in map {
@@ -3363,9 +3367,11 @@ impl ExecutionContext {
         self.variables.insert(format!("{step_name}.result"), result.to_string());
         self.bind_namespace(step_name, result, object.as_ref());
         // A field of the step named `steps` wins over the alias it collides
-        // with (`steps.<step_name>`).
+        // with (`steps.<step_name>`); `steps.result` stays its whole result.
         let own = if step_name == "steps" {
             object.clone()
+        } else if step_name == "result" {
+            None
         } else {
             self.step_results.get("steps").and_then(|r| result_object(r))
         };
@@ -3379,8 +3385,13 @@ impl ExecutionContext {
 
     /// The server's `steps.<step>` namespace alias: the whole result, and an
     /// object's fields as deep as `<step>.<field>`.  Whatever was below the
-    /// key before (an earlier result) goes.
+    /// key before (an earlier result) goes.  `steps.result` belongs to a step
+    /// named `steps` (its whole result) once one completed: a step named
+    /// `result` gets no alias then.
     fn bind_namespace(&mut self, step_name: &str, result: &str, object: Option<&serde_json::Value>) {
+        if step_name == "result" && self.step_results.contains_key("steps") {
+            return;
+        }
         let key = format!("steps.{step_name}");
         self.unbind_tree(&key);
         self.variables.insert(key.clone(), result.to_string());
@@ -3843,6 +3854,42 @@ workflow:
         assert_eq!(bound(&a_first, "steps.z").as_deref(), Some("5"));
         assert_eq!(bound(&a_first, "steps.a.p").as_deref(), Some("1"));
         assert_eq!(bound(&a_first, "steps.a.q"), None);
+    }
+
+    /// Review r3: `steps.result`, the whole result of a step named `steps`,
+    /// survives a step named `result` in either completion order, as read
+    /// by a filter and by an expression guard.
+    #[test]
+    fn a_step_named_steps_keeps_steps_result_across_a_result_step() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let named_steps = r#"{"result":"field","k":1}"#;
+        let result_step = r#"{"x":2}"#;
+        let run = |first: (&str, &str), second: (&str, &str)| {
+            let mut ctx = ExecutionContext::new();
+            ctx.set_step_result(first.0.into(), first.1.into());
+            ctx.set_step_result(second.0.into(), second.1.into());
+            ctx
+        };
+        let steps_first = run(("steps", named_steps), ("result", result_step));
+        let result_first = run(("result", result_step), ("steps", named_steps));
+        for ctx in [&steps_first, &result_first] {
+            assert_eq!(
+                runner.render_template("{{ steps.result | trim }}", ctx).unwrap(),
+                named_steps
+            );
+            assert_eq!(bound(ctx, "steps.result.x"), None);
+            assert_eq!(bound(ctx, "result.x").as_deref(), Some("2"));
+        }
+        assert_eq!(steps_first.variables, result_first.variables);
+
+        // A text result, through an expression guard.
+        for (first, second) in [
+            (("steps", "kept"), ("result", "other")),
+            (("result", "other"), ("steps", "kept")),
+        ] {
+            let ctx = run(first, second);
+            assert!(runner.evaluate_condition("{{ steps.result == 'kept' }}", &ctx).unwrap());
+        }
     }
 
     /// Review r2 #2: the FIRST binding drops alias keys already present (a
