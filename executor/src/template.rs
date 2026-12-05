@@ -75,6 +75,41 @@ fn render_tokens(
     rendered.trim().to_string()
 }
 
+/// Render the `{{ ... }}` tokens [`render_template`] resolves, passing each
+/// substituted value through `wrap` (for example to quote it as data).
+/// Unresolved tokens stay as written.  Returns the rendered text (not
+/// trimmed) and the number of tokens substituted; `Err` carries the token
+/// whose value `wrap` refused.
+pub fn render_template_tokens_with(
+    template: &str,
+    variables: &HashMap<String, String>,
+    step_results: &HashMap<String, String>,
+    wrap: &dyn Fn(&str) -> Option<String>,
+) -> std::result::Result<(String, usize), String> {
+    let token_regex = regex::Regex::new(&format!("{}|{}", FILTER_PATTERN, PLAIN_PATTERN)).unwrap();
+    let mut count = 0usize;
+    let mut refused: Option<String> = None;
+    let rendered = token_regex.replace_all(template, |caps: &regex::Captures| {
+        let value = if let (Some(var), Some(filter)) = (caps.name("fvar"), caps.name("fname")) {
+            Some(resolve_filter(variables, var.as_str(), filter.as_str()))
+        } else {
+            resolve_plain(variables, step_results, &caps["key"]).map(str::to_string)
+        };
+        let Some(value) = value else {
+            return caps[0].to_string();
+        };
+        count += 1;
+        wrap(&value).unwrap_or_else(|| {
+            refused.get_or_insert_with(|| caps[0].to_string());
+            String::new()
+        })
+    });
+    match refused {
+        Some(token) => Err(token),
+        None => Ok((rendered.into_owned(), count)),
+    }
+}
+
 /// Resolve a `{{ var | filter }}` token.  Missing variables render as
 /// the empty string (after the `workload.<name>` fallback).
 fn resolve_filter(variables: &HashMap<String, String>, var_name: &str, filter_name: &str) -> String {

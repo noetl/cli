@@ -977,9 +977,7 @@ impl PlaybookRunner {
 
         // Evaluate step.when enablement guard (canonical v2)
         if let Some(when_guard) = &step.when {
-            // Render template first, then evaluate
-            let rendered_guard = self.render_template(when_guard, context)?;
-            let is_enabled = self.evaluate_condition(&rendered_guard, context)?;
+            let is_enabled = self.evaluate_guard(when_guard, context)?;
 
             if !is_enabled {
                 if self.chatty() {
@@ -1527,10 +1525,7 @@ impl PlaybookRunner {
 
     fn transition_fires(&self, target: &str, when: Option<&str>, context: &ExecutionContext) -> Result<bool> {
         let fires = match when {
-            Some(condition) => {
-                let rendered = self.render_template(condition, context)?;
-                self.evaluate_condition(&rendered, context)?
-            }
+            Some(condition) => self.evaluate_guard(condition, context)?,
             None => true,
         };
         if self.chatty() {
@@ -1568,8 +1563,7 @@ impl PlaybookRunner {
                     )
                 }
                 WhenCondition::Simple { when } => {
-                    let rendered_condition = self.render_template(when, context)?;
-                    let result = self.evaluate_condition(&rendered_condition, context)?;
+                    let result = self.evaluate_guard(when, context)?;
                     (result, when.clone())
                 }
             };
@@ -1644,8 +1638,7 @@ impl PlaybookRunner {
                 }
                 NextStep::Conditional { when, then } => {
                     if let Some(condition) = when {
-                        let rendered = self.render_template(condition, context)?;
-                        if self.evaluate_condition(&rendered, context)? {
+                        if self.evaluate_guard(condition, context)? {
                             self.execute_case_routes(playbook, then, context, next_mode)?;
                             if next_mode == NextMode::Exclusive {
                                 return Ok(());
@@ -1677,6 +1670,13 @@ impl PlaybookRunner {
         Ok(())
     }
 
+    /// A step `when:` or transition guard as written: rendered exactly once
+    /// (review r9 #1).
+    fn evaluate_guard(&self, guard: &str, context: &ExecutionContext) -> Result<bool> {
+        noetl_executor::condition::evaluate_guard(guard, &context.variables, &context.step_results)
+    }
+
+    #[cfg(test)]
     fn evaluate_condition(&self, condition: &str, context: &ExecutionContext) -> Result<bool> {
         // R-1.1 PR-2b: body extracted to noetl_executor::condition.
         noetl_executor::condition::evaluate_condition(condition, &context.variables)

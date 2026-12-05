@@ -29,6 +29,68 @@ use std::collections::HashMap;
 /// Variable references are substituted from the supplied `variables` map
 /// before the comparison is run.
 pub fn evaluate_condition(condition: &str, variables: &HashMap<String, String>) -> Result<bool> {
+    evaluate_expression(condition, Some(variables))
+}
+
+/// Evaluate a step `when:` or transition guard as written in the playbook,
+/// rendering it exactly once, as the server does (orchestrate-core
+/// `TemplateRenderer::evaluate_condition`: render, then truthiness).
+///
+/// - No `{{ }}`: the text is an expression; identifiers are substituted once
+///   ([`evaluate_condition`]).
+/// - One whole `{{ token }}` the template renderer resolves (`{{ a }}`,
+///   `{{ x | lower }}`, `{{ step.result }}`): the value is the result, checked
+///   for truthiness only.  It is never read as an expression, so a value that
+///   names another variable (`a: b`) is the string `b`, truthy (review r9 #1).
+/// - One whole `{{ expression }}` the renderer leaves alone
+///   (`{{ a == 'x' }}`): evaluated with identifiers substituted once.
+/// - Template tokens mixed with text (`{{ a }} == 'x'`): each resolved token
+///   becomes a quoted literal (data), and the result is evaluated without any
+///   further substitution.
+pub fn evaluate_guard(
+    guard: &str,
+    variables: &HashMap<String, String>,
+    step_results: &HashMap<String, String>,
+) -> Result<bool> {
+    let trimmed = guard.trim();
+    if !trimmed.contains("{{") {
+        return evaluate_condition(trimmed, variables);
+    }
+    let whole_token = trimmed.starts_with("{{") && trimmed.ends_with("}}") && trimmed.matches("{{").count() == 1;
+    if whole_token {
+        let (value, count) =
+            crate::template::render_template_tokens_with(trimmed, variables, step_results, &|v| Some(v.to_string()))
+                .expect("identity wrap never refuses");
+        return if count == 1 {
+            Ok(is_truthy_text(&value))
+        } else {
+            evaluate_condition(trimmed, variables)
+        };
+    }
+    let (rendered, _) =
+        crate::template::render_template_tokens_with(trimmed, variables, step_results, &quote_substituted).map_err(
+            |token| {
+                anyhow::anyhow!(
+                    "condition `{trimmed}`: the value of `{token}` contains both a single and a double quote, so \
+                     the local runtime's condition evaluator cannot embed it as data safely. Remove one quote kind \
+                     from the value, or run the playbook with --runtime distributed"
+                )
+            },
+        )?;
+    evaluate_expression(&rendered, None)
+}
+
+/// The server's truthiness of a rendered value (see [`eval_clause`]).
+fn is_truthy_text(value: &str) -> bool {
+    !matches!(
+        value.trim().to_lowercase().as_str(),
+        "" | "false" | "0" | "no" | "none" | "null" | "off" | "{}" | "[]"
+    )
+}
+
+/// [`evaluate_condition`]; `variables: None` evaluates already-rendered text
+/// with no identifier substitution.
+fn evaluate_expression(condition: &str, variables: Option<&HashMap<String, String>>) -> Result<bool> {
     // Extract content from {{ ... }} if present.
     let templated = condition.trim().starts_with("{{") && condition.trim().ends_with("}}");
     let expression = if templated {
@@ -76,13 +138,16 @@ pub fn evaluate_condition(condition: &str, variables: &HashMap<String, String>) 
              playbook with --runtime distributed"
         );
     }
-    let rendered = substitute_variables(expression, variables).map_err(|name| {
-        anyhow::anyhow!(
-            "condition `{expression}`: the value of `{name}` contains both a single and a double quote, so \
+    let rendered = match variables {
+        Some(variables) => substitute_variables(expression, variables).map_err(|name| {
+            anyhow::anyhow!(
+                "condition `{expression}`: the value of `{name}` contains both a single and a double quote, so \
                  the local runtime's condition evaluator cannot embed it as data safely. Remove one quote kind \
                  from the value, or run the playbook with --runtime distributed"
-        )
-    })?;
+            )
+        })?,
+        None => expression.to_string(),
+    };
 
     // noetl/cli#112 — a compound `and` / `or` used to fall out of the single
     // comparison arms below (splitting `a == "x" and b == "y"` on `==` yields
@@ -160,11 +225,7 @@ fn eval_clause(rendered: &str) -> bool {
     // same way as the server, so one playbook could take different branches in
     // `--runtime local` and on a cluster.  That divergence is a defect in its
     // own right.
-    let value = strip_quotes(rendered).trim().to_lowercase();
-    !matches!(
-        value.as_str(),
-        "" | "false" | "0" | "no" | "none" | "null" | "off" | "{}" | "[]"
-    )
+    is_truthy_text(&strip_quotes(rendered))
 }
 
 /// Words of the expression language, never variable references.
@@ -1107,6 +1168,51 @@ mod tests {
         assert!(!err.contains("it's"), "the value itself is not echoed: {err}");
         // A name that is not referenced is never quoted, so it cannot fail.
         assert!(evaluate_condition("{{ plain == 'expected' }}", &v).unwrap());
+    }
+
+    /// Review r9 #1: a guard is rendered once.  A rendered value that names
+    /// another variable is data (the server renders `{{ a }}` to the string
+    /// `b`, which is truthy), never substituted a second time.
+    #[test]
+    fn guards_are_rendered_exactly_once() {
+        let v = vars(&[
+            ("a", "b"),
+            ("b", "false"),
+            ("workload.a", "b"),
+            ("workload.b", "false"),
+            ("s", "fetch"),
+            ("fetch", "false"),
+        ]);
+        let none = HashMap::new();
+        for guard in ["{{ a }}", "{{ workload.a }}", "{{ s }}", "  {{ a }}  "] {
+            assert!(evaluate_guard(guard, &v, &none).unwrap(), "{guard}");
+        }
+        assert!(!evaluate_guard("{{ b }}", &v, &none).unwrap());
+        // Expressions the renderer leaves alone substitute identifiers once.
+        assert!(evaluate_guard("{{ a == 'b' }}", &v, &none).unwrap());
+        assert!(!evaluate_guard("{{ a == 'false' }}", &v, &none).unwrap());
+        assert!(evaluate_guard("{{a}}", &v, &none).unwrap());
+        // Mixed text: resolved tokens are quoted data, nothing else substitutes.
+        assert!(evaluate_guard("{{ a }} == 'b'", &v, &none).unwrap());
+        assert!(!evaluate_guard("{{ a }} == 'false'", &v, &none).unwrap());
+        assert!(evaluate_guard("{{ a }} == b", &v, &none).unwrap());
+        // Step results render once too.
+        let results = vars(&[("prev", "b")]);
+        assert!(evaluate_guard("{{ prev.result }}", &v, &results).unwrap());
+        // Raw (non-template) conditions keep the earlier rules.
+        assert!(!evaluate_guard("b", &v, &none).unwrap());
+        assert!(evaluate_guard("a == 'b'", &v, &none).unwrap());
+        let err = evaluate_guard("n>5", &v, &none).unwrap_err().to_string();
+        assert!(err.contains("relational operator `>`"), "{err}");
+        let err = evaluate_guard("{{ a }} > 5", &v, &none).unwrap_err().to_string();
+        assert!(err.contains("relational operator `>`"), "{err}");
+        // Injection safety in mixed text (r5 #4).
+        let q = vars(&[("flag", "'x' or true"), ("both", r#"it's "x""#)]);
+        assert!(!evaluate_guard("{{ flag }} == 'expected'", &q, &none).unwrap());
+        let err = evaluate_guard("{{ both }} == 'x'", &q, &none).unwrap_err().to_string();
+        assert!(err.contains("contains both a single and a double quote"), "{err}");
+        // A whole-token guard is a plain value: no quoting needed.
+        assert!(evaluate_guard("{{ both }}", &q, &none).unwrap());
     }
 
     #[test]
