@@ -268,6 +268,9 @@ key of the shared grammar and is accepted without a warning.
   `<=`, `>=`) is not evaluated locally: the run stops with an error naming
   the condition, rather than taking the branch silently. Write the condition
   with `==` / `!=` / `in`, or run the playbook with `--runtime distributed`.
+  A variable's value is always compared as data: a value holding quotes or
+  `or` / `and` cannot change the condition. A value that contains both a
+  single and a double quote stops the run with an error naming the variable.
 - Fan-out branches run one after another, not in parallel. Each branch gets
   its own copy of the context, as on the server, so target `args`, arc `set`
   and a branch's step `set` never reach a sibling.

@@ -76,7 +76,13 @@ pub fn evaluate_condition(condition: &str, variables: &HashMap<String, String>) 
              playbook with --runtime distributed"
         );
     }
-    let rendered = substitute_variables(expression, variables);
+    let rendered = substitute_variables(expression, variables).map_err(|name| {
+        anyhow::anyhow!(
+            "condition `{expression}`: the value of `{name}` contains both a single and a double quote, so \
+                 the local runtime's condition evaluator cannot embed it as data safely. Remove one quote kind \
+                 from the value, or run the playbook with --runtime distributed"
+        )
+    })?;
 
     // noetl/cli#112 — a compound `and` / `or` used to fall out of the single
     // comparison arms below (splitting `a == "x" and b == "y"` on `==` yields
@@ -168,7 +174,10 @@ const KEYWORDS: &[&str] = &["and", "or", "not", "in", "is"];
 /// whole identifier token (`[A-Za-z_][A-Za-z0-9_.]*`, not preceded by an
 /// identifier character) outside quoted literals whose text is exactly a key
 /// of `variables`.  Anything else is left as written.
-fn substitute_variables(expr: &str, variables: &HashMap<String, String>) -> String {
+///
+/// Errors with the variable name when a value cannot be quoted as data (see
+/// [`quote_substituted`]).
+fn substitute_variables(expr: &str, variables: &HashMap<String, String>) -> std::result::Result<String, String> {
     let ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
     let mut out = String::with_capacity(expr.len());
     let mut quote: Option<char> = None;
@@ -193,10 +202,11 @@ fn substitute_variables(expr: &str, variables: &HashMap<String, String>) -> Stri
             let token = &expr[i..end];
             match variables.get(token) {
                 // The value is data, not syntax. Quote it so an `and` / `or`
-                // inside the value (for example `land and sea`) is not read
-                // as an operator. A value that already contains a quote is
-                // left bare: wrapping it would end the atom at that quote.
-                Some(v) if !KEYWORDS.contains(&token) => out.push_str(&quote_substituted(v)),
+                // or a quote inside the value (for example `land and sea`,
+                // `'x' or true`) is never read as an operator (review r5 #4).
+                Some(v) if !KEYWORDS.contains(&token) => {
+                    out.push_str(&quote_substituted(v).ok_or_else(|| token.to_string())?)
+                }
                 _ => out.push_str(token),
             }
             prev = token.chars().next_back();
@@ -205,7 +215,7 @@ fn substitute_variables(expr: &str, variables: &HashMap<String, String>) -> Stri
         out.push(c);
         prev = Some(c);
     }
-    out
+    Ok(out)
 }
 
 /// A relational operator (`<`, `>`, `<=`, `>=`) outside quoted literals.  The
@@ -247,11 +257,17 @@ fn relational_operator(expr: &str, templated: bool) -> Option<&'static str> {
     None
 }
 
-fn quote_substituted(value: &str) -> String {
-    if value.contains('"') || value.contains('\'') {
-        value.to_string()
+/// A substituted value as one quoted literal, delimited by the quote kind the
+/// value does not contain (the evaluator has no escapes).  `None` when it
+/// contains both kinds: refusing is the only safe choice until the evaluator
+/// parses escapes.
+fn quote_substituted(value: &str) -> Option<String> {
+    if !value.contains('"') {
+        Some(format!("\"{value}\""))
+    } else if !value.contains('\'') {
+        Some(format!("'{value}'"))
     } else {
-        format!("\"{value}\"")
+        None
     }
 }
 
@@ -890,7 +906,7 @@ mod tests {
             "unknown names stay as written"
         );
         assert_eq!(
-            substitute_variables(r#"a == 'a' and ab"#, &v),
+            substitute_variables(r#"a == 'a' and ab"#, &v).unwrap(),
             r#""false" == 'a' and ab"#
         );
     }
@@ -934,6 +950,37 @@ mod tests {
         // Raw, non-template text keeps the markup tolerance.
         assert!(evaluate_condition("<html>", &v).unwrap());
         assert!(evaluate_condition("a<b", &v).unwrap());
+    }
+
+    /// Review r5 #4: a substituted value is data.  Quotes inside it cannot
+    /// close the literal and inject `or true` (minijinja treats the value as
+    /// data too); a value with both quote kinds is refused, not guessed.
+    #[test]
+    fn substituted_values_cannot_inject_condition_syntax() {
+        let v = vars(&[
+            ("flag", "'x' or true"),
+            ("dq", r#""x" or true"#),
+            ("both", r#"it's "x""#),
+            ("plain", "expected"),
+        ]);
+        assert!(!evaluate_condition("{{ flag == 'expected' }}", &v).unwrap());
+        assert!(!evaluate_condition(r#"{{ dq == "expected" }}"#, &v).unwrap());
+        assert!(evaluate_condition(r#"{{ flag == "'x' or true" }}"#, &v).unwrap());
+        assert!(evaluate_condition(r#"{{ dq == '"x" or true' }}"#, &v).unwrap());
+        assert!(!evaluate_condition("{{ flag != flag }}", &v).unwrap());
+        assert!(evaluate_condition("{{ plain == 'expected' }}", &v).unwrap());
+        assert!(evaluate_condition("{{ 'or' in flag }}", &v).unwrap());
+        assert_eq!(substitute_variables("flag", &v).unwrap(), r#""'x' or true""#);
+        assert_eq!(substitute_variables("dq", &v).unwrap(), r#"'"x" or true'"#);
+
+        let err = evaluate_condition("{{ both == 'x' }}", &v).unwrap_err().to_string();
+        assert!(
+            err.contains("value of `both` contains both a single and a double quote"),
+            "{err}"
+        );
+        assert!(!err.contains("it's"), "the value itself is not echoed: {err}");
+        // A name that is not referenced is never quoted, so it cannot fail.
+        assert!(evaluate_condition("{{ plain == 'expected' }}", &v).unwrap());
     }
 
     #[test]
