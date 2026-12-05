@@ -11,7 +11,8 @@
 //! [`DialectWarning`] per occurrence, naming the step.  It also reports
 //! `next` shapes the server accepts but that do nothing (a router with no
 //! `arcs`, unknown router/arc/list-target keys, router-arc `args` that is not
-//! a map);
+//! a map), and unknown keys inside a deprecated `case:` block (on the entry
+//! and in every `then:` / `else:` route), which the local parser ignores;
 //! shapes the server rejects are load-time errors in the runner instead.
 //! The runner prints each
 //! with the [`WARNING_PREFIX`] prefix on stderr unless `quiet` is set, and in
@@ -29,6 +30,21 @@ pub const ERROR_PREFIX: &str = "error[dialect]:";
 
 /// Environment variable that turns every dialect warning into an error.
 pub const STRICT_ENV: &str = "NOETL_LOCAL_STRICT";
+
+/// When `case:` goes away (owner decision, Dec 4 2026): CLI 7.0.0 and 8.0.0
+/// shipped with `case:` still working, so it and the other deprecated forms
+/// are removed in 9.0.0, the next major, after at least two 8.x minor
+/// releases of warnings. The removal itself is a separate owner-approved PR.
+pub const CASE_REMOVAL: &str =
+    "will be removed in 9.0.0 (the next major release, after at least two 8.x minor releases of warnings)";
+
+/// The step `vars` timeline (same owner decision and wording as
+/// [`CASE_REMOVAL`]): the local runtime keeps applying `vars` through the
+/// 8.x deprecation window and stops in 9.0.0, after which `vars` is ignored
+/// locally just as the server ignores it.
+pub const VARS_TIMELINE: &str = "The local runtime still applies `vars` through the 8.x deprecation window; \
+     that stops in 9.0.0 (the next major release, after at least two 8.x minor releases of warnings), after \
+     which `vars` is ignored like on the server";
 
 /// What the local runtime does differently from what the playbook says.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +71,9 @@ pub enum DialectIssue {
     UnknownNextKey { path: String },
     /// `case:` on a step: rejected by the server, deprecated locally.
     Case,
+    /// A key a case entry or a case `then:` / `else:` route does not define,
+    /// e.g. `case[0].els` or `case[0].then[1].whne`: ignored locally.
+    UnknownCaseKey { path: String },
     /// Step-level `vars:`: ignored by the server, deprecated locally.
     Vars,
 }
@@ -96,12 +115,15 @@ impl DialectWarning {
             DialectIssue::UnknownNextKey { path } => {
                 format!("unknown key `{path}` is ignored by the local runtime and by the server")
             }
-            DialectIssue::Case => "`case:` is rejected by the server and is deprecated in the local runtime; it will \
-                                   be removed no earlier than 6.7.0. Use step `when:` and `next[].when:`"
-                .to_string(),
-            DialectIssue::Vars => "step `vars` is ignored by the server; use `set` (the local runtime still applies \
-                                   `vars` during the deprecation window)"
-                .to_string(),
+            DialectIssue::UnknownCaseKey { path } => format!(
+                "unknown key `{path}` is ignored by the local runtime (a misspelt `when` makes the route \
+                 unconditional, a misspelt `else` never runs)"
+            ),
+            DialectIssue::Case => format!(
+                "`case:` is rejected by the server and is deprecated in the local runtime; it {CASE_REMOVAL}. Use \
+                 step `when:` and `next[].when:`"
+            ),
+            DialectIssue::Vars => format!("step `vars` is ignored by the server; use `set`. {VARS_TIMELINE}"),
         }
     }
 }
@@ -144,6 +166,9 @@ pub fn check(raw: &Value) -> Vec<DialectWarning> {
 
         if present(step, "case") {
             push(DialectIssue::Case);
+            if let Some(Value::Sequence(cases)) = step.get("case") {
+                scan_cases(cases, &mut push);
+            }
         }
         if present(step, "vars") {
             push(DialectIssue::Vars);
@@ -220,6 +245,73 @@ fn scan_targets(targets: &[Value], path: &str, push: &mut impl FnMut(DialectIssu
     }
 }
 
+/// Unknown keys in a step's `case:` list, at every depth of `then:` and
+/// `else:`.  The key sets and the route classification come from the parser
+/// (`noetl_executor::playbook::CASE_*_KEYS`, `case_route_keys`), so this
+/// reports exactly the keys the parser ignores.  Shapes the parser refuses
+/// (a scalar route, a route with none of `step` / `then` / `next`) never
+/// reach here: the playbook failed to load.
+fn scan_cases(cases: &[Value], push: &mut impl FnMut(DialectIssue)) {
+    use noetl_executor::playbook::{CASE_ENTRY_KEYS, CASE_THEN_MAP_KEYS};
+
+    let unknown = |map: &serde_yaml::Mapping, known: &[&str], path: &str, push: &mut dyn FnMut(DialectIssue)| {
+        for k in unknown_key_names(map, known) {
+            push(DialectIssue::UnknownCaseKey {
+                path: format!("{path}.{k}"),
+            });
+        }
+    };
+
+    fn routes(list: &Value, path: &str, push: &mut dyn FnMut(DialectIssue)) {
+        if let Value::Sequence(items) = list {
+            for (i, item) in items.iter().enumerate() {
+                route(item, &format!("{path}[{i}]"), push);
+            }
+        }
+    }
+
+    fn route(item: &Value, path: &str, push: &mut dyn FnMut(DialectIssue)) {
+        let Value::Mapping(map) = item else { return };
+        let Some(known) = noetl_executor::playbook::case_route_keys(map) else {
+            return;
+        };
+        for k in unknown_key_names(map, known) {
+            push(DialectIssue::UnknownCaseKey {
+                path: format!("{path}.{k}"),
+            });
+        }
+        // Only the nested list the parser reads for this kind of route.
+        for nested in ["then", "next"] {
+            if known.contains(&nested) {
+                if let Some(inner) = item.get(nested) {
+                    routes(inner, &format!("{path}.{nested}"), push);
+                }
+            }
+        }
+    }
+
+    for (i, case) in cases.iter().enumerate() {
+        let Value::Mapping(map) = case else { continue };
+        let at = format!("case[{i}]");
+        unknown(map, CASE_ENTRY_KEYS, &at, push);
+        match case.get("then") {
+            Some(list @ Value::Sequence(_)) => routes(list, &format!("{at}.then"), push),
+            Some(Value::Mapping(then_map)) => {
+                unknown(then_map, CASE_THEN_MAP_KEYS, &format!("{at}.then"), push);
+                match then_map.get(Value::from("next")) {
+                    Some(list @ Value::Sequence(_)) => routes(list, &format!("{at}.then.next"), push),
+                    Some(one @ Value::Mapping(_)) => route(one, &format!("{at}.then.next"), push),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if let Some(list) = case.get("else") {
+            routes(list, &format!("{at}.else"), push);
+        }
+    }
+}
+
 fn target_name(v: &Value) -> String {
     v.get("step")
         .and_then(Value::as_str)
@@ -241,18 +333,40 @@ const LEGACY_THEN_KEYS: &[&str] = &["when", "then"];
 const LEGACY_NEXT_KEYS: &[&str] = &["next"];
 
 fn unknown_keys(map: &serde_yaml::Mapping, known: &[&str], path: &str, push: &mut impl FnMut(DialectIssue)) {
-    for key in map.keys() {
-        let k = match key.as_str() {
-            Some(s) => s.to_string(),
-            None => serde_yaml::to_string(key)
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default(),
-        };
-        if !known.contains(&k.as_str()) {
-            push(DialectIssue::UnknownNextKey {
-                path: format!("{path}.{k}"),
-            });
-        }
+    for k in unknown_key_names(map, known) {
+        push(DialectIssue::UnknownNextKey {
+            path: format!("{path}.{k}"),
+        });
+    }
+}
+
+/// The keys of `map` not in `known`, in document order.  A non-string key is
+/// never known (the parser drops it) and is rendered as one-line YAML flow
+/// (`42`, `true`, `[extension, key]`), so the warning stays on one line.
+fn unknown_key_names(map: &serde_yaml::Mapping, known: &[&str]) -> Vec<String> {
+    map.keys()
+        .filter_map(|key| match key.as_str() {
+            Some(s) => (!known.contains(&s)).then(|| s.to_string()),
+            None => Some(flow(key)),
+        })
+        .collect()
+}
+
+/// One-line YAML flow rendering of a (key) value.
+fn flow(v: &Value) -> String {
+    match v {
+        Value::Sequence(items) => format!("[{}]", items.iter().map(flow).collect::<Vec<_>>().join(", ")),
+        Value::Mapping(map) => format!(
+            "{{{}}}",
+            map.iter()
+                .map(|(k, v)| format!("{}: {}", flow(k), flow(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::Tagged(t) => format!("{} {}", t.tag, flow(&t.value)),
+        scalar => serde_yaml::to_string(scalar)
+            .map(|s| s.trim().replace('\n', " "))
+            .unwrap_or_default(),
     }
 }
 
@@ -460,6 +574,120 @@ workflow:
                 unknown("next[3].whne"),
             ]
         );
+    }
+
+    /// Owner decision (unknown keys warn until 9.0.0): every key a case
+    /// entry or route does not define is a finding with its full path, at
+    /// every depth, and nothing else is.
+    #[test]
+    fn unknown_case_keys_are_warnings_with_their_path() {
+        let w = check_str(
+            r#"
+workflow:
+  - step: a
+    case:
+      - when: "{{ true }}"
+        then:
+          - step: b
+            whne: "{{ false }}"
+          - when: x
+            then:
+              - step: b
+                args: {k: v}
+                set: {x: 1}
+          - next:
+              - step: b
+                wen: x
+        els:
+          - step: b
+      - rhai: "true"
+        then:
+          next:
+            step: b
+            condtion: x
+          foo: 1
+        else:
+          - step: b
+            when: y
+          - when: x
+            then: [{step: b}]
+            junk: 1
+      - when_rhai: "true"
+        then: {next: [{step: b, bad: 1}], pipe: ~}
+  - step: b
+"#,
+        );
+        let got: Vec<DialectIssue> = w.into_iter().map(|w| w.issue).collect();
+        let unknown = |p: &str| DialectIssue::UnknownCaseKey { path: p.into() };
+        assert_eq!(
+            got,
+            vec![
+                DialectIssue::Case,
+                unknown("case[0].els"),
+                unknown("case[0].then[0].whne"),
+                unknown("case[0].then[1].then[0].set"),
+                unknown("case[0].then[2].next[0].wen"),
+                unknown("case[1].then.foo"),
+                unknown("case[1].then.next.condtion"),
+                unknown("case[1].else[1].junk"),
+                unknown("case[2].then.next[0].bad"),
+            ]
+        );
+    }
+
+    /// Review r8: non-string keys are unknown keys, reported on one line.
+    #[test]
+    fn non_string_case_keys_are_reported_on_one_line() {
+        let w = check_str(
+            r#"
+workflow:
+  - step: a
+    case:
+      - when: "{{ true }}"
+        then:
+          next: {step: b, 7: x}
+          ? [extension, key]
+          : ignored
+        42: x
+        else:
+          - step: b
+            ? {k: [1, 2]}
+            : v
+          - step: b
+            true: y
+  - step: b
+"#,
+        );
+        let got: Vec<DialectIssue> = w.into_iter().map(|w| w.issue).collect();
+        let unknown = |p: &str| DialectIssue::UnknownCaseKey { path: p.into() };
+        assert_eq!(
+            got,
+            vec![
+                DialectIssue::Case,
+                unknown("case[0].42"),
+                unknown("case[0].then.[extension, key]"),
+                unknown("case[0].then.next.7"),
+                unknown("case[0].else[0].{k: [1, 2]}"),
+                unknown("case[0].else[1].true"),
+            ]
+        );
+    }
+
+    /// Review r8: the `vars` warning states when local application stops,
+    /// in the same words as the `case:` removal.
+    #[test]
+    fn vars_warning_states_the_9_0_0_timeline() {
+        let msg = DialectWarning {
+            step: "s".into(),
+            issue: DialectIssue::Vars,
+        }
+        .message();
+        let window = "9.0.0 (the next major release, after at least two 8.x minor releases of warnings)";
+        assert!(CASE_REMOVAL.contains(window));
+        assert!(msg.contains(window), "{msg}");
+        assert!(msg.contains("through the 8.x deprecation window"), "{msg}");
+        assert!(msg.contains("ignored like on the server"), "{msg}");
+        assert!(msg.contains("use `set`"), "{msg}");
     }
 
     #[test]

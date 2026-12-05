@@ -54,9 +54,50 @@
       "type": "object"
     },
     "CaseCondition": {
-      "anyOf": [
+      "description": "One entry of a step's `case:` list: exactly one condition (`when`, `rhai`\nor its alias `when_rhai`), `then:` and an optional `else:`.  Other keys\nare ignored, and the CLI reports them as dialect warnings.",
+      "oneOf": [
+        {
+          "description": "Simple template string condition (Jinja2-style).",
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "rhai"
+                ]
+              },
+              {
+                "required": [
+                  "when_rhai"
+                ]
+              }
+            ]
+          },
+          "properties": {
+            "when": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "when"
+          ],
+          "type": "object"
+        },
         {
           "description": "Rhai expression for complex conditions.",
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "when"
+                ]
+              },
+              {
+                "required": [
+                  "when_rhai"
+                ]
+              }
+            ]
+          },
           "properties": {
             "rhai": {
               "type": "string"
@@ -68,24 +109,39 @@
           "type": "object"
         },
         {
-          "description": "Simple template string condition (Jinja2-style).",
+          "description": "Alias of `rhai`.",
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "when"
+                ]
+              },
+              {
+                "required": [
+                  "rhai"
+                ]
+              }
+            ]
+          },
           "properties": {
-            "when": {
+            "when_rhai": {
               "type": "string"
             }
           },
           "required": [
-            "when"
+            "when_rhai"
           ],
           "type": "object"
         }
       ],
-      "description": "Condition that can be either a simple template string or Rhai code.",
       "properties": {
         "else": {
+          "description": "Routes taken when the condition is false (a non-empty list), read like\n`then:`.",
           "items": {
-            "$ref": "#/$defs/NextStep"
+            "$ref": "#/$defs/CaseRoute"
           },
+          "minItems": 1,
           "type": [
             "array",
             "null"
@@ -97,6 +153,128 @@
       },
       "required": [
         "then"
+      ],
+      "type": "object"
+    },
+    "CaseConditionalRoute": {
+      "description": "Schema of a legacy conditional route inside a case block.",
+      "not": {
+        "required": [
+          "step"
+        ]
+      },
+      "properties": {
+        "then": {
+          "description": "Routes taken when `when` is true (at least one).",
+          "items": {
+            "$ref": "#/$defs/CaseRoute"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "when": {
+          "description": "The condition; without it the routes below would never run.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "when",
+        "then"
+      ],
+      "type": "object"
+    },
+    "CaseNext": {
+      "anyOf": [
+        {
+          "description": "A list of routes (at least one).",
+          "items": {
+            "$ref": "#/$defs/CaseRoute"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        {
+          "$ref": "#/$defs/CaseRoute",
+          "description": "A single route."
+        }
+      ],
+      "description": "Schema of `then: {next: ...}`: one route or a non-empty list."
+    },
+    "CaseNextRoute": {
+      "description": "Schema of a legacy `{next: [...]}` route inside a case block.",
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "step"
+            ]
+          },
+          {
+            "required": [
+              "then"
+            ]
+          }
+        ]
+      },
+      "properties": {
+        "next": {
+          "description": "The routes (at least one).",
+          "items": {
+            "$ref": "#/$defs/CaseRoute"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "next"
+      ],
+      "type": "object"
+    },
+    "CaseRoute": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CaseStepRoute",
+          "description": "`{step: name, when?: cond, args?: {...}}`."
+        },
+        {
+          "$ref": "#/$defs/CaseConditionalRoute",
+          "description": "Legacy `{when: cond, then: [routes]}`; `when` is required."
+        },
+        {
+          "$ref": "#/$defs/CaseNextRoute",
+          "description": "Legacy `{next: [routes]}`."
+        }
+      ],
+      "description": "Schema of one route inside a case `then:` / `else:` block."
+    },
+    "CaseStepRoute": {
+      "description": "A case route: `{step, when?, args?}`.  Other keys are ignored (and\nreported by the CLI's dialect check).",
+      "properties": {
+        "args": {
+          "additionalProperties": true,
+          "default": null,
+          "description": "Arguments handed to the target step.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "step": {
+          "description": "The step to route to.",
+          "type": "string"
+        },
+        "when": {
+          "default": null,
+          "description": "Route only when this condition is true; no `when` routes always.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "step"
       ],
       "type": "object"
     },
@@ -579,68 +757,6 @@
       },
       "type": "object"
     },
-    "NextStep": {
-      "anyOf": [
-        {
-          "description": "Canonical v2 format: `{ step: \"name\", when: \"condition\", args: {...} }`.",
-          "properties": {
-            "args": {
-              "default": null
-            },
-            "step": {
-              "type": "string"
-            },
-            "when": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "step"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Legacy conditional: `{ when: \"condition\", then: [...] }`.",
-          "properties": {
-            "then": {
-              "items": {
-                "$ref": "#/$defs/NextStep"
-              },
-              "type": "array"
-            },
-            "when": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "then"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Legacy next action: `{ next: [...] }`.",
-          "properties": {
-            "next": {
-              "items": {
-                "$ref": "#/$defs/NextStep"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "next"
-          ],
-          "type": "object"
-        }
-      ],
-      "description": "Next step definition — supports canonical v2 format."
-    },
     "OnNoMatch": {
       "enum": [
         "complete",
@@ -819,6 +935,20 @@
         "eventlog"
       ],
       "type": "string"
+    },
+    "SingleThen": {
+      "description": "The map form of a case `then:` block: `then: {next: ...}`.\n\n`next` is required, here and in every route below it, so a scalar or a\nmissing `next` fails when the playbook loads instead of matching the case\nand routing nowhere.  Unknown keys are ignored and reported by the CLI.\n`pipe` is not allowed: the local runtime refuses it when the playbook\nloads (`pipe: ~` included) and the server has no `case:`.",
+      "properties": {
+        "next": {
+          "$ref": "#/$defs/CaseNext",
+          "description": "Where the matched case routes: one route or a non-empty list."
+        },
+        "pipe": false
+      },
+      "required": [
+        "next"
+      ],
+      "type": "object"
     },
     "Step": {
       "properties": {
@@ -1063,17 +1193,19 @@
     "ThenBlock": {
       "anyOf": [
         {
-          "description": "Single action object (backwards compatible)."
+          "description": "List of routes: `then: [{step: a}, ...]`.",
+          "items": {
+            "$ref": "#/$defs/CaseRoute"
+          },
+          "minItems": 1,
+          "type": "array"
         },
         {
-          "description": "List of action objects.",
-          "items": {
-            "$ref": "#/$defs/NextStep"
-          },
-          "type": "array"
+          "$ref": "#/$defs/SingleThen",
+          "description": "Map form: `then: {next: ...}`."
         }
       ],
-      "description": "Then block can be either a list of actions or a single action dict."
+      "description": "A case `then:` block: a non-empty list of routes, or a `{next: ...}` map."
     },
     "ToolOutput": {
       "description": "A tool's `output:` block.",

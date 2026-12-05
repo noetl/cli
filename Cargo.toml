@@ -89,7 +89,7 @@ duckdb-integration = ["dep:duckdb", "noetl-tools/duckdb-integration"]
 # dev uses the path; `cargo publish` resolves against the crates.io
 # version constraint.  R-1.2 PR-1 set the executor's `publish = true`
 # so this dependency can be satisfied from crates.io.
-noetl-executor = { path = "executor", version = "0.17", features = ["json-schema"] }
+noetl-executor = { path = "executor", version = "0.18", features = ["json-schema"] }
 
 # noetl/ai-meta#90 Phase 6 — the `noetl subscribe` local-mode listener
 # reuses the same source clients (`build_source`), header-directive engine,
@@ -122,6 +122,8 @@ dirs = "5.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
+# Path of a playbook parse error (`workflow[3].case[0]`); already in the tree via axum.
+serde_path_to_error = "0.1"
 base64 = "0.22"
 anyhow = "1.0"
 ratatui = "0.30"
@@ -162,6 +164,9 @@ arrow-schema = "53"
 
 [dev-dependencies]
 tempfile = "3"
+# Validates real playbook fixtures against the committed schema
+# (tests/schema_guard.rs).  No default features: no remote `$ref` fetching.
+jsonschema = { version = "0.30", default-features = false }
 # Mock Anthropic Messages API for the `kind: agent` end-to-end test
 # (tests/agent_local.rs).  Same major as noetl-tools uses for its tool tests.
 wiremock = "0.6"
