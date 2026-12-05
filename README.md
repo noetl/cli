@@ -281,11 +281,30 @@ binds in guards ([#132](https://github.com/noetl/cli/issues/132)), tool result s
   does not
   bind is left as literal text, not an error, except in a `when:` guard:
   there `{{ name }}` / `{{ a.b }}` that nothing binds is undefined and renders
-  empty, so the guard is false, as on the server. A guard naming something
-  the server binds and the local runtime does not (a bare `{{ <step> }}`,
-  `event.*`, `execution_id` / `catalog_id` / `path` / `version`, the whole
-  `ctx` / `workload`, or a path more than four levels below its key) is also
-  false locally, and is a `local_runtime` warning (`--strict` refuses it).
+  empty, so the guard is false, as on the server. A guard also sees what the
+  server's guard context adds, with the server's values: a bare
+  `{{ <step> }}` (the step's result), `event.name` (`loop.done`) on a loop
+  step's `next:`, `path` (`metadata.path`), the whole `ctx` / `workload`, and
+  a path at any depth (array indexes included: `rows.0.id`, `loop_step.0.ok`);
+  where a workload key has one of these names, the server's value wins, as in
+  its context (`metadata.path` over a workload key or an earlier `set:`, a
+  step's result over a workload key, a `set:` value over a step's result).
+  The just-completed step's `set:`, a transition's target `args` and the arc
+  `set:` are applied after that, so the guards right after them (the
+  completed step's arcs, the target's `when:`) see them over everything. A
+  guard naming what the server binds and the local runtime has no value for
+  (`execution_id`, `catalog_id`, `version`, `path` without `metadata.path`;
+  `event` outside a loop step's `next:`) is false locally, and is a
+  `local_runtime` warning (`--strict` refuses it). This holds even when a
+  workload or `set:` key has the same name: the local run then uses that key,
+  but the server's run metadata outranks it, so the guard can differ. The
+  whole `ctx` / `workload` is truthy in a bare guard (`{{ ctx }}`,
+  `{{ not workload }}`), but a field read through it (`ctx.execution_id`,
+  `ctx.steps`, `ctx.<step>.status`, `ctx.<set var>`, `workload.<x>` without a
+  workload key `x`) is resolved by the server from its whole execution
+  context, which the local runtime does not build: only `ctx.<workload key>` /
+  `workload.<workload key>` match, and every other field read is a
+  `local_runtime` warning (`--strict` refuses it).
 - `when:` conditions understand `==`, `!=`, `in`, `not in`, `not`, `and`,
   `or`, parentheses and a truthy check. A relational operator (`<`, `>`,
   `<=`, `>=`) is not evaluated locally: the run stops with an error naming

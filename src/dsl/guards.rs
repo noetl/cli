@@ -61,85 +61,160 @@ pub(super) fn mixed_guard_findings(workflow: &[Value]) -> Vec<Finding> {
 }
 
 /// Run metadata the server's context carries (`state::build_context`) and
-/// the local runtime does not bind.
-const RUN_METADATA: &[&str] = &["execution_id", "catalog_id", "path", "version"];
+/// the local runtime has no value for: a local run has no snowflake
+/// execution id, no catalog entry and no catalog version.  (`path` is the
+/// playbook's `metadata.path`, bound in a guard when the playbook has one.)
+const RUN_METADATA: &[&str] = &["execution_id", "catalog_id", "version"];
 
 /// Owner decision (P12c, issues/10 item 1): a guard that references a name
 /// the server binds but the local runtime does not still evaluates as
 /// undefined (empty, false) locally, but is one `local_runtime` finding per
-/// guard, refused by `--strict`.  Classes: a bare `{{ <step> }}`, `event.*`,
-/// run metadata, the whole `ctx` / `workload` object, and a path deeper than
-/// the local context binds (`BIND_DEPTH` in the runner).  `keychain.*` and
-/// `steps.*` are already findings elsewhere.
+/// guard, refused by `--strict`.
+///
+/// noetl/cli#132: a guard now sees what the server's guard context binds
+/// (the runner's `ExecutionContext::guard_variables`): a bare `{{ <step> }}`,
+/// `event` on a loop step's `next:` arcs, `path` (`metadata.path`), the whole
+/// `ctx` / `workload`, and a path at any depth, including under the
+/// `<step>.data` alias.  What is left: `execution_id`, `catalog_id`,
+/// `version`, `path` without `metadata.path`, and `event` anywhere but a loop
+/// step's `next:`.  `steps.*` (the result envelope), a bracket-form
+/// `<step>['data']`, and `keychain.*` are findings elsewhere.  Dotted
+/// `<step>.data` is bound.
+///
+/// Review r5: the run metadata names (and `path` without `metadata.path`)
+/// are findings even when a workload / `set` key has the same name, because
+/// the server's metadata wins; and a field read through the whole `ctx` /
+/// `workload` namespace that is not a workload key is a second finding.
 pub(super) fn unbound_guard_findings(
     workload: Option<&Value>,
     workflow: &[Value],
     step_names: &HashSet<String>,
+    has_metadata_path: bool,
 ) -> Vec<Finding> {
     let bound = locally_bound_names(workload, workflow);
+    let workload_keys: BTreeSet<String> = match workload {
+        Some(Value::Mapping(m)) => m.keys().filter_map(Value::as_str).map(str::to_string).collect(),
+        _ => BTreeSet::new(),
+    };
     let mut out = Vec::new();
     for (i, step) in workflow.iter().enumerate() {
         let Some(map) = step.as_mapping() else { continue };
         let Some(label) = map.get(Value::from("step")).and_then(Value::as_str) else {
             continue;
         };
-        for (path, text) in guard_leaves(step, &format!("workflow[{i}]")) {
+        let base = format!("workflow[{i}]");
+        let is_loop = map.contains_key(Value::from("loop"));
+        for (path, text) in guard_leaves(step, &base) {
+            let scope = GuardScope {
+                loop_arc: is_loop && path.starts_with(&format!("{base}.next")),
+                has_metadata_path,
+            };
+            // Review r6 #1: a step named `ctx` / `workload` owns that
+            // namespace only once it has completed.  The one place that is
+            // provable without dataflow analysis is the step's own `next:` /
+            // `case:` arcs; anywhere else the field read is still a finding.
+            let completed_step = (path != format!("{base}.when")).then_some(label);
             let mut names: Vec<String> = Vec::new();
+            let mut fields: Vec<String> = Vec::new();
             for expr in aliases::expressions(text) {
                 for reference in aliases::identifiers(expr) {
-                    if server_only(&reference, &bound, step_names) && !names.contains(&reference) {
+                    if whole_namespace_field(&reference, &workload_keys, completed_step) {
+                        if !fields.contains(&reference) {
+                            fields.push(reference);
+                        }
+                    } else if server_only(&reference, &bound, step_names, scope) && !names.contains(&reference) {
                         names.push(reference);
                     }
                 }
             }
-            if names.is_empty() {
-                continue;
+            let list = |names: &[String]| names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+            if !names.is_empty() {
+                let shadowed: Vec<String> = names
+                    .iter()
+                    .filter(|n| bound.contains(n.split('.').next().unwrap_or(n)))
+                    .cloned()
+                    .collect();
+                let mut message = format!(
+                    "guard references {}, which the server binds but the local runtime does not; it evaluates as \
+                     empty (false) locally",
+                    list(&names)
+                );
+                if !shadowed.is_empty() {
+                    message.push_str(&format!(
+                        ", except {}: a workload / `set` key of that name binds it locally, but the server's run \
+                         metadata outranks that key",
+                        list(&shadowed)
+                    ));
+                }
+                out.push(Finding {
+                    rule: RULE_LOCAL_RUNTIME,
+                    step: Some(label.to_string()),
+                    path: path.clone(),
+                    message,
+                });
             }
-            let list = names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
-            out.push(Finding {
-                rule: RULE_LOCAL_RUNTIME,
-                step: Some(label.to_string()),
-                path,
-                message: format!(
-                    "guard references {list}, which the server binds but the local runtime does not; it \
-                     evaluates as empty (false) locally"
-                ),
-            });
+            if !fields.is_empty() {
+                out.push(Finding {
+                    rule: RULE_LOCAL_RUNTIME,
+                    step: Some(label.to_string()),
+                    path,
+                    message: format!(
+                        "guard reads {} through the whole `ctx` / `workload` namespace; the server resolves it \
+                         from its whole execution context, which the local runtime does not build, so the value \
+                         may differ locally (only workload keys match)",
+                        list(&fields)
+                    ),
+                });
+            }
         }
     }
     out
 }
 
+/// Where a guard sits, for the names the server binds only there.
+#[derive(Clone, Copy)]
+struct GuardScope {
+    /// Under a loop step's `next:` (`event.name == "loop.done"`).
+    loop_arc: bool,
+    /// The playbook has `metadata.path` (the server's `path`).
+    has_metadata_path: bool,
+}
+
 /// Whether `reference` (a dotted path) is bound on the server but not by the
 /// local runtime.
-fn server_only(reference: &str, bound: &BTreeSet<String>, step_names: &HashSet<String>) -> bool {
-    let segs: Vec<&str> = reference.split('.').collect();
-    let head = segs[0];
+fn server_only(reference: &str, bound: &BTreeSet<String>, step_names: &HashSet<String>, scope: GuardScope) -> bool {
+    let head = reference.split('.').next().unwrap_or(reference);
     if head == "keychain" {
         return false; // reported by the keychain finding
     }
+    // The server's `steps.<name>` envelope is the alias finding's (noetl/cli#131).
     if !step_names.contains("steps") && aliases::is_namespace(reference) {
-        return false; // reported by the alias finding (the server's envelope)
+        return false;
     }
-    let locally_bound = bound.contains(head);
-    if !locally_bound {
-        if segs.len() == 1 && (step_names.contains(head) || head == "ctx" || head == "workload") {
-            return true;
-        }
-        if head == "event" || RUN_METADATA.contains(&head) {
-            return true;
-        }
+    // The server's run metadata outranks a workload / `set` key of the same
+    // name, so a local binding of that name would diverge (review r5 #1).
+    if RUN_METADATA.contains(&head) || (head == "path" && !scope.has_metadata_path) {
+        return true;
     }
-    // The runner binds a value's fields down to `BIND_DEPTH` (4) levels below
-    // the key that holds it: `<key>` and `<step>.<field>` hold a value, and
-    // `workload.<key>`, `ctx.<key>`, `iter.<key>`, `output.data` are keys too,
-    // as is the result alias `<step>.data`.
-    let step_alias = step_names.contains(head) && segs.get(1) == Some(&"data");
-    let rooted_deeper =
-        matches!(head, "workload" | "ctx" | "iter") || (head == "output" && segs.get(1) == Some(&"data")) || step_alias;
-    let known = locally_bound || step_names.contains(head) || rooted_deeper || head == "output";
-    let max = if rooted_deeper { 6 } else { 5 };
-    known && segs.len() > max
+    if bound.contains(head) {
+        return false;
+    }
+    head == "event" && !scope.loop_arc
+}
+
+/// Whether `reference` reads a field through the whole `ctx` / `workload`
+/// namespace (`ctx.execution_id`, `ctx.steps`, `workload.<set var>`) that is
+/// not a workload key: the server resolves it from its whole execution
+/// context, which the local runtime does not build (review r5 #2).  A bare
+/// `{{ ctx }}` / `{{ workload }}` is not, nor is a read on the `next:` /
+/// `case:` arcs of a step named `ctx` / `workload` (`completed_step`), whose
+/// result has then replaced the namespace (review r6 #1).
+fn whole_namespace_field(reference: &str, workload_keys: &BTreeSet<String>, completed_step: Option<&str>) -> bool {
+    let mut parts = reference.split('.');
+    let (Some(head), Some(field)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    matches!(head, "ctx" | "workload") && completed_step != Some(head) && !workload_keys.contains(field)
 }
 
 /// Top-level names the local runtime binds from the document: workload keys,
@@ -206,26 +281,31 @@ fn locally_bound_names(workload: Option<&Value>, workflow: &[Value]) -> BTreeSet
 mod tests {
     use super::*;
 
-    fn unbound(workload: &str, yaml: &str) -> Vec<(String, String, String)> {
+    fn unbound_with(workload: &str, yaml: &str, has_metadata_path: bool) -> Vec<(String, String, String)> {
         let workload: Value = serde_yaml::from_str(workload).unwrap();
         let steps: Vec<Value> = serde_yaml::from_str(yaml).unwrap();
         let names: HashSet<String> = steps
             .iter()
             .filter_map(|s| s.get("step").and_then(Value::as_str).map(str::to_string))
             .collect();
-        unbound_guard_findings(Some(&workload), &steps, &names)
+        unbound_guard_findings(Some(&workload), &steps, &names, has_metadata_path)
             .into_iter()
             .map(|f| (f.step.unwrap(), f.path, f.message))
             .collect()
     }
 
+    fn unbound(workload: &str, yaml: &str) -> Vec<(String, String, String)> {
+        unbound_with(workload, yaml, true)
+    }
+
+    /// noetl/cli#132: what is still unbound locally: run metadata with no
+    /// local value, `path` without `metadata.path`, and `event` outside a
+    /// loop step's `next:`.
     #[test]
     fn server_only_names_in_guards_are_findings() {
-        let got = unbound(
-            "{flag: true, cfg: {a: {b: {c: {d: {e: 1}}}}}, path: p}",
-            r#"
+        let yaml = r#"
 - step: start
-  when: "{{ fetch }}"
+  when: "{{ event.name == 'loop.done' }}"
   next:
     - step: fetch
       when: "{{ event.name == 'loop.done' }}"
@@ -234,26 +314,23 @@ mod tests {
     - step: fetch
       when: "{{ not version }}"
     - step: fetch
-      when: "{{ ctx }}"
-    - step: fetch
-      when: "{{ workload or flag }}"
-    - step: fetch
-      when: "{{ cfg.a.b.c.d.e }}"
+      when: "{{ path }}"
 - step: fetch
+  loop: {in: "{{ workload.items }}", iterator: row}
+  when: "{{ event }}"
   case:
-    - when: "{{ fetch.x.a.b.c.d }}"
+    - when: "{{ event.name }}"
       then: [{step: start}]
-"#,
-        );
+"#;
+        let got = unbound_with("{flag: true}", yaml, false);
         let want = [
-            ("start", "workflow[0].when", "`fetch`"),
+            ("start", "workflow[0].when", "`event.name`"),
             ("start", "workflow[0].next[0].when", "`event.name`"),
             ("start", "workflow[0].next[1].when", "`execution_id`, `catalog_id`"),
             ("start", "workflow[0].next[2].when", "`version`"),
-            ("start", "workflow[0].next[3].when", "`ctx`"),
-            ("start", "workflow[0].next[4].when", "`workload`"),
-            ("start", "workflow[0].next[5].when", "`cfg.a.b.c.d.e`"),
-            ("fetch", "workflow[1].case[0].when", "`fetch.x.a.b.c.d`"),
+            ("start", "workflow[0].next[3].when", "`path`"),
+            ("fetch", "workflow[1].when", "`event`"),
+            ("fetch", "workflow[1].case[0].when", "`event.name`"),
         ];
         assert_eq!(got.len(), want.len(), "{got:#?}");
         for ((step, path, msg), (ws, wp, wn)) in got.iter().zip(want) {
@@ -264,6 +341,130 @@ mod tests {
                     "guard references {wn}, which the server binds but the local runtime does not; it evaluates \
                      as empty (false) locally"
                 )
+            );
+        }
+        // With `metadata.path`, `path` is bound.
+        let got = unbound_with("{flag: true}", yaml, true);
+        assert_eq!(got.len(), want.len() - 1, "{got:#?}");
+        assert!(!got.iter().any(|(_, p, _)| p == "workflow[0].next[3].when"), "{got:#?}");
+    }
+
+    /// noetl/cli#132: names a guard now resolves like the server are quiet.
+    #[test]
+    fn names_bound_at_guard_time_are_quiet() {
+        let got = unbound(
+            "{cfg: {a: {b: {c: {d: {e: 1}}}}}, rows: [{a: {b: {c: {d: {e: 1}}}}}]}",
+            r#"
+- step: start
+  when: "{{ fetch and path }}"
+  next:
+    - step: fetch
+      when: "{{ ctx }}"
+    - step: fetch
+      when: "{{ workload or not workload }}"
+    - step: fetch
+      when: "{{ cfg.a.b.c.d.e and workload.cfg.a.b.c.d.e and ctx.cfg.a.b.c.d.e }}"
+    - step: fetch
+      when: "{{ rows.0.a.b.c.d.e and workload.rows.0.a.b.c.d.e }}"
+- step: fetch
+  loop: {in: "{{ workload.items }}", iterator: row}
+  next:
+    arcs:
+      - {step: start, when: "{{ event.name == 'loop.done' and fetch.x.a.b.c.d.e }}"}
+      - {step: start, when: "{{ event }}"}
+"#,
+        );
+        assert!(got.is_empty(), "{got:#?}");
+    }
+
+    /// Review r5 #1: a workload / `set` key named like run metadata does not
+    /// silence the finding (the server's metadata wins); `path` likewise
+    /// without `metadata.path`.
+    #[test]
+    fn run_metadata_warns_despite_a_same_named_key() {
+        let yaml = r#"
+- step: start
+  set: {catalog_id: 1, ctx.version: 2}
+  next:
+    - step: start
+      when: "{{ execution_id and catalog_id and version and path }}"
+"#;
+        let got = unbound_with("{execution_id: 1, path: p}", yaml, false);
+        assert_eq!(got.len(), 1, "{got:#?}");
+        assert!(
+            got[0].2.contains("`execution_id`, `catalog_id`, `version`, `path`"),
+            "{got:#?}"
+        );
+        let got = unbound_with("{execution_id: 1, path: p}", yaml, true);
+        assert_eq!(got.len(), 1, "{got:#?}");
+        assert!(
+            got[0].2.contains("`execution_id`, `catalog_id`, `version`, which"),
+            "{got:#?}"
+        );
+    }
+
+    /// Review r5 #2: a field read through the whole `ctx` / `workload` that is
+    /// not a workload key is a finding; a workload key, a bare namespace and a
+    /// step named `ctx` are not.
+    #[test]
+    fn whole_namespace_field_access_is_a_finding() {
+        let yaml = r#"
+- step: start
+  set: {seen: 1}
+  next:
+    - step: b
+      when: "{{ ctx.execution_id and ctx.steps.start.status and ctx.start.status and ctx.seen }}"
+    - step: b
+      when: "{{ workload.execution_id or workload.flag or ctx.flag or ctx or not workload }}"
+- step: b
+"#;
+        let got = unbound("{flag: true}", yaml);
+        assert_eq!(got.len(), 2, "{got:#?}");
+        assert_eq!(got[0].1, "workflow[0].next[0].when");
+        assert!(
+            got[0].2.starts_with(
+                "guard reads `ctx.execution_id`, `ctx.steps.start.status`, `ctx.start.status`, `ctx.seen` through \
+                 the whole `ctx` / `workload` namespace"
+            ),
+            "{got:#?}"
+        );
+        assert_eq!(got[1].1, "workflow[0].next[1].when");
+        assert!(
+            got[1].2.starts_with("guard reads `workload.execution_id` through"),
+            "{got:#?}"
+        );
+        // A step named `ctx` owns `ctx.<field>` on its own arcs, after it
+        // has completed.
+        let got = unbound(
+            "{flag: true}",
+            "- step: ctx\n  next:\n    - {step: b, when: \"{{ ctx.status }}\"}\n- step: b\n",
+        );
+        assert!(got.is_empty(), "{got:#?}");
+    }
+
+    /// Review r6 #1: before a step named `ctx` / `workload` has completed
+    /// (a guard on an arc into it, or its own `when:`) a field read through
+    /// the namespace is still a finding.
+    #[test]
+    fn namespace_named_step_does_not_hide_reads_before_it_completes() {
+        for name in ["ctx", "workload"] {
+            let yaml = format!(
+                "- step: start\n  next:\n    - {{step: {name}, when: \"{{{{ {name}.execution_id }}}}\"}}\n\
+                 - step: {name}\n  when: \"{{{{ {name}.status }}}}\"\n"
+            );
+            let got = unbound("{flag: true}", &yaml);
+            assert_eq!(got.len(), 2, "{name}: {got:#?}");
+            assert_eq!(got[0].1, "workflow[0].next[0].when");
+            assert!(
+                got[0]
+                    .2
+                    .starts_with(&format!("guard reads `{name}.execution_id` through")),
+                "{got:#?}"
+            );
+            assert_eq!(got[1].1, "workflow[1].when");
+            assert!(
+                got[1].2.starts_with(&format!("guard reads `{name}.status` through")),
+                "{got:#?}"
             );
         }
     }
@@ -293,11 +494,12 @@ mod tests {
         assert!(got.is_empty(), "{got:#?}");
     }
 
-    /// The result alias `<step>.data` is bound locally, as deep as
-    /// `<step>.<field>`; only a path deeper than that is reported.  `steps.*`
-    /// (the server's envelope) is the alias finding's, at any depth.
+    /// `<step>.data` is bound locally (noetl/cli#131), and a guard resolves a
+    /// path below the bind depth (noetl/cli#132), so neither depth is an
+    /// unbound finding.  `steps.*` (the server's envelope) is the alias
+    /// finding's, at any depth, not this check's.
     #[test]
-    fn result_aliases_are_bound_down_to_the_field_depth() {
+    fn result_aliases_are_not_unbound_guard_findings() {
         let got = unbound(
             "{}",
             r#"
@@ -310,10 +512,7 @@ mod tests {
       when: "{{ b.data.x.a.b.c.d }}"
 "#,
         );
-        let paths: Vec<(&str, &str)> = got.iter().map(|(_, p, m)| (p.as_str(), m.as_str())).collect();
-        assert_eq!(paths.len(), 1, "{got:#?}");
-        assert_eq!(paths[0].0, "workflow[0].next[1].when");
-        assert!(paths[0].1.contains("`b.data.x.a.b.c.d`"), "{got:#?}");
+        assert!(got.is_empty(), "{got:#?}");
     }
 
     fn findings(yaml: &str) -> Vec<(String, String)> {
