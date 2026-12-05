@@ -1190,12 +1190,8 @@ fn decode_step_tool(
                         }
                     }
                 };
-                if task_label.is_empty() {
-                    errors.push(format!(
-                        "step '{label}': {ipath}: a pipeline task needs a label (`name:`), so later tasks can read \
-                         its result"
-                    ));
-                }
+                // An absent or empty label is accepted, as the core parser
+                // and schema accept it (the core serializer sends `""`).
                 refuse_flow_control(label, &ipath, spec, &mut errors);
                 let set = match spec.get("set") {
                     None | Some(Value::Null) => None,
@@ -1226,7 +1222,12 @@ fn decode_step_tool(
                 let tool = decode_tool(label, &ipath, spec, &mut errors);
                 let retry = decode_retry(label, &ipath, spec, &kind, local_only, &mut errors, warnings);
                 if let Some(Tool::Unsupported) = &tool {
-                    unsupported.push((format!("{label}.{task_label}"), kind.clone()));
+                    let task = if task_label.is_empty() {
+                        format!("tool[{j}]")
+                    } else {
+                        task_label.clone()
+                    };
+                    unsupported.push((format!("{label}.{task}"), kind.clone()));
                 }
                 if local_only.contains(&kind) {
                     let mut placeholder = Mapping::new();

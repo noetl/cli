@@ -1321,6 +1321,63 @@ async fn a_pipeline_task_labelled_kind_is_nested_like_the_server() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Review r14: an unnamed flat task and an explicitly empty nested label.
+const UNLABELLED_PIPELINE: &str = r#"workflow:
+  - step: start
+    tool:
+      - kind: shell
+        cmds: [echo a]
+        set: {x: "{{ output }}"}
+      - "":
+          kind: shell
+          cmds: [echo b]
+      - name: after
+        kind: shell
+        cmds: ["echo got {{ x }}"]
+"#;
+
+/// Review r14: absent and empty pipeline labels are accepted by the core
+/// parser (its serializer sends `""`), so both `dsl validate` runtimes accept
+/// them too.
+#[test]
+fn unlabelled_pipeline_tasks_validate_like_the_core() {
+    let core = noetl_orchestrate_core::parse::parse_playbook(&format!("{HEAD}{UNLABELLED_PIPELINE}"))
+        .expect("core accepts it");
+    let wire = serde_json::to_value(&core.workflow[0].tool).unwrap();
+    let labels: Vec<&str> = wire
+        .as_array()
+        .expect("a pipeline")
+        .iter()
+        .map(|t| t.as_object().unwrap().keys().next().unwrap().as_str())
+        .collect();
+    assert_eq!(labels, vec!["", "", "after"], "{wire:#}");
+
+    let dir = scratch("unlabelled-validate");
+    let pb = write(&dir, UNLABELLED_PIPELINE);
+    for runtime in ["distributed", "local"] {
+        let out = noetl(
+            &dir,
+            &["dsl", "validate", "--runtime", runtime, "--json", pb.to_str().unwrap()],
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success() && v[0]["valid"] == true, "{runtime}: {v:#}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Review r14: unnamed tasks run locally like on the worker: the result sits
+/// under `""` (a later unnamed task replaces it), the label is not bound, and
+/// the task's `set:` still reaches later tasks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unlabelled_pipeline_tasks_run_like_the_worker() {
+    let dir = scratch("unlabelled-run");
+    let pb = write(&dir, UNLABELLED_PIPELINE);
+    let o = run_ok(pb);
+    let r: serde_json::Value = serde_json::from_str(result(&o, "start")).unwrap();
+    assert_eq!(r, serde_json::json!({"": "b", "after": "got a"}));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tool_eval_is_refused_not_skipped() {
     let dir = scratch("eval");

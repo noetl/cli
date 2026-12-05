@@ -1315,11 +1315,18 @@ impl PlaybookRunner {
         let mut labeled = serde_json::Map::new();
         let mut saved = Saved::default();
         let mut outcome: Result<()> = Ok(());
-        for task in tasks {
+        for (j, task) in tasks.iter().enumerate() {
+            // An unnamed task (absent or empty label, as the core parser
+            // allows) is shown by position.
+            let shown = if task.label.is_empty() {
+                format!("tool[{j}]")
+            } else {
+                format!("'{}'", task.label)
+            };
             if self.chatty() {
-                eprintln!("   ▸ task {}", task.label);
+                eprintln!("   ▸ task {shown}");
             }
-            let in_task = |e: anyhow::Error| e.context(format!("step '{}': pipeline task '{}'", step_name, task.label));
+            let in_task = |e: anyhow::Error| e.context(format!("step '{step_name}': pipeline task {shown}"));
             // The task's own scope: its `input:` keys, gone after the task.
             let mut task_saved = Saved::default();
             let step = self
@@ -1345,8 +1352,14 @@ impl PlaybookRunner {
                 }
                 _ => value.clone(),
             };
+            // Like the worker, an unnamed task's result lands under `""` in
+            // the step result (a later unnamed task replaces it).  No
+            // template can name `""`, so it is not bound, which also keeps
+            // junk `.<field>` names out of the context.
             labeled.insert(task.label.clone(), value);
-            context.bind_tracked(&task.label, &sibling, &mut saved);
+            if !task.label.is_empty() {
+                context.bind_tracked(&task.label, &sibling, &mut saved);
+            }
             for (k, v) in set {
                 context.set_nested_tracked(&k, v, &mut saved);
             }
