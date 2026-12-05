@@ -259,7 +259,9 @@ key of the shared grammar and is accepted without a warning.
 - Plain lookups resolve only names the local runtime binds: workload keys
   (`k`, `workload.k`, `ctx.k`), `set` / target-`args` keys, loop bindings and
   step results as `<step>.result` and `<step>.<field>`. A name it does not
-  bind is left as literal text, not an error. The server's result aliases
+  bind is left as literal text, not an error, except in a `when:` guard:
+  there `{{ name }}` / `{{ a.b }}` that nothing binds is undefined and renders
+  empty, so the guard is false, as on the server. The server's result aliases
   `steps.<name>` and `<step>.data` are **not** bound locally: each reference
   is a `local_runtime` warning, and `--strict` refuses it. Write
   `<step>.result` / `<step>.<field>` instead, or run distributed.
