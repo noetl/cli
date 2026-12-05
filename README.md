@@ -86,6 +86,8 @@ workflow:
     next:
       - step: end
   - step: end
+    tool:
+      kind: noop
 ```
 
 Run it:
@@ -98,7 +100,7 @@ noetl run hello.yaml
 
 - **Local Playbook Execution** - Run workflows without server infrastructure
 - **HTTP Actions** - Make REST API calls with automatic pagination
-- **Conditional Flow** - Dynamic routing with case/when/then/else
+- **Conditional Flow** - `next` arcs with `when`, step `set`, loops and tool pipelines, as on the server
 - **Playbook Composition** - Call sub-playbooks for modularity
 - **Server/Worker Management** - Start/stop distributed services
 - **Kubernetes Operations** - Deploy to K8s clusters
@@ -123,64 +125,95 @@ noetl run playbook.yaml --set env=prod --set version=v2.5.5
 # Verbose output
 noetl run playbook.yaml --verbose
 
-# Refuse playbooks that use constructs the local runtime ignores (see below)
+# Refuse playbooks with dialect warnings (see below)
 noetl run playbook.yaml --strict
 ```
 
-#### Dialect warnings (local runtime)
+#### One playbook language
 
-The local runtime and the server do not yet accept exactly the same playbook
-dialect. Rather than drop a field without a word, the local runtime checks
-each playbook (and every sub-playbook it loads) after parsing it and before
-any step runs. It prints one line per occurrence to stderr, naming the file
-and the step:
+`noetl run --runtime local` and the server read the same playbook language.
+The CLI parses and validates every playbook (and every sub-playbook it loads)
+with the server's own parser, the `noetl-orchestrate-core` crate, before any
+step runs. The local runtime then executes it with the server's semantics:
+
+| Construct | Local runtime |
+|---|---|
+| `next:` as a step name, a list of names, a list of `{step, when?, args?}` targets, or a router `{spec: {mode}, arcs: [{step, when?, set?}]}` | Routed as on the server. A router uses `spec.mode`, otherwise the step's `spec.next_mode`, otherwise `exclusive`. Target `args` are merged into the context as plain keys |
+| step `set:` and arc `set:` | Applied. `ctx.x`, `iter.x` and `step.x` write `x`, and any other key is written as-is. Step `set` sees the step result as `output` |
+| `loop:` (sequential) | Runs every item, binding `<iterator>`, `iter.<iterator>`, `iter._index`/`_index` and `iter._total`/`_total`. The step result is the list of iteration results |
+| `loop.spec.mode: parallel` | Runs sequentially, with a warning |
+| `loop.spec.mode: cursor` | Refused at load time (needs the distributed runtime) |
+| a tool pipeline (`tool: [ {name, kind, ...}, ... ]`) | Tasks run in order. Each label's result is visible to later tasks, and the step result is `{label: result}`. Task `set` is scoped to the step |
+| tool `eval:`, tool `spec.policy` | Refused at load time (worker flow control) |
+| unknown keys | A warning naming the key path |
+
+What the server rejects but the local runtime still runs prints a
+`warning[dialect]:` line to stderr, naming the file and the step:
 
 ```
-warning[dialect]: ./flow.yaml: step 'fetch': `loop` is not executed by the local runtime yet; the step runs once
+warning[dialect]: ./flow.yaml: step 'route': `case:` is rejected by the server and is deprecated in the local runtime; it will be removed no earlier than 6.7.0. Use step `when:` and `next[].when:`
 ```
 
-| Construct | Message | What happens locally |
-|---|---|---|
-| `loop:` on a step | `loop` is not executed by the local runtime yet; the step runs once | Step runs once |
-| step `set:` | step `set` is ignored by the local runtime | Ignored (the server applies it) |
-| `set:` on a router arc (`next: {arcs: [{step, set}]}`) | `set` on the router arc '…' is ignored by the local runtime (the server applies it) | Ignored (the server applies it) |
-| `set:` on a list entry (`next: [{step, set}]`) | `set` on the next list entry '…' is ignored by the local runtime and by the server; … use the router form | Ignored, and the server ignores it too: move it to a router arc |
-| `args:` map on a router arc | `args` on the router arc '…' works locally, but the server ignores args on router arcs; use set or canonical next targets | Applied |
-| `args:` on a router arc that is not a map | `args` on the router arc '…' is not a map, so it is ignored by the local runtime and by the server | Ignored |
-| router `next:` map with no `arcs` | `next` is a router map with no `arcs`, so the step routes nowhere | Routes nowhere (same on the server) |
-| unknown key in a `next:` router or list target (e.g. `next.arcs[0].condition`, `next[0].whem`) | unknown key `…` is ignored by the local runtime and by the server | Ignored (a misspelled `when` makes the transition unconditional) |
-| `case:` | `case:` is rejected by the server and is deprecated in the local runtime; it will be removed no earlier than 6.7.0. Use step `when:` and `next[].when:` | Still runs (deprecated) |
-| step `vars:` | step `vars` is ignored by the server; use `set` | Still applied during the deprecation window |
+| Construct | Status | Locally | Write instead |
+|---|---|---|---|
+| `case:` | deprecated | still routes | step `when:` and `next: {arcs: [{step, when}]}` |
+| step `vars:` | deprecated | still applied | step `set:` |
+| no step named `start` | deprecated | starts at `executor.spec.entry_step`, else `workflow[0]` | a `start` step |
+| a step without `tool:` | deprecated | runs as `kind: noop` | `tool: {kind: noop}` |
+| `next: [{when, then: [...]}]` | deprecated | runs as the equivalent router | `next: {arcs: [{step, when}]}` |
+| `provider`, `auth`, `sink` tool kinds, step `input:`, root `executor:` | CLI-only, not deprecated | supported | — (`noetl dsl validate --runtime distributed` reports them as errors) |
 
-A key counts when it is present, even with an empty value (`case: ~` is
-still reported, because the server rejects it).
+**Deprecation timeline.** The deprecated constructs keep working, with the
+warning, through CLI 6.5.x and 6.6.x. They will be refused no earlier than
+6.7.0, and only in a separate, owner-approved release.
 
-- The dialect warnings are suppressed in quiet mode (`--json`, and
-  `noetl.run()` from the Python wheel). `noetl run` still prints its one
-  `runtime: …` provenance line to stderr.
-- `--strict`, or `NOETL_LOCAL_STRICT=1`, turns every one of these into an
-  `error[dialect]:` that refuses the playbook before its first step runs.
-  Strict mode applies to sub-playbooks too.
-- A `next:` value the server rejects too (a number, an arc without `step`, a
-  non-string `when`, `arcs: ~`, an arc `set` that is not a map, a list mixing
-  names and `{step:}` targets, ...) is always a load-time error naming the
-  step. So is a `next` target that names no step in the playbook; it is
-  caught before any step runs.
-- Inside a `case:` (deprecated and local-only; the server rejects it), the
-  `then:` and `else:` blocks are **strict**, unlike the rest of the playbook
-  where unknown keys only warn. An unknown key in a route at any depth (e.g.
+- Warnings are suppressed in quiet mode (`--json`, and `noetl.run()` from the
+  Python wheel), which keeps stderr free of human output.
+- `--strict`, or `NOETL_LOCAL_STRICT=1`, turns every warning into an
+  `error[dialect]:` that refuses the playbook before its first step runs,
+  sub-playbooks included.
+- Entry step precedence: `--target` > a step named `start` >
+  `executor.spec.entry_step` > `workflow[0]`.
+- A `next:` value the grammar does not accept is a load-time error naming
+  the step. So is a `next` target that names no step in the playbook.
+- A key counts when it is present, even with an empty value (`case: ~` is
+  still reported, because the server rejects it).
+- Inside a `case:` (deprecated and local-only), the `then:` and `else:`
+  blocks are **strict**, unlike the rest of the playbook where unknown keys
+  only warn. An unknown key in a route at any depth (e.g.
   `then: [{step: deploy, whne: ...}]`), a legacy `{then: [...]}` route without
-  `when`, an empty list (`then: []`, `then: {next: []}`, `then: [{next: []}]`,
-  `else: []`) or a `pipe` is a load-time error naming the step, the case index
-  and the path inside it, before any step runs. The JSON schema matches
-  (`additionalProperties: false` and `minItems: 1` on every case route and
-  list).
-- A bare `next: step_name` routes to that step, and `next: [a, b]` goes to
-  both, as on the server. Locally, though, fan-out (a list of names, or an
-  inclusive list of targets or arcs) runs the targets one after another in
-  the same context, and it does not de-duplicate: a step reached twice, as in
-  a diamond (`start -> [left, right]`, `left -> right`), runs twice. The
-  server runs the branches in parallel and runs such a step once.
+  `when`, an empty list (`then: []`, `then: {next: []}`, `else: []`) or a
+  `pipe` is a load-time error naming the step, the case index and the path
+  inside it.
+
+#### Checking playbooks: `noetl dsl validate`
+
+```bash
+noetl dsl validate playbooks/                          # what `noetl run` (local) accepts
+noetl dsl validate --runtime distributed flow.yaml     # what the server accepts
+noetl dsl validate --json --strict a.yaml b.yaml       # JSON verdicts, warnings as errors
+```
+
+Directories are walked for `*.yaml` / `*.yml` files whose `kind` is
+`Playbook`. The command exits non-zero when any file is invalid.
+
+#### Schema
+
+`noetl schema` prints the JSON Schema of the shared grammar, generated from
+the same core crate. Its `$id` is `https://noetl.ai/schema/v2/playbook.schema.json`.
+The legacy URL `https://noetl.io/schema/playbook.schema.json` serves the same
+file. A `$schema:` key naming either URL is accepted without a warning.
+`schema/playbook.schema.json` in this repository is that output, and
+`tests/schema_guard.rs` keeps it in sync.
+
+#### Known differences
+
+- Templates are rendered by the CLI's own `{{ ... }}` renderer, not
+  minijinja. Filters and expressions beyond plain lookups, comparisons and
+  `in` may render differently. Parity is planned as a follow-up.
+- When a step's `when:` is false, the local runtime ends that branch. The
+  server follows the skipped step's `next`.
+- Inclusive fan-out branches run one after another and share one context.
 
 ### Server Management
 

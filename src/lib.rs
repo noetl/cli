@@ -175,10 +175,11 @@ struct RunArgs {
     #[arg(long)]
     event_buffer: bool,
 
-    /// Local runtime: refuse the playbook, before any step runs, if it uses a
-    /// construct the local runtime ignores or the server does not accept
-    /// (`loop`, step or arc `set`, router-arc `args`, `case`, step `vars`).
-    /// Without it those are `warning[dialect]:` lines on stderr.
+    /// Local runtime: refuse the playbook, before any step runs, if it has any
+    /// dialect finding: a deprecated construct the server rejects (`case`,
+    /// step `vars`, no `start` step, a step without `tool`, legacy
+    /// `{when, then}` next entries), a parallel loop run sequentially, or an
+    /// unknown key. Without it those are `warning[dialect]:` lines on stderr.
     /// Same as NOETL_LOCAL_STRICT=1.
     #[arg(long)]
     strict: bool,
