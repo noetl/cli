@@ -551,6 +551,93 @@ fn guards_on_server_bound_names_follow_the_server() {
     }
 }
 
+/// noetl/cli#132 review r5: run metadata stays unbound locally and the
+/// server's metadata outranks a workload key of the same name, so the guard
+/// is a finding even when that key binds it locally (#1); a field read
+/// through the whole `ctx` / `workload` that is not a workload key is a
+/// finding too (#2).  One finding in `run` and in `dsl validate --runtime
+/// local`; `--strict` refuses it before any step runs.
+#[test]
+fn metadata_and_whole_namespace_fields_in_guards_are_findings() {
+    // (name, guard, finding fragment, the guard is true locally)
+    let cases = [
+        (
+            "metadata-over-workload",
+            "{{ execution_id and catalog_id and version }}",
+            "guard references `execution_id`, `catalog_id`, `version`, which the server binds but the local runtime \
+             does not; it evaluates as empty (false) locally, except `execution_id`, `catalog_id`, `version`: a \
+             workload / `set` key of that name binds it locally, but the server's run metadata outranks that key",
+            true,
+        ),
+        (
+            "ctx-metadata-field",
+            "{{ ctx.execution_id }}",
+            "guard reads `ctx.execution_id` through the whole `ctx` / `workload` namespace; the server resolves it \
+             from its whole execution context",
+            false,
+        ),
+        (
+            "ctx-steps-field",
+            "{{ ctx.steps }}",
+            "guard reads `ctx.steps` through the whole `ctx` / `workload` namespace",
+            false,
+        ),
+        (
+            "ctx-step-field",
+            "{{ ctx.start.status }}",
+            "guard reads `ctx.start.status` through the whole `ctx` / `workload` namespace",
+            false,
+        ),
+        (
+            "workload-field",
+            "{{ workload.steps }}",
+            "guard reads `workload.steps` through the whole `ctx` / `workload` namespace",
+            false,
+        ),
+    ];
+    for (name, guard, want, fires) in cases {
+        let dir = scratch(&format!("guard-r5-{name}"));
+        let mut yaml = header(&format!("dialect_guard_r5_{}", name.replace('-', "_")), &dir);
+        if name == "metadata-over-workload" {
+            // Workload keys named like the run metadata.
+            yaml = yaml.replace(
+                "workload:\n",
+                "workload:\n  execution_id: wl\n  catalog_id: wl\n  version: wl\n",
+            );
+        }
+        yaml.push_str("  - step: start\n");
+        yaml.push_str(&touch("STARTED"));
+        yaml.push_str(&format!(
+            "    next:\n      - step: done\n        when: \"{guard}\"\n  - step: done\n"
+        ));
+        yaml.push_str(&touch("DONE"));
+        let pb = dir.join("playbook.yaml");
+        std::fs::write(&pb, yaml).unwrap();
+
+        let out = noetl_run(&dir, &pb, &[], &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{name}: run failed:\n{stderr}");
+        assert_eq!(dir.join("DONE").exists(), fires, "{name}: guard `{guard}`:\n{stderr}");
+        let lines = dialect_lines(&stderr);
+        assert_eq!(lines.len(), 1, "{name}: {stderr}");
+        assert!(lines[0].contains(&format!("step 'start': {want}")), "{name}: {stderr}");
+        let warnings = validate_warnings(&dir, &pb);
+        assert_eq!(warnings.len(), 1, "{name}: validate: {warnings:#?}");
+        assert!(warnings[0].contains(want), "{name}: validate: {warnings:#?}");
+
+        std::fs::remove_file(dir.join("STARTED")).ok();
+        let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{name}: strict run succeeded:\n{stderr}");
+        assert!(stderr.contains("refuses 1 construct(s)"), "{name}: {stderr}");
+        assert!(
+            !dir.join("STARTED").exists(),
+            "{name}: a step ran before the strict check"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 /// noetl/cli#132 review r2 #1: a step named like a namespace the guard
 /// context binds (`workload`, `ctx`) replaces that namespace with its result,
 /// as on the server: a result `false` makes `{{ <name> }}` false and leaves
@@ -696,8 +783,8 @@ fn target_args_and_arc_set_do_not_replace_a_durable_set() {
         let mut yaml = header(&format!("dialect_guard_{}", name.replace('-', "_")), &dir);
         yaml.push_str(start);
         yaml.push_str(
-            "  - step: done\n    when: \"{{ mode == 'temporary' and ctx.mode == 'temporary' }}\"\n    next:\n      \
-             - step: after\n        when: \"{{ mode == 'persisted' and ctx.mode == 'persisted' }}\"\n",
+            "  - step: done\n    when: \"{{ mode == 'temporary' }}\"\n    next:\n      - step: after\n        when: \
+             \"{{ mode == 'persisted' }}\"\n",
         );
         yaml.push_str(&touch("DONE"));
         yaml.push_str("  - step: after\n");

@@ -274,7 +274,16 @@ key of the shared grammar and is accepted without a warning.
   completed step's arcs, the target's `when:`) see them over everything. A guard naming what the server binds and the local
   runtime has no value for (`execution_id`, `catalog_id`, `version`, `path`
   without `metadata.path`; `event` outside a loop step's `next:`) is false
-  locally, and is a `local_runtime` warning (`--strict` refuses it).
+  locally, and is a `local_runtime` warning (`--strict` refuses it). This
+  holds even when a workload or `set:` key has the same name: the local run
+  then uses that key, but the server's run metadata outranks it, so the
+  guard can differ. The whole `ctx` / `workload` is truthy in a bare guard
+  (`{{ ctx }}`, `{{ not workload }}`), but a field read through it
+  (`ctx.execution_id`, `ctx.steps`, `ctx.<step>.status`, `ctx.<set var>`,
+  `workload.<x>` without a workload key `x`) is resolved by the server from
+  its whole execution context, which the local runtime does not build: only
+  `ctx.<workload key>` / `workload.<workload key>` match, and every other
+  field read is a `local_runtime` warning (`--strict` refuses it).
   The server's result aliases
   `steps.<name>` and `<step>.data` are **not** bound locally: each reference
   is a `local_runtime` warning, and `--strict` refuses it. Write
