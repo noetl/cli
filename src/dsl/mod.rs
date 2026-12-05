@@ -67,7 +67,7 @@ use std::fmt;
 use noetl_executor::playbook::{CaseCondition, Executor, RuntimeCapabilities, Tool};
 pub use noetl_executor::tools_bridge::RetryConfig;
 use noetl_orchestrate_core::parse::{parse_playbook_with, ParseError, ParseOptions, ParseWarning};
-use noetl_orchestrate_core::playbook::{LoopMode, Playbook as CorePlaybook, ToolKind, ToolKindGates};
+use noetl_orchestrate_core::playbook::{LoopMode, NextSpec, Playbook as CorePlaybook, ToolKind, ToolKindGates};
 use serde_yaml::{Mapping, Value};
 
 pub use noetl_orchestrate_core as core;
@@ -579,10 +579,13 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                 None => {}
             }
 
-            // next: shape check with a precise message (the core's untagged
-            // enum would only say "did not match any variant").
+            // next: the core's own `NextSpec` decoder decides whether the
+            // shape is valid (server dialect wins, review r6 #2); when it
+            // refuses, `explain_next_shape` says what is wrong, because the
+            // core only says "did not match any variant".
             if let Some(next) = map.get("next") {
-                if let Err(why) = check_next_shape(next) {
+                if let Err(core_err) = serde_yaml::from_value::<Option<NextSpec>>(next.clone()) {
+                    let why = explain_next_shape(next).unwrap_or_else(|| core_err.to_string());
                     errors.push(format!(
                         "step '{label}': `next:` is not a form the playbook grammar accepts: {why}"
                     ));
@@ -1586,16 +1589,25 @@ fn legacy_next_to_router(next: &Value, inclusive: bool) -> Option<Result<Value, 
     Some(Ok(Value::Mapping(router)))
 }
 
-/// Check the shape of a `next:` value against the forms the core accepts,
-/// with a message that says what is wrong:
+/// Why the core refused a `next:` value, for the error message. It runs only
+/// after the core's `NextSpec` decoder refused the value, so it never decides
+/// validity (review r6 #2); `None` when it finds nothing to say, and the
+/// core's message is used. The forms:
 /// - a step name;
 /// - a list of step names;
 /// - a list of `{step, when?, args?}` targets;
 /// - the router map `{spec: {mode}, arcs: [{step, when?, set?}]}`.
-pub(crate) fn check_next_shape(value: &Value) -> Result<(), String> {
+fn explain_next_shape(value: &Value) -> Option<String> {
+    check_next_shape(value).err()
+}
+
+fn check_next_shape(value: &Value) -> Result<(), String> {
     let when_ok = |v: Option<&Value>, at: &str| -> Result<(), String> {
         match v {
-            None | Some(Value::Null) | Some(Value::String(_)) => Ok(()),
+            // A custom-tagged string (`when: !custom x`) is a string to the
+            // core (tag dropped).
+            None | Some(Value::Null) => Ok(()),
+            Some(v) if v.as_str().is_some() => Ok(()),
             Some(other) => Err(format!(
                 "{at}.when must be a string expression, got {}",
                 describe_yaml(other)
@@ -1610,7 +1622,7 @@ pub(crate) fn check_next_shape(value: &Value) -> Result<(), String> {
     };
     let step_ok = |v: &Value, at: &str| -> Result<(), String> {
         match v.get("step") {
-            Some(Value::String(s)) if !s.trim().is_empty() => Ok(()),
+            Some(s) if s.as_str().is_some() => Ok(()),
             Some(other) => Err(format!("{at}.step must be a step name, got {}", describe_yaml(other))),
             None => {
                 if has_key(v, "then") || has_key(v, "next") {
@@ -1657,7 +1669,8 @@ pub(crate) fn check_next_shape(value: &Value) -> Result<(), String> {
             match map.get("spec") {
                 None | Some(Value::Null) => {}
                 Some(Value::Mapping(spec)) => match spec.get("mode") {
-                    None | Some(Value::Null) | Some(Value::String(_)) => {}
+                    None | Some(Value::Null) => {}
+                    Some(m) if m.as_str().is_some() => {}
                     Some(other) => return Err(format!("`spec.mode` must be a string, got {}", describe_yaml(other))),
                 },
                 Some(other) => return Err(format!("`spec` must be a map, got {}", describe_yaml(other))),

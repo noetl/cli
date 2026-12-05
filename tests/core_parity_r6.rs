@@ -85,3 +85,55 @@ fn custom_tagged_workflow_and_step_keys_run_their_tools() {
         );
     }
 }
+
+/// r6 #2: the CLI accepts exactly the `next` values the core accepts,
+/// including custom-tagged strings for a target `step`, `when` and router
+/// `mode`, and refuses what the core refuses.
+#[test]
+fn next_shapes_match_the_core_including_tagged_strings() {
+    let noop = "    tool: {kind: noop}\n";
+    for (next, core_ok) in [
+        ("[{step: !custom end}]", true),
+        ("[{step: end, when: !custom \"{{ true }}\"}]", true),
+        ("{spec: {mode: !custom inclusive}, arcs: [{step: end}]}", true),
+        ("{arcs: [{step: !custom end, when: !custom \"{{ true }}\"}]}", true),
+        ("[{step: end}]", true),
+        ("end", true),
+        ("42", false),
+        ("[{step: !custom [end]}]", false),
+        ("{spec: {mode: !custom 1}, arcs: [{step: end}]}", false),
+        ("{arcs: [{when: x}]}", false),
+        ("{step: end}", false),
+    ] {
+        let yaml = format!("{HEAD}workflow:\n  - step: start\n{noop}    next: {next}\n  - step: end\n{noop}");
+        let core = noetl_orchestrate_core::parse::parse_playbook_with(&yaml, &noetl::dsl::local_parse_options());
+        assert_eq!(core.is_ok(), core_ok, "core on `next: {next}`: {:?}", core.err());
+        let local = noetl::dsl::load_local(&yaml);
+        assert_eq!(
+            local.is_ok(),
+            core_ok,
+            "CLI and core disagree on `next: {next}`: {:?}",
+            local.err().map(|r| r.to_string())
+        );
+        if let Err(r) = local {
+            assert!(r.to_string().contains("step 'start'"), "{next}: {r}");
+        }
+    }
+
+    // And it runs: the tagged target routes to `end`.
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let pb = write(
+        d,
+        "tagged-next",
+        &format!(
+            "workflow:\n  - step: start\n{noop}    next:\n      spec: {{mode: !custom inclusive}}\n      arcs: [{{step: !custom end}}]\n  - step: end\n{}",
+            touch(d, "END")
+        ),
+    );
+    let (ok, err) = run(d, &pb, &[]);
+    assert!(ok, "run failed:\n{err}");
+    assert!(d.join("END").exists(), "the tagged arc did not route:\n{err}");
+    let (ok, out) = validate(d, &pb, &[]);
+    assert!(ok, "validate refused it:\n{out}");
+}
