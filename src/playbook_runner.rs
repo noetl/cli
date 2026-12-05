@@ -26,6 +26,42 @@ pub use noetl_executor::playbook::{
     SinkFormat, SinkTarget, ThenBlock, Tool, WhenCondition,
 };
 
+/// Report a playbook's loader findings ([`LocalPlaybook::warnings`]) the way
+/// `noetl run --runtime local` does, before anything runs: in strict mode
+/// (`strict` or `NOETL_LOCAL_STRICT=1`) they are one `error[dialect]:` error;
+/// otherwise each is a `warning[dialect]: <path>: ...` line on stderr unless
+/// `quiet`. Shared by the runner and `noetl provider`.
+pub(crate) fn surface_findings(
+    path: &std::path::Path,
+    findings: &[dsl::Finding],
+    strict: bool,
+    quiet: bool,
+) -> Result<()> {
+    use crate::local_dialect::{strict_from_env, ERROR_PREFIX, STRICT_ENV, WARNING_PREFIX};
+
+    if findings.is_empty() {
+        return Ok(());
+    }
+    if strict || strict_from_env() {
+        let lines: Vec<String> = findings.iter().map(|f| format!("  {f}")).collect();
+        anyhow::bail!(
+            "{} {}: strict mode (--strict / {}=1) refuses {} construct(s) the local runtime runs differently \
+             or the server does not accept:\n{}",
+            ERROR_PREFIX,
+            path.display(),
+            STRICT_ENV,
+            findings.len(),
+            lines.join("\n")
+        );
+    }
+    if !quiet {
+        for f in findings {
+            eprintln!("{} {}: {}", WARNING_PREFIX, path.display(), f);
+        }
+    }
+    Ok(())
+}
+
 /// Structured outcome of a local playbook run.
 ///
 /// Captures status, per-step results, timing, and the final result (last
@@ -202,8 +238,6 @@ impl PlaybookRunner {
     /// 3. findings are printed as `warning[dialect]:` lines (unless `quiet`),
     ///    or refused in strict mode.
     fn load(&self, content: &str) -> Result<LocalPlaybook> {
-        use crate::local_dialect::{strict_from_env, ERROR_PREFIX, STRICT_ENV, WARNING_PREFIX};
-
         let playbook = dsl::load_local(content)
             .map_err(|rej| anyhow::anyhow!("{}: the playbook does not load: {}", self.playbook_path.display(), rej))?;
 
@@ -218,27 +252,7 @@ impl PlaybookRunner {
             );
         }
 
-        let findings = &playbook.warnings;
-        if findings.is_empty() {
-            return Ok(playbook);
-        }
-        if self.strict || strict_from_env() {
-            let lines: Vec<String> = findings.iter().map(|f| format!("  {f}")).collect();
-            anyhow::bail!(
-                "{} {}: strict mode (--strict / {}=1) refuses {} construct(s) the local runtime runs differently \
-                 or the server does not accept:\n{}",
-                ERROR_PREFIX,
-                self.playbook_path.display(),
-                STRICT_ENV,
-                findings.len(),
-                lines.join("\n")
-            );
-        }
-        if !self.quiet {
-            for f in findings {
-                eprintln!("{} {}: {}", WARNING_PREFIX, self.playbook_path.display(), f);
-            }
-        }
+        surface_findings(&self.playbook_path, &playbook.warnings, self.strict, self.quiet)?;
         Ok(playbook)
     }
 

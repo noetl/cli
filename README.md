@@ -189,6 +189,9 @@ owner-approved change. Unknown keys stay warnings until then.
 - `--strict`, or `NOETL_LOCAL_STRICT=1`, turns every warning into an
   `error[dialect]:` that refuses the playbook before its first step runs,
   sub-playbooks included.
+- `noetl provider plan|drift|orphans|adopt` load the playbook with the same
+  loader and report the same warnings (silenced by `--json`); `--strict` or
+  `NOETL_LOCAL_STRICT=1` refuses them before any provider call.
 - Entry step precedence: `--target` > a step named `start` >
   `executor.spec.entry_step` > `workflow[0]`.
 - A `next:` value the grammar does not accept is a load-time error naming
