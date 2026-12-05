@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.1.2](https://github.com/noetl/cli/compare/v9.1.1...v9.1.2) (2026-12-05)
+
+### Bug Fixes
+
+* **local:** scope-aware metadata guard findings; namespace-named steps no longer exempt skipped arcs ([5d316d6](https://github.com/noetl/cli/commit/5d316d649f5c2df20e3084cef7ec94cae6458e2f)), closes [#132](https://github.com/noetl/cli/issues/132)
+
 ## [9.1.1](https://github.com/noetl/cli/compare/v9.1.0...v9.1.1) (2026-12-05)
 
 ### Bug Fixes
