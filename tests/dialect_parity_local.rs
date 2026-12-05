@@ -191,7 +191,10 @@ async fn loop_over_an_undefined_variable_fails_loudly() {
         "workflow:\n  - step: start\n    loop:\n      in: '{{ workload.nope }}'\n      iterator: x\n    tool: { kind: noop }\n",
     );
     let msg = run_err(pb);
-    assert!(msg.contains("loop step 'start'") && msg.contains("workload.nope"), "{msg}");
+    assert!(
+        msg.contains("loop step 'start'") && msg.contains("workload.nope"),
+        "{msg}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -389,7 +392,10 @@ async fn tool_eval_is_refused_not_skipped() {
 "#,
     );
     let msg = run_err(pb);
-    assert!(msg.contains("tool `eval:` flow control") && msg.contains("not supported by the local runtime"), "{msg}");
+    assert!(
+        msg.contains("tool `eval:` flow control") && msg.contains("not supported by the local runtime"),
+        "{msg}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -422,7 +428,11 @@ fn case_still_routes_with_a_deprecation_warning() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     let lines = dialect_lines(&stderr);
     assert_eq!(lines.len(), 1, "{stderr}");
-    assert!(lines[0].contains("step 'start': `case:` is rejected by the server"), "{}", lines[0]);
+    assert!(
+        lines[0].contains("step 'start': `case:` is rejected by the server"),
+        "{}",
+        lines[0]
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -464,8 +474,16 @@ fn missing_start_and_missing_tool_warn() {
     assert!(out.status.success(), "{stderr}");
     let lines = dialect_lines(&stderr);
     assert_eq!(lines.len(), 2, "{stderr}");
-    assert!(lines.iter().any(|l| l.contains("no step named `start`") && l.contains("'first'")), "{stderr}");
-    assert!(lines.iter().any(|l| l.contains("step 'bare': a step without `tool:`")), "{stderr}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("no step named `start`") && l.contains("'first'")),
+        "{stderr}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("step 'bare': a step without `tool:`")),
+        "{stderr}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -484,13 +502,20 @@ fn unknown_keys_warn_and_strict_refuses_before_any_step() {
     assert!(out.status.success(), "{stderr}");
     let lines = dialect_lines(&stderr);
     assert_eq!(lines.len(), 1, "{stderr}");
-    assert!(lines[0].contains("step 'start': unknown key 'workflow[0].retries'"), "{}", lines[0]);
+    assert!(
+        lines[0].contains("step 'start': unknown key 'workflow[0].retries'"),
+        "{}",
+        lines[0]
+    );
     std::fs::remove_file(dir.join("RAN")).unwrap();
 
     let out = noetl(&dir, &["run", "-r", "local", "--strict", pb.to_str().unwrap()]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{stderr}");
-    assert!(stderr.contains("error[dialect]:") && stderr.contains("retries"), "{stderr}");
+    assert!(
+        stderr.contains("error[dialect]:") && stderr.contains("retries"),
+        "{stderr}"
+    );
     assert!(!dir.join("RAN").exists(), "a step ran under --strict");
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -522,7 +547,11 @@ fn dsl_validate_local_vs_distributed_verdicts() {
         format!("{HEAD}workflow:\n  - step: start\n    tool: {{ kind: provider, provider: gcp, action: noop }}\n"),
     )
     .unwrap();
-    let files = [clean.to_str().unwrap(), case.to_str().unwrap(), provider.to_str().unwrap()];
+    let files = [
+        clean.to_str().unwrap(),
+        case.to_str().unwrap(),
+        provider.to_str().unwrap(),
+    ];
 
     // Local: all three load (case with a warning).
     let mut args = vec!["dsl", "validate", "--runtime", "local", "--json"];
@@ -546,7 +575,13 @@ fn dsl_validate_local_vs_distributed_verdicts() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v[0]["valid"], true, "{v:#}");
     assert_eq!(v[1]["valid"], false);
-    assert!(v[1]["errors"][0].as_str().unwrap().contains("'case' blocks are not allowed"), "{v:#}");
+    assert!(
+        v[1]["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("'case' blocks are not allowed"),
+        "{v:#}"
+    );
     assert_eq!(v[2]["valid"], false);
     assert!(
         v[2]["errors"][0]
@@ -560,7 +595,10 @@ fn dsl_validate_local_vs_distributed_verdicts() {
     let mut args = vec!["dsl", "validate", "--runtime", "distributed"];
     args.extend(files);
     let text = String::from_utf8_lossy(&noetl(&dir, &args).stdout).to_string();
-    assert!(text.contains("ok   ") && text.contains("FAIL ") && text.contains("1 valid, 2 invalid"), "{text}");
+    assert!(
+        text.contains("ok   ") && text.contains("FAIL ") && text.contains("1 valid, 2 invalid"),
+        "{text}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 

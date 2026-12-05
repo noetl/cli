@@ -455,7 +455,10 @@ async fn malformed_next_is_a_load_time_error_naming_the_step() {
             .expect_err("malformed next must not load");
         let msg = format!("{err:#}");
         assert!(msg.contains("step 'start'"), "{case}: {msg}");
-        assert!(msg.contains("is not a form the playbook grammar accepts"), "{case}: {msg}");
+        assert!(
+            msg.contains("is not a form the playbook grammar accepts"),
+            "{case}: {msg}"
+        );
         assert!(
             !dir.join("STARTED").exists(),
             "{case}: a step ran before the load-time error"

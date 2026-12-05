@@ -30,7 +30,11 @@ fn committed_schema_is_the_core_crates_schema() {
         "schema/playbook.schema.json differs from noetl-orchestrate-core's schema. Run:\n    \
          cargo run --bin noetl -- schema --output schema/playbook.schema.json"
     );
-    assert_eq!(noetl::dsl::playbook_schema(), core, "`noetl schema` prints the core schema");
+    assert_eq!(
+        noetl::dsl::playbook_schema(),
+        core,
+        "`noetl schema` prints the core schema"
+    );
 }
 
 #[test]
@@ -63,7 +67,10 @@ fn schema_has_the_playbook_contract() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert!(step_required.contains(&"step") && step_required.contains(&"tool"), "{step_required:?}");
+    assert!(
+        step_required.contains(&"step") && step_required.contains(&"tool"),
+        "{step_required:?}"
+    );
 
     // The local runtime runs `mcp` and `agent`, so the CLI's schema has the
     // gated kinds open.
@@ -88,6 +95,9 @@ fn a_schema_reference_is_accepted() {
         assert!(pb.warnings.is_empty(), "{url}: {:?}", pb.warnings);
         let (errors, warnings) =
             noetl::dsl::validate::validate_str(&doc, noetl::dsl::validate::Runtime::Distributed, true);
-        assert!(errors.is_empty() && warnings.is_empty(), "{url}: {errors:?} {warnings:?}");
+        assert!(
+            errors.is_empty() && warnings.is_empty(),
+            "{url}: {errors:?} {warnings:?}"
+        );
     }
 }

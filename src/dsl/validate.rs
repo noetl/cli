@@ -69,25 +69,18 @@ pub fn validate_distributed(content: &str) -> (Vec<String>, Vec<Finding>) {
         Err(e) => return (vec![format!("Parse error: {e}")], Vec::new()),
     };
     let mut errors = cli_only_kind_errors(&raw);
-    let warnings: Vec<Finding>;
-    match parse_playbook_with(content, &ParseOptions::default()) {
-        Ok(parsed) => {
-            warnings = parsed
-                .warnings
-                .into_iter()
-                .filter(|w| super::keep_warning(&raw, w))
-                .map(Finding::from)
-                .collect();
-        }
+    let core_warnings = match parse_playbook_with(content, &ParseOptions::default()) {
+        Ok(parsed) => parsed.warnings,
         Err(e) => {
             errors.push(e.to_string());
-            warnings = playbook_warnings(&raw)
-                .into_iter()
-                .filter(|w| super::keep_warning(&raw, w))
-                .map(Finding::from)
-                .collect();
+            playbook_warnings(&raw)
         }
-    }
+    };
+    let warnings = core_warnings
+        .into_iter()
+        .filter(|w| super::keep_warning(&raw, w))
+        .map(Finding::from)
+        .collect();
     (errors, warnings)
 }
 
@@ -145,7 +138,9 @@ pub fn expand_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
     entries.sort();
     for p in entries {
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
@@ -227,7 +222,11 @@ pub fn run(paths: &[PathBuf], runtime: Runtime, json: bool, strict: bool) -> Res
 }
 
 fn describe_paths(paths: &[PathBuf]) -> String {
-    paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+    paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(test)]
@@ -252,9 +251,8 @@ mod tests {
 
     #[test]
     fn provider_is_local_only() {
-        let doc = format!(
-            "{HEAD}workflow:\n  - step: start\n    tool: {{kind: provider, provider: gcp, action: noop}}\n"
-        );
+        let doc =
+            format!("{HEAD}workflow:\n  - step: start\n    tool: {{kind: provider, provider: gcp, action: noop}}\n");
         let (le, _) = validate_str(&doc, Runtime::Local, false);
         assert!(le.is_empty(), "{le:?}");
         let (de, _) = validate_str(&doc, Runtime::Distributed, false);

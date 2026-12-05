@@ -29,6 +29,7 @@
 //!    - local-only tool kinds (`provider`, `auth`, `sink`) are not deprecated:
 //!      they stay CLI-only. The core sees a `noop` placeholder; the full
 //!      config is kept in [`LocalPlaybook::tools`].
+//!
 //!    Step `vars:` is left in the document: the core parses and ignores it
 //!    (server semantics) and the local runtime still applies it during the
 //!    window.
@@ -562,7 +563,10 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
             }
         }
         if let Some(spec) = &step.spec {
-            for (field, set) in [("timeout", spec.timeout.is_some()), ("on_error", spec.on_error.is_some())] {
+            for (field, set) in [
+                ("timeout", spec.timeout.is_some()),
+                ("on_error", spec.on_error.is_some()),
+            ] {
                 if set {
                     warnings.push(Finding {
                         rule: RULE_LOCAL_RUNTIME,
@@ -592,6 +596,9 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
 
 /// Decode a step's `tool:` into the local typed config.
 ///
+/// A `(step, kind)` pair.
+type StepKind = (String, String);
+
 /// Returns the tool and the `(step, kind)` pairs whose kind the local runtime
 /// cannot run. Local-only kinds are replaced in `tool_val` with a `noop`
 /// placeholder so the core parse accepts the document (it keeps the config in
@@ -602,7 +609,7 @@ fn decode_step_tool(
     tool_val: &mut Value,
     local_only: &[String],
     changed: &mut bool,
-) -> Result<(LocalStepTool, Vec<(String, String)>), Vec<String>> {
+) -> Result<(LocalStepTool, Vec<StepKind>), Vec<String>> {
     let mut errors = Vec::new();
     let mut unsupported = Vec::new();
     match tool_val {
@@ -641,11 +648,7 @@ fn decode_step_tool(
                 // Flat shape: `{name: label, kind: ..., ...}`; nested shape:
                 // `{label: {kind: ..., ...}}` (a single key).
                 let (task_label, spec): (String, &mut Value) = if has_key(item, "kind") {
-                    let l = item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
+                    let l = item.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
                     (l, item)
                 } else {
                     match item.as_mapping_mut() {
@@ -783,7 +786,10 @@ pub(crate) fn check_next_shape(value: &Value) -> Result<(), String> {
     let when_ok = |v: Option<&Value>, at: &str| -> Result<(), String> {
         match v {
             None | Some(Value::Null) | Some(Value::String(_)) => Ok(()),
-            Some(other) => Err(format!("{at}.when must be a string expression, got {}", describe_yaml(other))),
+            Some(other) => Err(format!(
+                "{at}.when must be a string expression, got {}",
+                describe_yaml(other)
+            )),
         }
     };
     let map_ok = |v: Option<&Value>, at: &str| -> Result<(), String> {
@@ -961,7 +967,10 @@ mod tests {
             "workflow:\n  - step: start\n    loop: {in: '{{ workload.items }}', iterator: r, spec: {mode: parallel}}\n    tool: {kind: noop}\n",
         )
         .unwrap();
-        assert_eq!(rules(&pb), vec![(RULE_LOCAL_RUNTIME, "workflow[0].loop.spec.mode".to_string())]);
+        assert_eq!(
+            rules(&pb),
+            vec![(RULE_LOCAL_RUNTIME, "workflow[0].loop.spec.mode".to_string())]
+        );
     }
 
     #[test]
@@ -971,7 +980,10 @@ mod tests {
         )
         .unwrap();
         let got = rules(&pb);
-        assert!(got.contains(&("unknown_key", "workflow[0].retries".to_string())), "{got:?}");
+        assert!(
+            got.contains(&("unknown_key", "workflow[0].retries".to_string())),
+            "{got:?}"
+        );
         let vars = pb.warnings.iter().find(|w| w.path == "workflow[0].vars").unwrap();
         assert_eq!(vars.rule, RULE_DEPRECATED);
         assert!(vars.message.contains("still applies"), "{}", vars.message);

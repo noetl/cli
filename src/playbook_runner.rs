@@ -183,13 +183,8 @@ impl PlaybookRunner {
     fn load(&self, content: &str) -> Result<LocalPlaybook> {
         use crate::local_dialect::{strict_from_env, ERROR_PREFIX, STRICT_ENV, WARNING_PREFIX};
 
-        let playbook = dsl::load_local(content).map_err(|rej| {
-            anyhow::anyhow!(
-                "{}: the playbook does not load: {}",
-                self.playbook_path.display(),
-                rej.to_string()
-            )
-        })?;
+        let playbook = dsl::load_local(content)
+            .map_err(|rej| anyhow::anyhow!("{}: the playbook does not load: {}", self.playbook_path.display(), rej))?;
 
         let then_errors = case_then_errors(&playbook);
         if !then_errors.is_empty() {
@@ -537,7 +532,12 @@ impl PlaybookRunner {
 
     /// One execution of a step's body: CLI-only step `input`, then the tool
     /// (one tool, or a pipeline).
-    fn run_step_body(&self, playbook: &LocalPlaybook, step: &Step, context: &mut ExecutionContext) -> Result<Option<String>> {
+    fn run_step_body(
+        &self,
+        playbook: &LocalPlaybook,
+        step: &Step,
+        context: &mut ExecutionContext,
+    ) -> Result<Option<String>> {
         // CLI-only step-level `input:` -> `input.*` variables.
         if let Some(input_map) = playbook.step_input.get(&step.step) {
             for (key, value_yaml) in input_map {
@@ -668,7 +668,12 @@ impl PlaybookRunner {
     /// `{{ <label> }}` / `{{ <label>.<field> }}`; a task's `set:` (rendered
     /// with its result as `output`) is visible to the later tasks.  Neither
     /// outlives the step.  The step's result is `{<label>: <result>, ...}`.
-    fn run_pipeline(&self, step_name: &str, tasks: &[dsl::PipelineTask], context: &mut ExecutionContext) -> Result<Option<String>> {
+    fn run_pipeline(
+        &self,
+        step_name: &str,
+        tasks: &[dsl::PipelineTask],
+        context: &mut ExecutionContext,
+    ) -> Result<Option<String>> {
         let mut labeled = serde_json::Map::new();
         let mut saved = Saved::default();
         let mut outcome: Result<()> = Ok(());
@@ -760,7 +765,9 @@ impl PlaybookRunner {
         result: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value> {
         Ok(match value {
-            serde_json::Value::String(s) => serde_json::Value::String(self.render_template_with_result(s, context, result)?),
+            serde_json::Value::String(s) => {
+                serde_json::Value::String(self.render_template_with_result(s, context, result)?)
+            }
             serde_json::Value::Array(a) => serde_json::Value::Array(
                 a.iter()
                     .map(|v| self.render_json_value(v, context, result))
@@ -2496,7 +2503,14 @@ mod tests {
                 ("other.e".into(), "5".into()),
             ],
         );
-        for (k, v) in [("a", "1"), ("b", "2"), ("c", "3"), ("d", "4"), ("other.e", "5"), ("ctx.a", "1")] {
+        for (k, v) in [
+            ("a", "1"),
+            ("b", "2"),
+            ("c", "3"),
+            ("d", "4"),
+            ("other.e", "5"),
+            ("ctx.a", "1"),
+        ] {
             assert_eq!(ctx.variables.get(k).map(String::as_str), Some(v), "{k}");
         }
         assert!(!ctx.variables.contains_key("e"), "an unknown scope is not stripped");
@@ -2520,6 +2534,9 @@ mod tests {
         ctx.set_step_result("check".into(), r#"{"ok": true, "result": "x", "n": {"m": 1}}"#.into());
         assert_eq!(ctx.variables["check.ok"], "true");
         assert_eq!(ctx.variables["check.n.m"], "1");
-        assert!(ctx.variables["check.result"].starts_with('{'), "<step>.result stays the whole result");
+        assert!(
+            ctx.variables["check.result"].starts_with('{'),
+            "<step>.result stays the whole result"
+        );
     }
 }
