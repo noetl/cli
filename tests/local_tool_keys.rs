@@ -50,3 +50,35 @@ fn shared_tool_key_lists_match_the_executor_tool_model() {
     }
     assert_eq!(checked, 7, "shell, http, playbook, duckdb, rhai, agent, mcp");
 }
+
+/// Review r7 #4: `noetl::dsl::local_auth_keys` stays equal to the structs the
+/// `auth:` maps are decoded into: the executor's `AuthConfig` for `http`
+/// (plus its serde aliases), the noetl-tools `AuthConfig` for the others.
+#[test]
+fn auth_key_lists_match_the_auth_models() {
+    let schema = serde_json::to_value(schemars::schema_for!(noetl_executor::playbook::AuthConfig)).unwrap();
+    let mut want: BTreeSet<String> = schema["properties"]
+        .as_object()
+        .unwrap_or_else(|| panic!("AuthConfig schema has no properties: {schema:#}"))
+        .keys()
+        .cloned()
+        .collect();
+    want.extend(["source", "type"].map(String::from));
+    let got: BTreeSet<String> = noetl::dsl::local_auth_keys("http").unwrap().iter().map(|k| k.to_string()).collect();
+    assert_eq!(got, want, "http");
+
+    let full = noetl_tools::registry::AuthConfig {
+        auth_type: Default::default(),
+        credential: Some(String::new()),
+        token: Some(String::new()),
+        username: Some(String::new()),
+        password: Some(String::new()),
+        header: Some(String::new()),
+        scopes: Some(Vec::new()),
+    };
+    let want: BTreeSet<String> = serde_json::to_value(full).unwrap().as_object().unwrap().keys().cloned().collect();
+    for kind in ["agent", "mcp", "provider"] {
+        let got: BTreeSet<String> = noetl::dsl::local_auth_keys(kind).unwrap().iter().map(|k| k.to_string()).collect();
+        assert_eq!(got, want, "{kind}");
+    }
+}

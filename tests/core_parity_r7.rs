@@ -279,6 +279,53 @@ fn duplicate_transitions_run_the_target_once() {
     }
 }
 
+/// r7 #4: an unknown key in a tool's fixed-shape `auth:` map (`haeder:` under
+/// `http.auth`, a typo under `mcp.auth`, in a pipeline task too) is a
+/// warning the local runtime prints, and `--strict` refuses it; it is never
+/// a hard error otherwise.
+#[test]
+fn unknown_keys_in_a_nested_auth_block_warn_and_strict_refuses() {
+    for (name, tool, at) in [
+        (
+            "http-auth",
+            "{kind: http, url: 'http://127.0.0.1:9', auth: {type: api_key, credential: k, haeder: X-Key}}",
+            "workflow[0].tool.auth.haeder",
+        ),
+        (
+            "mcp-auth",
+            "{kind: mcp, endpoint: 'http://127.0.0.1:9/mcp', tool: t, auth: {type: bearer, credentail: k}}",
+            "workflow[0].tool.auth.credentail",
+        ),
+        (
+            "pipeline-http-auth",
+            "[{name: a, kind: http, url: 'http://127.0.0.1:9', auth: {provider: bearer, credential: k, scope: x}}]",
+            "workflow[0].tool[0].auth.scope",
+        ),
+    ] {
+        let yaml = format!("{HEAD}workflow:\n  - step: start\n    tool: {tool}\n");
+        noetl_orchestrate_core::parse::parse_playbook_with(&yaml, &noetl::dsl::local_parse_options())
+            .expect("core accepts it");
+        let local = noetl::dsl::load_local(&yaml)
+            .map_err(|r| r.to_string())
+            .expect("a warning, not an error");
+        assert!(
+            local.warnings.iter().any(|w| w.path == at && w.rule == noetl::dsl::RULE_LOCAL_RUNTIME),
+            "{name}: {:?}",
+            local.warnings
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let pb = write(d, name, &format!("workflow:\n  - step: start\n    tool: {tool}\n"));
+        let (ok, out) = validate(d, &pb, &[]);
+        assert!(ok && out.contains(at), "{name}: plain validate warns:\n{out}");
+        let (ok, out) = validate(d, &pb, &["--strict"]);
+        assert!(!ok && out.contains(at), "{name}: --strict refuses:\n{out}");
+        let (ok, err) = run(d, &pb, &["--strict"]);
+        assert!(!ok && err.contains(at), "{name}: run --strict refuses before running:\n{err}");
+    }
+}
+
 /// r7 #2: directory validation finds a playbook whose root `kind` key is
 /// custom-tagged (the core reads it as `kind`); before, it was skipped.
 #[test]

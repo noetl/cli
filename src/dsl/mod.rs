@@ -1111,6 +1111,7 @@ fn decode_step_tool(
             } else {
                 discarded_shared_tool_keys(label, &format!("{path}.tool"), tool_val, &kind, &[], warnings);
             }
+            unknown_nested_tool_keys(label, &format!("{path}.tool"), tool_val, &kind, warnings);
             let tool = decode_tool(label, &format!("{path}.tool"), tool_val, &mut errors);
             let retry = decode_retry(
                 label,
@@ -1201,6 +1202,7 @@ fn decode_step_tool(
                 } else {
                     discarded_shared_tool_keys(label, &ipath, spec, &kind, &["name", "set"], warnings);
                 }
+                unknown_nested_tool_keys(label, &ipath, spec, &kind, warnings);
                 let tool = decode_tool(label, &ipath, spec, &mut errors);
                 let retry = decode_retry(label, &ipath, spec, &kind, local_only, &mut errors, warnings);
                 if let Some(Tool::Unsupported) = &tool {
@@ -1330,6 +1332,52 @@ pub fn local_tool_keys(kind: &str) -> Option<&'static [&'static str]> {
         ],
         _ => return None,
     })
+}
+
+/// Keys of a tool's `auth:` map the local runtime reads (review r7 #4):
+/// `kind: http` decodes it into the executor's `AuthConfig` (`provider`, with
+/// its aliases `source` / `type`, `scopes`, `credential`, `header`); `agent`,
+/// `mcp` and `provider` hand it to the noetl-tools `AuthConfig`. Neither
+/// refuses an unknown key, so a misspelt one (`haeder:`) is dropped and a
+/// different header or credential is used. `None` for kinds whose `auth` the
+/// local runtime does not read as a map. `tests/local_tool_keys.rs` keeps
+/// these lists equal to both structs.
+pub fn local_auth_keys(kind: &str) -> Option<&'static [&'static str]> {
+    Some(match kind {
+        "http" => &["provider", "source", "type", "scopes", "credential", "header"],
+        "agent" | "mcp" | "provider" => &["type", "credential", "token", "username", "password", "header", "scopes"],
+        _ => return None,
+    })
+}
+
+/// Unknown keys in the fixed-shape `auth:` map of a tool (see
+/// [`local_auth_keys`]): one `local_runtime` finding each, an error under
+/// `--strict`. A non-map `auth` (an `mcp` credential alias) or a malformed
+/// one is left to the tool's own decode.
+fn unknown_nested_tool_keys(label: &str, path: &str, spec: &Value, kind: &str, out: &mut Vec<Finding>) {
+    let (Some(auth), Some(fields)) = (
+        spec.get("auth").and_then(Value::as_mapping),
+        local_auth_keys(kind),
+    ) else {
+        return;
+    };
+    for k in auth.keys() {
+        let name = k.as_str().map_or_else(|| describe_yaml(k), str::to_string);
+        if fields.contains(&name.as_str()) {
+            continue;
+        }
+        let full = format!("{path}.auth.{name}");
+        out.push(Finding {
+            rule: RULE_LOCAL_RUNTIME,
+            step: Some(label.to_string()),
+            path: full.clone(),
+            message: format!(
+                "'{full}' is not read by the local `kind: {kind}` tool's `auth` block and is ignored locally (a \
+                 misspelling?). Keys the `auth` block reads: {}",
+                fields.join(", ")
+            ),
+        });
+    }
 }
 
 /// Keys of a shared-kind tool spec the local decode discards: one
