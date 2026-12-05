@@ -281,7 +281,7 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
                 "url": url,
                 "headers": headers,
                 "params": params,
-                "body": body.as_deref().map(http_body_value),
+                "body": body.as_ref().map(http_body_json),
             }),
         ),
         Tool::Playbook {
@@ -606,6 +606,16 @@ fn http_body_value(body: &str) -> serde_json::Value {
     serde_json::from_str(body).unwrap_or_else(|_| serde_json::Value::String(body.to_string()))
 }
 
+/// A rendered `body:` for noetl-tools: a string goes through
+/// [`http_body_value`] (quoted-JSON bodies keep working); an object, array
+/// or scalar is already JSON and is sent as is (review r9 #3).
+fn http_body_json(body: &serde_json::Value) -> serde_json::Value {
+    match body {
+        serde_json::Value::String(s) => http_body_value(s),
+        other => other.clone(),
+    }
+}
+
 /// Resolve a CLI [`AuthConfig`] to a Bearer token using noetl-tools'
 /// [`GcpAuth`] provider.
 ///
@@ -713,7 +723,7 @@ fn http_tool_config(
     url: &str,
     headers: &HashMap<String, String>,
     params: &HashMap<String, String>,
-    body: Option<&str>,
+    body: Option<&serde_json::Value>,
     auth_header: Option<(String, String)>,
 ) -> ToolConfig {
     let mut merged_headers = headers.clone();
@@ -727,7 +737,7 @@ fn http_tool_config(
             "url": url,
             "headers": merged_headers,
             "params": params,
-            "body": body.map(http_body_value),
+            "body": body.map(http_body_json),
         }),
         timeout: None,
         retry: None,
@@ -1401,7 +1411,7 @@ pub async fn dispatch_with_retry(
                 url,
                 headers,
                 params,
-                body.as_deref(),
+                body.as_ref(),
                 auth_header,
             ));
             let ctx = to_tools_context(bridge);
@@ -2192,6 +2202,27 @@ mod tests {
         };
         let cfg = to_tools_config(&tool);
         assert_eq!(cfg.config["body"], "not json at all");
+    }
+
+    /// Review r9 #3: structured bodies are JSON as written, never reparsed.
+    #[test]
+    fn to_tools_config_http_sends_structured_bodies_as_json() {
+        for body in [
+            serde_json::json!({"k": "v", "n": [1, 2]}),
+            serde_json::json!(["a", 1]),
+            serde_json::json!(42),
+            serde_json::json!(true),
+        ] {
+            let tool = Tool::Http {
+                method: "POST".into(),
+                url: "https://example.com".into(),
+                headers: HashMap::new(),
+                params: HashMap::new(),
+                body: Some(body.clone()),
+                auth: None,
+            };
+            assert_eq!(to_tools_config(&tool).config["body"], body);
+        }
     }
 
     #[test]

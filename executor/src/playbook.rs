@@ -687,7 +687,12 @@ pub enum Tool {
         headers: HashMap<String, String>,
         #[serde(default)]
         params: HashMap<String, String>,
-        body: Option<String>,
+        /// Any JSON shape, as on the server/worker (review r9 #3): an
+        /// object, array or scalar is sent as JSON; a string is sent as JSON
+        /// when it parses as JSON, else verbatim (see
+        /// `tools_bridge::http_body_value`).
+        #[serde(default)]
+        body: Option<serde_json::Value>,
         #[serde(default)]
         auth: Option<AuthConfig>,
     },

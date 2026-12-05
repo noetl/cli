@@ -1795,10 +1795,11 @@ impl PlaybookRunner {
                 for (k, v) in params {
                     rendered_params.insert(k.clone(), self.render_template(v, context)?);
                 }
-                let rendered_body = if let Some(b) = body {
-                    Some(self.render_template(b, context)?)
-                } else {
-                    None
+                // A structured body (object / array / scalar) has each string
+                // leaf rendered once; a string body is rendered as before.
+                let rendered_body = match body {
+                    Some(b) => Some(self.render_json_leaves(b, context)?),
+                    None => None,
                 };
 
                 let rendered_tool = Tool::Http {
@@ -2686,6 +2687,27 @@ impl PlaybookRunner {
     fn render_template(&self, template: &str, context: &ExecutionContext) -> Result<String> {
         // R-1.1 PR-2b: body extracted to noetl_executor::template.
         noetl_executor::template::render_template(template, &context.variables, &context.step_results)
+    }
+
+    /// Render every string leaf of a JSON value once (keys and non-string
+    /// scalars are kept as written).
+    fn render_json_leaves(&self, value: &serde_json::Value, context: &ExecutionContext) -> Result<serde_json::Value> {
+        use serde_json::Value as J;
+        Ok(match value {
+            J::String(s) => J::String(self.render_template(s, context)?),
+            J::Array(items) => J::Array(
+                items
+                    .iter()
+                    .map(|v| self.render_json_leaves(v, context))
+                    .collect::<Result<_>>()?,
+            ),
+            J::Object(map) => J::Object(
+                map.iter()
+                    .map(|(k, v)| Ok((k.clone(), self.render_json_leaves(v, context)?)))
+                    .collect::<Result<_>>()?,
+            ),
+            other => other.clone(),
+        })
     }
 
     /// Render template with access to JSON result via result.path notation
