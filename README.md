@@ -52,7 +52,7 @@ sudo apt-get install noetl
 
 ```bash
 # Example: Linux x86_64
-VERSION=2.8.7
+VERSION=9.1.0
 curl -L -o /tmp/noetl.tgz "https://github.com/noetl/cli/releases/download/v${VERSION}/noetl-v${VERSION}-linux-x86_64.tar.gz"
 tar -xzf /tmp/noetl.tgz -C /tmp
 sudo install -m 0755 /tmp/noetl /usr/local/bin/noetl
