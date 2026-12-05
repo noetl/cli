@@ -779,9 +779,18 @@ impl PlaybookRunner {
         // Execute workflow starting from the entry step
         self.execute_step(&playbook, &starting_step, &mut context)?;
 
-        // Execute final_step if configured and not already executed
+        // Execute final_step if configured and not already executed (as the
+        // entry, on a branch, or as a join while the fan-out drained: rulings
+        // "final_step can execute a join twice").  `completed_at` records
+        // every step whose body ran, with or without a result.
         if let Some(final_step_name) = &final_step {
-            if final_step_name != &starting_step {
+            let already_ran = self.join_state().completed_at.contains_key(final_step_name)
+                || context.executed_steps.contains(final_step_name);
+            if already_ran {
+                if self.chatty() {
+                    eprintln!("\n📍 Final step '{final_step_name}' already ran; not running it again");
+                }
+            } else {
                 if self.chatty() {
                     eprintln!("\n📍 Running final step: {}", final_step_name);
                 }

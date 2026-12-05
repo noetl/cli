@@ -279,7 +279,8 @@ key of the shared grammar and is accepted without a warning.
   fan-out's branches, like the server's reduce barrier. It sees every
   upstream's result and runs on the variables of the branch whose upstream
   finished last. A loop back-edge into a step does not make it a join and
-  re-runs it, as on the server.
+  re-runs it, as on the server. `executor.spec.final_step` runs after the
+  graph only if that step has not run already.
 - A fan-in join inside a loop (two branches of one fan-out meet again in the
   same pass, with the fan-out and the join on one cycle) is refused before
   any step runs, by `noetl run` and `noetl dsl validate --runtime local`.

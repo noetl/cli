@@ -512,6 +512,36 @@ async fn local_fan_out_runs_a_diamond_join_once_after_its_upstreams() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// `executor.spec.final_step` naming a step that already ran (here the
+/// diamond's join, run while the fan-out drained) does not run it again;
+/// a final step the graph never reached still runs after quiescence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn final_step_does_not_rerun_a_step_that_already_ran() {
+    for (final_step, right_hits, tail_hits) in [("right", 1, 0), ("tail", 1, 1)] {
+        let dir = scratch("final-step");
+        let mut yaml = header("dialect_final_step", &dir).replace(
+            "  version: noetl-runtime/1\n",
+            &format!("  version: noetl-runtime/1\n  spec: {{final_step: {final_step}}}\n"),
+        );
+        yaml.push_str("  - step: start\n");
+        yaml.push_str(&touch("STARTED"));
+        yaml.push_str("    next: [left, right]\n  - step: left\n");
+        yaml.push_str(&touch("LEFT"));
+        yaml.push_str("    next: right\n  - step: right\n");
+        yaml.push_str(&join_body("RIGHT", &["LEFT"]));
+        yaml.push_str("  - step: tail\n");
+        yaml.push_str(&join_body("TAIL", &["RIGHT_HITS"]));
+        assert!(yaml.contains("final_step"), "{yaml}");
+        let pb = dir.join("playbook.yaml");
+        std::fs::write(&pb, yaml).unwrap();
+
+        run_ok(pb);
+        assert_eq!(hits(&dir, "RIGHT"), right_hits, "final_step {final_step}: right");
+        assert_eq!(hits(&dir, "TAIL"), tail_hits, "final_step {final_step}: tail");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 /// A loop back-edge into a join (`check -> right`) re-runs it, like the
 /// server's loop re-entry; the fan-in arrivals still run it only once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
