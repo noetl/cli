@@ -177,6 +177,10 @@ pub struct PipelineTask {
     /// The task label: `name:` in the flat shape, the map key in the nested one.
     pub label: String,
     pub tool: Tool,
+    /// The task's `input:` (or `args:`) map. Like the worker's
+    /// `task_sequence`, it is rendered and its keys bound before the task's
+    /// tool is rendered, for that task only.
+    pub input: Option<Mapping>,
     /// The task's `set:` block (forward data flow to later tasks).
     pub set: Option<Mapping>,
     /// The task's tool-level `retry:` block (see [`LocalStepTool::Single`]).
@@ -1204,11 +1208,18 @@ fn decode_step_tool(
                         None
                     }
                 };
+                // The worker's `task_sequence` reads `input`, else `args`.
+                let input = match spec.get("input").or_else(|| spec.get("args")) {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Mapping(m)) => Some(m.clone()),
+                    Some(_) => None,
+                };
                 let kind = kind_of(spec);
+                const TASK_KEYS: &[&str] = &["name", "set", "input", "args"];
                 if local_only.contains(&kind) {
-                    unknown_local_tool_keys(label, &ipath, spec, &kind, &["name", "set"], warnings);
+                    unknown_local_tool_keys(label, &ipath, spec, &kind, TASK_KEYS, warnings);
                 } else {
-                    discarded_shared_tool_keys(label, &ipath, spec, &kind, &["name", "set"], warnings);
+                    discarded_shared_tool_keys(label, &ipath, spec, &kind, TASK_KEYS, warnings);
                 }
                 unknown_nested_tool_keys(label, &ipath, spec, &kind, warnings);
                 duckdb_database_finding(label, &ipath, spec, &kind, warnings);
@@ -1230,6 +1241,7 @@ fn decode_step_tool(
                     tasks.push(PipelineTask {
                         label: task_label,
                         tool,
+                        input,
                         set,
                         retry,
                     });

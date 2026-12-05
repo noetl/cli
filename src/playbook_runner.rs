@@ -1300,7 +1300,9 @@ impl PlaybookRunner {
     }
 
     /// A tool pipeline (`tool: [...]`), like the worker's `task_sequence`:
-    /// tasks run in order; each task's result is visible to the later ones as
+    /// tasks run in order; a task's `input:` is rendered against the running
+    /// context and its keys bound for that task only, before its tool is
+    /// rendered; each task's result is visible to the later ones as
     /// `{{ <label> }}` / `{{ <label>.<field> }}`; a task's `set:` (rendered
     /// with its result as `output`) is visible to the later tasks.  Neither
     /// outlives the step.  The step's result is `{<label>: <result>, ...}`.
@@ -1317,41 +1319,79 @@ impl PlaybookRunner {
             if self.chatty() {
                 eprintln!("   ▸ task {}", task.label);
             }
-            let r = match self.execute_tool(&task.tool, task.retry.as_ref(), context) {
-                Ok(r) => r,
+            let in_task = |e: anyhow::Error| e.context(format!("step '{}': pipeline task '{}'", step_name, task.label));
+            // The task's own scope: its `input:` keys, gone after the task.
+            let mut task_saved = Saved::default();
+            let step = self
+                .bind_task_input(task, context, &mut task_saved)
+                .and_then(|()| self.run_task(task, context));
+            context.restore(task_saved);
+            let (value, set) = match step {
+                Ok(done) => done,
                 Err(e) => {
-                    outcome = Err(e.context(format!("step '{}': pipeline task '{}'", step_name, task.label)));
+                    outcome = Err(in_task(e));
                     break;
                 }
             };
-            let value = match r {
-                Some(s) => serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s)),
-                None => serde_json::Value::Null,
-            };
             labeled.insert(task.label.clone(), value.clone());
             context.bind_tracked(&task.label, &value, &mut saved);
-            if let Some(set) = &task.set {
-                let set: HashMap<String, serde_json::Value> = set
-                    .iter()
-                    .filter_map(|(k, v)| Some((k.as_str()?.to_string(), serde_json::to_value(v).ok()?)))
-                    .collect();
-                let text = value.to_string();
-                match self.render_set(&set, Some(&text), context) {
-                    Ok(rendered) => {
-                        for (k, v) in rendered {
-                            context.bind_str_tracked(&k, &v, &mut saved);
-                        }
-                    }
-                    Err(e) => {
-                        outcome = Err(e);
-                        break;
-                    }
-                }
+            for (k, v) in set {
+                context.bind_str_tracked(&k, &v, &mut saved);
             }
         }
         context.restore(saved);
         outcome?;
         Ok(Some(serde_json::Value::Object(labeled).to_string()))
+    }
+
+    /// Bind a pipeline task's `input:` (worker `task_sequence`): every value
+    /// is rendered against the context as it was before any of them is bound,
+    /// then each key is bound.
+    fn bind_task_input(
+        &self,
+        task: &dsl::PipelineTask,
+        context: &mut ExecutionContext,
+        saved: &mut Saved,
+    ) -> Result<()> {
+        let Some(input) = &task.input else {
+            return Ok(());
+        };
+        let mut rendered = Vec::with_capacity(input.len());
+        for (k, v) in input {
+            let Some(key) = k.as_str() else { continue };
+            let value = serde_json::to_value(v)?;
+            let value = self
+                .render_json_value(&value, context, None)
+                .with_context(|| format!("input: cannot render `{key}`"))?;
+            rendered.push((key.to_string(), value));
+        }
+        for (k, v) in rendered {
+            context.bind_tracked(&k, &v, saved);
+        }
+        Ok(())
+    }
+
+    /// Run one pipeline task in the context its `input:` is bound in: its
+    /// result, and its rendered `set:` pairs (rendered here, so `set:` sees
+    /// the task's `input:` like the worker's).
+    fn run_task(
+        &self,
+        task: &dsl::PipelineTask,
+        context: &mut ExecutionContext,
+    ) -> Result<(serde_json::Value, Vec<(String, String)>)> {
+        let value = match self.execute_tool(&task.tool, task.retry.as_ref(), context)? {
+            Some(s) => serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s)),
+            None => serde_json::Value::Null,
+        };
+        let Some(set) = &task.set else {
+            return Ok((value, Vec::new()));
+        };
+        let set: HashMap<String, serde_json::Value> = set
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str()?.to_string(), serde_json::to_value(v).ok()?)))
+            .collect();
+        let rendered = self.render_set(&set, Some(&value.to_string()), context)?;
+        Ok((value, rendered))
     }
 
     /// Render a `set:` block: each value is a template (or a structure of

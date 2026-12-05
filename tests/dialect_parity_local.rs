@@ -1185,6 +1185,46 @@ async fn pipeline_runs_in_order_with_forward_data_by_label() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Review r13: like the worker's `task_sequence`, a task's `input:` is
+/// rendered and bound before its own tool is rendered (here the `path` of a
+/// `kind: playbook` task), for that task only; `args:` is read the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipeline_task_input_drives_its_own_tool_config() {
+    let dir = scratch("pipeline-input");
+    std::fs::write(
+        dir.join("child.yaml"),
+        format!("{HEAD}workflow:\n  - step: start\n    tool: {{ kind: shell, cmds: [\"echo child\"] }}\n"),
+    )
+    .unwrap();
+    let pb = write(
+        &dir,
+        r#"workload:
+  file: child
+workflow:
+  - step: start
+    tool:
+      - name: sub
+        kind: playbook
+        input:
+          target: "{{ workload.file }}.yaml"
+        path: "{{ target }}"
+        return_result: true
+      - name: say
+        kind: shell
+        args: { who: "{{ sub }}" }
+        cmds: ["echo got {{ who }} [{{ target }}]"]
+      - name: later
+        kind: shell
+        cmds: ["echo [{{ who }}]"]
+"#,
+    );
+    let o = run_ok(pb);
+    let r: serde_json::Value = serde_json::from_str(result(&o, "start")).unwrap();
+    assert_eq!(r["say"], "got child [{{ target }}]", "{r}");
+    assert_eq!(r["later"], "[{{ who }}]", "a task's input is gone after the task");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Review r2: the pipeline item shape is the core parser's call (serde's
 /// `PipelineItem`, flat tried first), so `{kind: {kind: shell, ...}}` is a
 /// nested task labelled `kind`, as on the server, not a malformed flat task.
