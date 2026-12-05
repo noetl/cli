@@ -30,7 +30,8 @@ use std::collections::HashMap;
 /// before the comparison is run.
 pub fn evaluate_condition(condition: &str, variables: &HashMap<String, String>) -> Result<bool> {
     // Extract content from {{ ... }} if present.
-    let expression = if condition.trim().starts_with("{{") && condition.trim().ends_with("}}") {
+    let templated = condition.trim().starts_with("{{") && condition.trim().ends_with("}}");
+    let expression = if templated {
         condition
             .trim()
             .strip_prefix("{{")
@@ -68,7 +69,7 @@ pub fn evaluate_condition(condition: &str, variables: &HashMap<String, String>) 
     // substring pass rewrote the `a` inside `and` and the text inside quoted
     // literals.  Only a whole identifier token outside quotes is substituted
     // now; an exact key match makes the longest-first order moot.
-    if let Some(op) = relational_operator(expression) {
+    if let Some(op) = relational_operator(expression, templated) {
         anyhow::bail!(
             "condition `{expression}`: the relational operator `{op}` is not supported by the local runtime's \
              condition evaluator (it would be read as a truthy check). Use `==`, `!=` or `in`, or run the \
@@ -207,11 +208,15 @@ fn substitute_variables(expr: &str, variables: &HashMap<String, String>) -> Stri
     out
 }
 
-/// A relational operator (`<`, `>`, `<=`, `>=`) standing as its own word
-/// (whitespace on both sides) outside quoted literals.  The evaluator has no
-/// ordering comparisons; without this check `x > 5` fell through to the
-/// truthy test and was always true.
-fn relational_operator(expr: &str) -> Option<&'static str> {
+/// A relational operator (`<`, `>`, `<=`, `>=`) outside quoted literals.  The
+/// evaluator has no ordering comparisons; without this check `x > 5` fell
+/// through to the truthy test and was always true.
+///
+/// In a `{{ ... }}` expression (`templated`) every unquoted `<` / `>` is an
+/// operator, `{{ n>5 }}` included (review r5 #3).  Raw text that is not a
+/// template (for example a rendered `<html>` value) is markup unless the
+/// operator stands as its own word, with whitespace on both sides.
+fn relational_operator(expr: &str, templated: bool) -> Option<&'static str> {
     let mut quote: Option<char> = None;
     for (i, c) in expr.char_indices() {
         if let Some(q) = quote {
@@ -235,7 +240,7 @@ fn relational_operator(expr: &str) -> Option<&'static str> {
         };
         let before = expr[..i].chars().next_back();
         let after = expr[i + op.len()..].chars().next();
-        if before.is_some_and(char::is_whitespace) && after.is_some_and(char::is_whitespace) {
+        if templated || (before.is_some_and(char::is_whitespace) && after.is_some_and(char::is_whitespace)) {
             return Some(op);
         }
     }
@@ -890,10 +895,12 @@ mod tests {
         );
     }
 
-    /// Codex r3 (ruling 4): `<`, `>`, `<=`, `>=` are not evaluated locally, so
-    /// they are a loud error instead of a silently-true truthy check.  Inside
-    /// quotes, or without surrounding spaces (rendered text such as `<html>`),
-    /// they are left alone.
+    /// Codex r3 (ruling 4), r5 #3: `<`, `>`, `<=`, `>=` are not evaluated
+    /// locally, so inside a `{{ ... }}` expression every unquoted one, spaced
+    /// or compact, is a loud error instead of a silently-true truthy check.
+    /// Inside string literals they are data.  Raw text that is not a template
+    /// (a rendered value such as `<html>`) is markup unless the operator
+    /// stands alone between spaces.
     #[test]
     fn relational_operators_are_refused_loudly() {
         let v = vars(&[("n", "3")]);
@@ -903,14 +910,30 @@ mod tests {
             "{{ n < 5 }}",
             "{{ n <= 5 }}",
             "{{ n == 'x' and n > 1 }}",
+            "{{ n>5 }}",
+            "{{ n>=5 }}",
+            "{{ n<5 }}",
+            "{{ n<=5 }}",
+            "{{n>5}}",
+            "{{ n == 'x' or n>1 }}",
+            "{{ (n)>(1) }}",
+            "{{ n >5 }}",
+            "{{ n< 5 }}",
+            "n > 5",
         ] {
             let err = evaluate_condition(expr, &v).unwrap_err().to_string();
             assert!(err.contains("relational operator"), "{expr}: {err}");
             assert!(err.contains("--runtime distributed"), "{expr}: {err}");
         }
+        // Quoted operators are string data, in either quote kind.
         assert!(!evaluate_condition("{{ n == '>' }}", &v).unwrap());
+        assert!(!evaluate_condition(r#"{{ n == ">=" }}"#, &v).unwrap());
         assert!(evaluate_condition("{{ 'a > b' == 'a > b' }}", &v).unwrap());
+        assert!(evaluate_condition("{{ 'a>b' == 'a>b' }}", &v).unwrap());
+        assert!(evaluate_condition(r#"{{ "<b>" in "<b>x</b>" }}"#, &v).unwrap());
+        // Raw, non-template text keeps the markup tolerance.
         assert!(evaluate_condition("<html>", &v).unwrap());
+        assert!(evaluate_condition("a<b", &v).unwrap());
     }
 
     #[test]
