@@ -634,6 +634,10 @@ impl PlaybookRunner {
                     self.execute_next_steps(playbook, routes, context)?;
                     break;
                 } else if let Some(else_steps) = &case.else_steps {
+                    // Taking `else` routes the step, like a match: the step's
+                    // own `next:` must not run as well (issues/01). As
+                    // before, later cases are not evaluated.
+                    case_matched = true;
                     if self.verbose {
                         eprintln!("   ✗ Condition not matched, executing else branch");
                     }
@@ -643,7 +647,8 @@ impl PlaybookRunner {
             }
         }
 
-        // Execute next steps only if no case matched or no case defined
+        // Execute next steps only if no case routed (matched or took its
+        // `else`) or no case defined
         if !case_matched {
             if let Some(next_value) = &step.next {
                 // Parse next as the v10 router, the legacy array, or bare step
@@ -1954,15 +1959,27 @@ const LOCAL_KINDS_FOR_MESSAGE: &str = "shell, http, playbook, duckdb, auth, sink
 /// [`crate::playbook_compat`]). Only when a shim rewrote something is the typed
 /// model read from the rewritten value; otherwise it is read from the text, so
 /// the error keeps serde_yaml's line and column.
+///
+/// A `serde_yaml::Value` has no source spans, so an error from the rewritten
+/// value carries no position. In that case the original text is read again:
+/// the shell tool ignores an unknown `command` key, so an error anywhere else
+/// (a malformed `case`, say) shows up at the same document path there, and
+/// that error, which has serde_yaml's line and column, is reported instead.
+/// An error only the rewrite produces (inside the aliased `command` value)
+/// keeps the value's error, without a position.
 fn parse_playbook(content: &str, path: &Path) -> Result<Playbook> {
     let original: serde_yaml::Value =
         serde_yaml::from_str(content).with_context(|| format!("Failed to parse playbook YAML {}", path.display()))?;
     let mut raw = original.clone();
     crate::playbook_compat::normalize_shell_command_alias(&mut raw)?;
+    let from_text = || serde_path_to_error::deserialize::<_, Playbook>(serde_yaml::Deserializer::from_str(content));
     let parsed = if raw == original {
-        serde_path_to_error::deserialize(serde_yaml::Deserializer::from_str(content))
+        from_text()
     } else {
-        serde_path_to_error::deserialize(raw)
+        serde_path_to_error::deserialize::<_, Playbook>(raw).map_err(|from_value| match from_text() {
+            Err(located) if located.path().to_string() == from_value.path().to_string() => located,
+            _ => from_value,
+        })
     };
     parsed.map_err(|err| {
         let at = err.path().to_string();

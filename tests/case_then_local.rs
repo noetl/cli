@@ -10,7 +10,7 @@
 //!   the step and the case.  That holds at every depth of `then:` and
 //!   `else:`.
 //! - An unknown key (on the case entry or in any route) follows the
-//!   playbook-wide policy (owner decision: warnings until a future major release): a
+//!   playbook-wide policy (owner decision: warnings until 9.0.0): a
 //!   `warning[dialect]:` naming its path, an error before any step runs under
 //!   `--strict` / `NOETL_LOCAL_STRICT=1`.
 //!
@@ -427,7 +427,7 @@ const TYPOS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Owner decision (unknown keys warn until a future major release), review r3: a typo beside
+/// Owner decision (unknown keys warn until 9.0.0), review r3: a typo beside
 /// a valid `step` (`then: [{step: done, whne: ...}]`) is ignored by the
 /// local parser, so the route is unconditional; it is a `warning[dialect]:`
 /// naming the step and the path, and the playbook runs.
@@ -744,19 +744,13 @@ async fn a_sub_playbook_with_a_bad_then_is_refused_before_it_runs() {
 }
 
 // --------------------------------------------------------------------------
-// Follow-up (not fixed here)
+// `else`
 // --------------------------------------------------------------------------
 
-/// `else` runs its routes, stops evaluating later cases, and leaves
-/// `case_matched` false, so the step's own `next:` ALSO runs: one unmatched
-/// case with an `else` double-routes.  Today this run executes
+/// Review r7 (issues/01): taking a case's `else` routes the step, so the
+/// step's own `next:` does not run as well.  This run used to execute
 /// `start, fallback, other`.
-///
-/// Follow-up issue: "local runtime: case `else` also runs the step's own
-/// `next:`" (text in the PR description for plan issue #5). Un-ignore this
-/// test in the PR that fixes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "follow-up: case `else` also runs the step's own next (plan issue #5 follow-up)"]
 async fn else_does_not_also_run_the_step_next() {
     let dir = scratch("else");
     let mut yaml = header("case_then_else", &dir);
@@ -780,5 +774,74 @@ async fn else_does_not_also_run_the_step_next() {
         !dir.join("OTHER").exists(),
         "else double-routed into the step's own next"
     );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Two case entries: the first is unmatched and has no `else`, the second is
+/// unmatched and takes its `else`.  The `else` routes once; the step's own
+/// `next:` does not run.  And an `else` on the first entry still ends case
+/// evaluation (unchanged): the later, matching entry is not evaluated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn else_on_a_later_entry_routes_once_and_an_earlier_else_ends_evaluation() {
+    for (case, cases_yaml, expected) in [
+        (
+            "second-else",
+            "    case:\n      - when: \"{{ false }}\"\n        then:\n          - step: done\n      - when: \"{{ false }}\"\n        then:\n          - step: done\n        else:\n          - step: fallback\n",
+            ["start", "fallback"],
+        ),
+        (
+            "first-else",
+            "    case:\n      - when: \"{{ false }}\"\n        then:\n          - step: done\n        else:\n          - step: fallback\n      - when: \"{{ true }}\"\n        then:\n          - step: done\n",
+            ["start", "fallback"],
+        ),
+    ] {
+        let dir = scratch(&format!("else-two-{case}"));
+        let mut yaml = header("case_then_else_two", &dir);
+        yaml.push_str("  - step: start\n");
+        yaml.push_str(&touch("STARTED"));
+        yaml.push_str(cases_yaml);
+        yaml.push_str("    next: other\n  - step: done\n");
+        yaml.push_str(&touch("DONE"));
+        yaml.push_str("  - step: fallback\n");
+        yaml.push_str(&touch("FALLBACK"));
+        yaml.push_str("  - step: other\n");
+        yaml.push_str(&touch("OTHER"));
+        let pb = dir.join("playbook.yaml");
+        std::fs::write(&pb, yaml).unwrap();
+
+        let outcome = run_ok(pb);
+        assert_eq!(outcome.executed_steps, steps(&expected), "{case}");
+        assert!(dir.join("FALLBACK").exists(), "{case}: the else did not run");
+        assert!(!dir.join("DONE").exists(), "{case}: a then ran");
+        assert!(
+            !dir.join("OTHER").exists(),
+            "{case}: else double-routed into the step's own next"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// Review r7: the shell `command` alias is a rewrite of the YAML value, and a
+/// `serde_yaml::Value` has no source spans.  A malformed case in a playbook
+/// that also uses the alias still reports its line and column (and path and
+/// step), and nothing runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malformed_case_keeps_its_line_and_column_beside_the_command_alias() {
+    let dir = scratch("alias-location");
+    let pb = playbook_with_bad_then(&dir, "\n          - then:\n              - step: done\n");
+    let yaml = std::fs::read_to_string(&pb).unwrap();
+    let aliased = yaml.replacen("      cmds:\n", "      command:\n", 1);
+    assert_ne!(yaml, aliased, "the fixture must use the `command` alias");
+    std::fs::write(&pb, aliased).unwrap();
+
+    let msg = run_err(pb.clone());
+    assert!(msg.contains("Failed to parse playbook YAML"), "{msg}");
+    assert!(msg.contains("workflow[1].case[1] (step 'route')"), "{msg}");
+    assert!(msg.contains("then[0]: missing field `when`"), "{msg}");
+    assert!(
+        msg.contains(" line ") && msg.contains(" column "),
+        "no line/column in: {msg}"
+    );
+    assert!(!dir.join("STARTED").exists(), "a step ran before the error");
     std::fs::remove_dir_all(&dir).ok();
 }
