@@ -265,7 +265,10 @@ key of the shared grammar and is accepted without a warning.
   server's guard context adds, with the server's values: a bare
   `{{ <step> }}` (the step's result), `event.name` (`loop.done`) on a loop
   step's `next:`, `path` (`metadata.path`), the whole `ctx` / `workload`, and
-  a path at any depth. A guard naming what the server binds and the local
+  a path at any depth (array indexes included: `rows.0.id`); where a workload
+  key has one of these names, the server's value wins, as in its context
+  (`metadata.path` over everything, a step's result over a workload key, a
+  `set:` value over a step's result). A guard naming what the server binds and the local
   runtime has no value for (`execution_id`, `catalog_id`, `version`, `path`
   without `metadata.path`; `event` outside a loop step's `next:`) is false
   locally, and is a `local_runtime` warning (`--strict` refuses it).

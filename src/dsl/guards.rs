@@ -286,7 +286,7 @@ mod tests {
     #[test]
     fn names_bound_at_guard_time_are_quiet() {
         let got = unbound(
-            "{cfg: {a: {b: {c: {d: {e: 1}}}}}}",
+            "{cfg: {a: {b: {c: {d: {e: 1}}}}}, rows: [{a: {b: {c: {d: {e: 1}}}}}]}",
             r#"
 - step: start
   when: "{{ fetch and path }}"
@@ -297,6 +297,8 @@ mod tests {
       when: "{{ workload or not workload }}"
     - step: fetch
       when: "{{ cfg.a.b.c.d.e and workload.cfg.a.b.c.d.e and ctx.cfg.a.b.c.d.e }}"
+    - step: fetch
+      when: "{{ rows.0.a.b.c.d.e and workload.rows.0.a.b.c.d.e }}"
 - step: fetch
   loop: {in: "{{ workload.items }}", iterator: row}
   next:

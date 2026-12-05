@@ -3012,6 +3012,7 @@ fn apply_set(context: &mut ExecutionContext, rendered: &[(String, String)]) {
         };
         context.bind_str(&format!("ctx.{bare}"), value);
         context.bind_str(&bare, value);
+        context.persisted.insert(bare);
     }
 }
 
@@ -3091,6 +3092,57 @@ struct Saved(Vec<(String, Option<String>)>);
 /// How deep [`ExecutionContext::bind_children`] descends into a JSON object.
 /// A guard reaches deeper through [`ExecutionContext::guard_variables`].
 const BIND_DEPTH: usize = 4;
+
+/// [`ExecutionContext::bind_children`] on a variable map.
+fn bind_children_into(vars: &mut HashMap<String, String>, key: &str, value: &serde_json::Value, depth: usize) {
+    if depth >= BIND_DEPTH {
+        return;
+    }
+    if let serde_json::Value::Object(map) = value {
+        for (k, v) in map {
+            let child = format!("{key}.{k}");
+            vars.insert(child.clone(), json_to_text(v));
+            bind_children_into(vars, &child, v, depth + 1);
+        }
+    }
+}
+
+/// [`ExecutionContext::bind_result`] on a variable map.
+fn bind_result_into(vars: &mut HashMap<String, String>, step_name: &str, result: &str) {
+    if result.trim_start().starts_with('{') {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(result) {
+            for (k, v) in &map {
+                if k == "result" {
+                    continue;
+                }
+                let key = format!("{step_name}.{k}");
+                vars.insert(key.clone(), json_to_text(v));
+                bind_children_into(vars, &key, v, 1);
+            }
+        }
+    }
+    vars.insert(format!("{step_name}.result"), result.to_string());
+}
+
+/// Drop `root` and every `root.<...>` binding.
+fn clear_root(vars: &mut HashMap<String, String>, root: &str) {
+    let child = format!("{root}.");
+    vars.retain(|k, _| k != root && !k.starts_with(&child));
+}
+
+/// A step result as the server's guard context holds it under the step's
+/// name: an object gains a `data` key (a copy of itself) unless it has one.
+fn step_guard_text(result: &str) -> String {
+    let value = serde_json::from_str(result).unwrap_or_else(|_| serde_json::Value::String(result.to_string()));
+    let value = match value {
+        serde_json::Value::Object(mut map) if !map.contains_key("data") => {
+            map.insert("data".to_string(), serde_json::Value::Object(map.clone()));
+            serde_json::Value::Object(map)
+        }
+        other => other,
+    };
+    json_to_text(&value)
+}
 
 /// The dotted names a guard references: identifiers (`a`, `a.b.c`) outside
 /// quoted literals in each `{{ ... }}` body (the whole text when it has no
@@ -3196,6 +3248,10 @@ struct ExecutionContext {
     /// guard.  `None` when the playbook has no workload at all, where the
     /// server's `workload` shim is the whole context.
     workload_text: Option<String>,
+    /// The bare names a `set:` wrote: the server's persisted workflow
+    /// context, which its guard context lays over the workload and the step
+    /// results (orchestrate-core `build_context`).
+    persisted: HashSet<String>,
 }
 
 impl ExecutionContext {
@@ -3209,6 +3265,7 @@ impl ExecutionContext {
             collections: HashMap::new(),
             metadata_path: None,
             workload_text: None,
+            persisted: HashSet::new(),
         }
     }
 
@@ -3224,6 +3281,7 @@ impl ExecutionContext {
             collections: self.collections.clone(),
             metadata_path: self.metadata_path.clone(),
             workload_text: self.workload_text.clone(),
+            persisted: self.persisted.clone(),
         }
     }
 
@@ -3279,16 +3337,7 @@ impl ExecutionContext {
 
     /// Bind only an object's fields as `key.<field>`.
     fn bind_children(&mut self, key: &str, value: &serde_json::Value, depth: usize) {
-        if depth >= BIND_DEPTH {
-            return;
-        }
-        if let serde_json::Value::Object(map) = value {
-            for (k, v) in map {
-                let child = format!("{key}.{k}");
-                self.variables.insert(child.clone(), json_to_text(v));
-                self.bind_children(&child, v, depth + 1);
-            }
-        }
+        bind_children_into(&mut self.variables, key, value, depth);
     }
 
     /// Bind `key` to rendered text; text holding a JSON object also binds its
@@ -3386,69 +3435,103 @@ impl ExecutionContext {
     /// and a JSON object result's fields are reachable as `<step>.<field>`
     /// (the server's `{{ step_name.field }}`).
     fn bind_result(&mut self, step_name: &str, result: &str) {
-        if result.trim_start().starts_with('{') {
-            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(result) {
-                for (k, v) in &map {
-                    if k == "result" {
-                        continue;
-                    }
-                    let key = format!("{step_name}.{k}");
-                    self.variables.insert(key.clone(), json_to_text(v));
-                    self.bind_children(&key, v, 1);
-                }
-            }
-        }
-        self.variables.insert(format!("{step_name}.result"), result.to_string());
+        bind_result_into(&mut self.variables, step_name, result);
     }
 
     /// The variables a `when:` guard is evaluated against (noetl/cli#132):
-    /// this context, plus each name the guard references that the local
-    /// context does not bind but the server's guard context does
-    /// (orchestrate-core `WorkflowState::build_context`, `with_ctx_shims`,
-    /// and the `event` injection on a loop step's arcs):
+    /// this context, with the names the guard references bound the way the
+    /// server's guard context binds them (orchestrate-core
+    /// `WorkflowState::build_context`, `with_ctx_shims`, and the `event`
+    /// injection on a loop step's arcs).
     ///
-    /// - a bare `<step>`: the step's result, an object with a `data` key
-    ///   added (a copy of itself) unless it has one;
-    /// - `event` / `event.name` (`loop.done`), only when `loop_done`; then
-    ///   it replaces any other `event` binding, as on the server;
-    /// - `path`: the playbook's `metadata.path`;
-    /// - the whole `workload` (the effective workload object) and the whole
-    ///   `ctx` (the server's shim is the whole context, which always holds
-    ///   `execution_id` and `steps`, so it is never empty; locally it is the
-    ///   bare names and `steps`, which is equally truthy but not the same text);
-    /// - a path deeper than [`BIND_DEPTH`] reaches: read from the JSON of its
-    ///   deepest bound ancestor that is an object (one whose fields are bound).
+    /// The server assembles that context in layers, a later one replacing an
+    /// earlier binding of the same name: the workload keys, the `workload`
+    /// object, each step's result under its name, the persisted `set:`
+    /// context, then the run metadata (`path`, ...); the `ctx` / `workload`
+    /// shims only fill a name still unbound, and a completed loop step's arcs
+    /// get `event` last.  Locally, for each referenced root:
+    ///
+    /// - `path`: the playbook's `metadata.path`, over any other binding;
+    /// - a name a `set:` wrote keeps that binding;
+    /// - otherwise `<step>`: the step's result, an object with a `data` key
+    ///   added (a copy of itself) unless it has one, over a workload (or
+    ///   inherited) binding of the name, whose fields it replaces;
+    /// - `workload`: the effective workload object, over a workload key of
+    ///   that name;
+    /// - `event` / `event.name` (`loop.done`), only when `loop_done`,
+    ///   replacing any other `event` binding.
+    ///
+    /// Then a referenced name still unbound gets the server's value when it
+    /// has one: a bare `<step>` as above, the whole `workload` (the whole
+    /// context when the playbook has none), the whole `ctx` (the server's
+    /// shim is the whole context, which always holds `execution_id` and
+    /// `steps`, so it is never empty; locally it is the bare names and
+    /// `steps`, which is equally truthy but not the same text), or a path
+    /// deeper than [`BIND_DEPTH`] reaches ([`Self::deep_value`]).
     ///
     /// Anything else stays unbound (undefined, false), as before.  Borrowed
-    /// when the guard needs nothing extra.
+    /// when the guard needs nothing changed.
     fn guard_variables(&self, guard: &str, loop_done: bool) -> Cow<'_, HashMap<String, String>> {
-        let mut extra: Vec<(String, String)> = Vec::new();
-        if loop_done {
-            extra.push(("event".to_string(), r#"{"name":"loop.done"}"#.to_string()));
-            extra.push(("event.name".to_string(), "loop.done".to_string()));
-        }
-        for name in guard_references(guard) {
-            if self.variables.contains_key(&name) || extra.iter().any(|(k, _)| *k == name) {
-                continue;
-            }
-            if let Some(value) = self.server_guard_value(&name) {
-                extra.push((name, value));
+        let names = guard_references(guard);
+        let mut owned: Option<HashMap<String, String>> = None;
+        let mut roots: Vec<&str> = Vec::new();
+        for name in &names {
+            let root = name.split('.').next().unwrap_or(name);
+            if !roots.contains(&root) {
+                roots.push(root);
             }
         }
-        if extra.is_empty() {
-            return Cow::Borrowed(&self.variables);
+        for root in roots {
+            if root == "path" {
+                if let Some(path) = self
+                    .metadata_path
+                    .as_ref()
+                    .filter(|p| self.variables.get("path") != Some(*p))
+                {
+                    let vars = owned.get_or_insert_with(|| self.variables.clone());
+                    clear_root(vars, "path");
+                    vars.insert("path".to_string(), path.clone());
+                }
+            } else if self.persisted.contains(root) || !self.variables.contains_key(root) {
+                // The persisted context wins; an unbound name is filled below.
+            } else if let Some(result) = self.step_results.get(root) {
+                let vars = owned.get_or_insert_with(|| self.variables.clone());
+                clear_root(vars, root);
+                vars.insert(root.to_string(), step_guard_text(result));
+                bind_result_into(vars, root, result);
+            } else if let Some(text) = self.workload_text.as_ref().filter(|_| root == "workload") {
+                owned
+                    .get_or_insert_with(|| self.variables.clone())
+                    .insert("workload".to_string(), text.clone());
+            }
         }
-        let mut variables = self.variables.clone();
         if loop_done {
-            variables.retain(|k, _| k != "event" && !k.starts_with("event."));
+            let vars = owned.get_or_insert_with(|| self.variables.clone());
+            clear_root(vars, "event");
+            vars.insert("event".to_string(), r#"{"name":"loop.done"}"#.to_string());
+            vars.insert("event.name".to_string(), "loop.done".to_string());
         }
-        variables.extend(extra);
-        Cow::Owned(variables)
+        for name in names {
+            let value = {
+                let vars = owned.as_ref().unwrap_or(&self.variables);
+                if vars.contains_key(&name) {
+                    continue;
+                }
+                self.server_guard_value(vars, &name)
+            };
+            if let Some(value) = value {
+                owned.get_or_insert_with(|| self.variables.clone()).insert(name, value);
+            }
+        }
+        match owned {
+            Some(vars) => Cow::Owned(vars),
+            None => Cow::Borrowed(&self.variables),
+        }
     }
 
-    /// The server's value for a guard name the local context leaves unbound
-    /// (see [`Self::guard_variables`]), as context text.
-    fn server_guard_value(&self, name: &str) -> Option<String> {
+    /// The server's value for a guard name `vars` leaves unbound (see
+    /// [`Self::guard_variables`]), as context text.
+    fn server_guard_value(&self, vars: &HashMap<String, String>, name: &str) -> Option<String> {
         match name {
             "ctx" => return Some(self.whole_context_text()),
             "workload" => return Some(self.workload_text.clone().unwrap_or_else(|| self.whole_context_text())),
@@ -3456,37 +3539,42 @@ impl ExecutionContext {
             _ => {}
         }
         if let Some(result) = self.step_results.get(name) {
-            let value = serde_json::from_str(result).unwrap_or_else(|_| serde_json::Value::String(result.clone()));
-            let value = match value {
-                serde_json::Value::Object(mut map) if !map.contains_key("data") => {
-                    map.insert("data".to_string(), serde_json::Value::Object(map.clone()));
-                    serde_json::Value::Object(map)
-                }
-                other => other,
-            };
-            return Some(json_to_text(&value));
+            return Some(step_guard_text(result));
         }
-        self.deep_value(name)
+        self.deep_value(vars, name)
     }
 
-    /// A dotted path below the bind depth: navigate the JSON text of the
-    /// deepest bound ancestor whose own fields are bound (so it holds an
-    /// object, serialised as JSON).  `None` when a key on the way is missing.
-    fn deep_value(&self, path: &str) -> Option<String> {
+    /// A dotted path below the bind depth: navigate, by object key or array
+    /// index (`rows.0.a`, as the server's template engine does), the JSON of
+    /// the deepest bound ancestor that holds a container: a workload list or
+    /// map (its JSON value; the context holds its YAML text), an object whose
+    /// fields are bound, or a JSON array.  `None` when a key or index on the
+    /// way is missing.
+    fn deep_value(&self, vars: &HashMap<String, String>, path: &str) -> Option<String> {
         let segs: Vec<&str> = path.split('.').collect();
         for i in (1..segs.len()).rev() {
             let prefix = segs[..i].join(".");
-            let Some(text) = self.variables.get(&prefix) else {
+            let Some(text) = vars.get(&prefix) else {
                 continue;
             };
-            let child = format!("{prefix}.");
-            if !self.variables.keys().any(|k| k.starts_with(&child)) {
-                continue;
-            }
-            let root: serde_json::Value = serde_json::from_str(text).ok()?;
+            let root = match self.collections.get(&prefix) {
+                Some((bound, value)) if bound == text => value.clone(),
+                _ => {
+                    let child = format!("{prefix}.");
+                    match serde_json::from_str::<serde_json::Value>(text) {
+                        Ok(v @ serde_json::Value::Array(_)) => v,
+                        Ok(v @ serde_json::Value::Object(_)) if vars.keys().any(|k| k.starts_with(&child)) => v,
+                        _ => continue,
+                    }
+                }
+            };
             let mut value = &root;
             for seg in &segs[i..] {
-                value = value.as_object()?.get(*seg)?;
+                value = match value {
+                    serde_json::Value::Object(map) => map.get(*seg)?,
+                    serde_json::Value::Array(items) => items.get(seg.parse::<usize>().ok()?)?,
+                    _ => return None,
+                };
             }
             return Some(json_to_text(value));
         }
@@ -3702,10 +3790,77 @@ workflow:
         assert!(!guard(&ctx, "{{ workload }}"), "an empty workload renders `{{}}`");
         assert!(guard(&ctx, "{{ ctx }}"));
 
-        // A bound name keeps its binding; nothing extra means no copy.
-        ctx.set_variable("path".into(), "mine".into());
-        assert!(guard(&ctx, "{{ path == 'mine' }}"));
+        // Nothing to change means no copy.
+        assert!(matches!(ctx.guard_variables("{{ fetch.x }}", false), Cow::Borrowed(_)));
+
+        // Deep array paths: by index, from a step result and a workload list.
+        ctx.set_step_result(
+            "list".into(),
+            r#"{"rows":[{"a":{"b":{"c":{"d":{"e":"deep"}}}}}]}"#.into(),
+        );
+        assert!(guard(&ctx, "{{ list.rows.0.a.b.c.d.e == 'deep' }}"));
+        assert!(!guard(&ctx, "{{ list.rows.1.a.b.c.d.e }}"));
+        assert!(!guard(&ctx, "{{ list.rows.x.a }}"));
+        let rows = serde_json::json!([{"a": {"b": {"c": {"d": {"e": "deep"}}}}}]);
+        ctx.bind_children("rows", &rows, 0);
+        ctx.collections.insert("rows".into(), ("- a: ...".into(), rows));
+        ctx.set_variable("rows".into(), "- a: ...".into());
+        assert!(guard(&ctx, "{{ rows.0.a.b.c.d.e == 'deep' }}"));
+        assert!(!guard(&ctx, "{{ rows.1.a.b.c.d.e }}"));
+    }
+
+    /// noetl/cli#132 review r1 #1: the server's guard context is assembled
+    /// workload, step results, persisted `set:` context, run metadata, a
+    /// later layer replacing an earlier binding of the same name.
+    #[test]
+    fn guard_names_follow_the_server_precedence() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let guard = |ctx: &ExecutionContext, g: &str| runner.evaluate_guard(g, ctx).unwrap();
+        let mut ctx = ExecutionContext::new();
+        ctx.metadata_path = Some("catalog/path".into());
+        ctx.workload_text = Some(r#"{"path":"other","fetch":{"w":1},"workload":"key"}"#.into());
+
+        // Workload key `path`: `metadata.path` wins.
+        ctx.set_variable("path".into(), "other".into());
+        assert!(guard(&ctx, "{{ path == 'catalog/path' }}"));
+        assert!(!guard(&ctx, "{{ path == 'other' }}"));
+
+        // Workload key equal to a step name: the step's result wins, fields too.
+        let fetch = serde_json::json!({"w": 1});
+        ctx.bind("fetch", &fetch);
+        assert!(guard(&ctx, "{{ fetch.w == 1 }}"), "before the step ran: the workload");
+        ctx.set_step_result("fetch".into(), r#"{"s":2}"#.into());
+        assert!(guard(&ctx, "{{ fetch.s == 2 }}"));
+        assert!(!guard(&ctx, "{{ fetch.w }}"), "the workload's field is gone");
+        let bare: serde_json::Value =
+            serde_json::from_str(&ctx.guard_variables("{{ fetch }}", false)["fetch"]).unwrap();
+        assert_eq!(bare, serde_json::json!({"s": 2, "data": {"s": 2}}));
+
+        // Workload key `workload`: the workload object wins.
+        ctx.set_variable("workload".into(), "key".into());
+        assert_eq!(
+            ctx.guard_variables("{{ workload }}", false)["workload"],
+            r#"{"path":"other","fetch":{"w":1},"workload":"key"}"#
+        );
+
+        // A `set:` (the persisted context) wins over a step name, not over `path`.
+        apply_set(
+            &mut ctx,
+            &[("ctx.fetch".into(), "persisted".into()), ("path".into(), "set".into())],
+        );
+        assert!(guard(&ctx, "{{ fetch == 'persisted' }}"));
+        assert!(guard(&ctx, "{{ path == 'catalog/path' }}"));
+
+        // Without `metadata.path`, a bound `path` keeps its binding.
+        ctx.metadata_path = None;
+        assert!(guard(&ctx, "{{ path == 'set' }}"));
         assert!(matches!(ctx.guard_variables("{{ path }}", false), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn guard_loop_done_event_replaces_any_binding() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let mut ctx = ExecutionContext::new();
 
         // `event` only on a completed loop step's arcs, replacing any binding.
         ctx.set_variable("event".into(), "other".into());

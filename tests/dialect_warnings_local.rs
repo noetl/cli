@@ -434,7 +434,9 @@ fn validate_warnings(dir: &Path, playbook: &Path) -> Vec<String> {
 /// noetl/cli#132 (after owner decision P12c): a guard sees the names the
 /// server's guard context binds, with the server's values: a bare
 /// `{{ <step> }}`, `event.name` on a loop step's `next:`, `path`
-/// (`metadata.path`), the whole `ctx` / `workload`, and a path at any depth.
+/// (`metadata.path`), the whole `ctx` / `workload`, and a path at any depth
+/// (array indexes included), with the server's precedence when a workload key
+/// has the same name.
 /// Those guards evaluate as on the server and are quiet in `run` and in `dsl
 /// validate --runtime local`; `--strict` runs them.  A name with no local
 /// value (`execution_id`, `catalog_id`, `version`) or bound only elsewhere
@@ -458,6 +460,26 @@ fn guards_on_server_bound_names_follow_the_server() {
             true,
         ),
         ("deep-path-missing", false, "{{ cfg.a.b.c.d.x }}", None, false),
+        (
+            "deep-array",
+            false,
+            "{{ rows.0.a.b.c.d.e == 'deep' and workload.rows.0.a.b.c.d.e == 'deep' and ctx.rows.0.a.b.c.d.e == 'deep' }}",
+            None,
+            true,
+        ),
+        ("deep-array-missing", false, "{{ rows.1.a.b.c.d.e }}", None, false),
+        // Review r1 #1, the server's precedence: `metadata.path` over the
+        // workload key `path`, the step result over the workload key `start`.
+        (
+            "path-over-workload",
+            false,
+            "{{ path == 'tests/dialect_guard_path_over_workload' }}",
+            None,
+            true,
+        ),
+        // `start.w` is the workload's `1` locally before the fix; the step's
+        // result has no `w`.
+        ("step-over-workload", false, "{{ start.w }}", None, false),
         ("bound", false, "{{ workload.items and out }}", None, true),
         ("metadata", false, "{{ execution_id }}", Some("`execution_id`"), false),
         (
@@ -470,8 +492,11 @@ fn guards_on_server_bound_names_follow_the_server() {
     ];
     for (name, is_loop, guard, want, fires) in cases {
         let dir = scratch(&format!("guard-{name}"));
-        let mut yaml = header(&format!("dialect_guard_{}", name.replace('-', "_")), &dir)
-            .replace("workload:\n", "workload:\n  cfg: {a: {b: {c: {d: {e: deep}}}}}\n");
+        let mut yaml = header(&format!("dialect_guard_{}", name.replace('-', "_")), &dir).replace(
+            "workload:\n",
+            "workload:\n  cfg: {a: {b: {c: {d: {e: deep}}}}}\n  rows: [{a: {b: {c: {d: {e: deep}}}}}]\n  path: \
+                 other\n  start: {w: 1}\n",
+        );
         yaml.push_str("  - step: start\n");
         if is_loop {
             yaml.push_str("    loop: {in: \"{{ workload.items }}\", iterator: it}\n");
