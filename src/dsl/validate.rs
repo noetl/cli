@@ -12,7 +12,11 @@
 //!   process-wide tool-kind gates (`NOETL_TOOL_KIND_MCP`,
 //!   `NOETL_TOOL_KIND_AGENT`), exactly as the server parses it at execute time.
 //!   CLI-only kinds and `case:` are therefore errors; the CLI adds a clearer
-//!   message in front of the core's own for CLI-only kinds.
+//!   message in front of the core's own for CLI-only kinds. A kind
+//!   [`noetl_orchestrate_core::playbook::ToolKind::retirement`] retires still
+//!   decodes (the parser keeps it so old catalog entries parse) and server
+//!   4.x refuses it at admission; this path refuses it the same way, with
+//!   [`ToolKind::admission_error`](noetl_orchestrate_core::playbook::ToolKind::admission_error).
 //!
 //! Directories are walked recursively; only YAML documents whose top-level
 //! `kind` is `Playbook` are validated from a directory, so a tree with other
@@ -107,6 +111,9 @@ pub fn validate_distributed(content: &str) -> (Vec<String>, Vec<Finding>) {
         Err(e) => return (vec![format!("Parse error: {e}")], Vec::new()),
     };
     let mut errors = cli_only_kind_errors(&raw);
+    // Retired kinds decode, so the parse above would accept `kind: iterator`.
+    // Server 4.x refuses them after the parse; do the same here.
+    errors.extend(retired_kind_errors(&raw));
     let core_warnings = match parse_playbook_with(content, &ParseOptions::default()) {
         Ok(parsed) => parsed.warnings,
         Err(e) => {
@@ -155,6 +162,153 @@ fn cli_only_kind_errors(raw: &Value) -> Vec<String> {
         }
     }
     out
+}
+
+/// Retired tool kinds in `raw`, in the server's admission wording.
+///
+/// The core parser still decodes a retired kind, and server 4.x refuses it
+/// afterwards. This is that refusal: one error when any authored `tool.kind`
+/// — a step tool, either pipeline shape, a nested `steps:` block, or a
+/// top-level `workbook[].tool`, referenced or not — is one
+/// [`ToolKind::retirement`](noetl_orchestrate_core::playbook::ToolKind::retirement)
+/// names. Each offender is [`ToolKind::admission_error`] so the step and the
+/// migration hint match the core; the whole line matches what registration
+/// prints (`retired tool kind(s): … Valid kinds: …`). Unknown and gated kinds
+/// are left to the parser, and CLI-only kinds to [`cli_only_kind_errors`].
+pub(crate) fn retired_kind_errors(raw: &Value) -> Vec<String> {
+    use noetl_orchestrate_core::playbook::{ToolKind, ToolKindGates};
+
+    let gates = ToolKindGates::current();
+    let mut found = Vec::new();
+    if let Some(workflow) = raw.get("workflow") {
+        collect_tool_kinds(workflow, None, &mut found);
+    }
+    collect_workbook_tool_kinds(raw, &mut found);
+
+    let mut messages: Vec<String> = found
+        .into_iter()
+        .filter_map(|(step, kind)| {
+            let kind = ToolKind::parse_ungated(&kind)?;
+            // `retirement()` is the oracle. A kind it does not retire is not
+            // this function's to refuse.
+            kind.retirement()?;
+            kind.admission_error(&step, gates)
+        })
+        .collect();
+    messages.dedup();
+    if messages.is_empty() {
+        return Vec::new();
+    }
+    // Admission messages end in a full stop; drop it so the join does not
+    // print "..", the same trim the server applies.
+    let bad = messages
+        .iter()
+        .map(|m| m.trim_end_matches('.'))
+        .collect::<Vec<_>>()
+        .join("; ");
+    vec![format!(
+        "retired tool kind(s): {bad}. Valid kinds: {}.",
+        ToolKind::valid_set()
+    )]
+}
+
+/// Every `(label, kind)` under `node`, labelled with the step — or, for a
+/// pipeline item, the item's own name or label key.
+fn collect_tool_kinds(node: &Value, step: Option<String>, out: &mut Vec<(String, String)>) {
+    let mut blocks = Vec::new();
+    collect_tool_blocks(node, step, &mut blocks);
+    for (label, block) in blocks {
+        if let Some(k) = block.get("kind").and_then(Value::as_str) {
+            out.push((label, k.to_string()));
+        }
+    }
+}
+
+fn collect_tool_blocks<'a>(node: &'a Value, step: Option<String>, out: &mut Vec<(String, &'a Value)>) {
+    match node {
+        Value::Mapping(map) => {
+            let here = node
+                .get("step")
+                .or_else(|| node.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or(step);
+            if let Some(tool) = node.get("tool") {
+                collect_one_tool_blocks(tool, here.clone(), out);
+            }
+            for v in map.values() {
+                collect_tool_blocks(v, here.clone(), out);
+            }
+        }
+        Value::Sequence(seq) => {
+            for v in seq {
+                collect_tool_blocks(v, step.clone(), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The tool block(s) of one `tool:` value, in every shape the DSL accepts:
+/// a mapping, a flat pipeline item (`{name, kind}`), or a nested
+/// label-as-key item (`{label: {kind}}`).
+fn collect_one_tool_blocks<'a>(tool: &'a Value, here: Option<String>, out: &mut Vec<(String, &'a Value)>) {
+    let has_kind = |v: &Value| v.get("kind").is_some();
+    let fallback = || here.clone().unwrap_or_else(|| "<unnamed>".to_string());
+    match tool {
+        Value::Sequence(items) => {
+            for item in items {
+                let Some(map) = item.as_mapping() else {
+                    continue;
+                };
+                let nested: Vec<(String, &Value)> = if has_kind(item) {
+                    Vec::new()
+                } else {
+                    map.iter()
+                        .filter(|(_, spec)| spec.is_mapping() && has_kind(spec))
+                        .map(|(label, spec)| {
+                            let label = label.as_str().map(str::to_string).unwrap_or_else(fallback);
+                            (label, spec)
+                        })
+                        .collect()
+                };
+                if nested.is_empty() {
+                    let label = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(fallback);
+                    out.push((label, item));
+                } else {
+                    out.extend(nested);
+                }
+            }
+        }
+        Value::Mapping(_) => out.push((fallback(), tool)),
+        _ => {}
+    }
+}
+
+/// Kinds of every top-level `workbook[].tool`. A `kind: workbook` step is
+/// replaced at execute by that task's tool, so a retired kind there is refused
+/// whether or not a step references the task.
+fn collect_workbook_tool_kinds(yaml: &Value, out: &mut Vec<(String, String)>) {
+    let Some(Value::Sequence(tasks)) = yaml.get("workbook") else {
+        return;
+    };
+    for task in tasks {
+        let Some(tool) = task.get("tool") else {
+            continue;
+        };
+        let name = task.get("name").and_then(Value::as_str).unwrap_or("<unnamed>");
+        let mut blocks = Vec::new();
+        collect_one_tool_blocks(tool, Some(format!("workbook.{name}")), &mut blocks);
+        for (label, block) in blocks {
+            if let Some(k) = block.get("kind").and_then(Value::as_str) {
+                out.push((label, k.to_string()));
+            }
+        }
+    }
 }
 
 /// A path to give a verdict on, or a directory-walk problem to report as an
@@ -449,5 +603,125 @@ mod tests {
             })
             .collect();
         assert_eq!(names, vec!["a.yaml", "b.yaml"], "{found:?}");
+    }
+
+    /// Server 4.x refuses a retired kind. The message is the core's
+    /// `ToolKind::admission_error` (step + migration hint), wrapped the way
+    /// registration wraps it.
+    #[test]
+    fn a_retired_kind_is_refused_with_the_core_hint() {
+        use noetl_orchestrate_core::playbook::{ToolKind, ToolKindGates};
+
+        let doc = format!("{HEAD}workflow:\n  - step: start\n    tool: {{kind: iterator}}\n");
+        let (errors, _) = validate_str(&doc, Runtime::Distributed, false);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let hint = ToolKind::Iterator
+            .admission_error("start", ToolKindGates::OFF)
+            .expect("iterator is retired");
+        assert!(
+            errors[0].contains(hint.trim_end_matches('.')),
+            "core admission error missing from {errors:?}"
+        );
+        assert!(errors[0].starts_with("retired tool kind(s): "), "{errors:?}");
+        assert!(!errors[0].contains(".."), "{errors:?}");
+        assert!(!errors[0].contains("unknown tool kind"), "{errors:?}");
+        let valid = errors[0].split("Valid kinds: ").nth(1).expect("valid set");
+        assert!(
+            !valid.split(", ").any(|k| k.trim_end_matches('.') == "iterator"),
+            "{valid}"
+        );
+
+        // Every kind `retirement()` names is refused, and the hint is the one
+        // core gives. A live kind is not.
+        for k in ToolKind::ALL.iter().filter(|k| k.retirement().is_some()) {
+            let doc = format!("{HEAD}workflow:\n  - step: s\n    tool: {{kind: {k}}}\n");
+            let (errors, _) = validate_str(&doc, Runtime::Distributed, false);
+            let hint = k.retirement().unwrap();
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains(hint) && e.contains("retired tool kind")),
+                "{k}: {errors:?}"
+            );
+        }
+        let live = format!("{HEAD}workflow:\n  - step: start\n    tool: {{kind: noop}}\n");
+        let (errors, _) = validate_str(&live, Runtime::Distributed, false);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// Retired kinds are found in the shapes the server walks: a nested
+    /// pipeline item, a workbook task (referenced or not), and a workbook
+    /// task written as a pipeline. Two retired kinds are one error.
+    #[test]
+    fn retired_kinds_are_found_in_pipelines_and_workbook_tools() {
+        let cases = [
+            (
+                "nested pipeline item",
+                "workflow:\n  - step: s\n    tool:\n      - fetch:\n          kind: gcs\n      - shape:\n          kind: python\n",
+                "step 'fetch'",
+            ),
+            (
+                "workbook task",
+                "workbook:\n  - name: load\n    tool:\n      kind: snowflake_transfer\nworkflow:\n  - step: start\n    tool:\n      kind: workbook\n      name: load\n",
+                "step 'workbook.load'",
+            ),
+            (
+                "unreferenced workbook task",
+                "workbook:\n  - name: load\n    tool:\n      kind: iterator\nworkflow:\n  - step: start\n    tool: {kind: noop}\n",
+                "step 'workbook.load'",
+            ),
+            (
+                "workbook task written as a nested pipeline",
+                "workbook:\n  - name: load\n    tool:\n      - pull:\n          kind: secrets\nworkflow:\n  - step: start\n    tool: {kind: noop}\n",
+                "step 'pull'",
+            ),
+        ];
+        for (what, body, label) in cases {
+            let doc = format!("{HEAD}{body}");
+            let (errors, _) = validate_str(&doc, Runtime::Distributed, false);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("retired tool kind") && e.contains(label)),
+                "{what}: {errors:?}"
+            );
+            assert!(errors.iter().all(|e| !e.contains("..")), "{what}: {errors:?}");
+        }
+
+        let both = format!(
+            "{HEAD}workflow:\n  - step: start\n    tool: {{kind: noop}}\n  - step: a\n    tool: {{kind: iterator}}\n  - step: b\n    tool: {{kind: secrets}}\n"
+        );
+        let (errors, _) = validate_str(&both, Runtime::Distributed, false);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("use `loop:` on the step"), "{errors:?}");
+        assert!(errors[0].contains("use a `keychain:` entry"), "{errors:?}");
+        assert!(errors[0].contains("; "), "{errors:?}");
+    }
+
+    /// An unknown kind stays the parser's error. It is not reported as retired.
+    #[test]
+    fn an_unknown_kind_is_not_reported_as_retired() {
+        let doc = format!("{HEAD}workflow:\n  - step: start\n    tool: {{kind: not_a_kind}}\n");
+        let (errors, _) = validate_str(&doc, Runtime::Distributed, false);
+        assert!(errors.iter().all(|e| !e.contains("retired tool kind")), "{errors:?}");
+        assert!(!errors.is_empty(), "{errors:?}");
+    }
+
+    /// The distributed capability list must not advertise a retired kind.
+    /// `ToolKind::retirement` is the oracle, not a second copy of the names.
+    #[test]
+    fn distributed_capabilities_advertise_no_retired_kind() {
+        use noetl_orchestrate_core::playbook::ToolKind;
+        let tools = noetl_executor::playbook::RuntimeCapabilities::distributed().tools;
+        assert!(!tools.iter().any(|t| t == "iterator"));
+        for tool in &tools {
+            if let Some(kind) = ToolKind::parse_ungated(tool) {
+                assert!(
+                    kind.retirement().is_none(),
+                    "distributed runtime advertises retired kind {tool}: {}",
+                    kind.retirement().unwrap()
+                );
+            }
+        }
     }
 }

@@ -3,7 +3,8 @@
 //!
 //! - [`ensure_distributed_allowed`]: refuse to submit a playbook that declares
 //!   `executor.profile: local` to the distributed runtime (the reverse of the
-//!   local runtime's `executor.profile: distributed` check).
+//!   local runtime's `executor.profile: distributed` check), or that uses a
+//!   tool kind the server has retired.
 //!
 //! `tool: { kind: shell, command: ... }` needs no shim: the local runtime parses
 //! `command` natively as one process (noetl/tools#126, see
@@ -26,6 +27,12 @@ pub fn ensure_distributed_allowed(doc: &Value, path: &str) -> Result<()> {
             path,
             path
         );
+    }
+    // The same refusal `noetl dsl validate --runtime distributed` prints, so a
+    // file submitted with `noetl run --runtime distributed` fails here instead
+    // of at the server.
+    if let Some(err) = crate::dsl::validate::retired_kind_errors(doc).into_iter().next() {
+        bail!("{err}");
     }
     Ok(())
 }
@@ -102,5 +109,22 @@ mod tests {
         let ok = dir.path().join("ok.yaml");
         std::fs::write(&ok, "executor: { profile: distributed }\nworkflow: []\n").unwrap();
         ensure_distributed_allowed_file(&ok).unwrap();
+    }
+
+    #[test]
+    fn distributed_refuses_a_retired_kind_before_submit() {
+        let doc = parse("workflow:\n  - step: walk\n    tool: {kind: iterator}\n");
+        let err = ensure_distributed_allowed(&doc, "p.yaml").unwrap_err().to_string();
+        assert!(err.contains("retired tool kind"), "{err}");
+        assert!(err.contains("step 'walk'"), "{err}");
+        assert!(err.contains("use `loop:` on the step"), "{err}");
+    }
+
+    #[test]
+    fn local_profile_is_reported_ahead_of_a_retired_kind() {
+        let doc = parse("executor: {profile: local}\nworkflow:\n  - step: walk\n    tool: {kind: iterator}\n");
+        let err = ensure_distributed_allowed(&doc, "p.yaml").unwrap_err().to_string();
+        assert!(err.contains("executor.profile: local"), "{err}");
+        assert!(!err.contains("retired tool kind"), "{err}");
     }
 }
