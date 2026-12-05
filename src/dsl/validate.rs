@@ -4,8 +4,8 @@
 //!   accepts: the same preflight
 //!   ([`crate::playbook_runner::preflight_local`]): the loader
 //!   ([`super::load_local`], with the transition shim and the local runtime's
-//!   limits), the deprecated `case:` route checks and the `executor:`
-//!   requirements. `executor:` notes are warnings with rule `executor`, which
+//!   limits), the deprecated `case:` route checks, the loop fan-in check and
+//!   the `executor:` requirements. `executor:` notes are warnings with rule `executor`, which
 //!   `--strict` does not refuse (nor does `noetl run --strict`).
 //! - `--runtime distributed`: the server's verdict. The document is parsed by
 //!   `noetl_orchestrate_core::parse::parse_playbook_with` unchanged, under the
@@ -77,7 +77,8 @@ pub fn validate_str_at(path: &Path, content: &str, runtime: Runtime, strict: boo
 /// The local runtime's verdict: the same preflight `noetl run --runtime
 /// local` makes before its first step
 /// ([`crate::playbook_runner::preflight_local`]): the loader, the deprecated
-/// `case:` route checks and the `executor:` requirements.
+/// `case:` route checks, the loop fan-in check and the `executor:`
+/// requirements.
 pub fn validate_local(path: &Path, content: &str) -> (Vec<String>, Vec<Finding>) {
     let executor_finding = |message: String| Finding {
         rule: RULE_EXECUTOR,

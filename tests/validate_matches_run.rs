@@ -78,6 +78,55 @@ fn validate_refuses_what_run_refuses_before_the_first_step() {
     }
 }
 
+/// Rulings D2: a fan-in join on a loop cycle (`a -> [b, c]`, `b -> c`,
+/// `c -> check`, `check -> a`) is refused by run before any step, and by
+/// validate, naming the join and the cycle.
+#[test]
+fn a_fan_in_join_inside_a_loop_is_refused_by_run_and_validate() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let pb = d.join("loop-join.yaml");
+    let noop = "    tool: {kind: noop}\n";
+    std::fs::write(
+        &pb,
+        format!(
+            "{HEAD}workflow:\n  - step: start\n{}    next: a\n  - step: a\n{noop}    next: [b, c]\n  \
+             - step: b\n{noop}    next: c\n  - step: c\n{noop}    next: check\n  - step: check\n{noop}    \
+             next:\n      spec: {{mode: exclusive}}\n      arcs:\n        - step: a\n          when: \"{{{{ false }}}}\"\n        \
+             - step: done\n  - step: done\n{noop}",
+            touch(d)
+        ),
+    )
+    .unwrap();
+    let pb_s = pb.display().to_string();
+    let needles = [
+        "step 'c' is a fan-in join inside a loop",
+        "the fan-out of step 'a' reaches it through both 'b' and 'c'",
+        "on the cycle a -> c -> check -> a",
+        "timing-dependent",
+    ];
+
+    let run = noetl(d, &["run", "-r", "local", &pb_s]);
+    let run_err = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success(), "run accepted it:\n{run_err}");
+    for n in needles {
+        assert!(run_err.contains(n), "run is missing `{n}`:\n{run_err}");
+    }
+    assert!(
+        !run_err.contains("step 'check' is a fan-in join"),
+        "one error per join:\n{run_err}"
+    );
+    assert!(!d.join("RAN").exists(), "a step ran before the refusal");
+
+    let val = noetl(d, &["dsl", "validate", "--runtime", "local", &pb_s]);
+    let val_out = String::from_utf8_lossy(&val.stdout);
+    assert!(!val.status.success(), "validate accepted it:\n{val_out}");
+    assert!(val_out.contains("FAIL"), "{val_out}");
+    for n in needles {
+        assert!(val_out.contains(n), "validate is missing `{n}`:\n{val_out}");
+    }
+}
+
 #[test]
 fn validate_accepts_what_run_accepts_with_the_same_executor_note() {
     let dir = tempfile::tempdir().unwrap();

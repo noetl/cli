@@ -90,6 +90,8 @@ pub enum PreflightStage {
     /// A deprecated `case:` `then:` / `else:` route the local runtime cannot
     /// run ([`case_then_errors`]).
     CaseRoutes,
+    /// A fan-in join on a loop cycle ([`loop_join_errors`]).
+    LoopJoins,
     /// The `executor:` block's requirements are not met by the local runtime.
     Executor,
 }
@@ -128,7 +130,8 @@ pub struct PreflightFailure {
 /// 2. every case `then:` / `else:` route, at every depth, must route
 ///    somewhere, to a step of this playbook, and must not ask for `pipe`
 ///    ([`case_then_errors`]);
-/// 3. the `executor:` block's requirements (profile, tools, features) against
+/// 3. no fan-in join on a loop cycle ([`loop_join_errors`], rulings D2);
+/// 4. the `executor:` block's requirements (profile, tools, features) against
 ///    [`RuntimeCapabilities::local`].
 ///
 /// Findings are returned, not printed or refused: the caller applies
@@ -156,6 +159,23 @@ pub fn preflight_local(path: &std::path::Path, content: &str) -> Result<LocalPre
                 lines.join("\n")
             ),
             errors: then_errors,
+            warnings: playbook.warnings,
+            executor_warnings: Vec::new(),
+        });
+    }
+
+    let loop_joins = loop_join_errors(&playbook.core.workflow);
+    if !loop_joins.is_empty() {
+        let lines: Vec<String> = loop_joins.iter().map(|e| format!("  {e}")).collect();
+        return Err(PreflightFailure {
+            stage: PreflightStage::LoopJoins,
+            message: format!(
+                "{}: {} fan-in join(s) inside a loop the local runtime refuses:\n{}",
+                path.display(),
+                loop_joins.len(),
+                lines.join("\n")
+            ),
+            errors: loop_joins,
             warnings: playbook.warnings,
             executor_warnings: Vec::new(),
         });
@@ -285,36 +305,184 @@ struct JoinPlan {
     reach: HashMap<String, HashSet<String>>,
 }
 
-impl JoinPlan {
-    fn new(workflow: &[Step]) -> Self {
-        let names: HashSet<&str> = workflow.iter().map(|s| s.step.as_str()).collect();
-        let targets: HashMap<&str, Vec<String>> = workflow
+/// Every `next` arc's target per step (real steps only; `end` without an
+/// `end` step and unknown names are dropped).
+fn arc_targets(workflow: &[Step]) -> HashMap<&str, Vec<String>> {
+    let names: HashSet<&str> = workflow.iter().map(|s| s.step.as_str()).collect();
+    workflow
+        .iter()
+        .map(|s| {
+            let t: Vec<String> = match &s.next {
+                None => Vec::new(),
+                Some(NextSpec::Single(n)) => vec![n.clone()],
+                Some(NextSpec::List(ns)) => ns.clone(),
+                Some(NextSpec::Router(r)) => r.arcs.iter().map(|a| a.step.clone()).collect(),
+                Some(NextSpec::Targets(ts)) => ts.iter().map(|t| t.step.clone()).collect(),
+            };
+            (
+                s.step.as_str(),
+                t.into_iter().filter(|t| names.contains(t.as_str())).collect(),
+            )
+        })
+        .collect()
+}
+
+/// Steps reachable from `from` in one or more hops, never entering `avoid`.
+fn reachable(targets: &HashMap<&str, Vec<String>>, from: &str, avoid: Option<&str>) -> HashSet<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut stack: Vec<&str> = targets[from].iter().map(String::as_str).collect();
+    while let Some(n) = stack.pop() {
+        if Some(n) == avoid {
+            continue;
+        }
+        if seen.insert(n.to_string()) {
+            stack.extend(targets[n].iter().map(String::as_str));
+        }
+    }
+    seen
+}
+
+/// Shortest arc path `from -> ... -> to` (both included), if any.
+fn arc_path(targets: &HashMap<&str, Vec<String>>, from: &str, to: &str) -> Option<Vec<String>> {
+    let mut parent: HashMap<&str, &str> = HashMap::new();
+    let mut queue = std::collections::VecDeque::from([from]);
+    while let Some(n) = queue.pop_front() {
+        for t in &targets[n] {
+            let t = t.as_str();
+            if t == from || parent.contains_key(t) {
+                continue;
+            }
+            parent.insert(t, n);
+            if t == to {
+                let mut path = vec![to.to_string()];
+                let mut cur = to;
+                while let Some(&p) = parent.get(cur) {
+                    path.push(p.to_string());
+                    if p == from {
+                        break;
+                    }
+                    cur = p;
+                }
+                path.reverse();
+                return Some(path);
+            }
+            queue.push_back(t);
+        }
+    }
+    None
+}
+
+/// The targets of `step` that can fire together: a list of names, or an
+/// inclusive router / target list (mode resolved like
+/// [`PlaybookRunner::evaluate_next`]).  Exclusive routing fires at most one.
+fn fan_out_targets(step: &Step) -> Vec<String> {
+    let step_mode = step
+        .spec
+        .as_ref()
+        .and_then(|s| s.next_mode.as_deref())
+        .map(NextMode::parse)
+        .unwrap_or_default();
+    let mut out: Vec<String> = match &step.next {
+        Some(NextSpec::List(ns)) => ns.clone(),
+        Some(NextSpec::Targets(ts)) if step_mode == NextMode::Inclusive => ts.iter().map(|t| t.step.clone()).collect(),
+        Some(NextSpec::Router(r)) => {
+            let mode = r
+                .spec
+                .as_ref()
+                .and_then(|s| s.mode.as_deref())
+                .map(NextMode::parse)
+                .unwrap_or(step_mode);
+            if mode == NextMode::Inclusive {
+                r.arcs.iter().map(|a| a.step.clone()).collect()
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    };
+    out.dedup();
+    out
+}
+
+/// Fan-in joins on a loop cycle (rulings D2): a step two branches of one
+/// fan-out reach in the same pass, where the fan-out step and the join lie on
+/// one cycle.  Every arc into such a join is a loop back-edge by the server's
+/// `build_incoming_arcs` test, so neither the server's reduce barrier nor
+/// [`JoinPlan`] gates it: locally it would run once per arrival, and the
+/// server's done/running guards make it timing-dependent.  One error per
+/// join (its downstream steps, reached twice through it, are not repeated).
+pub(crate) fn loop_join_errors(workflow: &[Step]) -> Vec<String> {
+    let targets = arc_targets(workflow);
+    let mut errors = Vec::new();
+    for f in workflow {
+        let fan = fan_out_targets(f);
+        let fan: Vec<&String> = fan
             .iter()
-            .map(|s| {
-                let t: Vec<String> = match &s.next {
-                    None => Vec::new(),
-                    Some(NextSpec::Single(n)) => vec![n.clone()],
-                    Some(NextSpec::List(ns)) => ns.clone(),
-                    Some(NextSpec::Router(r)) => r.arcs.iter().map(|a| a.step.clone()).collect(),
-                    Some(NextSpec::Targets(ts)) => ts.iter().map(|t| t.step.clone()).collect(),
-                };
-                (
-                    s.step.as_str(),
-                    t.into_iter().filter(|t| names.contains(t.as_str())).collect(),
-                )
+            .filter(|x| x.as_str() != f.step && targets.contains_key(x.as_str()))
+            .collect();
+        if fan.len() < 2 {
+            continue;
+        }
+        let f_name = f.step.as_str();
+        let on_cycle_with_f =
+            |t: &str| reachable(&targets, f_name, None).contains(t) && reachable(&targets, t, None).contains(f_name);
+        // Per fan-out branch: what it reaches in this pass (not through `f`).
+        let branches: Vec<(&String, HashSet<String>)> = fan
+            .iter()
+            .map(|x| {
+                let mut r = reachable(&targets, x, Some(f_name));
+                r.insert((*x).clone());
+                r.remove(f_name);
+                (*x, r)
             })
             .collect();
-        let mut reach: HashMap<String, HashSet<String>> = HashMap::new();
-        for s in &names {
-            let mut seen: HashSet<String> = HashSet::new();
-            let mut stack: Vec<&str> = targets[s].iter().map(String::as_str).collect();
-            while let Some(n) = stack.pop() {
-                if seen.insert(n.to_string()) {
-                    stack.extend(targets[n].iter().map(String::as_str));
-                }
+        let mut hit: Vec<(String, &String, &String)> = Vec::new();
+        for t in workflow.iter().map(|s| s.step.as_str()) {
+            let via: Vec<&String> = branches
+                .iter()
+                .filter(|(_, r)| r.contains(t))
+                .map(|(x, _)| *x)
+                .collect();
+            if via.len() >= 2 && on_cycle_with_f(t) {
+                hit.push((t.to_string(), via[0], via[1]));
             }
-            reach.insert(s.to_string(), seen);
         }
+        // Report the first join only: drop a hit another hit reaches.
+        let firsts: Vec<&(String, &String, &String)> = hit
+            .iter()
+            .filter(|(t, ..)| {
+                !hit.iter()
+                    .any(|(u, ..)| u != t && reachable(&targets, u, Some(f_name)).contains(t))
+            })
+            .collect();
+        for (t, x, y) in firsts {
+            let cycle = match (arc_path(&targets, f_name, t), arc_path(&targets, t, f_name)) {
+                (Some(a), Some(b)) => {
+                    let mut c = a;
+                    c.extend(b.into_iter().skip(1));
+                    c.join(" -> ")
+                }
+                _ => format!("{f_name} -> ... -> {t}"),
+            };
+            errors.push(format!(
+                "step '{t}' is a fan-in join inside a loop: the fan-out of step '{f_name}' reaches it through both \
+                 '{x}' and '{y}' in the same pass, and '{t}' is on the cycle {cycle}. The local runtime cannot \
+                 run it once per pass (it would run once per arrival), and on the server every arc into it is a \
+                 loop back-edge that the reduce barrier ignores, so its behaviour there is timing-dependent. \
+                 Move the join out of the loop, or make the fan-out exclusive"
+            ));
+        }
+    }
+    errors
+}
+
+impl JoinPlan {
+    fn new(workflow: &[Step]) -> Self {
+        let targets = arc_targets(workflow);
+        let reach: HashMap<String, HashSet<String>> = targets
+            .keys()
+            .map(|s| (s.to_string(), reachable(&targets, s, None)))
+            .collect();
         let mut incoming: HashMap<&str, HashSet<&str>> = HashMap::new();
         for (u, ts) in &targets {
             for t in ts {
@@ -2919,6 +3087,64 @@ impl ExecutionContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn loop_joins_of(steps: &str) -> Vec<String> {
+        let yaml = format!(
+            "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: {{name: lj, path: tests/lj}}\nworkflow:\n{steps}"
+        );
+        let pb = crate::dsl::load_local(&yaml).expect("loads");
+        loop_join_errors(&pb.core.workflow)
+    }
+
+    const LOOP_BACK: &str = "    next:\n      spec: {mode: exclusive}\n      arcs:\n        - {step: a, when: \"{{ false }}\"}\n        - {step: done}\n  - step: done\n    tool: {kind: noop}\n";
+
+    /// Rulings D2: only a join two branches of one fan-out reach in the same
+    /// pass, with the fan-out and the join on one cycle, is refused.
+    #[test]
+    fn loop_join_errors_refuse_only_a_fan_in_on_a_cycle() {
+        let n = "    tool: {kind: noop}\n";
+        // Diamond on the cycle: refused once, at `c` (not again at `check`).
+        let errs = loop_joins_of(&format!(
+            "  - step: start\n{n}    next: a\n  - step: a\n{n}    next: [b, c]\n  - step: b\n{n}    next: c\n  - step: c\n{n}    next: check\n  - step: check\n{n}{LOOP_BACK}"
+        ));
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(
+            errs[0].starts_with("step 'c' is a fan-in join inside a loop"),
+            "{errs:?}"
+        );
+        // Both branches converge on the loop's own check step: refused too.
+        let errs = loop_joins_of(&format!(
+            "  - step: start\n{n}    next: a\n  - step: a\n{n}    next: [b, c]\n  - step: b\n{n}    next: check\n  - step: c\n{n}    next: check\n  - step: check\n{n}{LOOP_BACK}"
+        ));
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].starts_with("step 'check' is a fan-in join"), "{errs:?}");
+        // A plain loop (no fan-out): fine.
+        assert!(loop_joins_of(&format!(
+            "  - step: start\n{n}    next: a\n  - step: a\n{n}    next: check\n  - step: check\n{n}{LOOP_BACK}"
+        ))
+        .is_empty());
+        // A fan-out inside the loop whose branches do not meet again in the
+        // pass (`c` leaves the loop): fine.
+        assert!(loop_joins_of(&format!(
+            "  - step: start\n{n}    next: a\n  - step: a\n{n}    next: [check, c]\n  - step: c\n{n}  - step: check\n{n}{LOOP_BACK}"
+        ))
+        .is_empty());
+        // An exclusive router with two arcs into the same step: one fires.
+        assert!(loop_joins_of(&format!(
+            "  - step: start\n{n}    next: a\n  - step: a\n{n}    next:\n      arcs: [{{step: b, when: \"{{{{ x }}}}\"}}, {{step: c}}]\n  - step: b\n{n}    next: check\n  - step: c\n{n}    next: check\n  - step: check\n{n}{LOOP_BACK}"
+        ))
+        .is_empty());
+        // A diamond outside the loop, feeding a loop: the join plan gates it.
+        assert!(loop_joins_of(&format!(
+            "  - step: start\n{n}    next: [b, c]\n  - step: b\n{n}    next: c\n  - step: c\n{n}    next: a\n  - step: a\n{n}    next: check\n  - step: check\n{n}{LOOP_BACK}"
+        ))
+        .is_empty());
+        // An inclusive router is a fan-out.
+        let errs = loop_joins_of(&format!(
+            "  - step: start\n{n}    next: a\n  - step: a\n{n}    next:\n      spec: {{mode: inclusive}}\n      arcs: [{{step: b}}, {{step: c}}]\n  - step: b\n{n}    next: c\n  - step: c\n{n}    next: check\n  - step: check\n{n}{LOOP_BACK}"
+        ));
+        assert_eq!(errs.len(), 1, "{errs:?}");
+    }
 
     #[test]
     fn join_plan_counts_forward_upstreams_only() {
