@@ -138,6 +138,90 @@ async fn loop_items_that_are_objects_expose_their_fields() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The aggregated result of a one-step loop over `in_yaml` (a YAML scalar),
+/// with `workload` (YAML mapping lines, indented two spaces) bound, echoing
+/// `body` per item.
+fn loop_over(workload: &str, in_yaml: &str, body: &str) -> serde_json::Value {
+    let dir = scratch("loop-in");
+    let pb = write(
+        &dir,
+        &format!(
+            "workload:\n{workload}  _unused: 0\nworkflow:\n  - step: start\n    loop:\n      in: {in_yaml}\n      iterator: it\n    tool:\n      kind: shell\n      cmds:\n        - echo \"{body}\"\n"
+        ),
+    );
+    let o = run_ok(pb);
+    let list = serde_json::from_str(result(&o, "start")).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    list
+}
+
+/// Review r8 #2: `in:` text is read like the server's `render_to_value` +
+/// `evaluate_loop` (orchestrate-core 0.2.1): valid JSON containers are
+/// containers; any other text is a string split on commas / newlines.
+/// YAML-shaped text is never parsed as YAML.  A workload list or map
+/// referenced whole is that value, as on the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loop_in_text_follows_the_server_evaluator_not_yaml() {
+    let it = "{{ it }}";
+    let kv = "{{ it.key }}={{ it.value }}";
+    // Valid JSON array literal, and JSON array / object text in a string.
+    assert_eq!(loop_over("", r#"'["a", "b"]'"#, it), serde_json::json!(["a", "b"]));
+    assert_eq!(
+        loop_over("  t: '[\"a\", \"b\"]'\n", "'{{ workload.t }}'", it),
+        serde_json::json!(["a", "b"])
+    );
+    assert_eq!(
+        loop_over("  t: '{\"a\": 1, \"b\": 2}'\n", "'{{ workload.t }}'", kv),
+        serde_json::json!(["a=1", "b=2"])
+    );
+    // A workload list / map referenced whole iterates the value.
+    assert_eq!(
+        loop_over("  l: [a, b]\n", "'{{ workload.l }}'", it),
+        serde_json::json!(["a", "b"])
+    );
+    assert_eq!(
+        loop_over("  m: {a: 1, b: 2}\n", "'{{ m }}'", kv),
+        serde_json::json!(["a=1", "b=2"])
+    );
+    // YAML-flow-shaped but invalid JSON: a string, split on commas.
+    assert_eq!(loop_over("", r#""[a, b]""#, it), serde_json::json!(["[a", "b]"]));
+    assert_eq!(
+        loop_over("  t: '[a, b]'\n", "'{{ workload.t }}'", it),
+        serde_json::json!(["[a", "b]"])
+    );
+    assert_eq!(
+        loop_over("  t: '{a: 1, b: 2}'\n", "'{{ workload.t }}'", it),
+        serde_json::json!(["{a: 1", "b: 2}"])
+    );
+    // A YAML block sequence in a string: split on newlines, not parsed.
+    assert_eq!(
+        loop_over("  t: \"- a\\n- b\"\n", "'{{ workload.t }}'", it),
+        serde_json::json!(["- a", "- b"])
+    );
+    // A plain comma string; a number is a range.
+    assert_eq!(loop_over("", r#""x, y,,z""#, it), serde_json::json!(["x", "y", "z"]));
+    assert_eq!(loop_over("", "'3'", it), serde_json::json!([0, 1, 2]));
+}
+
+/// Review r8 #2: the server reads `True` / `None` `in:` text as a boolean /
+/// null, which is not iterable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loop_in_text_that_the_server_reads_as_a_scalar_is_refused() {
+    for (in_yaml, kind) in [("'True'", "boolean"), ("'None'", "null")] {
+        let dir = scratch("loop-scalar");
+        let pb = write(
+            &dir,
+            &format!("workflow:\n  - step: start\n    loop:\n      in: {in_yaml}\n      iterator: x\n    tool: {{ kind: noop }}\n"),
+        );
+        let msg = run_err(pb);
+        assert!(
+            msg.contains(&format!("did not evaluate to an iterable (got {kind})")),
+            "{in_yaml}: {msg}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 #[test]
 fn parallel_loop_runs_sequentially_with_one_warning() {
     let dir = scratch("parallel");

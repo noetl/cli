@@ -759,6 +759,11 @@ impl PlaybookRunner {
             };
             for k in [key.clone(), format!("workload.{key}"), format!("ctx.{key}")] {
                 context.bind_children(&k, value, 0);
+                if value.is_array() || value.is_object() {
+                    context
+                        .collections
+                        .insert(k.clone(), (value_str.clone(), value.clone()));
+                }
                 context.set_variable(k, value_str.clone());
             }
         }
@@ -1231,10 +1236,47 @@ impl PlaybookRunner {
 
     /// The items of a loop's `in:` expression, mirroring the server's
     /// `ConditionEvaluator::evaluate_loop`: a list as-is, a map as
-    /// `[{key, value}, ...]`, a number `n` as `0..n`, a string that is not
-    /// JSON split on commas and newlines; `null` / a boolean / an unresolved
-    /// reference is an error.
+    /// `[{key, value}, ...]`, a number `n` as `0..n`, a string that is not a
+    /// JSON array split on commas and newlines (never read as YAML, see
+    /// [`loop_value`]); `null` / a boolean / an unresolved reference is an
+    /// error.  `in: "{{ key }}"` naming a workload list or map iterates that
+    /// value, as on the server (the string context holds it as YAML text).
     fn loop_items(&self, step_name: &str, in_expr: &str, context: &ExecutionContext) -> Result<Vec<serde_json::Value>> {
+        let reference = in_expr
+            .trim()
+            .strip_prefix("{{")
+            .and_then(|t| t.strip_suffix("}}"))
+            .map(str::trim);
+        let value = match reference.and_then(|r| context.collection(r)) {
+            Some(collection) => collection.clone(),
+            None => self.loop_text_value(step_name, in_expr, context)?,
+        };
+        match value {
+            serde_json::Value::Array(a) => Ok(a),
+            serde_json::Value::Object(m) => Ok(m
+                .into_iter()
+                .map(|(k, v)| serde_json::json!({"key": k, "value": v}))
+                .collect()),
+            // The core's `evaluate_loop`: a JSON array string, else split.
+            serde_json::Value::String(s) => Ok(match serde_json::from_str::<Vec<serde_json::Value>>(&s) {
+                Ok(a) => a,
+                Err(_) => s
+                    .split([',', '\n'])
+                    .map(|i| i.trim())
+                    .filter(|i| !i.is_empty())
+                    .map(|i| serde_json::Value::String(i.to_string()))
+                    .collect(),
+            }),
+            serde_json::Value::Number(n) => Ok((0..n.as_u64().unwrap_or(0)).map(|i| serde_json::json!(i)).collect()),
+            other => anyhow::bail!(
+                "loop step '{step_name}': Loop expression '{in_expr}' did not evaluate to an iterable (got {})",
+                if other.is_null() { "null" } else { "boolean" }
+            ),
+        }
+    }
+
+    /// The value of a loop `in:` rendered as text (see [`loop_value`]).
+    fn loop_text_value(&self, step_name: &str, in_expr: &str, context: &ExecutionContext) -> Result<serde_json::Value> {
         let rendered = self.render_template(in_expr, context)?;
         let text = rendered.trim();
         // A literal inside braces (`{{ [1, 2] }}`) is not a variable the
@@ -1256,33 +1298,7 @@ impl PlaybookRunner {
         if text.contains("{{") {
             anyhow::bail!("loop step '{step_name}': Loop expression '{in_expr}' did not resolve (got `{text}`)");
         }
-        let value: serde_json::Value = match serde_json::from_str(text) {
-            Ok(v) => v,
-            Err(_) => match serde_yaml::from_str::<serde_yaml::Value>(text) {
-                Ok(y @ (serde_yaml::Value::Sequence(_) | serde_yaml::Value::Mapping(_))) => {
-                    serde_json::to_value(y).unwrap_or(serde_json::Value::String(text.to_string()))
-                }
-                _ => serde_json::Value::String(text.to_string()),
-            },
-        };
-        match value {
-            serde_json::Value::Array(a) => Ok(a),
-            serde_json::Value::Object(m) => Ok(m
-                .into_iter()
-                .map(|(k, v)| serde_json::json!({"key": k, "value": v}))
-                .collect()),
-            serde_json::Value::String(s) => Ok(s
-                .split([',', '\n'])
-                .map(|i| i.trim())
-                .filter(|i| !i.is_empty())
-                .map(|i| serde_json::Value::String(i.to_string()))
-                .collect()),
-            serde_json::Value::Number(n) => Ok((0..n.as_u64().unwrap_or(0)).map(|i| serde_json::json!(i)).collect()),
-            other => anyhow::bail!(
-                "loop step '{step_name}': Loop expression '{in_expr}' did not evaluate to an iterable (got {})",
-                if other.is_null() { "null" } else { "boolean" }
-            ),
-        }
+        Ok(loop_value(text))
     }
 
     /// A tool pipeline (`tool: [...]`), like the worker's `task_sequence`:
@@ -2818,6 +2834,36 @@ pub(crate) fn case_then_errors(playbook: &LocalPlaybook) -> Vec<String> {
     walk.errors
 }
 
+/// The value of a rendered loop `in:` text, as the server's
+/// `TemplateRenderer::render_to_value` reads it (orchestrate-core 0.2.1):
+/// text wrapped in `{}` / `[]` that is valid JSON is that container; `true` /
+/// `True` / `false` / `False` is a boolean; an `i64` or finite `f64` is a
+/// number; `null`, `None` or empty text is null; anything else, including a
+/// container-shaped text that is not JSON (`[a, b]`, YAML), is the string
+/// (review r8 #2: no YAML reading).  The server's `| tojson` re-render of a
+/// single `{{ expr }}` is a template-engine matter and is not reproduced.
+fn loop_value(text: &str) -> serde_json::Value {
+    let trimmed = text.trim();
+    if (trimmed.starts_with('{') && trimmed.ends_with('}')) || (trimmed.starts_with('[') && trimmed.ends_with(']')) {
+        if let Ok(v) = serde_json::from_str(trimmed) {
+            return v;
+        }
+    }
+    match trimmed {
+        "true" | "True" => return serde_json::Value::Bool(true),
+        "false" | "False" => return serde_json::Value::Bool(false),
+        "null" | "None" | "" => return serde_json::Value::Null,
+        _ => {}
+    }
+    if let Ok(i) = trimmed.parse::<i64>() {
+        return serde_json::Value::Number(i.into());
+    }
+    if let Some(n) = trimmed.parse::<f64>().ok().and_then(serde_json::Number::from_f64) {
+        return serde_json::Value::Number(n);
+    }
+    serde_json::Value::String(text.to_string())
+}
+
 /// Apply rendered `set:` mutations with the server's scope rule
 /// (`state::apply_set_mutations`): `ctx.x`, `iter.x` and `step.x` write the
 /// bare key `x`; any other key (bare, or dotted with another prefix) is
@@ -2939,6 +2985,11 @@ struct ExecutionContext {
     /// Number of step completions recorded so far (fan-out merge uses it to
     /// tell whether a branch completed anything).
     completions: u64,
+    /// Workload keys bound to a list or map: `key -> (bound text, value)`.
+    /// The string context holds those as YAML text (their historical form);
+    /// a loop `in: "{{ key }}"` reads the value itself, like the server,
+    /// where the variable is the container (review r8 #2).
+    collections: HashMap<String, (String, serde_json::Value)>,
 }
 
 impl ExecutionContext {
@@ -2949,6 +3000,7 @@ impl ExecutionContext {
             executed_steps: Vec::new(),
             last_result_step: None,
             completions: 0,
+            collections: HashMap::new(),
         }
     }
 
@@ -2961,6 +3013,7 @@ impl ExecutionContext {
             executed_steps: self.executed_steps.clone(),
             last_result_step: self.last_result_step.clone(),
             completions: self.completions,
+            collections: self.collections.clone(),
         }
     }
 
@@ -2992,6 +3045,13 @@ impl ExecutionContext {
         self.last_result_step
             .as_ref()
             .and_then(|name| self.step_results.get(name).cloned())
+    }
+
+    /// The list or map a workload key was bound to, while the key still
+    /// holds that binding (a later `set` of the key replaces it).
+    fn collection(&self, key: &str) -> Option<&serde_json::Value> {
+        let (text, value) = self.collections.get(key)?;
+        (self.variables.get(key) == Some(text)).then_some(value)
     }
 
     fn set_variable(&mut self, key: String, value: String) {
