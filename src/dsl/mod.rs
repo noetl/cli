@@ -41,7 +41,9 @@
 //!    Step `vars:` is left in the document: the core parses and ignores it
 //!    (server semantics) and the local runtime still applies it during the
 //!    window.
-//! 2. **Local tool configs.** Each step's `tool:` (one tool or a pipeline) is
+//! 2. **Local tool configs.** A `tool: {kind: workbook, name: <action>}`
+//!    reference is first replaced by the action's tool, as the core does
+//!    ([`resolve_workbook_ref`]). Each step's `tool:` (one tool or a pipeline) is
 //!    decoded from the raw YAML into the strongly typed local
 //!    [`noetl_executor::playbook::Tool`], so error messages stay as precise as
 //!    before and kinds the local runtime cannot run are refused, all at once,
@@ -400,6 +402,112 @@ fn normalize_doc_keys(doc: &mut Value) -> bool {
     changed
 }
 
+/// The top-level `workbook:` actions by name, as the core indexes them for
+/// `tool: {kind: workbook}` references (a later duplicate name wins, as in
+/// the core's map). Entries without a string `name` and a `tool` map are left
+/// out; the core parse reports them.
+fn workbook_index(doc: &Value) -> HashMap<String, Value> {
+    let mut index = HashMap::new();
+    if let Some(Value::Sequence(tasks)) = doc.get("workbook") {
+        for task in tasks {
+            if let (Some(name), Some(tool @ Value::Mapping(_))) =
+                (task.get("name").and_then(Value::as_str), task.get("tool"))
+            {
+                index.insert(name.to_string(), tool.clone());
+            }
+        }
+    }
+    index
+}
+
+/// The core's `resolve_workbook_references` on the raw document: a step tool
+/// `{kind: workbook, name: <action>, args|input: {...}}` becomes the action's
+/// tool, with the reference's `args` merged over the action's own (the
+/// reference wins key by key; when either side is not a map, the reference's
+/// value replaces the action's). A missing `name` or an unknown action is the
+/// core's own error. Pipeline items are not resolved (the core does not
+/// either). Returns whether the tool was replaced.
+fn resolve_workbook_ref(
+    label: &str,
+    path: &str,
+    tool_val: &mut Value,
+    index: &HashMap<String, Value>,
+    warnings: &mut Vec<Finding>,
+) -> Result<bool, String> {
+    let Value::Mapping(reference) = tool_val else {
+        return Ok(false);
+    };
+    if reference.get("kind").and_then(Value::as_str) != Some("workbook") {
+        return Ok(false);
+    }
+    let Some(action) = reference.get("name").and_then(Value::as_str) else {
+        return Err(ParseError::Validation(format!(
+            "Step '{label}': tool.kind=workbook requires a 'name' field referencing a workbook action"
+        ))
+        .to_string());
+    };
+    let Some(resolved) = index.get(action) else {
+        let mut available: Vec<&str> = index.keys().map(String::as_str).collect();
+        available.sort_unstable();
+        return Err(ParseError::Validation(format!(
+            "Step '{label}': workbook action '{action}' not found in playbook.workbook[] (available: [{}])",
+            available.join(", ")
+        ))
+        .to_string());
+    };
+    // `input` is the core's alias of the tool's `args` field.
+    let args_key = |m: &Mapping| {
+        ["args", "input"]
+            .into_iter()
+            .find(|k| m.get(*k).is_some_and(|v| !v.is_null()))
+    };
+    if ["args", "input"].iter().all(|k| reference.contains_key(*k)) {
+        return Err(format!(
+            "step '{label}': {path}.tool sets both `args` and `input`, which are one field (`input` is an alias \
+             of `args`)"
+        ));
+    }
+    for k in reference.keys() {
+        let name = k.as_str().map_or_else(|| describe_yaml(k), str::to_string);
+        if ["kind", "name", "args", "input"].contains(&name.as_str()) {
+            continue;
+        }
+        warnings.push(Finding {
+            rule: RULE_NO_EFFECT,
+            step: Some(label.to_string()),
+            path: format!("{path}.tool.{name}"),
+            message: format!(
+                "'{path}.tool.{name}' is dropped: a `kind: workbook` reference is replaced by the action's tool \
+                 (only its `args` / `input` is merged in), here and on the server. Set it on the workbook action's \
+                 tool"
+            ),
+        });
+    }
+    let mut out = resolved.as_mapping().cloned().unwrap_or_default();
+    if let Some(over_key) = args_key(reference) {
+        let over = reference[over_key].clone();
+        let base_key = args_key(&out);
+        let merged = match (base_key.map(|k| &out[k]), &over) {
+            (Some(Value::Mapping(base)), Value::Mapping(o)) => {
+                let mut m = base.clone();
+                for (k, v) in o {
+                    m.insert(k.clone(), v.clone());
+                }
+                Value::Mapping(m)
+            }
+            _ => over,
+        };
+        // Into the field the action already has (even a `null` one, so the
+        // core never sees both spellings), else the reference's spelling.
+        let target = base_key
+            .or_else(|| ["args", "input"].into_iter().find(|k| out.contains_key(*k)))
+            .unwrap_or(over_key);
+        out.insert(key(target), merged);
+    }
+    *tool_val = Value::Mapping(out);
+    Ok(true)
+}
+
 /// The key exists (any value, including `null`).
 fn has_key(v: &Value, k: &str) -> bool {
     v.as_mapping().is_some_and(|m| m.contains_key(k))
@@ -437,6 +545,9 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
             }
         }
     }
+
+    // ---- workbook actions (for `tool: {kind: workbook}`) -------------------
+    let workbook_index = workbook_index(&doc);
 
     // ---- workflow steps --------------------------------------------------
     let mut step_names: Vec<String> = Vec::new();
@@ -599,6 +710,19 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                                   `next: [{step: <step>}]`"
                             .to_string(),
                     });
+                }
+            }
+
+            // tool `kind: workbook`: replaced by the referenced action's tool
+            // first, as the core does before it validates (review r7 #1), so
+            // everything below sees the tool that runs.
+            let tool_val = map.get_mut("tool").expect("tool was inserted above");
+            match resolve_workbook_ref(&label, &path, tool_val, &workbook_index, &mut warnings) {
+                Ok(true) => changed = true,
+                Ok(false) => {}
+                Err(e) => {
+                    errors.push(e);
+                    continue;
                 }
             }
 

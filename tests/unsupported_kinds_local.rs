@@ -104,6 +104,34 @@ async fn an_unsupported_kind_in_a_sub_playbook_fails_the_parent() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("child.yaml"),
+        "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: { name: child }\nworkflow:\n  - step: s\n    tool: { kind: postgres, query: 'select 1' }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("parent.yaml"),
+        "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: { name: parent }\nworkflow:\n  - step: call\n    tool: { kind: playbook, path: child.yaml }\n",
+    )
+    .unwrap();
+    let msg = format!(
+        "{:#}",
+        PlaybookRunner::new(dir.join("parent.yaml"))
+            .with_quiet(true)
+            .run()
+            .unwrap_err()
+    );
+    assert!(msg.contains("kind `postgres`"), "{msg}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `kind: workbook` is resolved like the core does (review r7 #1): a reference
+/// to an action that does not exist is the core's own error, not "a kind the
+/// local runtime cannot run", also from a sub-playbook.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_workbook_action_in_a_sub_playbook_is_the_core_error() {
+    let dir = std::env::temp_dir().join(format!("noetl-unsupported-wb-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("child.yaml"),
         "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: { name: child }\nworkflow:\n  - step: s\n    tool: { kind: workbook, name: t }\n",
     )
     .unwrap();
@@ -119,6 +147,10 @@ async fn an_unsupported_kind_in_a_sub_playbook_fails_the_parent() {
             .run()
             .unwrap_err()
     );
-    assert!(msg.contains("kind `workbook`"), "{msg}");
+    assert!(
+        msg.contains("Step 's': workbook action 't' not found in playbook.workbook[]"),
+        "{msg}"
+    );
+    assert!(!msg.contains("kind `workbook`"), "{msg}");
     std::fs::remove_dir_all(&dir).ok();
 }
