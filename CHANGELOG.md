@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.1.1](https://github.com/noetl/cli/compare/v9.1.0...v9.1.1) (2026-12-05)
+
+### Bug Fixes
+
+* **local:** guard layers replace a name's descendants, namespace-named steps win ([b7918dd](https://github.com/noetl/cli/commit/b7918dd464835b3e2939655534b649b8ec29d394)), closes [#138](https://github.com/noetl/cli/issues/138)
+* **local:** guard names follow the server's context precedence and array paths ([1d54caa](https://github.com/noetl/cli/commit/1d54caac82d6d8559a1070bfe0144b5412bbc345)), closes [#138](https://github.com/noetl/cli/issues/138) [#132](https://github.com/noetl/cli/issues/132)
+* **local:** guards see the names the server's guard context binds ([53d2252](https://github.com/noetl/cli/commit/53d2252f5fa74e6087d2b50b1474be27d3d8773d)), closes [#132](https://github.com/noetl/cli/issues/132)
+* **local:** run metadata and whole-namespace field reads in guards are always findings ([6c0b429](https://github.com/noetl/cli/commit/6c0b42945b3f9dbdd7f32b18e97495081de59f41))
+* **local:** set and target args win in the next guard, loop results index ([7637c5a](https://github.com/noetl/cli/commit/7637c5aceadf4fa04ea962727ea125bfd75e15cc))
+* **local:** target args and arc set no longer replace a durable set value ([a3ce6f0](https://github.com/noetl/cli/commit/a3ce6f041db614ae1e7014a348d4a3bc5b4b8e7c))
+* **local:** transition overlays end with the target; namespace steps exempt only their own arcs ([9432a7e](https://github.com/noetl/cli/commit/9432a7e1cdc3b0900c3c4b207bc1d985bce0f897))
+
 ## [9.1.0](https://github.com/noetl/cli/compare/v9.0.0...v9.1.0) (2026-12-05)
 
 ### Features

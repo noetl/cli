@@ -3234,7 +3234,7 @@ dependencies = [
 
 [[package]]
 name = "noetl"
-version = "9.1.0"
+version = "9.1.1"
 dependencies = [
  "anyhow",
  "arrow-array 53.4.1",
@@ -3401,10 +3401,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "noetl-tools"
-version = "6.0.2"
+name = "noetl-rhai-pure"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe0b6945a8c469a09c58ae6482f21b30de5b9f173fde7d48c026379b3d3758de"
+checksum = "eb99a2de326885e318f85c049ee710b43be68e53d39c80a19051c06a0a90d68f"
+dependencies = [
+ "rhai",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "noetl-tools"
+version = "6.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f916dee136aa5ef0025f06e7b66dc3a26d7addae5794c39e04066781b302fc9"
 dependencies = [
  "anyhow",
  "arrow 53.4.1",
@@ -3429,6 +3440,7 @@ dependencies = [
  "noetl-arrow-flight-client 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "noetl-directives",
  "noetl-locator",
+ "noetl-rhai-pure",
  "pem 3.0.6",
  "regex",
  "reqwest",
