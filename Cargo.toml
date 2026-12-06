@@ -101,7 +101,7 @@ noetl-executor = { path = "executor", version = "0.19" }
 # Exact pin on the crates.io release that introduced `parse::parse_playbook_with`
 # (noetl/server feat/core-shared-parser).  Bump deliberately: the schema guard
 # test fails if the generated schema drifts from the committed one.
-noetl-orchestrate-core = { version = "=0.2.1", features = ["json-schema"] }
+noetl-orchestrate-core = { version = "=0.3.1", features = ["json-schema"] }
 
 # noetl/ai-meta#90 Phase 6 — the `noetl subscribe` local-mode listener
 # reuses the same source clients (`build_source`), header-directive engine,

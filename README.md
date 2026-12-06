@@ -142,6 +142,7 @@ step runs. The local runtime then executes it with the server's semantics:
 | `loop:` (sequential) | Runs every item, binding `<iterator>`, `iter.<iterator>`, `iter._index`/`_index` and `iter._total`/`_total`. The step result is the list of iteration results |
 | `loop.spec.mode: parallel` | Runs sequentially, with a warning |
 | `loop.spec.mode: cursor` | Refused at load time (needs the distributed runtime) |
+| numeric `loop.spec.max_in_flight` and `loop.spec.frame.*` fields | Each may be a number or a template string (`max_rows: "{{ workload.batch }}"`). On the server, only `frame.max_rows` and `frame.row_concurrency` are read (rendered when a cursor loop starts). `max_in_flight`, `max_seconds`, `max_bytes`, `lease_seconds` and `heartbeat_seconds` are "parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated" (an `ignored_field` warning). The local runtime reads none of them |
 | a tool pipeline (`tool: [ {name, kind, ...}, ... ]`) | Tasks run in order. Each label's result is visible to later tasks, and the step result is `{label: result}`. Task `set` is scoped to the step |
 | tool `eval:`, tool `spec.policy` | Refused at load time (worker flow control) |
 | `kind: shell` `command:` | One process, as on the worker ([noetl/tools#126](https://github.com/noetl/tools/pull/126)). A multi-line `command` runs as one script, so a variable, `cd` or function from one line is visible on the next |
