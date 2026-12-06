@@ -3234,7 +3234,7 @@ dependencies = [
 
 [[package]]
 name = "noetl"
-version = "9.1.2"
+version = "9.2.0"
 dependencies = [
  "anyhow",
  "arrow-array 53.4.1",
@@ -3413,9 +3413,9 @@ dependencies = [
 
 [[package]]
 name = "noetl-tools"
-version = "6.1.0"
+version = "6.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f916dee136aa5ef0025f06e7b66dc3a26d7addae5794c39e04066781b302fc9"
+checksum = "7f652cd020b725339640ff3ddead0fd691bed97403f296b17ab9ae5011ee7810"
 dependencies = [
  "anyhow",
  "arrow 53.4.1",

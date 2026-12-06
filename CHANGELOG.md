@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.2.0](https://github.com/noetl/cli/compare/v9.1.2...v9.2.0) (2026-12-06)
+
+### Features
+
+* **core:** re-pin noetl-orchestrate-core to =0.3.1 (templated numeric loop/frame fields) ([97d30b3](https://github.com/noetl/cli/commit/97d30b3cab002a2b50d9c60612072893c87fb265)), closes [noetl/server#617](https://github.com/noetl/server/issues/617)
+
 ## [9.1.2](https://github.com/noetl/cli/compare/v9.1.1...v9.1.2) (2026-12-05)
 
 ### Bug Fixes
