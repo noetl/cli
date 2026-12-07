@@ -1219,10 +1219,17 @@ fn escape_template_value(value: &mut serde_json::Value) {
 
 /// Rewrite `s` as a minijinja template whose output is `s`.
 ///
-/// Every `{` that would open a tag (`{{`, `{%`, `{#`) becomes the
-/// expression `{{ '{' }}`.  One left-to-right pass, so the inserted
-/// expressions are never rescanned.  A trailing newline becomes
-/// `{{ '\n' }}` because minijinja drops a template's final newline.
+/// Every character that would open or close a tag — the `{` of `{{` /
+/// `{%` / `{#`, and the `}` / `%` / `#` of `}}` / `%}` / `#}` — becomes a
+/// one-character literal (`{{ '{' }}`). One left-to-right pass, so the
+/// inserted expressions are never rescanned. The closer has to be escaped
+/// too: leaving it in place makes a value that is exactly `{{ … }}` look
+/// like one interpolation whose source still contains `}}`. noetl-tools
+/// 6.1.1 evaluates that shape with `compile_expression`, and minijinja
+/// 2.24 panics (`empty lexer stack`) instead of returning an error.
+///
+/// A trailing newline becomes `{{ '\n' }}` because minijinja drops a
+/// template's final newline.
 fn escape_template_markers(s: &str) -> String {
     let (body, trailing_newline) = match s.strip_suffix('\n') {
         Some(body) => (body, true),
@@ -1231,8 +1238,12 @@ fn escape_template_markers(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 16);
     let mut chars = body.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '{' && matches!(chars.peek(), Some('{' | '%' | '#')) {
-            out.push_str("{{ '{' }}");
+        let opens = c == '{' && matches!(chars.peek(), Some('{' | '%' | '#'));
+        let closes = matches!(c, '}' | '%' | '#') && matches!(chars.peek(), Some('}'));
+        if opens || closes {
+            out.push_str("{{ '");
+            out.push(c);
+            out.push_str("' }}");
         } else {
             out.push(c);
         }
@@ -3467,8 +3478,8 @@ mod tests {
         };
         let escaped = escape_prerendered(config).config;
         assert_eq!(escaped["cmds"][0], "echo plain");
-        assert_eq!(escaped["cmds"][1], "echo {{ '{' }}{ workload.secret }}");
-        assert_eq!(escaped["nested"]["s"], "{{ '{' }}% x %}");
+        assert_eq!(escaped["cmds"][1], "echo {{ '{' }}{ workload.secret {{ '}' }}}");
+        assert_eq!(escaped["nested"]["s"], "{{ '{' }}% x {{ '%' }}}");
         assert_eq!(escaped["nested"]["n"], 3);
         assert_eq!(escaped["nested"]["b"], true);
         assert_eq!(escaped["nested"]["brace"], "{ a }");

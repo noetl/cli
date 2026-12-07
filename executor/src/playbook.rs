@@ -60,6 +60,13 @@ impl RuntimeCapabilities {
     }
 
     /// Distributed runtime capabilities.
+    ///
+    /// `tools` must not name a kind the server has retired. `iterator` used to
+    /// be listed here; server 4.x rejects it, along with `gateway`, `gcs`,
+    /// `playbooks`, `secrets` and `snowflake_transfer`
+    /// (`ToolKind::retirement` in noetl-orchestrate-core 0.2). The CLI's
+    /// server-mode check is what refuses a playbook; this list is what
+    /// `executor.requires.tools` is compared against for the distributed profile.
     #[allow(dead_code)]
     pub fn distributed() -> Self {
         Self {
@@ -72,7 +79,6 @@ impl RuntimeCapabilities {
                 "duckdb".to_string(),
                 "python".to_string(),
                 "playbook".to_string(),
-                "iterator".to_string(),
             ],
             features: vec![
                 "case_v1".to_string(),
