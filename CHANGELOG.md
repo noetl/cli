@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.2.1](https://github.com/noetl/cli/compare/v9.2.0...v9.2.1) (2026-12-07)
+
+### Bug Fixes
+
+* escape template closers so a second render does not panic ([48a5b43](https://github.com/noetl/cli/commit/48a5b43ecb7fe7a2c0a6f2c75a1ace8aff55796f))
+* reject retired tool kinds in server-mode validation ([a4b5fef](https://github.com/noetl/cli/commit/a4b5fefa5319f44e37a76dfc6e7e5a0905fc885f))
+
 ## [9.2.0](https://github.com/noetl/cli/compare/v9.1.2...v9.2.0) (2026-12-06)
 
 ### Features
