@@ -3234,7 +3234,7 @@ dependencies = [
 
 [[package]]
 name = "noetl"
-version = "9.1.0"
+version = "9.2.0"
 dependencies = [
  "anyhow",
  "arrow-array 53.4.1",
@@ -3383,9 +3383,9 @@ checksum = "fcdc9657471e917de19608a327a65eafb0d4bef5df5271c991c85982a5ccdf07"
 
 [[package]]
 name = "noetl-orchestrate-core"
-version = "0.2.1"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52b6d9f71e05de54ee0e0a8ad5bf0cc6e39328122e63a19747919c174da0cc9f"
+checksum = "376ad4c1bedc1e098b9c482a352f4a4e1965b1aa9bcfafb9675bfcd49f884b81"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3401,10 +3401,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "noetl-tools"
-version = "6.0.2"
+name = "noetl-rhai-pure"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe0b6945a8c469a09c58ae6482f21b30de5b9f173fde7d48c026379b3d3758de"
+checksum = "eb99a2de326885e318f85c049ee710b43be68e53d39c80a19051c06a0a90d68f"
+dependencies = [
+ "rhai",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "noetl-tools"
+version = "6.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f652cd020b725339640ff3ddead0fd691bed97403f296b17ab9ae5011ee7810"
 dependencies = [
  "anyhow",
  "arrow 53.4.1",
@@ -3429,6 +3440,7 @@ dependencies = [
  "noetl-arrow-flight-client 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "noetl-directives",
  "noetl-locator",
+ "noetl-rhai-pure",
  "pem 3.0.6",
  "regex",
  "reqwest",

@@ -52,7 +52,7 @@ sudo apt-get install noetl
 
 ```bash
 # Example: Linux x86_64
-VERSION=2.8.7
+VERSION=9.1.0
 curl -L -o /tmp/noetl.tgz "https://github.com/noetl/cli/releases/download/v${VERSION}/noetl-v${VERSION}-linux-x86_64.tar.gz"
 tar -xzf /tmp/noetl.tgz -C /tmp
 sudo install -m 0755 /tmp/noetl /usr/local/bin/noetl
@@ -142,6 +142,7 @@ step runs. The local runtime then executes it with the server's semantics:
 | `loop:` (sequential) | Runs every item, binding `<iterator>`, `iter.<iterator>`, `iter._index`/`_index` and `iter._total`/`_total`. The step result is the list of iteration results |
 | `loop.spec.mode: parallel` | Runs sequentially, with a warning |
 | `loop.spec.mode: cursor` | Refused at load time (needs the distributed runtime) |
+| numeric `loop.spec.max_in_flight` and `loop.spec.frame.*` fields | Each may be a number or a template string (`max_rows: "{{ workload.batch }}"`). On the server, only `frame.max_rows` and `frame.row_concurrency` are read (rendered when a cursor loop starts). `max_in_flight`, `max_seconds`, `max_bytes`, `lease_seconds` and `heartbeat_seconds` are "parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated" (an `ignored_field` warning). The local runtime reads none of them |
 | a tool pipeline (`tool: [ {name, kind, ...}, ... ]`) | Tasks run in order. Each label's result is visible to later tasks, and the step result is `{label: result}`. Task `set` is scoped to the step |
 | tool `eval:`, tool `spec.policy` | Refused at load time (worker flow control) |
 | `kind: shell` `command:` | One process, as on the worker ([noetl/tools#126](https://github.com/noetl/tools/pull/126)). A multi-line `command` runs as one script, so a variable, `cd` or function from one line is visible on the next |
@@ -281,11 +282,39 @@ binds in guards ([#132](https://github.com/noetl/cli/issues/132)), tool result s
   does not
   bind is left as literal text, not an error, except in a `when:` guard:
   there `{{ name }}` / `{{ a.b }}` that nothing binds is undefined and renders
-  empty, so the guard is false, as on the server. A guard naming something
-  the server binds and the local runtime does not (a bare `{{ <step> }}`,
-  `event.*`, `execution_id` / `catalog_id` / `path` / `version`, the whole
-  `ctx` / `workload`, or a path more than four levels below its key) is also
-  false locally, and is a `local_runtime` warning (`--strict` refuses it).
+  empty, so the guard is false, as on the server. A guard also sees what the
+  server's guard context adds, with the server's values: a bare
+  `{{ <step> }}` (the step's result), `event.name` (`loop.done`) on a loop
+  step's `next:`, `path` (`metadata.path`), the whole `ctx` / `workload`, and
+  a path at any depth (array indexes included: `rows.0.id`, `loop_step.0.ok`);
+  where a workload key has one of these names, the server's value wins, as in
+  its context (`metadata.path` over a workload key or an earlier `set:`, a
+  step's result over a workload key, a `set:` value over a step's result).
+  The just-completed step's `set:`, a transition's target `args` and the arc
+  `set:` are applied after that, so the guards right after them (the
+  completed step's arcs, the target's `when:`) see them over everything.
+  A guard naming what the server binds and the local runtime has no value
+  for (`execution_id`, `catalog_id`, `version`, `path` without
+  `metadata.path`; `event` outside a loop step's `next:`) is false locally,
+  and is a `local_runtime` warning (`--strict` refuses it). The check is
+  deliberately conservative: a guard using `execution_id`, `catalog_id`,
+  `version` or `path` always warns, even when a workload key, a `set:`, a
+  target's `args`, an arc `set:` or `--set` binds the name locally, with
+  only two exemptions: `path` when the playbook's workload has a `path` key
+  and there is no `metadata.path`; and, on a step's own `next:`, a name that
+  step's `set:` writes with a constant value (no `{{ }}`) when the step
+  cannot be skipped (no `when:`, or `when: null`) and no other key of that
+  `set:` writes the same name (`execution_id` and `ctx.execution_id`). A
+  `--target` entry gets no other exemption. Some of these warnings are for guards that would in
+  fact behave the same on the server; refusing them under `--strict` is
+  accepted by design. The whole `ctx` / `workload` is truthy in a bare guard
+  (`{{ ctx }}`, `{{ not workload }}`), but a field read through it
+  (`ctx.execution_id`, `ctx.steps`, `ctx.<step>.status`, `ctx.<set var>`,
+  `workload.<x>` without a workload key `x`) is resolved by the server from
+  its whole execution context, which the local runtime does not build: only
+  `ctx.<workload key>` / `workload.<workload key>` match, and every other
+  field read is always a `local_runtime` warning (`--strict` refuses it),
+  also on the arcs of a step named `ctx` / `workload`.
 - `when:` conditions understand `==`, `!=`, `in`, `not in`, `not`, `and`,
   `or`, parentheses and a truthy check. A relational operator (`<`, `>`,
   `<=`, `>=`) is not evaluated locally: the run stops with an error naming
