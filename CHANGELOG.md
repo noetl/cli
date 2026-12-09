@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.4.0](https://github.com/noetl/cli/compare/v9.3.0...v9.4.0) (2026-12-09)
+
+### Features
+
+* resolve gsm:// credential references from Google Secret Manager ([#147](https://github.com/noetl/cli/issues/147)) ([9895ca6](https://github.com/noetl/cli/commit/9895ca675edac2a2c2396d4a6760fb241a2f4ade))
+
 ## [9.3.0](https://github.com/noetl/cli/compare/v9.2.2...v9.3.0) (2026-12-09)
 
 ### Features
