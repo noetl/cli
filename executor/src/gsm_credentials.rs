@@ -18,6 +18,9 @@
 //! [`GcpAuth`]: `GOOGLE_APPLICATION_CREDENTIALS`, the gcloud ADC file, or the
 //! metadata server) and the Secret Manager REST API.  The endpoint is a
 //! constant: no environment variable can redirect the ADC bearer token.
+//! When ADC carries a quota project (`GOOGLE_CLOUD_QUOTA_PROJECT`, else the
+//! `quota_project_id` of the ADC file), it is sent as `x-goog-user-project`,
+//! as user credentials require for direct REST calls ([`adc_quota_project`]).
 //!
 //! Values are kept in memory only, in a process-wide cache keyed by the
 //! canonical `projects/../secrets/../versions/..` name (so the long and short
@@ -36,7 +39,8 @@
 //! it is classified or decoded.  For a 403 only `error.status` and the
 //! `error.details[].reason` codes are read, and only compared against a fixed
 //! allowlist to pick a fixed hint (API disabled, quota project, token scope,
-//! missing role); neither they nor any message are ever echoed.
+//! security policy, missing role); neither they nor any message are ever
+//! echoed.
 //!
 //! **Blocking:** a cache miss fetches on a dedicated OS thread with its own
 //! short-lived runtime, and the caller simply joins that thread.  So
@@ -95,6 +99,15 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the private runtime may wait for leftover background tasks once
 /// the fetch has finished.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Environment variable naming the quota project explicitly.
+const QUOTA_PROJECT_ENV: &str = "GOOGLE_CLOUD_QUOTA_PROJECT";
+/// Header carrying the quota project on a REST call.
+const QUOTA_PROJECT_HEADER: &str = "x-goog-user-project";
+/// Largest ADC file read when looking for `quota_project_id`.
+const MAX_ADC_FILE_BYTES: u64 = 64 * 1024;
+/// The gcloud ADC file name inside the gcloud config directory.
+const ADC_FILE_NAME: &str = "application_default_credentials.json";
 
 const EXPECTED_FORMS: &str =
     "expected gsm://projects/<project>/secrets/<name>/versions/<version|latest> or gsm://<project>/<name>";
@@ -260,6 +273,9 @@ pub enum GsmError {
     /// 403 with reason ACCESS_TOKEN_SCOPE_INSUFFICIENT: the ADC token lacks
     /// the cloud-platform scope.
     TokenScope,
+    /// 403 with reason SECURITY_POLICY_VIOLATED: an organization security
+    /// policy (for example a VPC Service Controls perimeter) blocked the call.
+    PolicyDenied,
     /// 404 / NOT_FOUND.
     NotFound,
     /// FAILED_PRECONDITION: the version is disabled or destroyed.
@@ -313,13 +329,18 @@ impl fmt::Display for GsmError {
                  credentials this may be the ADC quota project rather than the secret's project)",
             ),
             GsmError::QuotaProject => f.write_str(
-                "permission denied (403): the user credentials have no usable quota project; run \
-                 `gcloud auth application-default set-quota-project <project>` (you need \
-                 serviceusage.services.use on that project)",
+                "permission denied (403): the user credentials have no usable quota project (the ADC \
+                 quota project is sent automatically when one is configured); run `gcloud auth \
+                 application-default set-quota-project <project>` or set GOOGLE_CLOUD_QUOTA_PROJECT \
+                 (you need serviceusage.services.use on that project)",
             ),
             GsmError::TokenScope => f.write_str(
                 "permission denied (403): the ADC access token lacks the cloud-platform scope; re-run \
                  `gcloud auth application-default login`",
+            ),
+            GsmError::PolicyDenied => f.write_str(
+                "permission denied (403): blocked by an organization security policy such as a VPC \
+                 Service Controls perimeter; ask the project administrator",
             ),
             GsmError::NotFound => f.write_str(
                 "secret or version not found (404); Secret Manager also answers 404 for a missing project or secret you cannot see, so check the name and roles/secretmanager.secretAccessor",
@@ -382,7 +403,7 @@ fn classify_forbidden(reasons: &[&str]) -> GsmError {
             "SERVICE_DISABLED" => Some(GsmError::ApiDisabled),
             "USER_PROJECT_DENIED" => Some(GsmError::QuotaProject),
             "ACCESS_TOKEN_SCOPE_INSUFFICIENT" => Some(GsmError::TokenScope),
-            "SECURITY_POLICY_VIOLATED" => Some(GsmError::PermissionDenied),
+            "SECURITY_POLICY_VIOLATED" => Some(GsmError::PolicyDenied),
             _ => None,
         })
         .unwrap_or(GsmError::PermissionDenied)
@@ -465,20 +486,24 @@ fn access_url(base_url: &str, secret: &SecretRef) -> Result<String, GsmError> {
     ))
 }
 
-/// `GET {base_url}/v1/{canonical}:access` with the token `token` yields.
+/// `GET {base_url}/v1/{canonical}:access` with the token `token` yields,
+/// plus `x-goog-user-project` when `quota_project` yields a valid project id
+/// (anything else is silently not sent).
 ///
-/// The production path calls this with the fixed endpoint, ADC and
-/// [`AccessOptions::PRODUCTION`]; tests point it at a local mock server.
-/// Redirects are never followed.
-pub(crate) async fn access_secret<T, Fut>(
+/// The production path calls this with the fixed endpoint, ADC,
+/// [`adc_quota_project`] and [`AccessOptions::PRODUCTION`]; tests point it at
+/// a local mock server.  Redirects are never followed.
+pub(crate) async fn access_secret<T, Fut, Q>(
     base_url: &str,
     token: T,
+    quota_project: Q,
     secret: &SecretRef,
     options: AccessOptions,
 ) -> Result<SecretValue, GsmError>
 where
     T: FnOnce() -> Fut,
     Fut: Future<Output = Result<String, GsmError>>,
+    Q: FnOnce() -> Option<String>,
 {
     // Validate before a token is minted.
     let url = access_url(base_url, secret)?;
@@ -492,12 +517,11 @@ where
         .https_only(options.https_only)
         .build()
         .map_err(|_| GsmError::Internal)?;
-    let response = client
-        .get(url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| classify_transport(&e))?;
+    let mut request = client.get(url).bearer_auth(token);
+    if let Some(project) = quota_project().filter(|p| valid_project(p)) {
+        request = request.header(QUOTA_PROJECT_HEADER, project);
+    }
+    let response = request.send().await.map_err(|e| classify_transport(&e))?;
     let status = response.status();
     let body = read_capped(response, MAX_RESPONSE_BYTES).await?;
     if !status.is_success() {
@@ -544,6 +568,78 @@ where
     handle.join().map_err(|_| GsmError::Internal)?
 }
 
+/// The ADC quota project, if one is configured and valid:
+/// `GOOGLE_CLOUD_QUOTA_PROJECT`, else `quota_project_id` from the ADC file.
+/// Anything missing, unreadable or invalid yields `None`; nothing is ever
+/// reported, so the file's contents never reach an error or a log.
+pub(crate) fn adc_quota_project() -> Option<String> {
+    let env = |name: &str| std::env::var_os(name).map(std::path::PathBuf::from);
+    quota_project_from(std::env::var(QUOTA_PROJECT_ENV).ok().as_deref(), || {
+        let path = adc_file_path(
+            env("GOOGLE_APPLICATION_CREDENTIALS"),
+            env("CLOUDSDK_CONFIG"),
+            default_gcloud_config_dir(),
+        )?;
+        read_quota_project_id(&path)
+    })
+}
+
+/// The first valid of the explicit `env_value` and the one `from_file`
+/// yields (only consulted when the explicit one is missing or invalid).
+fn quota_project_from(env_value: Option<&str>, from_file: impl FnOnce() -> Option<String>) -> Option<String> {
+    env_value
+        .map(str::trim)
+        .filter(|p| valid_project(p))
+        .map(str::to_string)
+        .or_else(|| from_file().filter(|p| valid_project(p)))
+}
+
+/// The ADC file: `GOOGLE_APPLICATION_CREDENTIALS`, else the gcloud ADC file
+/// in `CLOUDSDK_CONFIG`, else in the default gcloud config directory.  Empty
+/// values count as unset.
+fn adc_file_path(
+    credentials: Option<std::path::PathBuf>,
+    cloudsdk_config: Option<std::path::PathBuf>,
+    default_config_dir: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    let set = |p: Option<std::path::PathBuf>| p.filter(|p| !p.as_os_str().is_empty());
+    set(credentials).or_else(|| {
+        set(cloudsdk_config)
+            .or_else(|| set(default_config_dir))
+            .map(|d| d.join(ADC_FILE_NAME))
+    })
+}
+
+/// `$HOME/.config/gcloud` (`%APPDATA%\gcloud` on Windows).
+fn default_gcloud_config_dir() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"));
+    base.filter(|b| !b.as_os_str().is_empty()).map(|b| b.join("gcloud"))
+}
+
+/// `quota_project_id` from the JSON file at `path` (at most
+/// [`MAX_ADC_FILE_BYTES`] read), unvalidated; `None` on any failure.
+fn read_quota_project_id(path: &std::path::Path) -> Option<String> {
+    use std::io::Read as _;
+    let mut raw = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_ADC_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_ADC_FILE_BYTES {
+        return None;
+    }
+    quota_project_id_from_json(&raw)
+}
+
+fn quota_project_id_from_json(raw: &[u8]) -> Option<String> {
+    let json: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    json.get("quota_project_id")?.as_str().map(str::to_string)
+}
+
 static FETCHES: AtomicU64 = AtomicU64::new(0);
 
 /// How many times [`fetch`] has gone to Secret Manager in this process
@@ -571,6 +667,7 @@ pub fn fetch(secret: &SecretRef) -> Result<SecretValue, GsmError> {
                     .await
                     .map_err(|e| classify_token_error(&e.to_string()))
             },
+            adc_quota_project,
             &secret,
             AccessOptions::PRODUCTION,
         )
@@ -744,6 +841,10 @@ mod tests {
         Ok("test-token".to_string())
     }
 
+    fn no_quota() -> Option<String> {
+        None
+    }
+
     fn fresh_cache() -> Mutex<Cache> {
         Mutex::new(Cache::default())
     }
@@ -899,6 +1000,7 @@ mod tests {
             let err = access_secret(
                 &server.uri(),
                 || async { panic!("no token may be minted for an invalid reference") },
+                no_quota,
                 &forged,
                 TEST_OPTS,
             )
@@ -1042,8 +1144,16 @@ mod tests {
             assert_eq!(s.canonical(), "projects/cache-share/secrets/s/versions/latest");
             Ok(SecretValue::new("shared".into()))
         };
-        let a = dereference_with("a", "gsm://cache-share/s", &fetcher).unwrap();
-        let b = dereference_with("b", "gsm://projects/cache-share/secrets/s/versions/latest", &fetcher).unwrap();
+        let cache = fresh_cache();
+        let a = dereference_in("a", "gsm://cache-share/s", None, &fetcher, &cache).unwrap();
+        let b = dereference_in(
+            "b",
+            "gsm://projects/cache-share/secrets/s/versions/latest",
+            None,
+            &fetcher,
+            &cache,
+        )
+        .unwrap();
         assert_eq!((a.as_str(), b.as_str()), ("shared", "shared"));
         assert_eq!(calls.load(Ordering::SeqCst), 1, "second form must hit the cache");
     }
@@ -1055,27 +1165,40 @@ mod tests {
             Ok(SecretValue::new("gsm://no-follow/inner".into()))
         };
         assert_eq!(
-            dereference_with("a", "gsm://no-follow/outer", &fetcher).unwrap(),
+            dereference_in("a", "gsm://no-follow/outer", None, &fetcher, &fresh_cache()).unwrap(),
             "gsm://no-follow/inner"
         );
     }
 
     #[test]
     fn errors_are_not_cached_and_name_alias_and_ref() {
-        let err = dereference_with("my-alias", "gsm://err-nocache/s", &|_| Err(GsmError::NotFound))
-            .unwrap_err()
-            .to_string();
+        let cache = fresh_cache();
+        let err = dereference_in(
+            "my-alias",
+            "gsm://err-nocache/s",
+            None,
+            &|_| Err(GsmError::NotFound),
+            &cache,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             err.contains("my-alias") && err.contains("gsm://projects/err-nocache/secrets/s/versions/latest"),
             "{err}"
         );
-        let ok = dereference_with("my-alias", "gsm://err-nocache/s", &|_| Ok(SecretValue::new("v".into())));
+        let ok = dereference_in(
+            "my-alias",
+            "gsm://err-nocache/s",
+            None,
+            &|_| Ok(SecretValue::new("v".into())),
+            &cache,
+        );
         assert_eq!(ok.unwrap(), "v");
     }
 
     #[test]
     fn malformed_reference_error_names_alias() {
-        let err = dereference_with("pg-main", "gsm://bad/../x", &|_| unreachable!())
+        let err = dereference_in("pg-main", "gsm://bad/../x", None, &|_| unreachable!(), &fresh_cache())
             .unwrap_err()
             .to_string();
         assert!(
@@ -1132,6 +1255,7 @@ mod tests {
         let err = access_secret(
             &server.uri(),
             std::future::pending::<Result<String, GsmError>>,
+            no_quota,
             &r("p", "s", "1"),
             opts,
         )
@@ -1150,7 +1274,7 @@ mod tests {
     // ---- HTTP ----
 
     async fn access(server: &MockServer, secret: &SecretRef) -> Result<SecretValue, GsmError> {
-        access_secret(&server.uri(), ok_token, secret, TEST_OPTS).await
+        access_secret(&server.uri(), ok_token, no_quota, secret, TEST_OPTS).await
     }
 
     async fn respond(template: ResponseTemplate) -> Result<SecretValue, GsmError> {
@@ -1188,6 +1312,7 @@ mod tests {
         let err = access_secret(
             &server.uri(),
             || async { Err(GsmError::NoAdc) },
+            no_quota,
             &r("p", "s", "1"),
             TEST_OPTS,
         )
@@ -1213,7 +1338,7 @@ mod tests {
             https_only: true,
             ..TEST_OPTS
         };
-        let err = access_secret(&server.uri(), ok_token, &r("p", "s", "1"), opts)
+        let err = access_secret(&server.uri(), ok_token, no_quota, &r("p", "s", "1"), opts)
             .await
             .unwrap_err();
         assert_eq!(err, GsmError::Transport);
@@ -1241,6 +1366,128 @@ mod tests {
             .await;
         let err = access(&server, &r("p", "s", "1")).await.unwrap_err();
         assert_eq!(err, GsmError::Status(302));
+    }
+
+    /// The `x-goog-user-project` header the mock received on its one request.
+    async fn sent_quota_header<Q: FnOnce() -> Option<String>>(quota: Q) -> Option<String> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/projects/p/secrets/s/versions/1:access"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "payload": {"data": b64(b"v")}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let got = access_secret(&server.uri(), ok_token, quota, &r("p", "s", "1"), TEST_OPTS)
+            .await
+            .unwrap();
+        assert_eq!(got.expose(), "v");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        requests[0]
+            .headers
+            .get(QUOTA_PROJECT_HEADER)
+            .map(|v| v.to_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn quota_project_is_sent_as_user_project_header() {
+        assert_eq!(
+            sent_quota_header(|| Some("billing-proj".to_string())).await.as_deref(),
+            Some("billing-proj")
+        );
+    }
+
+    #[tokio::test]
+    async fn no_quota_project_sends_no_header() {
+        assert_eq!(sent_quota_header(no_quota).await, None);
+    }
+
+    #[tokio::test]
+    async fn invalid_quota_project_is_not_sent() {
+        for bad in [
+            "",
+            "bad project",
+            "p\r\nx-evil: 1",
+            "../x",
+            "p/q",
+            &"a".repeat(129),
+            "proj\u{e9}",
+        ] {
+            let bad = bad.to_string();
+            assert_eq!(sent_quota_header(move || Some(bad)).await, None);
+        }
+    }
+
+    #[test]
+    fn quota_project_discovery_order_and_validation() {
+        let file = || Some("from-file".to_string());
+        assert_eq!(quota_project_from(Some("from-env"), file).as_deref(), Some("from-env"));
+        assert_eq!(
+            quota_project_from(Some(" from-env \n"), file).as_deref(),
+            Some("from-env")
+        );
+        assert_eq!(quota_project_from(None, file).as_deref(), Some("from-file"));
+        assert_eq!(quota_project_from(Some(""), file).as_deref(), Some("from-file"));
+        assert_eq!(
+            quota_project_from(Some("bad value"), file).as_deref(),
+            Some("from-file")
+        );
+        assert_eq!(quota_project_from(None, || Some("bad/value".into())), None);
+        assert_eq!(quota_project_from(None, || None), None);
+        // The file is not consulted when the explicit value is valid.
+        assert_eq!(
+            quota_project_from(Some("from-env"), || unreachable!()).as_deref(),
+            Some("from-env")
+        );
+    }
+
+    #[test]
+    fn adc_file_path_precedence() {
+        use std::path::PathBuf;
+        let p = |s: &str| Some(PathBuf::from(s));
+        assert_eq!(
+            adc_file_path(p("/k.json"), p("/cfg"), p("/home/.config/gcloud")),
+            p("/k.json")
+        );
+        assert_eq!(
+            adc_file_path(None, p("/cfg"), p("/home/.config/gcloud")),
+            Some(PathBuf::from("/cfg").join(ADC_FILE_NAME))
+        );
+        assert_eq!(
+            adc_file_path(p(""), p(""), p("/home/.config/gcloud")),
+            Some(PathBuf::from("/home/.config/gcloud").join(ADC_FILE_NAME))
+        );
+        assert_eq!(adc_file_path(None, None, None), None);
+    }
+
+    #[test]
+    fn quota_project_id_is_read_from_the_adc_file() {
+        let dir = std::env::temp_dir().join(format!("noetl-gsm-adc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, body: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            path
+        };
+        let good = write(
+            "good.json",
+            br#"{"type":"authorized_user","client_secret":"LEAKMARKER","quota_project_id":"qp-1"}"#,
+        );
+        assert_eq!(read_quota_project_id(&good).as_deref(), Some("qp-1"));
+        let none = write("none.json", br#"{"type":"authorized_user"}"#);
+        assert_eq!(read_quota_project_id(&none), None);
+        let not_string = write("num.json", br#"{"quota_project_id": 7}"#);
+        assert_eq!(read_quota_project_id(&not_string), None);
+        let garbage = write("garbage.json", b"not json LEAKMARKER");
+        assert_eq!(read_quota_project_id(&garbage), None);
+        let huge = write("huge.json", &vec![b' '; MAX_ADC_FILE_BYTES as usize + 1]);
+        assert_eq!(read_quota_project_id(&huge), None);
+        assert_eq!(read_quota_project_id(&dir.join("missing.json")), None);
+        assert_eq!(read_quota_project_id(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn gerr(code: u16, status: &str) -> ResponseTemplate {
@@ -1330,6 +1577,8 @@ mod tests {
         let t = e.to_string();
         assert!(
             t.contains("gcloud auth application-default set-quota-project <project>")
+                && t.contains("GOOGLE_CLOUD_QUOTA_PROJECT")
+                && t.contains("sent automatically")
                 && t.contains("serviceusage.services.use"),
             "{t}"
         );
@@ -1349,13 +1598,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forbidden_reason_security_policy_and_others_fall_back_to_role_hint() {
-        for reasons in [
-            vec!["SECURITY_POLICY_VIOLATED"],
-            vec!["IAM_PERMISSION_DENIED"],
-            vec![MARKER],
-            vec![],
-        ] {
+    async fn forbidden_reason_security_policy_violated() {
+        let e = respond(forbidden(&["SECURITY_POLICY_VIOLATED"])).await.unwrap_err();
+        assert_eq!(e, GsmError::PolicyDenied);
+        let t = e.to_string();
+        assert!(
+            t.contains("organization security policy")
+                && t.contains("ask the project administrator")
+                && !t.contains("secretAccessor"),
+            "{t}"
+        );
+    }
+
+    #[tokio::test]
+    async fn forbidden_other_reasons_fall_back_to_role_hint() {
+        for reasons in [vec!["IAM_PERMISSION_DENIED"], vec![MARKER], vec![]] {
             let e = respond(forbidden(&reasons)).await.unwrap_err();
             assert_eq!(e, GsmError::PermissionDenied, "{reasons:?}");
             assert!(e.to_string().contains("roles/secretmanager.secretAccessor"));
@@ -1391,7 +1648,8 @@ mod tests {
         for reasons in cases {
             let err = respond(forbidden(&reasons)).await.unwrap_err();
             let fetcher = move |_: &SecretRef| Err(err.clone());
-            let wrapped = dereference_with("reason-alias", "gsm://reason-redact/s", &fetcher).unwrap_err();
+            let wrapped =
+                dereference_in("reason-alias", "gsm://reason-redact/s", None, &fetcher, &fresh_cache()).unwrap_err();
             for text in [format!("{wrapped}"), format!("{wrapped:#}"), format!("{wrapped:?}")] {
                 assert!(!text.contains(MARKER), "leaked: {text}");
                 for reason in REASONS {
@@ -1461,7 +1719,7 @@ mod tests {
     async fn oversized_streamed_body_is_cut_off() {
         for status in ["200 OK", "500 Internal Server Error"] {
             let uri = chunked_server(status, 8 * MAX_RESPONSE_BYTES);
-            let err = access_secret(&uri, ok_token, &r("p", "s", "1"), TEST_OPTS)
+            let err = access_secret(&uri, ok_token, no_quota, &r("p", "s", "1"), TEST_OPTS)
                 .await
                 .unwrap_err();
             assert_eq!(err, GsmError::ResponseTooLarge, "{status}");
@@ -1509,7 +1767,7 @@ mod tests {
     #[tokio::test]
     async fn connect_failure_is_classified() {
         // Port 9 on localhost: nothing listens there in the test environment.
-        let err = access_secret("http://127.0.0.1:9", ok_token, &r("p", "s", "1"), TEST_OPTS)
+        let err = access_secret("http://127.0.0.1:9", ok_token, no_quota, &r("p", "s", "1"), TEST_OPTS)
             .await
             .unwrap_err();
         assert!(matches!(err, GsmError::Connect | GsmError::Transport), "{err:?}");
@@ -1534,11 +1792,12 @@ mod tests {
             let server = MockServer::start().await;
             Mock::given(method("GET")).respond_with(t).mount(&server).await;
             let uri = server.uri();
-            let err = access_secret(&uri, ok_token, &r("p", "s", "latest"), TEST_OPTS)
+            let err = access_secret(&uri, ok_token, no_quota, &r("p", "s", "latest"), TEST_OPTS)
                 .await
                 .unwrap_err();
             let fetcher = move |_: &SecretRef| Err(err.clone());
-            let wrapped = dereference_with("redact-alias", "gsm://redact-test/s", &fetcher).unwrap_err();
+            let wrapped =
+                dereference_in("redact-alias", "gsm://redact-test/s", None, &fetcher, &fresh_cache()).unwrap_err();
             for text in [format!("{wrapped}"), format!("{wrapped:#}"), format!("{wrapped:?}")] {
                 assert!(!text.contains(MARKER), "leaked: {text}");
                 assert!(text.contains("redact-alias"), "{text}");
@@ -1569,11 +1828,10 @@ mod tests {
             .mount(&server)
             .await;
         let uri = server.uri();
-        let got =
-            on_private_runtime(
-                move || async move { access_secret(&uri, ok_token, &r("p", "s", "7"), TEST_OPTS).await },
-            )
-            .unwrap();
+        let got = on_private_runtime(move || async move {
+            access_secret(&uri, ok_token, no_quota, &r("p", "s", "7"), TEST_OPTS).await
+        })
+        .unwrap();
         assert_eq!(got.expose(), MARKER);
         assert!(!format!("{got:?}").contains(MARKER));
     }

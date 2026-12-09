@@ -88,7 +88,8 @@ pub fn validate_alias(alias: &str) -> Result<()> {
 /// Resolve `alias` to its secret value (trimmed).  See the module docs for
 /// the lookup order.  An alias found nowhere is an error naming both places.
 /// A `gsm://` value is dereferenced from Secret Manager (this blocks the
-/// calling thread for up to the request timeout on a cache miss).
+/// calling thread on a cache miss for up to ~30 s overall plus at most 1 s of
+/// runtime shutdown; see the `gsm_credentials` timeouts).
 pub fn resolve(alias: &str) -> Result<String> {
     resolve_with(alias, &crate::gsm_credentials::fetch)
 }
@@ -475,10 +476,16 @@ mod tests {
             })
             .unwrap_err()
             .to_string();
-            std::env::set_var("NOETL_CREDENTIAL_LC_TEST_GSM_ERR", "gsm://lc-err-proj/bad/..");
-            let bad = resolve_with("lc-test-gsm-err", &|_| unreachable!())
-                .unwrap_err()
-                .to_string();
+            const MARKER: &str = "LCLEAKMARKER-91c2";
+            std::env::set_var(
+                "NOETL_CREDENTIAL_LC_TEST_GSM_ERR",
+                format!("gsm://lc-err-proj/{MARKER}/.."),
+            );
+            let bad_err = resolve_with("lc-test-gsm-err", &|_| unreachable!()).unwrap_err();
+            for text in [format!("{bad_err}"), format!("{bad_err:?}"), format!("{bad_err:#}")] {
+                assert!(!text.contains(MARKER), "malformed reference echoed: {text}");
+            }
+            let bad = bad_err.to_string();
             std::env::set_var("NOETL_CREDENTIAL_LC_TEST_GSM_ERR", "gsm://lc-err-proj/empty");
             let empty = resolve_with(
                 "lc-test-gsm-err",

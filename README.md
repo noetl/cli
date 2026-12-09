@@ -412,19 +412,36 @@ echo gsm://my-project/api_token | noetl credential set api
     (`gcloud services enable secretmanager.googleapis.com --project
     <project>`). With user credentials this can be the ADC quota project
     rather than the secret's project.
-  - *No usable quota project* (user ADC): run `gcloud auth
-    application-default set-quota-project <project>`; you need
-    `serviceusage.services.use` on that project.
+  - *No usable quota project* (user ADC): requests carry the ADC quota
+    project as the `x-goog-user-project` header automatically, taken from
+    `GOOGLE_CLOUD_QUOTA_PROJECT` or else the `quota_project_id` of the ADC
+    file (`GOOGLE_APPLICATION_CREDENTIALS`, else
+    `$CLOUDSDK_CONFIG/application_default_credentials.json`, else
+    `~/.config/gcloud/application_default_credentials.json`; an invalid or
+    unreadable value is ignored). If neither is set, run `gcloud auth
+    application-default set-quota-project <project>` or set
+    `GOOGLE_CLOUD_QUOTA_PROJECT`; you need `serviceusage.services.use` on that
+    project.
   - *Token scope*: the ADC token lacks the `cloud-platform` scope; re-run
     `gcloud auth application-default login`.
+  - *Security policy*: the request was blocked by an organization security
+    policy such as a VPC Service Controls perimeter; IAM roles cannot fix
+    that, so ask the project administrator.
   - *Anything else*: grant `roles/secretmanager.secretAccessor` on the
-    secret. A value that starts
-  with `gsm://` but does not parse is never echoed back (it may be a mistyped
-  secret): the error names the alias and the accepted syntax only, both at
-  resolve time and in `noetl credential set`.
+    secret.
+- **Malformed references:** a value that starts with `gsm://` but does not
+  parse is never echoed back (it may be a mistyped secret): the error names
+  the alias and the accepted syntax only, both at resolve time and in `noetl
+  credential set`.
 - **Known limitation:** the cache is filled after a fetch completes, so
   parallel steps that miss on the same reference at the same time each fetch
   it once (a duplicate read, not a wrong value).
+- **What this does not do: no value-based scrubbing.** A fetched value is
+  handed to the tool like any other local credential. Step results, verbose
+  output and the `noetl serve` task stores are redacted by key name only;
+  nothing scans them for secret values. So a playbook whose endpoint echoes
+  its bearer token back under a non-sensitive key would record that token,
+  exactly as it would for an env or credentials-file credential today.
 - **Live test:** with ADC and a secret whose value you know, it resolves
   the reference, checks the cache, and checks the error for a missing secret.
   Type the expected value at a silent prompt so it never appears on the
