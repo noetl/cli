@@ -71,12 +71,12 @@ ntl --version
 Create a simple playbook:
 
 ```yaml
-# hello.yaml
+# Valid for NoETL server 4.x. Run: noetl run hello.yaml
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
   name: hello_world
-
+  path: examples/hello_world
 workflow:
   - step: start
     tool:
