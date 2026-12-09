@@ -575,11 +575,7 @@ where
 pub(crate) fn adc_quota_project() -> Option<String> {
     let env = |name: &str| std::env::var_os(name).map(std::path::PathBuf::from);
     quota_project_from(std::env::var(QUOTA_PROJECT_ENV).ok().as_deref(), || {
-        let path = adc_file_path(
-            env("GOOGLE_APPLICATION_CREDENTIALS"),
-            env("CLOUDSDK_CONFIG"),
-            default_gcloud_config_dir(),
-        )?;
+        let path = adc_file_path(env("GOOGLE_APPLICATION_CREDENTIALS"), default_gcloud_config_dir())?;
         read_quota_project_id(&path)
     })
 }
@@ -594,23 +590,21 @@ fn quota_project_from(env_value: Option<&str>, from_file: impl FnOnce() -> Optio
         .or_else(|| from_file().filter(|p| valid_project(p)))
 }
 
-/// The ADC file: `GOOGLE_APPLICATION_CREDENTIALS`, else the gcloud ADC file
-/// in `CLOUDSDK_CONFIG`, else in the default gcloud config directory.  Empty
-/// values count as unset.
+/// The ADC file the token provider reads: `GOOGLE_APPLICATION_CREDENTIALS`,
+/// else the gcloud ADC file in the default gcloud config directory.  Empty
+/// values count as unset.  `CLOUDSDK_CONFIG` is deliberately not consulted:
+/// the token provider ignores it, so the quota project must not come from a
+/// different file than the one that minted the token.
 fn adc_file_path(
     credentials: Option<std::path::PathBuf>,
-    cloudsdk_config: Option<std::path::PathBuf>,
     default_config_dir: Option<std::path::PathBuf>,
 ) -> Option<std::path::PathBuf> {
     let set = |p: Option<std::path::PathBuf>| p.filter(|p| !p.as_os_str().is_empty());
-    set(credentials).or_else(|| {
-        set(cloudsdk_config)
-            .or_else(|| set(default_config_dir))
-            .map(|d| d.join(ADC_FILE_NAME))
-    })
+    set(credentials).or_else(|| set(default_config_dir).map(|d| d.join(ADC_FILE_NAME)))
 }
 
-/// `$HOME/.config/gcloud` (`%APPDATA%\gcloud` on Windows).
+/// `$HOME/.config/gcloud` (`%APPDATA%\gcloud` on Windows), matching the
+/// token provider's default ADC location.
 fn default_gcloud_config_dir() -> Option<std::path::PathBuf> {
     #[cfg(windows)]
     let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
@@ -1447,19 +1441,12 @@ mod tests {
     fn adc_file_path_precedence() {
         use std::path::PathBuf;
         let p = |s: &str| Some(PathBuf::from(s));
-        assert_eq!(
-            adc_file_path(p("/k.json"), p("/cfg"), p("/home/.config/gcloud")),
-            p("/k.json")
-        );
-        assert_eq!(
-            adc_file_path(None, p("/cfg"), p("/home/.config/gcloud")),
-            Some(PathBuf::from("/cfg").join(ADC_FILE_NAME))
-        );
-        assert_eq!(
-            adc_file_path(p(""), p(""), p("/home/.config/gcloud")),
-            Some(PathBuf::from("/home/.config/gcloud").join(ADC_FILE_NAME))
-        );
-        assert_eq!(adc_file_path(None, None, None), None);
+        let default = || Some(PathBuf::from("/home/.config/gcloud").join(ADC_FILE_NAME));
+        assert_eq!(adc_file_path(p("/k.json"), p("/home/.config/gcloud")), p("/k.json"));
+        assert_eq!(adc_file_path(None, p("/home/.config/gcloud")), default());
+        assert_eq!(adc_file_path(p(""), p("/home/.config/gcloud")), default());
+        assert_eq!(adc_file_path(p(""), p("")), None);
+        assert_eq!(adc_file_path(None, None), None);
     }
 
     #[test]

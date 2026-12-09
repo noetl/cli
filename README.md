@@ -415,10 +415,11 @@ echo gsm://my-project/api_token | noetl credential set api
   - *No usable quota project* (user ADC): requests carry the ADC quota
     project as the `x-goog-user-project` header automatically, taken from
     `GOOGLE_CLOUD_QUOTA_PROJECT` or else the `quota_project_id` of the ADC
-    file (`GOOGLE_APPLICATION_CREDENTIALS`, else
-    `$CLOUDSDK_CONFIG/application_default_credentials.json`, else
-    `~/.config/gcloud/application_default_credentials.json`; an invalid or
-    unreadable value is ignored). If neither is set, run `gcloud auth
+    file the token came from (`GOOGLE_APPLICATION_CREDENTIALS`, else
+    `~/.config/gcloud/application_default_credentials.json`, or
+    `%APPDATA%\gcloud\application_default_credentials.json` on Windows;
+    `CLOUDSDK_CONFIG` is not consulted; an invalid or unreadable value is
+    ignored). If neither is set, run `gcloud auth
     application-default set-quota-project <project>` or set
     `GOOGLE_CLOUD_QUOTA_PROJECT`; you need `serviceusage.services.use` on that
     project.
