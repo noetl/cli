@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.2.2](https://github.com/noetl/cli/compare/v9.2.1...v9.2.2) (2026-12-09)
+
+### Bug Fixes
+
+* stop printing the full session token from auth login (F7) ([#143](https://github.com/noetl/cli/issues/143)) ([323cd40](https://github.com/noetl/cli/commit/323cd4003872453f7bbbe19999ff145d02ced689)), closes [noetl/noetl#84](https://github.com/noetl/noetl/issues/84)
+
 ## [9.2.1](https://github.com/noetl/cli/compare/v9.2.0...v9.2.1) (2026-12-07)
 
 ### Bug Fixes
