@@ -37,7 +37,7 @@
 //!   `EventEmitter` helper (R-1.1 PR-1).
 //! - [`tools_bridge`] — adapter layer onto the `noetl-tools` registry
 //!   (R-1.1 PR-2c-1 onwards).  Wires `Tool::Rhai` / `Tool::Shell` /
-//!   `Tool::Http` / `Tool::DuckDb` through the registry; supplies pure
+//!   `Tool::Http` / `Tool::DuckDb` / `Tool::Postgres` through the registry; supplies pure
 //!   helpers (`sub_playbook_workload`, `resolve_auth_to_bearer`,
 //!   `auth_context_updates`, `format_sink_payload`, `json_to_csv`)
 //!   for the inline tool kinds (`Tool::Playbook` / `Tool::Auth` /

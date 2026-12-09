@@ -30,7 +30,7 @@ workflow:
     tool: { kind: mcp, server: mcp/noetl-cluster, tool: graph.node }
     next: [ { step: also } ]
   - step: also
-    tool: { kind: postgres, query: "select 1" }
+    tool: { kind: python, code: "x = 1" }
 "#,
     );
     let marker = dir.join("ran");
@@ -48,7 +48,7 @@ workflow:
         "a catalog MCP reference is cluster-only: {msg}"
     );
     assert!(
-        msg.contains("step `also`: kind `postgres`"),
+        msg.contains("step `also`: kind `python`"),
         "every offending step is listed: {msg}"
     );
     assert!(msg.contains("--runtime distributed"), "{msg}");
@@ -121,7 +121,7 @@ async fn an_unsupported_kind_in_a_sub_playbook_fails_the_parent() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("child.yaml"),
-        "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: { name: child }\nworkflow:\n  - step: s\n    tool: { kind: postgres, query: 'select 1' }\n",
+        "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: { name: child }\nworkflow:\n  - step: s\n    tool: { kind: python, code: 'x = 1' }\n",
     )
     .unwrap();
     std::fs::write(
@@ -136,7 +136,7 @@ async fn an_unsupported_kind_in_a_sub_playbook_fails_the_parent() {
             .run()
             .unwrap_err()
     );
-    assert!(msg.contains("kind `postgres`"), "{msg}");
+    assert!(msg.contains("kind `python`"), "{msg}");
     std::fs::remove_dir_all(&dir).ok();
 }
 

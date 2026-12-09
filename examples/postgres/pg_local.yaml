@@ -1,0 +1,107 @@
+# `kind: postgres` on the local runtime (noetl/cli#145).
+#
+# Runs the same noetl-tools PostgresTool the worker runs.  Point it at a
+# database with a local credential (the alias in `auth:`), then run it:
+#
+#   export NOETL_CREDENTIAL_APP_DB='postgresql://postgres:postgres@localhost:5432/postgres'
+#   # or store it (a DSN, or a JSON object with the worker's field names,
+#   # `db_host`/`host`, `db_port`/`port`, `db_user`/`user`,
+#   # `db_password`/`password`, `db_name`/`database`/`dbname`, `sslmode`):
+#   #   echo '{"db_host":"localhost","db_port":"5432","db_user":"postgres","db_password":"...","db_name":"postgres"}' \
+#   #     | noetl credential set app_db
+#   noetl dsl validate --strict examples/postgres/pg_local.yaml
+#   noetl run examples/postgres/pg_local.yaml
+#
+# Where the connection comes from (the first that applies):
+#   1. `connection_string:` on the step, used as written (as on the worker);
+#      `auth:` / `credential:` and host/port/user/password/database beside it
+#      are ignored (`noetl dsl validate` names them).
+#   2. `auth:` (else `credential:`): the local credential, a DSN or JSON
+#      (flat, or {"type": "postgres", "data": {...}} as the server stores it).
+#      host/port/user/password/database set on the step override its fields.
+#   3. neither: the libpq environment PGHOST, PGPORT, PGUSER, PGPASSWORD,
+#      PGDATABASE, PGSSLMODE, with fields set on the step overriding it.
+#      PG* is never read in cases 1 and 2.
+# sslmode require / verify-* is refused: the local runtime has no TLS for
+# postgres yet.  In a DSN use sslmode=disable or prefer.
+#
+# Params are bound positionally ($1, $2, ...), never spliced into the SQL.
+# A string param is rendered once and bound as text, byte for byte (never
+# retyped: "007" stays "007", a JSON text keeps its exact bytes).  postgres
+# accepts text only for a text-typed parameter, so cast through text where the
+# server would infer another type: `$4::text::jsonb`, `$1::text::uuid`,
+# `$2::text::int` (a bare `$4::jsonb` fails with "cannot convert between the
+# Rust type `alloc::string::String` and the Postgres type `jsonb`").  Only a
+# native YAML number / boolean / null param keeps its type (a number binds as
+# BIGINT).
+#
+# Result shapes (same as the worker's, at step level):
+#   SELECT / WITH -> {"columns": [...], "rows": [{...}], "row_count": N}
+#   anything else -> {"affected_rows": N}
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: pg_local
+  path: examples/postgres/pg_local
+workload:
+  tenant_id: "6f1c2b9e-1d2a-4c7e-9a43-0b1f5d8e2a11"
+  event_type: "record.updated"
+  source_code: "demo"
+  payload: '{"data": [{"subjectId": 101, "recordId": 9001, "note": "it''s \"fine\""}, {"subjectId": 102, "recordId": 9002, "note": "café"}]}'
+workflow:
+  - step: start
+    tool:
+      kind: noop
+    next:
+      - step: setup
+
+  # Several statements in one `command:` run in order (params must be empty).
+  - step: setup
+    tool:
+      kind: postgres
+      auth: app_db
+      command: |
+        CREATE TABLE IF NOT EXISTS records (
+          tenant_id uuid NOT NULL,
+          subject_id int NOT NULL,
+          record_id int NOT NULL,
+          raw_data jsonb NOT NULL,
+          event_type text NOT NULL,
+          source_code text NOT NULL,
+          content_hash text GENERATED ALWAYS AS (md5(raw_data::text)) STORED,
+          UNIQUE (content_hash)
+        );
+        SELECT count(*) AS existing FROM records
+    next:
+      - step: load
+
+  - step: load
+    tool:
+      kind: postgres
+      auth: app_db
+      query: |
+        INSERT INTO records (tenant_id, subject_id, record_id, raw_data, event_type, source_code)
+        SELECT $1::text::uuid, (e->>'subjectId')::int, (e->>'recordId')::int, e, $2::text, $3::text
+        FROM jsonb_array_elements($4::text::jsonb -> 'data') AS e
+        ON CONFLICT (content_hash) DO NOTHING
+      params: ["{{ tenant_id }}", "{{ event_type }}", "{{ source_code }}", "{{ payload }}"]
+    next:
+      - step: read
+
+  - step: read
+    tool:
+      kind: postgres
+      auth: app_db
+      query: |
+        SELECT subject_id, record_id, raw_data->>'note' AS note
+        FROM records
+        WHERE tenant_id = $1::text::uuid
+        ORDER BY subject_id
+      params: ["{{ tenant_id }}"]
+    next:
+      - step: end
+
+  - step: end
+    tool:
+      kind: noop
+      message: "inserted {{ load.affected_rows }}, read {{ read.row_count }} rows"

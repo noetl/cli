@@ -2082,6 +2082,117 @@ impl PlaybookRunner {
                 })?;
                 Ok(outcome.result)
             }
+            Tool::Postgres {
+                command,
+                query,
+                params,
+                auth,
+                credential,
+                connection_string,
+                host,
+                port,
+                database,
+                user,
+                password,
+                schema,
+                as_objects,
+            } => {
+                // noetl/cli#145: noetl-tools' PostgresTool through the bridge,
+                // the code the worker runs.  The CLI renders the step once (as
+                // the server's command builder does); the bridge resolves the
+                // connection (credential alias / explicit fields / PG* env)
+                // and hands the tool the rendered values verbatim.
+                let sql = noetl_executor::tools_bridge::postgres_sql(command.as_deref(), query.as_deref())?;
+                let rendered_query = self.render_template(sql, context)?;
+                // Params render once as text, never retyped (noetl/cli#145
+                // review): a YAML string binds byte for byte ("007" stays
+                // "007", a JSON text keeps its exact bytes); only a native
+                // YAML number / boolean / null keeps its type.  See
+                // `tools_bridge::postgres_render_params`.
+                let rendered_params = noetl_executor::tools_bridge::postgres_render_params(
+                    params,
+                    &context.variables,
+                    &context.step_results,
+                )?;
+                let opt = |v: &Option<String>| -> Result<Option<String>> {
+                    v.as_ref().map(|s| self.render_template(s, context)).transpose()
+                };
+                // A password or connection string is data to its last byte:
+                // rendered without the trim the other fields get, and left
+                // untouched when it holds no `{{` (noetl/cli#145).
+                let opt_secret =
+                    |v: &Option<noetl_executor::playbook::SecretString>| -> Option<noetl_executor::playbook::SecretString> {
+                        v.as_ref().map(|s| {
+                            noetl_executor::template::render_template_verbatim(
+                                s.expose(),
+                                &context.variables,
+                                &context.step_results,
+                            )
+                            .into()
+                        })
+                    };
+                // `as_objects:` may be a template; the bridge checks the
+                // rendered value is a boolean.
+                let rendered_as_objects = match as_objects {
+                    Some(serde_json::Value::String(s)) => {
+                        Some(serde_json::Value::String(self.render_template(s, context)?))
+                    }
+                    other => other.clone(),
+                };
+                let rendered_port = match port {
+                    Some(serde_yaml::Value::String(s)) => {
+                        Some(serde_yaml::Value::String(self.render_template(s, context)?))
+                    }
+                    other => other.clone(),
+                };
+                let rendered_auth = opt(auth)?;
+                let rendered_credential = opt(credential)?;
+                let rendered_connection_string = opt_secret(connection_string);
+                // Validated before anything is printed: an alias is shown
+                // only once it is known to be an alias (never a DSN pasted
+                // into `auth:`).  With `connection_string:` the aliases and
+                // explicit fields are ignored, as on the worker (`noetl dsl
+                // validate` names them as a local_runtime finding).
+                let source = noetl_executor::tools_bridge::postgres_connection_source(
+                    rendered_auth.as_deref(),
+                    rendered_credential.as_deref(),
+                    rendered_connection_string.as_ref().map(|s| s.expose()),
+                )?;
+                if self.chatty() {
+                    eprintln!("   Postgres: {}", source);
+                }
+                let rendered_tool = Tool::Postgres {
+                    command: Some(rendered_query),
+                    query: None,
+                    params: rendered_params,
+                    auth: rendered_auth,
+                    credential: rendered_credential,
+                    connection_string: rendered_connection_string,
+                    host: opt(host)?,
+                    port: rendered_port,
+                    database: opt(database)?,
+                    user: opt(user)?,
+                    password: opt_secret(password),
+                    schema: opt(schema)?,
+                    as_objects: rendered_as_objects,
+                };
+                let bridge_ctx = noetl_executor::tools_bridge::BridgeContext {
+                    execution_id: 0,
+                    step: "<cli-local>",
+                    variables: &context.variables,
+                    server_url: String::new(),
+                    worker_id: None,
+                    command_id: None,
+                };
+                let outcome = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
+                        &rendered_tool,
+                        &bridge_ctx,
+                        retry,
+                    ))
+                })?;
+                Ok(outcome.result)
+            }
             Tool::Auth {
                 provider,
                 scopes,

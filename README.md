@@ -147,6 +147,7 @@ step runs. The local runtime then executes it with the server's semantics:
 | tool `eval:`, tool `spec.policy` | Refused at load time (worker flow control) |
 | `kind: shell` `command:` | One process, as on the worker ([noetl/tools#126](https://github.com/noetl/tools/pull/126)). A multi-line `command` runs as one script, so a variable, `cd` or function from one line is visible on the next |
 | `kind: shell` `cmds:` (CLI spelling) | A string is one process, like `command:`. A list runs one process per entry, in order, and stops at the first failure. Setting both `command` and `cmds` is a load-time error |
+| `kind: postgres` | Runs noetl-tools' `PostgresTool`, the code the worker runs. The connection comes from the step's `connection_string:` (used as written, as on the worker), else its `auth:` (or `credential:`) alias in the local credential store, else the libpq `PG*` environment; see [`kind: postgres` locally](#kind-postgres-locally) |
 | tool `retry:` (on a tool or a pipeline task) | Parsed when the playbook loads, and a malformed block is a load-time error. It is handed to noetl-tools as `ToolConfig.retry` and applied by the noetl-tools retry engine ([noetl/tools#127](https://github.com/noetl/tools/pull/127)), the same one the worker uses. The CLI has no retry loop of its own. Ignored with a warning on `kind: playbook` and `kind: agent`, because a retry would start a second child execution |
 | unknown keys | A warning naming the key path |
 | a tool key the local tool does not read (`kind: shell` with `commmand:`, a worker-only field) | A `local_runtime` warning naming the key path and the keys the local tool reads. The server passes every tool key through to the worker, so only the local runtime can tell |
@@ -230,6 +231,111 @@ owner-approved change. Unknown keys stay warnings until then.
   and an unmatched entry with an `else:` runs that `else:` (later entries are
   then not evaluated). Either way the step's own `next:` does not also run; it
   runs only when no entry matched and none took an `else:`.
+
+#### `kind: postgres` locally
+
+A `kind: postgres` step runs through noetl-tools' `PostgresTool`, the same code
+the worker runs (`examples/postgres/pg_local.yaml` is a runnable example). The
+CLI resolves only the connection:
+
+1. `connection_string:` on the step, if set. It is used as written, as the
+   worker's `PostgresTool` does (it returns `connection_string` as-is): it is
+   not trimmed, and `auth:` / `credential:` and the explicit `host`, `port`,
+   `user`, `password` and `database` beside it are ignored. `noetl dsl
+   validate` names those ignored keys in a `local_runtime` finding (an error
+   under `--strict`). An empty `connection_string:` is an error.
+2. Otherwise the step's `auth:` alias, or `credential:` when there is no
+   `auth:` key (the worker reads `auth` first, by key: an empty `auth: ""` is
+   an error and does not fall back to `credential:`). The alias is read from
+   `NOETL_CREDENTIAL_<ALIAS>` and then the credentials file (`noetl credential
+   set <alias>`). The value is one of:
+   - a JSON object with the worker's field names: `db_host`/`host`,
+     `db_port`/`port` (a number or a string), `db_user`/`user`,
+     `db_password`/`password`, `db_name`/`database`/`dbname`, and `sslmode`;
+     flat, or nested as the server keychain stores it,
+     `{"type": "postgres", "data": {"db_host": ...}}` (a `type` other than
+     `postgres` / `postgresql` is refused);
+   - a JSON object holding a whole DSN under `connection_string`, `dsn` or
+     `url` (flat or under `data`; not mixed with separate fields);
+   - a DSN string (`postgresql://...`, `postgres://...` or libpq
+     `host=... user=...`).
+
+   A JSON object with none of these keys is an error naming the alias and the
+   expected keys; it never falls back to `postgres@localhost`.
+3. Only when the step has neither `connection_string:` nor an alias, the libpq
+   environment: `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`,
+   `PGSSLMODE` (a blank variable counts as unset). The `PG*` variables are not
+   read at all in cases 1 and 2.
+
+In cases 2 and 3, `host`, `port`, `user`, `password` and `database` set on the
+step override the credential or the environment, as on the worker: by key
+presence, so a set-but-empty value counts (`password: ""` drops the
+credential's password). A DSN credential (a CLI-only shape; the worker's
+keychain record is always the JSON fields) follows the same rule: it is the
+base, and step fields override its parts (it is then rebuilt as key=value,
+keeping only host, port, user, password, dbname and sslmode). Anything still
+unset uses the tool's defaults: `localhost:5432`, user and database
+`postgres`. The CLI passes the tool a quoted libpq key=value string, so a
+password may contain any character. A DSN with no step overrides is passed
+through unchanged.
+
+`password:` and `connection_string:` on the step are rendered without
+trimming (a value with no `{{` is not touched at all), so leading or trailing
+spaces in a password survive. **Known divergence:** locally an explicit
+`password:` is used literally, whereas the worker first looks it up as a
+secret name (`ctx.get_secret(password)`) and uses the literal text only when
+no such secret exists. Keep passwords in the credential, not on the step.
+
+`schema:` is spliced unquoted into `SET search_path TO <schema>` by the tool,
+so it must be a comma-separated list of plain identifiers
+(`[A-Za-z_][A-Za-z0-9_$]*`) or double-quoted identifiers without an embedded
+`"`; anything else is refused (a literal one at load, a template one at
+dispatch) without showing the value. `as_objects:` is a boolean or a template
+(`as_objects: "{{ workload.objects }}"`, as the server accepts); a template
+must render to `true` / `True` / `false` / `False`.
+
+TLS: the local runtime has no TLS for postgres yet, so `sslmode=require`,
+`verify-ca` and `verify-full` are refused before connecting. Inside a DSN use
+`sslmode=disable` or `prefer` (the driver does not parse `allow`, and a DSN
+with `sslmode=allow` is refused with that hint). As a separate field, in a
+JSON credential's `sslmode` or in `PGSSLMODE`, `disable`, `prefer` and `allow`
+are accepted; `allow` is handled as `disable`. Passwords, DSNs and alias values
+that are not valid aliases never appear in errors or output. Verbose output names
+only the source: `connection_string`, the credential alias (after it validated
+as an alias), or `step fields / PG* environment`.
+
+- `params:` are bound positionally (`$1`, `$2`, ...), never spliced into the
+  SQL. A YAML string param is rendered once (its `{{ }}` tokens substituted)
+  and bound as text, byte for byte: it is never retyped, trimmed or parsed, so
+  `"007"`, `""`, `"null"`, `"True"`, `"1.50"`, a number wider than 64 bits and
+  a JSON text (whitespace, key order, `\u00e9` escapes, `{{ }}`, quotes and
+  backslashes included) all reach the database exactly as written or as the
+  variable holds them. Only a native YAML number, boolean or null keeps its
+  type (`params: [42, true, null]`; a number binds as `bigint`); a YAML list
+  or map binds as its JSON text. **Known divergence:** the server's command
+  builder retypes rendered strings (`"007"` becomes the number 7, `"true"` a
+  boolean, a JSON text an object), so on the worker the same param can bind
+  with another type; the local runtime binds string params byte-exact. Cast
+  in SQL (below) to get the same result on both. Template variables are strings, so
+  `"{{ n }}"` is text even when the workload wrote `n: 3`. Cast in SQL where
+  the server would infer another type: `$1::text::int`, `$1::text::jsonb`,
+  `$1::text::uuid`. A bare `$1::jsonb` fails with "cannot convert between the
+  Rust type `alloc::string::String` and the Postgres type `jsonb`". `jsonb`
+  cannot hold a JSON `\u0000` escape (Postgres refuses it), so bind such
+  payloads to a `text` column.
+- The result is the tool's own shape, the worker's:
+  `{"columns": [...], "rows": [{...}], "row_count": N}` when the statement
+  starts with `SELECT` or `WITH` (rows are arrays with `as_objects: false`),
+  otherwise `{"affected_rows": N}`. Read it as `{{ step.rows }}`,
+  `{{ step.row_count }}` or `{{ step.affected_rows }}`.
+- A `command:` with several `;`-separated statements and no `params` runs
+  them in order. The leading statements go to the server as one batch (one
+  implicit transaction: all or nothing); the last runs separately and commits
+  on its own, so the step as a whole is not one transaction. Only the last
+  statement produces the result, and it must not start with a comment, or its
+  rows are not returned.
+- A SQL error fails the step with the server's message and SQLSTATE, for
+  example `relation "x" does not exist (SQLSTATE 42P01)`.
 
 #### Checking playbooks: `noetl dsl validate`
 
@@ -374,7 +480,7 @@ not resolve), and the same holds locally.
 | `mcp` | becomes the call's `arguments` |
 | `rhai` | becomes the script's `args` (values as strings) |
 | `agent` | becomes `input`: the remote agent's input for `framework: remote`; a non-empty one on another framework is the agent tool's configuration error |
-| `shell`, `http`, `duckdb`, `provider`, `auth`, `sink` | passed to the tool, which has no `args` field, so nothing reads it (`warning[dialect]`) |
+| `shell`, `http`, `duckdb`, `postgres`, `provider`, `auth`, `sink` | passed to the tool, which has no `args` field, so nothing reads it (`warning[dialect]`) |
 | a tool pipeline | passed to `task_sequence`, which reads each task's own `input:`, not this field (`warning[dialect]`) |
 | `container` | never injected (`args` is argv); `warning[dialect]` (the local runtime does not run containers) |
 | any tool with its own `args` / `input` | the tool's own value wins; `warning[dialect]` |

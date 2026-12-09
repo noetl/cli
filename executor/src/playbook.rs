@@ -44,7 +44,8 @@ impl RuntimeCapabilities {
             runtime: "local".to_string(),
             version: "noetl-runtime/1".to_string(),
             tools: [
-                "shell", "http", "playbook", "duckdb", "auth", "sink", "rhai", "provider", "agent", "mcp", "noop",
+                "shell", "http", "playbook", "duckdb", "postgres", "auth", "sink", "rhai", "provider", "agent", "mcp",
+                "noop",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -744,6 +745,81 @@ pub enum Tool {
         #[serde(default)]
         params: Vec<serde_json::Value>,
     },
+    /// `kind: postgres` — run through noetl-tools' `PostgresTool`, the code
+    /// the worker runs (noetl/cli#145).  The fields are the tool's
+    /// `PostgresConfig` plus the worker's credential slots (`auth` /
+    /// `credential`).  The CLI resolves the connection itself (see
+    /// `tools_bridge::postgres_connection_string`) and hands the tool one
+    /// `connection_string`; `auth` / `credential` never reach the tool.
+    ///
+    /// Result: the tool's `data` — `{columns, rows, row_count}` for a
+    /// statement starting with `SELECT` / `WITH`, else `{affected_rows}` —
+    /// exactly as the worker exposes it at step level (`{{ step.rows }}`).
+    Postgres {
+        /// `command:` (the server's `ToolSpec` field, the canonical form): the
+        /// SQL to run.  Several `;`-separated statements run in order when
+        /// `params` is empty (noetl-tools runs the leading ones with the
+        /// simple protocol, the last one with `query` / `execute`).
+        #[serde(default)]
+        command: Option<String>,
+        /// `query:` (alias of `command`; noetl-tools aliases them too).
+        /// Setting both, or neither, is an error at dispatch.
+        #[serde(default)]
+        query: Option<String>,
+        /// Positional parameters (`$1`, `$2`, ...), bound by the tool, never
+        /// spliced into the SQL.  A YAML string binds as text, byte for byte
+        /// (rendered, never retyped: see
+        /// `tools_bridge::postgres_render_params`); a YAML number / boolean /
+        /// null binds with its type; a YAML list or map as its JSON text.
+        #[serde(default)]
+        params: Vec<serde_json::Value>,
+        /// Credential alias (a string), resolved from the local credential
+        /// store: a DSN or a JSON object of connection fields.  An `auth:`
+        /// block is refused: the worker reads only a string alias here.
+        #[serde(default, deserialize_with = "pg_credential_alias")]
+        auth: Option<String>,
+        /// The v10 spelling of the alias slot; `auth` wins when both keys are
+        /// set (as on the worker), even when `auth` is empty (an error then).
+        #[serde(default, deserialize_with = "pg_credential_alias")]
+        credential: Option<String>,
+        /// A full DSN (`postgresql://...` or libpq `key=value`), used as
+        /// written, as on the worker (`build_connection_string` returns it
+        /// as-is): when it is set, `auth` / `credential` and the explicit
+        /// fields below are ignored (`noetl dsl validate` names the ignored
+        /// keys).  Rendered without trimming.  `Debug` redacts it.
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
+        connection_string: Option<SecretString>,
+        #[serde(default)]
+        host: Option<String>,
+        /// A number or a string holding one (templates render to strings).
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        port: Option<serde_yaml::Value>,
+        #[serde(default)]
+        database: Option<String>,
+        #[serde(default)]
+        user: Option<String>,
+        /// Used literally (the worker first looks it up as a secret name).
+        /// Set, even to `""`, it replaces a credential's password.  Rendered
+        /// without trimming.  `Debug` redacts it.
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
+        password: Option<SecretString>,
+        /// `SET search_path TO <schema>` before the statement (the tool's,
+        /// spliced unquoted, so it is checked to be a comma-separated list of
+        /// identifiers: `tools_bridge::postgres_check_schema`).
+        #[serde(default)]
+        schema: Option<String>,
+        /// Rows as objects keyed by column (default) or as arrays.  A boolean,
+        /// or a template (`"{{ workload.objects }}"`, as the server accepts)
+        /// that the runner renders and `tools_bridge::postgres_as_objects`
+        /// checks at dispatch.  A literal string other than true / false is
+        /// refused at load.
+        #[serde(default, deserialize_with = "pg_as_objects")]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        as_objects: Option<serde_json::Value>,
+    },
     Auth {
         provider: String,
         #[serde(default)]
@@ -951,6 +1027,72 @@ pub enum Tool {
     },
     #[serde(other)]
     Unsupported,
+}
+
+/// A string that may hold connection material (a password, a DSN with one).
+/// Deserializes as a plain string; `Debug` prints `<redacted>` so a
+/// `{:?}` of a [`Tool`] never shows it.
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+
+    /// The secret text.  Never log it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// A `kind: postgres` `as_objects:`: a boolean, a template string (holding
+/// `{{`) rendered at dispatch, or a literal `true` / `True` / `false` /
+/// `False` string (what the server's renderer types as a boolean).
+fn pg_as_objects<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    match Option::<serde_yaml::Value>::deserialize(d)? {
+        None | Some(serde_yaml::Value::Null) => Ok(None),
+        Some(serde_yaml::Value::Bool(b)) => Ok(Some(serde_json::Value::Bool(b))),
+        Some(serde_yaml::Value::String(s))
+            if s.contains("{{") || matches!(s.trim(), "true" | "True" | "false" | "False") =>
+        {
+            Ok(Some(serde_json::Value::String(s)))
+        }
+        Some(_) => Err(serde::de::Error::custom(
+            "kind: postgres `as_objects:` must be true, false or a template (`\"{{ workload.objects }}\"`)",
+        )),
+    }
+}
+
+/// A `kind: postgres` credential slot: a string alias, or unset.
+fn pg_credential_alias<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Option::<serde_yaml::Value>::deserialize(d)? {
+        None | Some(serde_yaml::Value::Null) => Ok(None),
+        Some(serde_yaml::Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(serde::de::Error::custom(
+            "kind: postgres `auth:` / `credential:` is a credential alias string (e.g. `auth: app_db`); \
+             an auth block is not read for postgres",
+        )),
+    }
 }
 
 pub fn default_method() -> String {
