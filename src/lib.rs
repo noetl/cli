@@ -4285,7 +4285,12 @@ fn mask_token(token: &str) -> String {
     }
     let head: String = chars[..6].iter().collect();
     let tail: String = chars[chars.len() - 4..].iter().collect();
-    format!("{}...{}", head, tail)
+    let masked = format!("{}...{}", head, tail);
+    // A 13-char token whose middle three chars are "..." would be returned unchanged.
+    if masked == token {
+        return "[redacted]".to_string();
+    }
+    masked
 }
 
 /// True for JSON keys whose values are credentials and must never be printed.
@@ -4343,7 +4348,8 @@ fn redact_secrets(value: &serde_json::Value, known_secrets: &[&str]) -> serde_js
                     } else {
                         redact_secrets(v, known_secrets)
                     };
-                    (k.clone(), v)
+                    // Keys can be dynamic (e.g. keyed by a token); scrub known values there too.
+                    (redact_known_values(k, known_secrets), v)
                 })
                 .collect(),
         ),
@@ -4386,8 +4392,8 @@ fn login_json_output(
     let mut known: Vec<&str> = vec![session_token];
     known.extend_from_slice(extra_secrets);
     serde_json::json!({
-        "gateway_url": gateway_base,
-        "saved_context": saved_context,
+        "gateway_url": redact_known_values(gateway_base, &known),
+        "saved_context": saved_context.map(|c| redact_known_values(c, &known)),
         "session_token_masked": mask_token(session_token),
         "login": redact_secrets(login_result, &known),
     })
@@ -4400,7 +4406,10 @@ fn login_human_lines(
     no_save: bool,
     session_token: &str,
     login_result: &serde_json::Value,
+    extra_secrets: &[&str],
 ) -> Vec<String> {
+    let mut known: Vec<&str> = vec![session_token];
+    known.extend_from_slice(extra_secrets);
     let user_email = login_result
         .get("user")
         .and_then(|u| u.get("email"))
@@ -4408,12 +4417,13 @@ fn login_human_lines(
         .unwrap_or("unknown");
     let mut lines = vec![
         "Gateway login successful.".to_string(),
-        format!("  Gateway: {}", redact_known_values(gateway_base, &[session_token])),
-        format!("  User:    {}", redact_known_values(user_email, &[session_token])),
+        format!("  Gateway: {}", redact_known_values(gateway_base, &known)),
+        format!("  User:    {}", redact_known_values(user_email, &known)),
         format!("  Token:   {}", mask_token(session_token)),
     ];
     match saved_context {
         Some(context_name) => {
+            let context_name = &redact_known_values(context_name, &known);
             lines.push(format!("  Saved:   context '{}'", context_name));
             lines.push(String::new());
             lines.push(format!(
@@ -5356,6 +5366,7 @@ async fn handle_auth_command(config: &mut Config, base_url: &str, command: AuthC
                     no_save,
                     &session_token,
                     &login_result,
+                    &login_secrets,
                 ) {
                     println!("{}", line);
                 }
@@ -9426,7 +9437,7 @@ mod tests {
         let login = login_fixture();
         let cases = [(Some("local"), false), (None, true), (None, false)];
         for (saved, no_save) in cases {
-            let lines = crate::login_human_lines("http://gw", saved, no_save, LOGIN_RAW_TOKEN, &login);
+            let lines = crate::login_human_lines("http://gw", saved, no_save, LOGIN_RAW_TOKEN, &login, &[]);
             for line in &lines {
                 assert!(!line.contains(LOGIN_RAW_TOKEN), "raw token leaked: {line}");
                 assert!(!line.contains("export NOETL_SESSION_TOKEN"), "export hint: {line}");
@@ -9582,11 +9593,34 @@ mod tests {
             "user": {"email": format!("alice+{LOGIN_RAW_TOKEN}@example.com")}
         });
         let gateway = format!("https://gw.example.com/?t={LOGIN_RAW_TOKEN}");
-        let lines = crate::login_human_lines(&gateway, None, true, LOGIN_RAW_TOKEN, &login);
+        let lines = crate::login_human_lines(&gateway, None, true, LOGIN_RAW_TOKEN, &login, &[]);
         let all = lines.join("\n");
         assert!(!all.contains(LOGIN_RAW_TOKEN), "raw token leaked: {all}");
         assert!(all.contains("alice+[redacted]@example.com"));
         assert!(all.contains("https://gw.example.com/?t=[redacted]"));
+    }
+
+    #[test]
+    fn auth_login_mask_token_never_returns_the_token_itself() {
+        // 13 chars whose middle is literally "...": the mask would reproduce the token.
+        assert_eq!(crate::mask_token("abcdef...jklm"), "[redacted]");
+        assert_eq!(crate::mask_token("abcdefghijklm"), "abcdef...jklm");
+    }
+
+    #[test]
+    fn auth_login_redacts_token_used_as_object_key_and_top_level_fields() {
+        let login = serde_json::json!({
+            "sessions": { LOGIN_RAW_TOKEN: {"id": "s1"} }
+        });
+        let gateway = format!("https://gw.example.com/?t={LOGIN_RAW_TOKEN}");
+        let ctx = format!("ctx-{LOGIN_RAW_TOKEN}");
+        let out = crate::login_json_output(&gateway, Some(&ctx), LOGIN_RAW_TOKEN, &login, &[]);
+        let s = serde_json::to_string(&out).unwrap();
+        assert!(!s.contains(LOGIN_RAW_TOKEN), "raw token leaked: {s}");
+        assert_eq!(out["login"]["sessions"]["[redacted]"]["id"], "s1");
+        let lines = crate::login_human_lines("http://gw", Some(&ctx), false, LOGIN_RAW_TOKEN, &login, &[]);
+        let all = lines.join("\n");
+        assert!(!all.contains(LOGIN_RAW_TOKEN), "raw token leaked: {all}");
     }
 
     // ---- catalog bulk load (noetl/ai-meta#311 step 2 / catalog programme) ----
