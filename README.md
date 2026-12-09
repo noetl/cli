@@ -320,16 +320,20 @@ as an alias), or `step fields / PG* environment`.
   `"{{ n }}"` is text even when the workload wrote `n: 3`. Cast in SQL where
   the server would infer another type: `$1::text::int`, `$1::text::jsonb`,
   `$1::text::uuid`. A bare `$1::jsonb` fails with "cannot convert between the
-  Rust type `alloc::string::String` and the Postgres type `jsonb`".
+  Rust type `alloc::string::String` and the Postgres type `jsonb`". `jsonb`
+  cannot hold a JSON `\u0000` escape (Postgres refuses it), so bind such
+  payloads to a `text` column.
 - The result is the tool's own shape, the worker's:
   `{"columns": [...], "rows": [{...}], "row_count": N}` when the statement
   starts with `SELECT` or `WITH` (rows are arrays with `as_objects: false`),
   otherwise `{"affected_rows": N}`. Read it as `{{ step.rows }}`,
   `{{ step.row_count }}` or `{{ step.affected_rows }}`.
 - A `command:` with several `;`-separated statements and no `params` runs
-  them in order. Each statement commits on its own; they do not share one
-  transaction. Only the last statement produces the result, and it must not
-  start with a comment, or its rows are not returned.
+  them in order. The leading statements go to the server as one batch (one
+  implicit transaction: all or nothing); the last runs separately and commits
+  on its own, so the step as a whole is not one transaction. Only the last
+  statement produces the result, and it must not start with a comment, or its
+  rows are not returned.
 - A SQL error fails the step with the server's message and SQLSTATE, for
   example `relation "x" does not exist (SQLSTATE 42P01)`.
 
