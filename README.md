@@ -395,6 +395,10 @@ echo gsm://my-project/api_token | noetl credential set api
   256 entries are kept (oldest evicted first). Requests are HTTPS only,
   redirects are not followed, and a response body over 1 MiB is rejected while
   it is read.
+- **Integrity check:** when the response carries the payload's CRC-32C
+  checksum (`dataCrc32c`), the decoded payload is verified against it and a
+  mismatch fails with "payload checksum mismatch; retry" (no value shown).
+  Older secret versions without a checksum are accepted as-is.
 - **Blocking:** on a cache miss, `resolve()` blocks the calling thread until
   the fetch finishes (timeouts: 10 s to obtain the ADC token, 15 s per
   request, 30 s overall). The fetch runs on its own thread and runtime, so
@@ -412,17 +416,13 @@ echo gsm://my-project/api_token | noetl credential set api
     (`gcloud services enable secretmanager.googleapis.com --project
     <project>`). With user credentials this can be the ADC quota project
     rather than the secret's project.
-  - *No usable quota project* (user ADC): requests carry the ADC quota
-    project as the `x-goog-user-project` header automatically, taken from
-    `GOOGLE_CLOUD_QUOTA_PROJECT` or else the `quota_project_id` of the ADC
-    file the token came from (`GOOGLE_APPLICATION_CREDENTIALS`, else
-    `~/.config/gcloud/application_default_credentials.json`, or
-    `%APPDATA%\gcloud\application_default_credentials.json` on Windows;
-    `CLOUDSDK_CONFIG` is not consulted; an invalid or unreadable value is
-    ignored). If neither is set, run `gcloud auth
-    application-default set-quota-project <project>` or set
-    `GOOGLE_CLOUD_QUOTA_PROJECT`; you need `serviceusage.services.use` on that
-    project.
+  - *No usable quota project* (user ADC): set
+    `GOOGLE_CLOUD_QUOTA_PROJECT=<project>`; you need
+    `serviceusage.services.use` on that project. noetl sends the
+    `x-goog-user-project` header **only** from that variable (an invalid
+    value is silently not sent); it does not read `quota_project_id` from the
+    ADC file. `gcloud auth application-default set-quota-project <project>`
+    fixes this for tools that do read the ADC file, but not for noetl.
   - *Token scope*: the ADC token lacks the `cloud-platform` scope; re-run
     `gcloud auth application-default login`.
   - *Security policy*: the request was blocked by an organization security

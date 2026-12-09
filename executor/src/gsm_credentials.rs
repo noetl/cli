@@ -18,9 +18,11 @@
 //! [`GcpAuth`]: `GOOGLE_APPLICATION_CREDENTIALS`, the gcloud ADC file, or the
 //! metadata server) and the Secret Manager REST API.  The endpoint is a
 //! constant: no environment variable can redirect the ADC bearer token.
-//! When ADC carries a quota project (`GOOGLE_CLOUD_QUOTA_PROJECT`, else the
-//! `quota_project_id` of the ADC file), it is sent as `x-goog-user-project`,
-//! as user credentials require for direct REST calls ([`adc_quota_project`]).
+//! `x-goog-user-project` is sent only when `GOOGLE_CLOUD_QUOTA_PROJECT` is set
+//! to a valid project id ([`configured_quota_project`]); it is never inferred
+//! from an ADC file, which may not be the source the token came from.
+//! When the response carries `payload.dataCrc32c`, the decoded payload is
+//! checked against it (CRC-32C) and a mismatch is an error.
 //!
 //! Values are kept in memory only, in a process-wide cache keyed by the
 //! canonical `projects/../secrets/../versions/..` name (so the long and short
@@ -104,10 +106,6 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const QUOTA_PROJECT_ENV: &str = "GOOGLE_CLOUD_QUOTA_PROJECT";
 /// Header carrying the quota project on a REST call.
 const QUOTA_PROJECT_HEADER: &str = "x-goog-user-project";
-/// Largest ADC file read when looking for `quota_project_id`.
-const MAX_ADC_FILE_BYTES: u64 = 64 * 1024;
-/// The gcloud ADC file name inside the gcloud config directory.
-const ADC_FILE_NAME: &str = "application_default_credentials.json";
 
 const EXPECTED_FORMS: &str =
     "expected gsm://projects/<project>/secrets/<name>/versions/<version|latest> or gsm://<project>/<name>";
@@ -291,6 +289,8 @@ pub enum GsmError {
     ResponseTooLarge,
     /// A 200 response that is not a well-formed `:access` body.
     MalformedResponse,
+    /// The payload does not match the response's `dataCrc32c`.
+    ChecksumMismatch,
     /// The payload is not valid UTF-8.
     NotUtf8,
     /// A reference failed re-validation before its URL was built.
@@ -329,10 +329,10 @@ impl fmt::Display for GsmError {
                  credentials this may be the ADC quota project rather than the secret's project)",
             ),
             GsmError::QuotaProject => f.write_str(
-                "permission denied (403): the user credentials have no usable quota project (the ADC \
-                 quota project is sent automatically when one is configured); run `gcloud auth \
-                 application-default set-quota-project <project>` or set GOOGLE_CLOUD_QUOTA_PROJECT \
-                 (you need serviceusage.services.use on that project)",
+                "permission denied (403): the user credentials have no usable quota project; set \
+                 GOOGLE_CLOUD_QUOTA_PROJECT=<project> (noetl sends x-goog-user-project only from \
+                 that variable; you need serviceusage.services.use on that project), or run `gcloud \
+                 auth application-default set-quota-project <project>` for tools that read the ADC file",
             ),
             GsmError::TokenScope => f.write_str(
                 "permission denied (403): the ADC access token lacks the cloud-platform scope; re-run \
@@ -359,6 +359,7 @@ impl fmt::Display for GsmError {
                 MAX_RESPONSE_BYTES
             ),
             GsmError::MalformedResponse => f.write_str("Secret Manager returned a malformed response"),
+            GsmError::ChecksumMismatch => f.write_str("Secret Manager payload checksum mismatch; retry"),
             GsmError::NotUtf8 => f.write_str("the secret payload is not valid UTF-8 text"),
             GsmError::InvalidReference => f.write_str("internal error: refusing an unvalidated Secret Manager reference"),
             GsmError::Internal => f.write_str("internal error: the Secret Manager fetch could not run"),
@@ -435,9 +436,39 @@ fn decode_access_body(body: &[u8]) -> Result<SecretValue, GsmError> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data)
         .map_err(|_| GsmError::MalformedResponse)?;
+    // int64 encoded as a JSON string; accept a JSON number too.  Absent on
+    // legacy versions, so absence is accepted.
+    let expected = match &json["payload"]["dataCrc32c"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s.parse::<u64>().map_err(|_| GsmError::MalformedResponse)?),
+        serde_json::Value::Number(n) => Some(n.as_u64().ok_or(GsmError::MalformedResponse)?),
+        _ => return Err(GsmError::MalformedResponse),
+    };
+    if let Some(expected) = expected {
+        if expected != u64::from(crc32c(&bytes)) {
+            return Err(GsmError::ChecksumMismatch);
+        }
+    }
     String::from_utf8(bytes)
         .map(SecretValue::new)
         .map_err(|_| GsmError::NotUtf8)
+}
+
+/// CRC-32C (Castagnoli, reflected polynomial `0x82F63B78`), bitwise.  Payloads
+/// are at most 64 KiB, so a lookup table is not worth it.
+fn crc32c(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0x82F6_3B78
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
 }
 
 /// Read at most `cap + 1` bytes of the body: a declared `Content-Length`
@@ -491,7 +522,7 @@ fn access_url(base_url: &str, secret: &SecretRef) -> Result<String, GsmError> {
 /// (anything else is silently not sent).
 ///
 /// The production path calls this with the fixed endpoint, ADC,
-/// [`adc_quota_project`] and [`AccessOptions::PRODUCTION`]; tests point it at
+/// [`configured_quota_project`] and [`AccessOptions::PRODUCTION`]; tests point it at
 /// a local mock server.  Redirects are never followed.
 pub(crate) async fn access_secret<T, Fut, Q>(
     base_url: &str,
@@ -568,70 +599,15 @@ where
     handle.join().map_err(|_| GsmError::Internal)?
 }
 
-/// The ADC quota project, if one is configured and valid:
-/// `GOOGLE_CLOUD_QUOTA_PROJECT`, else `quota_project_id` from the ADC file.
-/// Anything missing, unreadable or invalid yields `None`; nothing is ever
-/// reported, so the file's contents never reach an error or a log.
-pub(crate) fn adc_quota_project() -> Option<String> {
-    let env = |name: &str| std::env::var_os(name).map(std::path::PathBuf::from);
-    quota_project_from(std::env::var(QUOTA_PROJECT_ENV).ok().as_deref(), || {
-        let path = adc_file_path(env("GOOGLE_APPLICATION_CREDENTIALS"), default_gcloud_config_dir())?;
-        read_quota_project_id(&path)
-    })
-}
-
-/// The first valid of the explicit `env_value` and the one `from_file`
-/// yields (only consulted when the explicit one is missing or invalid).
-fn quota_project_from(env_value: Option<&str>, from_file: impl FnOnce() -> Option<String>) -> Option<String> {
-    env_value
-        .map(str::trim)
+/// The quota project the user configured explicitly in
+/// `GOOGLE_CLOUD_QUOTA_PROJECT` (trimmed).  Unset, blank or invalid yields
+/// `None` (silently; [`access_secret`] re-validates anyway).  Never inferred
+/// from an ADC file: the token may come from a different provider.
+pub(crate) fn configured_quota_project() -> Option<String> {
+    std::env::var(QUOTA_PROJECT_ENV)
+        .ok()
+        .map(|p| p.trim().to_string())
         .filter(|p| valid_project(p))
-        .map(str::to_string)
-        .or_else(|| from_file().filter(|p| valid_project(p)))
-}
-
-/// The ADC file the token provider reads: `GOOGLE_APPLICATION_CREDENTIALS`,
-/// else the gcloud ADC file in the default gcloud config directory.  Empty
-/// values count as unset.  `CLOUDSDK_CONFIG` is deliberately not consulted:
-/// the token provider ignores it, so the quota project must not come from a
-/// different file than the one that minted the token.
-fn adc_file_path(
-    credentials: Option<std::path::PathBuf>,
-    default_config_dir: Option<std::path::PathBuf>,
-) -> Option<std::path::PathBuf> {
-    let set = |p: Option<std::path::PathBuf>| p.filter(|p| !p.as_os_str().is_empty());
-    set(credentials).or_else(|| set(default_config_dir).map(|d| d.join(ADC_FILE_NAME)))
-}
-
-/// `$HOME/.config/gcloud` (`%APPDATA%\gcloud` on Windows), matching the
-/// token provider's default ADC location.
-fn default_gcloud_config_dir() -> Option<std::path::PathBuf> {
-    #[cfg(windows)]
-    let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
-    #[cfg(not(windows))]
-    let base = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"));
-    base.filter(|b| !b.as_os_str().is_empty()).map(|b| b.join("gcloud"))
-}
-
-/// `quota_project_id` from the JSON file at `path` (at most
-/// [`MAX_ADC_FILE_BYTES`] read), unvalidated; `None` on any failure.
-fn read_quota_project_id(path: &std::path::Path) -> Option<String> {
-    use std::io::Read as _;
-    let mut raw = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(MAX_ADC_FILE_BYTES + 1)
-        .read_to_end(&mut raw)
-        .ok()?;
-    if raw.len() as u64 > MAX_ADC_FILE_BYTES {
-        return None;
-    }
-    quota_project_id_from_json(&raw)
-}
-
-fn quota_project_id_from_json(raw: &[u8]) -> Option<String> {
-    let json: serde_json::Value = serde_json::from_slice(raw).ok()?;
-    json.get("quota_project_id")?.as_str().map(str::to_string)
 }
 
 static FETCHES: AtomicU64 = AtomicU64::new(0);
@@ -661,7 +637,7 @@ pub fn fetch(secret: &SecretRef) -> Result<SecretValue, GsmError> {
                     .await
                     .map_err(|e| classify_token_error(&e.to_string()))
             },
-            adc_quota_project,
+            configured_quota_project,
             &secret,
             AccessOptions::PRODUCTION,
         )
@@ -1285,7 +1261,7 @@ mod tests {
             .and(header("authorization", "Bearer test-token"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "name": "projects/123/secrets/s/versions/3",
-                "payload": {"data": b64(b"hello-secret\n"), "dataCrc32c": "1"}
+                "payload": {"data": b64(b"hello-secret\n"), "dataCrc32c": "4229534915"}
             })))
             .expect(1)
             .mount(&server)
@@ -1415,66 +1391,63 @@ mod tests {
     }
 
     #[test]
-    fn quota_project_discovery_order_and_validation() {
-        let file = || Some("from-file".to_string());
-        assert_eq!(quota_project_from(Some("from-env"), file).as_deref(), Some("from-env"));
-        assert_eq!(
-            quota_project_from(Some(" from-env \n"), file).as_deref(),
-            Some("from-env")
-        );
-        assert_eq!(quota_project_from(None, file).as_deref(), Some("from-file"));
-        assert_eq!(quota_project_from(Some(""), file).as_deref(), Some("from-file"));
-        assert_eq!(
-            quota_project_from(Some("bad value"), file).as_deref(),
-            Some("from-file")
-        );
-        assert_eq!(quota_project_from(None, || Some("bad/value".into())), None);
-        assert_eq!(quota_project_from(None, || None), None);
-        // The file is not consulted when the explicit value is valid.
-        assert_eq!(
-            quota_project_from(Some("from-env"), || unreachable!()).as_deref(),
-            Some("from-env")
-        );
+    fn crc32c_known_vector() {
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        assert_eq!(crc32c(b""), 0);
+    }
+
+    fn body_with_crc(data: &[u8], crc: serde_json::Value) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({"payload": {"data": b64(data), "dataCrc32c": crc}})).unwrap()
     }
 
     #[test]
-    fn adc_file_path_precedence() {
-        use std::path::PathBuf;
-        let p = |s: &str| Some(PathBuf::from(s));
-        let default = || Some(PathBuf::from("/home/.config/gcloud").join(ADC_FILE_NAME));
-        assert_eq!(adc_file_path(p("/k.json"), p("/home/.config/gcloud")), p("/k.json"));
-        assert_eq!(adc_file_path(None, p("/home/.config/gcloud")), default());
-        assert_eq!(adc_file_path(p(""), p("/home/.config/gcloud")), default());
-        assert_eq!(adc_file_path(p(""), p("")), None);
-        assert_eq!(adc_file_path(None, None), None);
+    fn correct_checksum_is_accepted() {
+        let value = format!("secret-{MARKER}");
+        let crc = crc32c(value.as_bytes());
+        for field in [serde_json::json!(crc.to_string()), serde_json::json!(crc)] {
+            let got = decode_access_body(&body_with_crc(value.as_bytes(), field)).unwrap();
+            assert_eq!(got.expose(), value);
+        }
     }
 
     #[test]
-    fn quota_project_id_is_read_from_the_adc_file() {
-        let dir = std::env::temp_dir().join(format!("noetl-gsm-adc-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let write = |name: &str, body: &[u8]| {
-            let path = dir.join(name);
-            std::fs::write(&path, body).unwrap();
-            path
-        };
-        let good = write(
-            "good.json",
-            br#"{"type":"authorized_user","client_secret":"LEAKMARKER","quota_project_id":"qp-1"}"#,
-        );
-        assert_eq!(read_quota_project_id(&good).as_deref(), Some("qp-1"));
-        let none = write("none.json", br#"{"type":"authorized_user"}"#);
-        assert_eq!(read_quota_project_id(&none), None);
-        let not_string = write("num.json", br#"{"quota_project_id": 7}"#);
-        assert_eq!(read_quota_project_id(&not_string), None);
-        let garbage = write("garbage.json", b"not json LEAKMARKER");
-        assert_eq!(read_quota_project_id(&garbage), None);
-        let huge = write("huge.json", &vec![b' '; MAX_ADC_FILE_BYTES as usize + 1]);
-        assert_eq!(read_quota_project_id(&huge), None);
-        assert_eq!(read_quota_project_id(&dir.join("missing.json")), None);
-        assert_eq!(read_quota_project_id(&dir), None);
-        let _ = std::fs::remove_dir_all(&dir);
+    fn mismatched_checksum_is_rejected_without_echoing_the_value() {
+        let value = format!("secret-{MARKER}");
+        let wrong = crc32c(value.as_bytes()).wrapping_add(1);
+        for field in [serde_json::json!(wrong.to_string()), serde_json::json!(wrong)] {
+            let err = decode_access_body(&body_with_crc(value.as_bytes(), field)).unwrap_err();
+            assert_eq!(err, GsmError::ChecksumMismatch);
+            let text = err.to_string();
+            assert!(text.contains("payload checksum mismatch; retry"), "{text}");
+            assert!(!text.contains(MARKER) && !text.contains(&wrong.to_string()), "{text}");
+            assert!(!format!("{err:?}").contains(MARKER));
+        }
+    }
+
+    #[test]
+    fn absent_checksum_is_accepted() {
+        let body = serde_json::to_vec(&serde_json::json!({"payload": {"data": b64(b"legacy")}})).unwrap();
+        assert_eq!(decode_access_body(&body).unwrap().expose(), "legacy");
+    }
+
+    #[test]
+    fn unparseable_checksum_is_malformed() {
+        for field in [serde_json::json!("abc"), serde_json::json!(-1), serde_json::json!(true)] {
+            assert_eq!(
+                decode_access_body(&body_with_crc(b"v", field)).unwrap_err(),
+                GsmError::MalformedResponse
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn checksum_mismatch_over_http() {
+        let e = respond(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "payload": {"data": b64(MARKER.as_bytes()), "dataCrc32c": "1"}
+        })))
+        .await
+        .unwrap_err();
+        assert_eq!(e, GsmError::ChecksumMismatch);
     }
 
     fn gerr(code: u16, status: &str) -> ResponseTemplate {
@@ -1564,8 +1537,8 @@ mod tests {
         let t = e.to_string();
         assert!(
             t.contains("gcloud auth application-default set-quota-project <project>")
-                && t.contains("GOOGLE_CLOUD_QUOTA_PROJECT")
-                && t.contains("sent automatically")
+                && t.contains("GOOGLE_CLOUD_QUOTA_PROJECT=<project>")
+                && t.contains("only from that variable")
                 && t.contains("serviceusage.services.use"),
             "{t}"
         );
