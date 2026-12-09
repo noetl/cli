@@ -33,7 +33,20 @@
 //! the error shows the accepted syntax instead.  Errors never echo a response
 //! body or server message either (error bodies can carry secrets), and every
 //! response body is capped at [`MAX_RESPONSE_BYTES`] while it is read, before
-//! it is classified or decoded.
+//! it is classified or decoded.  For a 403 only `error.status` and the
+//! `error.details[].reason` codes are read, and only compared against a fixed
+//! allowlist to pick a fixed hint (API disabled, quota project, token scope,
+//! missing role); neither they nor any message are ever echoed.
+//!
+//! **Blocking:** a cache miss fetches on a dedicated OS thread with its own
+//! short-lived runtime, and the caller simply joins that thread.  So
+//! [`dereference`] (and `local_credentials::resolve`) block the *calling
+//! thread* until the fetch finishes, bounded by the timeouts (10 s for the
+//! token, 15 s per request, 30 s overall).  This is safe from any context: a
+//! plain thread, a current- or multi-thread runtime task, a `LocalSet`,
+//! `spawn_blocking`, or `block_in_place` + `block_on`.  The known trade-off:
+//! called from an async task, it holds that executor thread for the duration
+//! of the fetch.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -237,8 +250,16 @@ pub enum GsmError {
     AdcTimeout,
     /// 401 / UNAUTHENTICATED.
     Unauthorized,
-    /// 403 / PERMISSION_DENIED.
+    /// 403 / PERMISSION_DENIED (missing role, or a reason not on the allowlist).
     PermissionDenied,
+    /// 403 with reason SERVICE_DISABLED: the Secret Manager API is not enabled.
+    ApiDisabled,
+    /// 403 with reason USER_PROJECT_DENIED: no usable quota project for
+    /// user ADC.
+    QuotaProject,
+    /// 403 with reason ACCESS_TOKEN_SCOPE_INSUFFICIENT: the ADC token lacks
+    /// the cloud-platform scope.
+    TokenScope,
     /// 404 / NOT_FOUND.
     NotFound,
     /// FAILED_PRECONDITION: the version is disabled or destroyed.
@@ -285,6 +306,20 @@ impl fmt::Display for GsmError {
             ),
             GsmError::PermissionDenied => f.write_str(
                 "permission denied (403): grant roles/secretmanager.secretAccessor on the secret (and enable the Secret Manager API on the project)",
+            ),
+            GsmError::ApiDisabled => f.write_str(
+                "permission denied (403): the Secret Manager API is not enabled; enable secretmanager.googleapis.com \
+                 on the project (`gcloud services enable secretmanager.googleapis.com --project <project>`; with user \
+                 credentials this may be the ADC quota project rather than the secret's project)",
+            ),
+            GsmError::QuotaProject => f.write_str(
+                "permission denied (403): the user credentials have no usable quota project; run \
+                 `gcloud auth application-default set-quota-project <project>` (you need \
+                 serviceusage.services.use on that project)",
+            ),
+            GsmError::TokenScope => f.write_str(
+                "permission denied (403): the ADC access token lacks the cloud-platform scope; re-run \
+                 `gcloud auth application-default login`",
             ),
             GsmError::NotFound => f.write_str(
                 "secret or version not found (404); Secret Manager also answers 404 for a missing project or secret you cannot see, so check the name and roles/secretmanager.secretAccessor",
@@ -337,15 +372,35 @@ fn classify_transport(e: &reqwest::Error) -> GsmError {
     }
 }
 
+/// The specific 403 for the first `error.details[].reason` on the fixed
+/// allowlist, else the generic [`GsmError::PermissionDenied`].  Reasons are
+/// only compared, never kept or shown.
+fn classify_forbidden(reasons: &[&str]) -> GsmError {
+    reasons
+        .iter()
+        .find_map(|reason| match *reason {
+            "SERVICE_DISABLED" => Some(GsmError::ApiDisabled),
+            "USER_PROJECT_DENIED" => Some(GsmError::QuotaProject),
+            "ACCESS_TOKEN_SCOPE_INSUFFICIENT" => Some(GsmError::TokenScope),
+            "SECURITY_POLICY_VIOLATED" => Some(GsmError::PermissionDenied),
+            _ => None,
+        })
+        .unwrap_or(GsmError::PermissionDenied)
+}
+
 fn classify_status(code: u16, body: &[u8]) -> GsmError {
-    // Only `error.status` is read, and only compared against known codes.
-    let status = serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v["error"]["status"].as_str().map(str::to_string))
+    // Only `error.status` and `error.details[].reason` are read, and only
+    // compared against known codes; never a message.
+    let json = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+    let error = &json["error"];
+    let status = error["status"].as_str().unwrap_or_default();
+    let reasons: Vec<&str> = error["details"]
+        .as_array()
+        .map(|details| details.iter().filter_map(|d| d["reason"].as_str()).collect())
         .unwrap_or_default();
-    match (code, status.as_str()) {
+    match (code, status) {
         (401, _) | (_, "UNAUTHENTICATED") => GsmError::Unauthorized,
-        (403, _) | (_, "PERMISSION_DENIED") => GsmError::PermissionDenied,
+        (403, _) | (_, "PERMISSION_DENIED") => classify_forbidden(&reasons),
         (404, _) | (_, "NOT_FOUND") => GsmError::NotFound,
         (_, "FAILED_PRECONDITION") => GsmError::VersionUnavailable,
         (429, _) | (500..=599, _) | (_, "RESOURCE_EXHAUSTED") | (_, "UNAVAILABLE") => GsmError::Transient(code),
@@ -455,9 +510,16 @@ where
 /// current-thread runtime, and wait for it.  Works inside or outside a tokio
 /// runtime; blocks the calling thread until the future finishes (bounded by
 /// [`FETCH_TIMEOUT`], plus at most [`RUNTIME_SHUTDOWN_TIMEOUT`] for leftover
-/// background tasks).  On a multi-thread runtime worker the wait goes through
-/// `block_in_place` so the other tasks of that worker keep running.
-fn on_private_runtime<T, F, Fut>(make: F) -> Result<T, GsmError>
+/// background tasks).
+///
+/// The wait is a plain `JoinHandle::join`, whatever the caller's context: no
+/// `block_in_place` (it panics on a current-thread runtime, and inside a
+/// `LocalSet` even when the runtime is multi-threaded), and no runtime-flavour
+/// detection.  The trade-off: when called from an async task the executor
+/// thread is blocked for the duration of the fetch, so other tasks scheduled
+/// on that thread wait too.  The fetch itself never needs the caller's
+/// runtime, so this cannot deadlock.
+pub(crate) fn on_private_runtime<T, F, Fut>(make: F) -> Result<T, GsmError>
 where
     T: Send + 'static,
     F: FnOnce() -> Fut + Send + 'static,
@@ -479,12 +541,7 @@ where
             out
         })
         .map_err(|_| GsmError::Internal)?;
-    let join = move || handle.join();
-    let joined = match tokio::runtime::Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(join),
-        _ => join(),
-    };
-    joined.map_err(|_| GsmError::Internal)?
+    handle.join().map_err(|_| GsmError::Internal)?
 }
 
 static FETCHES: AtomicU64 = AtomicU64::new(0);
@@ -1222,6 +1279,127 @@ mod tests {
             respond(ResponseTemplate::new(418)).await.unwrap_err(),
             GsmError::Status(418)
         );
+    }
+
+    /// A 403 shaped like the real API's: `error.status` plus an ErrorInfo
+    /// detail carrying `reason`, metadata and a message with a marker.
+    fn forbidden(reasons: &[&str]) -> ResponseTemplate {
+        let details: Vec<serde_json::Value> = reasons
+            .iter()
+            .map(|reason| {
+                serde_json::json!({
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": reason,
+                    "domain": "googleapis.com",
+                    "metadata": {"service": "secretmanager.googleapis.com", "consumer": format!("projects/{MARKER}")}
+                })
+            })
+            .collect();
+        ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "error": {
+                "code": 403,
+                "status": "PERMISSION_DENIED",
+                "message": format!("denied {MARKER}"),
+                "details": details
+            }
+        }))
+    }
+
+    const REASONS: [&str; 4] = [
+        "SERVICE_DISABLED",
+        "USER_PROJECT_DENIED",
+        "ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+        "SECURITY_POLICY_VIOLATED",
+    ];
+
+    #[tokio::test]
+    async fn forbidden_reason_service_disabled() {
+        let e = respond(forbidden(&["SERVICE_DISABLED"])).await.unwrap_err();
+        assert_eq!(e, GsmError::ApiDisabled);
+        let t = e.to_string();
+        assert!(
+            t.contains("secretmanager.googleapis.com") && t.contains("gcloud services enable"),
+            "{t}"
+        );
+    }
+
+    #[tokio::test]
+    async fn forbidden_reason_user_project_denied() {
+        let e = respond(forbidden(&["USER_PROJECT_DENIED"])).await.unwrap_err();
+        assert_eq!(e, GsmError::QuotaProject);
+        let t = e.to_string();
+        assert!(
+            t.contains("gcloud auth application-default set-quota-project <project>")
+                && t.contains("serviceusage.services.use"),
+            "{t}"
+        );
+    }
+
+    #[tokio::test]
+    async fn forbidden_reason_token_scope_insufficient() {
+        let e = respond(forbidden(&["ACCESS_TOKEN_SCOPE_INSUFFICIENT"]))
+            .await
+            .unwrap_err();
+        assert_eq!(e, GsmError::TokenScope);
+        let t = e.to_string();
+        assert!(
+            t.contains("cloud-platform") && t.contains("gcloud auth application-default login"),
+            "{t}"
+        );
+    }
+
+    #[tokio::test]
+    async fn forbidden_reason_security_policy_and_others_fall_back_to_role_hint() {
+        for reasons in [
+            vec!["SECURITY_POLICY_VIOLATED"],
+            vec!["IAM_PERMISSION_DENIED"],
+            vec![MARKER],
+            vec![],
+        ] {
+            let e = respond(forbidden(&reasons)).await.unwrap_err();
+            assert_eq!(e, GsmError::PermissionDenied, "{reasons:?}");
+            assert!(e.to_string().contains("roles/secretmanager.secretAccessor"));
+        }
+        // Unknown reasons are skipped; the first allowlisted one decides.
+        assert_eq!(
+            respond(forbidden(&["SOMETHING_ELSE", "USER_PROJECT_DENIED"]))
+                .await
+                .unwrap_err(),
+            GsmError::QuotaProject
+        );
+        // Malformed `details` shapes never break classification.
+        for body in [
+            serde_json::json!({"error": {"status": "PERMISSION_DENIED", "details": "SERVICE_DISABLED"}}),
+            serde_json::json!({"error": {"status": "PERMISSION_DENIED", "details": [{"reason": 7}, "x"]}}),
+            serde_json::json!({"error": {"details": [{"metadata": {"reason": "SERVICE_DISABLED"}}]}}),
+        ] {
+            assert_eq!(
+                respond(ResponseTemplate::new(403).set_body_json(body))
+                    .await
+                    .unwrap_err(),
+                GsmError::PermissionDenied
+            );
+        }
+    }
+
+    /// No 403 error, in any formatting or wrapping, carries the reason codes,
+    /// the server message, or the detail metadata.
+    #[tokio::test]
+    async fn forbidden_errors_never_echo_reasons_or_messages() {
+        let mut cases: Vec<Vec<&str>> = REASONS.iter().map(|r| vec![*r]).collect();
+        cases.push(vec![MARKER]);
+        for reasons in cases {
+            let err = respond(forbidden(&reasons)).await.unwrap_err();
+            let fetcher = move |_: &SecretRef| Err(err.clone());
+            let wrapped = dereference_with("reason-alias", "gsm://reason-redact/s", &fetcher).unwrap_err();
+            for text in [format!("{wrapped}"), format!("{wrapped:#}"), format!("{wrapped:?}")] {
+                assert!(!text.contains(MARKER), "leaked: {text}");
+                for reason in REASONS {
+                    assert!(!text.contains(reason), "reason echoed: {text}");
+                }
+                assert!(!text.contains("consumer") && !text.contains("ErrorInfo"), "{text}");
+            }
+        }
     }
 
     #[tokio::test]

@@ -519,6 +519,109 @@ mod tests {
         });
     }
 
+    // ---- resolve from every runtime context ----
+
+    /// A fetcher that goes through the real private-runtime thread (the part
+    /// that used to call `block_in_place`) and returns a value derived from
+    /// the reference.
+    fn private_runtime_fetcher(
+        r: &crate::gsm_credentials::SecretRef,
+    ) -> Result<crate::gsm_credentials::SecretValue, crate::gsm_credentials::GsmError> {
+        let secret = r.secret().to_string();
+        crate::gsm_credentials::on_private_runtime(move || async move {
+            tokio::task::yield_now().await;
+            Ok(crate::gsm_credentials::SecretValue::new(format!("value-of-{secret}")))
+        })
+    }
+
+    /// Resolve a fresh `gsm://` alias (unique secret, so never a cache hit)
+    /// through [`private_runtime_fetcher`] and check the value.
+    fn resolve_in_context(tag: &str) {
+        let alias = format!("lc-ctx-{tag}");
+        let var = env_var(&alias);
+        std::env::set_var(&var, format!("gsm://lc-ctx-proj/{tag}"));
+        let got = resolve_with(&alias, &private_runtime_fetcher);
+        std::env::remove_var(&var);
+        assert_eq!(got.unwrap(), format!("value-of-{tag}"));
+    }
+
+    fn multi_thread_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn resolve_from_a_plain_thread() {
+        with_store("ctx-plain", |_| resolve_in_context("plain_thread"));
+    }
+
+    #[test]
+    fn resolve_from_a_multi_thread_runtime_task() {
+        with_store("ctx-mt", |_| {
+            multi_thread_runtime()
+                .block_on(async { tokio::spawn(async { resolve_in_context("mt_task") }).await })
+                .unwrap()
+        });
+    }
+
+    #[test]
+    fn resolve_from_a_current_thread_runtime() {
+        with_store("ctx-ct", |_| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async { resolve_in_context("ct_task") })
+        });
+    }
+
+    /// `block_in_place` panics here even though the runtime flavour is
+    /// MultiThread: the regression this guards against.
+    #[test]
+    fn resolve_from_a_local_set_inside_a_multi_thread_runtime() {
+        with_store("ctx-localset", |_| {
+            multi_thread_runtime().block_on(async {
+                tokio::task::LocalSet::new()
+                    .run_until(async {
+                        tokio::task::spawn_local(async { resolve_in_context("localset") })
+                            .await
+                            .unwrap()
+                    })
+                    .await
+            })
+        });
+    }
+
+    #[test]
+    fn resolve_from_spawn_blocking() {
+        with_store("ctx-blocking", |_| {
+            multi_thread_runtime()
+                .block_on(async { tokio::task::spawn_blocking(|| resolve_in_context("spawn_blocking")).await })
+                .unwrap()
+        });
+    }
+
+    /// The local runner's pattern (src/playbook_runner.rs): block_in_place +
+    /// Handle::block_on around the tool dispatch.
+    #[test]
+    fn resolve_from_block_in_place_block_on() {
+        with_store("ctx-bip", |_| {
+            multi_thread_runtime()
+                .block_on(async {
+                    tokio::spawn(async {
+                        tokio::task::block_in_place(|| {
+                            tokio::runtime::Handle::current().block_on(async { resolve_in_context("block_in_place") })
+                        })
+                    })
+                    .await
+                })
+                .unwrap()
+        });
+    }
+
     #[tokio::test]
     async fn google_refresh_exchanges_and_caches() {
         use wiremock::matchers::{body_string_contains, method, path};

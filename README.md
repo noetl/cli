@@ -392,24 +392,49 @@ echo gsm://my-project/api_token | noetl credential set api
   disk or logged. The TTL may be at most `86400` (24 hours); a larger or
   non-numeric value is an error naming the variable, the alias and the
   reference. Expired entries are purged on every cache access, and at most
-  256 entries are kept (oldest evicted first). A cache miss fetches
-  synchronously (timeouts: 10 s to obtain the ADC token, 15 s per request,
-  30 s overall). Requests are HTTPS only, redirects are not followed, and a
-  response body over 1 MiB is rejected while it is read.
+  256 entries are kept (oldest evicted first). Requests are HTTPS only,
+  redirects are not followed, and a response body over 1 MiB is rejected while
+  it is read.
+- **Blocking:** on a cache miss, `resolve()` blocks the calling thread until
+  the fetch finishes (timeouts: 10 s to obtain the ADC token, 15 s per
+  request, 30 s overall). The fetch runs on its own thread and runtime, so
+  this is safe from any context (plain thread, current- or multi-thread
+  runtime, `LocalSet`, `spawn_blocking`, `block_in_place`); the known
+  trade-off is that, called from an async task, it holds that executor thread
+  for the duration of the fetch.
 - **Errors** name the alias and the canonical reference, with a fixed hint
   per failure (no ADC or no token within 10 s, token rejected, permission
   denied, not found, version disabled, transient/retry). They never include
-  the secret, the response body or the server's message. A value that starts
+  the secret, the response body or the server's message.
+- **Troubleshooting 403s:** the hint follows the reason code Secret Manager
+  reports (the code itself is never shown):
+  - *API not enabled*: enable `secretmanager.googleapis.com` on the project
+    (`gcloud services enable secretmanager.googleapis.com --project
+    <project>`). With user credentials this can be the ADC quota project
+    rather than the secret's project.
+  - *No usable quota project* (user ADC): run `gcloud auth
+    application-default set-quota-project <project>`; you need
+    `serviceusage.services.use` on that project.
+  - *Token scope*: the ADC token lacks the `cloud-platform` scope; re-run
+    `gcloud auth application-default login`.
+  - *Anything else*: grant `roles/secretmanager.secretAccessor` on the
+    secret. A value that starts
   with `gsm://` but does not parse is never echoed back (it may be a mistyped
   secret): the error names the alias and the accepted syntax only, both at
   resolve time and in `noetl credential set`.
 - **Known limitation:** the cache is filled after a fetch completes, so
   parallel steps that miss on the same reference at the same time each fetch
   it once (a duplicate read, not a wrong value).
-- **Live test:** with ADC and a secret whose value you know,
-  `NOETL_TEST_GSM_REF=gsm://<project>/<secret> NOETL_TEST_GSM_EXPECT='<value>'
-  cargo test -p noetl-executor --test gsm_live -- --ignored` resolves it, checks
-  the cache, and checks the error for a missing secret.
+- **Live test:** with ADC and a secret whose value you know, it resolves
+  the reference, checks the cache, and checks the error for a missing secret.
+  Type the expected value at a silent prompt so it never appears on the
+  command line or in shell history; the test never prints resolved values:
+
+  ```bash
+  export NOETL_TEST_GSM_REF=gsm://<project>/<secret>
+  read -rs NOETL_TEST_GSM_EXPECT; export NOETL_TEST_GSM_EXPECT
+  cargo test -p noetl-executor --test gsm_live -- --ignored
+  ```
 
 #### Checking playbooks: `noetl dsl validate`
 

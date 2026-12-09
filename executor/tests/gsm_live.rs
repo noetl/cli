@@ -5,10 +5,14 @@
 //! secret whose value you know.  Run it with:
 //!
 //! ```text
-//! NOETL_TEST_GSM_REF=gsm://<project>/<secret> \
-//! NOETL_TEST_GSM_EXPECT='<the secret value>' \
-//!   cargo test -p noetl-executor --test gsm_live -- --ignored --nocapture
+//! export NOETL_TEST_GSM_REF=gsm://<project>/<secret>
+//! read -rs NOETL_TEST_GSM_EXPECT; export NOETL_TEST_GSM_EXPECT   # type the value, not echoed
+//! cargo test -p noetl-executor --test gsm_live -- --ignored
 //! ```
+//!
+//! The expected value is read without echo so it never lands on the command
+//! line or in shell history, and no assertion ever prints a resolved value
+//! (comparisons use `assert!(a == b, "<fixed message>")`, not `assert_eq!`).
 //!
 //! It resolves the reference through `local_credentials::resolve` (as
 //! `NOETL_CREDENTIAL_GSM_LIVE_TEST`), checks the value, checks that a second
@@ -32,7 +36,8 @@ fn required(var: &str) -> String {
              NOETL_TEST_GSM_EXPECT  that secret's value (compared after trimming)\n\
              plus Application Default Credentials (`gcloud auth application-default login`) \
              with roles/secretmanager.secretAccessor on the secret.  Example:\n  \
-             NOETL_TEST_GSM_REF=gsm://<project>/<secret> NOETL_TEST_GSM_EXPECT='...' \
+             export NOETL_TEST_GSM_REF=gsm://<project>/<secret>\n  \
+             read -rs NOETL_TEST_GSM_EXPECT; export NOETL_TEST_GSM_EXPECT\n  \
              cargo test -p noetl-executor --test gsm_live -- --ignored"
             )
         })
@@ -52,15 +57,18 @@ fn resolves_caches_and_reports_missing_secrets() {
     std::env::set_var(ALIAS_VAR, &reference);
     let before = gsm_credentials::fetch_count();
     let first = local_credentials::resolve(ALIAS).unwrap_or_else(|e| panic!("first resolve failed: {e:#}"));
-    assert_eq!(
-        first,
-        expect.trim(),
-        "resolved value differs from NOETL_TEST_GSM_EXPECT"
+    // Never `assert_eq!` on secret values: it would print both.
+    assert!(
+        first == expect.trim(),
+        "resolved value differs from NOETL_TEST_GSM_EXPECT (values not shown)"
     );
     assert_eq!(gsm_credentials::fetch_count(), before + 1, "first resolve must fetch");
 
     let second = local_credentials::resolve(ALIAS).unwrap_or_else(|e| panic!("second resolve failed: {e:#}"));
-    assert_eq!(second, first);
+    assert!(
+        second == first,
+        "cached value differs from the first resolve (values not shown)"
+    );
     assert_eq!(
         gsm_credentials::fetch_count(),
         before + 1,
