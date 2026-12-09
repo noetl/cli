@@ -681,6 +681,8 @@ pub async fn resolve_auth_to_bearer(cfg: &CliAuthConfig) -> Result<String> {
                     .await
                     .map_err(|e| anyhow::anyhow!("failed to get GCP access token: {}", e))?
             };
+            // A minted access token: scrubbed from this run's output.
+            crate::secret_scrubber::register(&token);
             Ok(token)
         }
         other => anyhow::bail!("unsupported auth provider: {}. Supported: gcp, google, adc", other),
@@ -1062,13 +1064,17 @@ fn pg_fields_from_json(alias: &str, obj: &serde_json::Map<String, serde_json::Va
 /// `connection_string:`.
 fn pg_fields_from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<PgConnFields> {
     let get = |k: &str| env(k).filter(|v| !v.trim().is_empty());
+    let password = env("PGPASSWORD").filter(|v| !v.is_empty());
+    if let Some(p) = &password {
+        crate::secret_scrubber::register(p);
+    }
     Ok(PgConnFields {
         host: get("PGHOST"),
         port: get("PGPORT")
             .map(|p| coerce_pg_port(&serde_json::Value::String(p), "`PGPORT`"))
             .transpose()?,
         user: get("PGUSER"),
-        password: env("PGPASSWORD").filter(|v| !v.is_empty()),
+        password,
         database: get("PGDATABASE"),
         sslmode: get("PGSSLMODE"),
     })
@@ -1142,6 +1148,21 @@ fn pg_key_value(f: &PgConnFields, what: &str) -> Result<String> {
 /// [`pg_dsn_connection`], without its text.
 fn is_pg_dsn(s: &str) -> bool {
     pg_url_rest(s).is_some() || s.contains('=')
+}
+
+/// The password of a postgres DSN (`postgres://user:pass@host/db`, or libpq
+/// key=value naming a `password`), for the secret scrubber.  `None` when `s`
+/// is not such a DSN or carries no password.
+pub(crate) fn pg_dsn_password(s: &str) -> Option<zeroize::Zeroizing<String>> {
+    let s = s.trim();
+    if pg_url_rest(s).is_none() && !(s.contains("password") && s.contains('=')) {
+        return None;
+    }
+    let cfg = <tokio_postgres::Config as std::str::FromStr>::from_str(s).ok()?;
+    let password = cfg.get_password()?;
+    std::str::from_utf8(password)
+        .ok()
+        .map(|p| zeroize::Zeroizing::new(p.to_string()))
 }
 
 /// The part after the scheme of a `postgres://` / `postgresql://` URL.
@@ -1686,11 +1707,18 @@ pub fn postgres_tool_config_with(
         database: database.clone(),
         sslmode: None,
     };
+    // Step-level secrets (already rendered): scrubbed from this run's output.
+    if let Some(p) = &explicit.password {
+        crate::secret_scrubber::register(p);
+    }
     let as_objects = postgres_as_objects(as_objects.as_ref())?;
     if let Some(s) = schema {
         postgres_check_schema(s)?;
     }
     let connection_string = connection_string.as_ref().map(|s| s.expose());
+    if let Some(dsn) = connection_string {
+        crate::local_credentials::register_credential_value(dsn);
+    }
     let source = postgres_connection_source(auth.as_deref(), credential.as_deref(), connection_string)?;
     let dsn = match source {
         PgConnSource::Credential { alias, .. } => {
@@ -1700,6 +1728,11 @@ pub fn postgres_tool_config_with(
         PgConnSource::ConnectionString => postgres_connection_string(&explicit, connection_string, None, env)?,
         PgConnSource::FieldsAndEnv => postgres_connection_string(&explicit, None, None, env)?,
     };
+    // The final connection string embeds the password (quoted / merged).
+    if let Some(p) = pg_dsn_password(&dsn) {
+        crate::secret_scrubber::register(&dsn);
+        crate::secret_scrubber::register(&p);
+    }
 
     let mut ctx = to_tools_context(bridge);
     let mut cfg = serde_json::Map::new();
@@ -2592,10 +2625,16 @@ pub async fn start_agent_session(tool: &Tool, bridge: &BridgeContext<'_>) -> Res
     let auth = auth.map(|a| yaml_auth_to_tools(a, "agent")).transpose()?;
 
     let mut ctx = to_tools_context(bridge);
-    if let Some(alias) = auth.as_ref().and_then(|a| a.credential.as_deref()) {
-        // Env var first, then the 600 file; blank values count as unset.
-        let value = crate::local_credentials::resolve(alias)?;
-        ctx.set_secret(alias, value);
+    if let Some(a) = auth.as_ref() {
+        let value = match a.credential.as_deref() {
+            // Env var first, then the 600 file; blank values count as unset.
+            Some(alias) => Some((alias, crate::local_credentials::resolve(alias)?)),
+            None => None,
+        };
+        register_tools_auth(a, value.as_ref().map(|(_, v)| v.as_str()));
+        if let Some((alias, value)) = value {
+            ctx.set_secret(alias, value);
+        }
     }
 
     let mut config = to_tools_config(tool);
@@ -2606,6 +2645,7 @@ pub async fn start_agent_session(tool: &Tool, bridge: &BridgeContext<'_>) -> Res
         let value = crate::local_credentials::resolve(&alias)?;
         ctx.set_secret(&alias, value);
     }
+    register_source_auth(&config.config, &ctx);
     config.auth = auth;
     AgentSession::start(&config, &ctx)
         .await
@@ -2658,13 +2698,52 @@ pub fn mcp_tool_config(tool: &Tool, bridge: &BridgeContext<'_>) -> Result<(ToolC
         Some(block) => Some(yaml_auth_to_tools(block, "mcp")?),
     };
     let mut ctx = to_tools_context(bridge);
-    if let Some(alias) = auth.as_ref().and_then(|a| a.credential.as_deref()) {
-        let value = crate::local_credentials::resolve(alias)?;
-        ctx.set_secret(alias, value);
+    if let Some(a) = auth.as_ref() {
+        let value = match a.credential.as_deref() {
+            Some(alias) => Some((alias, crate::local_credentials::resolve(alias)?)),
+            None => None,
+        };
+        register_tools_auth(a, value.as_ref().map(|(_, v)| v.as_str()));
+        if let Some((alias, value)) = value {
+            ctx.set_secret(alias, value);
+        }
     }
     let mut config = to_tools_config(tool);
     config.auth = auth;
     Ok((config, ctx))
+}
+
+/// Register the secrets of a noetl-tools `auth:` block with the run's
+/// [`crate::secret_scrubber`]: an inline `token` / `password`, and for
+/// `type: basic` the base64 `user:password` pair noetl-tools puts in the
+/// `Basic` header (the password is the resolved credential when one is named,
+/// as in noetl-tools' resolver).  `secret` is the resolved credential value.
+fn register_tools_auth(auth: &ToolsAuthConfig, secret: Option<&str>) {
+    for inline in [auth.token.as_deref(), auth.password.as_deref()].into_iter().flatten() {
+        crate::secret_scrubber::register(inline);
+    }
+    if auth.auth_type == noetl_tools::registry::AuthType::Basic {
+        if let (Some(user), Some(password)) = (auth.username.as_deref(), secret.or(auth.password.as_deref())) {
+            crate::secret_scrubber::register_basic_auth(user, password);
+        }
+    }
+}
+
+/// [`register_tools_auth`] for every `auth:` block of an agent's tool sources
+/// (`mcp_servers:`, `agents:`, `remote:`), with their credentials already
+/// resolved into `ctx`.
+fn register_source_auth(cfg: &serde_json::Value, ctx: &ToolsExecutionContext) {
+    let mut blocks: Vec<&serde_json::Value> = Vec::new();
+    for key in ["mcp_servers", "agents"] {
+        blocks.extend(cfg.get(key).and_then(|v| v.as_array()).into_iter().flatten());
+    }
+    blocks.extend(cfg.get("remote"));
+    for auth in blocks.into_iter().filter_map(|b| b.get("auth")) {
+        if let Ok(a) = serde_json::from_value::<ToolsAuthConfig>(auth.clone()) {
+            let secret = a.credential.as_deref().and_then(|c| ctx.get_secret(c));
+            register_tools_auth(&a, secret);
+        }
+    }
 }
 
 /// Convert a `serde_yaml::Value` to a `serde_json::Value` for the noetl-tools
@@ -5118,6 +5197,48 @@ params: ["{{ tenant_id }}", "{{ fetch.body }}"]
 
     fn no_resolve(_: &str) -> Result<String> {
         panic!("credential resolver called")
+    }
+
+    #[test]
+    fn postgres_secrets_are_registered_with_the_scrubber() {
+        use crate::secret_scrubber::{begin_run, scrub_str, test_lock};
+        let _s = test_lock();
+        let _g = begin_run();
+        // Step `password:` over the PG* environment (PGPASSWORD too).
+        let tool = with_fields(|t| {
+            if let Tool::Postgres { password, user, .. } = t {
+                *password = Some("step-pw-'q".into());
+                *user = Some("app".into());
+            }
+        });
+        let env = |k: &str| (k == "PGPASSWORD").then(|| "env-pgpassword-1".to_string());
+        let dsn = final_dsn(&tool, &env, &no_resolve).unwrap();
+        assert_eq!(scrub_str("x step-pw-'q y"), "x [REDACTED] y");
+        assert_eq!(scrub_str("x env-pgpassword-1 y"), "x [REDACTED] y");
+        // The quoted form inside the final connection string, too.
+        assert!(!scrub_str(&dsn).contains("step-pw"), "{}", scrub_str(&dsn));
+        assert_eq!(scrub_str("user app"), "user app");
+
+        // A step `connection_string:`: the DSN and its password.
+        let tool = pg_tool(vec![], "postgresql://app:cs-pass-55@db.internal/orders");
+        final_dsn(&tool, &panicking_env, &no_resolve).unwrap();
+        assert_eq!(scrub_str("auth cs-pass-55"), "auth [REDACTED]");
+    }
+
+    #[test]
+    fn basic_auth_blocks_register_the_header_pair() {
+        use crate::secret_scrubber::{begin_run, scrub_str, test_lock};
+        use base64::Engine as _;
+        let _s = test_lock();
+        let _g = begin_run();
+        let auth: ToolsAuthConfig = serde_json::from_value(serde_json::json!({
+            "type": "basic", "username": "svc", "credential": "alias"
+        }))
+        .unwrap();
+        register_tools_auth(&auth, Some("basic-secret-pw"));
+        let pair = base64::engine::general_purpose::STANDARD.encode("svc:basic-secret-pw");
+        assert_eq!(scrub_str(&format!("Basic {pair}")), "Basic [REDACTED]");
+        assert_eq!(scrub_str("basic-secret-pw"), "[REDACTED]");
     }
 
     fn panicking_env(k: &str) -> Option<String> {

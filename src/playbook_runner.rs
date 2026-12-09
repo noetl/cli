@@ -13,6 +13,20 @@ use std::sync::{Arc, Mutex};
 use crate::dsl::{self, LocalPlaybook, LocalStepTool};
 use noetl_orchestrate_core::playbook::{NextSpec, Step};
 
+/// `eprintln!` through the run's secret value scrubber
+/// ([`noetl_executor::secret_scrubber`]): every progress / verbose line the
+/// runner prints is a display boundary, so a registered secret in a rendered
+/// URL, a response preview or an error never reaches the terminal.  Outside a
+/// run (no active scope) the line is printed unchanged, without a copy.
+macro_rules! scrubbed_eprintln {
+    ($($arg:tt)*) => {
+        ::std::eprintln!(
+            "{}",
+            noetl_executor::secret_scrubber::scrub_str(&::std::format!($($arg)*))
+        )
+    };
+}
+
 // ---------------------------------------------------------------------------
 // Playbook model (plan issue #6, "one playbook language").
 // ---------------------------------------------------------------------------
@@ -58,7 +72,7 @@ pub(crate) fn surface_findings(
     }
     if !quiet {
         for f in findings {
-            eprintln!("{} {}: {}", WARNING_PREFIX, path.display(), f);
+            scrubbed_eprintln!("{} {}: {}", WARNING_PREFIX, path.display(), f);
         }
     }
     Ok(())
@@ -542,6 +556,19 @@ struct Transition {
     set: Vec<(String, String)>,
 }
 
+/// `outcome` with every registered secret value replaced in its step results,
+/// final result and error (see [`PlaybookRunner::run`]).
+fn scrub_outcome(mut outcome: RunOutcome) -> RunOutcome {
+    use noetl_executor::secret_scrubber::scrub_string;
+    outcome.step_results = std::mem::take(&mut outcome.step_results)
+        .into_iter()
+        .map(|(k, v)| (scrub_string(k), scrub_string(v)))
+        .collect();
+    outcome.final_result = outcome.final_result.map(scrub_string);
+    outcome.error = outcome.error.map(scrub_string);
+    outcome
+}
+
 pub struct PlaybookRunner {
     playbook_path: PathBuf,
     /// Workload overrides (`--set`, a sub-playbook's `input`, an agent tool
@@ -700,12 +727,52 @@ impl PlaybookRunner {
     fn print_executor_warnings(&self, warnings: &[String]) {
         if !self.quiet {
             for warning in warnings {
-                eprintln!("Warning: {}", warning);
+                scrubbed_eprintln!("Warning: {}", warning);
             }
         }
     }
 
+    /// Run the playbook.
+    ///
+    /// Opens a secret-scrubbing scope ([`noetl_executor::secret_scrubber`])
+    /// for the run: every secret resolved or minted while it runs is
+    /// registered, and before anything leaves this call the outcome (step
+    /// results, final result) and the error (its whole cause chain) have every
+    /// registered value replaced by `[REDACTED]`.  The `--json` envelope is
+    /// printed from the scrubbed outcome.  Data handed from step to step inside
+    /// the run is not scrubbed.
     pub fn run(&self) -> Result<RunOutcome> {
+        let _scrub = noetl_executor::secret_scrubber::begin_run();
+        let outcome = match self.run_unscrubbed() {
+            Ok(outcome) => scrub_outcome(outcome),
+            Err(e) => return Err(noetl_executor::secret_scrubber::scrub_error(e)),
+        };
+        if self.emit_json {
+            // Pretty-printed for human readability when piped through `jq`;
+            // structurally identical to compact form. stdout is reserved
+            // for this single envelope so the caller's `>` redirect captures
+            // exactly the JSON.
+            match serde_json::to_string_pretty(&outcome) {
+                Ok(json) => println!("{}", json),
+                Err(e) => {
+                    // Should never happen for our struct; fall back to
+                    // a minimal error envelope so callers always see JSON.
+                    scrubbed_eprintln!("Failed to serialise RunOutcome: {}", e);
+                    println!(
+                        r#"{{"status":"error","error":"failed to serialise RunOutcome: {}"}}"#,
+                        e
+                    );
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// The run itself, without the scrubbing scope or the `--json` envelope.
+    /// A sub-playbook (`kind: playbook`, an agent's playbook tool) runs
+    /// through this inside its parent's scope: its outcome is in-memory data
+    /// for the parent's next step, not output, so it is not scrubbed.
+    pub(crate) fn run_unscrubbed(&self) -> Result<RunOutcome> {
         // RFC3339 UTC timestamp for the outcome envelope. Manual format
         // because chrono's `to_rfc3339_opts` is overkill for one line.
         let started_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -724,14 +791,14 @@ impl PlaybookRunner {
 
         let name = playbook.core.name().to_string();
         if !self.quiet {
-            eprintln!("📋 Running playbook: {}", name);
-            eprintln!("   API Version: {}", playbook.core.api_version);
+            scrubbed_eprintln!("📋 Running playbook: {}", name);
+            scrubbed_eprintln!("   API Version: {}", playbook.core.api_version);
         }
 
         if let Some(executor) = &playbook.executor {
             if self.chatty() {
-                eprintln!("   Executor Profile: {}", executor.profile);
-                eprintln!("   Executor Version: {}", executor.version);
+                scrubbed_eprintln!("   Executor Profile: {}", executor.profile);
+                scrubbed_eprintln!("   Executor Version: {}", executor.version);
             }
         }
 
@@ -778,7 +845,7 @@ impl PlaybookRunner {
             .unwrap_or_else(|| "start".to_string());
 
         if self.target.is_some() && !self.quiet {
-            eprintln!("🎯 Target: {}", starting_step);
+            scrubbed_eprintln!("🎯 Target: {}", starting_step);
         }
 
         // Track final_step for post-quiescence execution
@@ -796,18 +863,18 @@ impl PlaybookRunner {
                 || context.executed_steps.contains(final_step_name);
             if already_ran {
                 if self.chatty() {
-                    eprintln!("\n📍 Final step '{final_step_name}' already ran; not running it again");
+                    scrubbed_eprintln!("\n📍 Final step '{final_step_name}' already ran; not running it again");
                 }
             } else {
                 if self.chatty() {
-                    eprintln!("\n📍 Running final step: {}", final_step_name);
+                    scrubbed_eprintln!("\n📍 Running final step: {}", final_step_name);
                 }
                 self.execute_step(&playbook, final_step_name, &mut context)?;
             }
         }
 
         if self.chatty() {
-            eprintln!("✅ Playbook execution completed successfully");
+            scrubbed_eprintln!("✅ Playbook execution completed successfully");
         }
 
         // Build the structured outcome from the execution context.
@@ -841,25 +908,6 @@ impl PlaybookRunner {
             final_result,
             error: None,
         };
-
-        if self.emit_json {
-            // Pretty-printed for human readability when piped through `jq`;
-            // structurally identical to compact form. stdout is reserved
-            // for this single envelope so the caller's `>` redirect captures
-            // exactly the JSON.
-            match serde_json::to_string_pretty(&outcome) {
-                Ok(json) => println!("{}", json),
-                Err(e) => {
-                    // Should never happen for our struct; fall back to
-                    // a minimal error envelope so callers always see JSON.
-                    eprintln!("Failed to serialise RunOutcome: {}", e);
-                    println!(
-                        r#"{{"status":"error","error":"failed to serialise RunOutcome: {}"}}"#,
-                        e
-                    );
-                }
-            }
-        }
 
         Ok(outcome)
     }
@@ -899,7 +947,7 @@ impl PlaybookRunner {
                 true
             } else if st.done.contains(step) {
                 if self.verbose && !self.quiet {
-                    eprintln!("  join '{step}' already ran, skipping the arrival from '{producer}'");
+                    scrubbed_eprintln!("  join '{step}' already ran, skipping the arrival from '{producer}'");
                 }
                 false
             } else if let Some(queue) = st.queue.as_mut() {
@@ -984,9 +1032,10 @@ impl PlaybookRunner {
 
             if !is_enabled {
                 if self.chatty() {
-                    eprintln!(
+                    scrubbed_eprintln!(
                         "\n⏭️  Step '{}' skipped (when guard: {}); following its next",
-                        step_name, when_guard
+                        step_name,
+                        when_guard
                     );
                 }
                 // Server semantics (orchestrate-core `orchestrator.rs`, the
@@ -1017,9 +1066,9 @@ impl PlaybookRunner {
         // caller took the outcome as a value and wants stderr silent too.  The
         // per-step banner has to honour that like every other progress print.
         if !self.quiet {
-            eprintln!("\n🔹 Step: {}", step_name);
+            scrubbed_eprintln!("\n🔹 Step: {}", step_name);
             if let Some(desc) = &step.desc {
-                eprintln!("   Description: {}", desc);
+                scrubbed_eprintln!("   Description: {}", desc);
             }
         }
 
@@ -1085,7 +1134,7 @@ impl PlaybookRunner {
             let transitions = self.evaluate_next(step, context, true)?;
             if transitions.len() > 1 && self.chatty() {
                 let names: Vec<&str> = transitions.iter().map(|t| t.step.as_str()).collect();
-                eprintln!("   ⚡ Fan-out to {} steps: {:?}", names.len(), names);
+                scrubbed_eprintln!("   ⚡ Fan-out to {} steps: {:?}", names.len(), names);
             }
             // Every arc's `set` was rendered against this step's context
             // before the first branch runs.
@@ -1218,7 +1267,7 @@ impl PlaybookRunner {
         let items = self.loop_items(&step.step, in_expr, context)?;
         let total = items.len();
         if self.chatty() {
-            eprintln!("   🔁 Loop over {} item(s) as `{}`", total, lp.iterator);
+            scrubbed_eprintln!("   🔁 Loop over {} item(s) as `{}`", total, lp.iterator);
         }
         let mut results = Vec::with_capacity(total);
         for (index, item) in items.iter().enumerate() {
@@ -1336,7 +1385,7 @@ impl PlaybookRunner {
                 format!("'{}'", task.label)
             };
             if self.chatty() {
-                eprintln!("   ▸ task {shown}");
+                scrubbed_eprintln!("   ▸ task {shown}");
             }
             let in_task = |e: anyhow::Error| e.context(format!("step '{step_name}': pipeline task {shown}"));
             // The task's own scope: its `input:` keys, gone after the task.
@@ -1532,7 +1581,7 @@ impl PlaybookRunner {
         let mut first = |target: &str| {
             let new = seen.insert(target.to_string());
             if !new && chatty {
-                eprintln!("   ⏭️  Route to {target} already taken in this step's transitions; dropped");
+                scrubbed_eprintln!("   ⏭️  Route to {target} already taken in this step's transitions; dropped");
             }
             new
         };
@@ -1601,7 +1650,7 @@ impl PlaybookRunner {
             }
         }
         if out.is_empty() && step.next.is_some() && self.chatty() {
-            eprintln!("   ⏹️  Branch terminated (no matching transition)");
+            scrubbed_eprintln!("   ⏹️  Branch terminated (no matching transition)");
         }
         Ok(out)
     }
@@ -1619,9 +1668,9 @@ impl PlaybookRunner {
         };
         if self.chatty() {
             match (fires, when) {
-                (true, Some(c)) => eprintln!("   ✓ Route matched: {} ({})", target, c),
-                (true, None) => eprintln!("   ✓ Route: {} (default)", target),
-                (false, Some(c)) => eprintln!("   ✗ Route skipped: {} ({})", target, c),
+                (true, Some(c)) => scrubbed_eprintln!("   ✓ Route matched: {} ({})", target, c),
+                (true, None) => scrubbed_eprintln!("   ✓ Route: {} (default)", target),
+                (false, Some(c)) => scrubbed_eprintln!("   ✗ Route skipped: {} ({})", target, c),
                 (false, None) => {}
             }
         }
@@ -1640,7 +1689,7 @@ impl PlaybookRunner {
     ) -> Result<bool> {
         let mut case_matched = false;
         if self.chatty() {
-            eprintln!("   Evaluating {} case conditions...", cases.len());
+            scrubbed_eprintln!("   Evaluating {} case conditions...", cases.len());
         }
         for case in cases {
             let (condition_result, condition_display) = match &case.when {
@@ -1658,13 +1707,13 @@ impl PlaybookRunner {
             };
 
             if self.chatty() && !condition_result {
-                eprintln!("   ✗ {}", condition_display);
+                scrubbed_eprintln!("   ✗ {}", condition_display);
             }
 
             if condition_result {
                 case_matched = true;
                 if self.chatty() {
-                    eprintln!("   ✓ Condition matched: {}", condition_display);
+                    scrubbed_eprintln!("   ✓ Condition matched: {}", condition_display);
                 }
 
                 // Route the matched case.  The shape was checked when the
@@ -1691,7 +1740,7 @@ impl PlaybookRunner {
                 // before, later cases are not evaluated.
                 case_matched = true;
                 if self.chatty() {
-                    eprintln!("   ✗ Condition not matched, executing else branch");
+                    scrubbed_eprintln!("   ✗ Condition not matched, executing else branch");
                 }
                 self.execute_case_routes(playbook, else_steps, context, NextMode::Exclusive)?;
                 break;
@@ -1881,7 +1930,7 @@ impl PlaybookRunner {
                 let rendered_url = self.render_template(url, context)?;
 
                 if self.chatty() {
-                    eprintln!("   HTTP {} {}", method, rendered_url);
+                    scrubbed_eprintln!("   HTTP {} {}", method, rendered_url);
                 }
 
                 // Keys are rendered too, as by the server's command builder
@@ -1949,7 +1998,7 @@ impl PlaybookRunner {
                         } else {
                             r.clone()
                         };
-                        eprintln!("   Response: {}", preview);
+                        scrubbed_eprintln!("   Response: {}", preview);
                     }
                 }
                 Ok(outcome.result)
@@ -1979,7 +2028,7 @@ impl PlaybookRunner {
                 let playbook_path = self.resolve_playbook_path(&rendered_path)?;
 
                 if self.chatty() {
-                    eprintln!("   Executing sub-playbook: {}", playbook_path.display());
+                    scrubbed_eprintln!("   Executing sub-playbook: {}", playbook_path.display());
                 }
 
                 // The input is the child's workload overrides; the child
@@ -1999,11 +2048,11 @@ impl PlaybookRunner {
                     .with_verbose(self.verbose)
                     .with_quiet(self.quiet)
                     .with_strict(self.strict);
-                let sub_outcome = sub_runner.run()?;
+                let sub_outcome = sub_runner.run_unscrubbed()?;
 
                 if !*return_result {
                     if result_step.is_some() && !self.quiet {
-                        eprintln!("   ⚠️  `result_step` is ignored without `return_result: true`");
+                        scrubbed_eprintln!("   ⚠️  `result_step` is ignored without `return_result: true`");
                     }
                     return Ok(None);
                 }
@@ -2036,7 +2085,7 @@ impl PlaybookRunner {
                 let db_path = self.resolve_duckdb_path(&rendered_db)?;
 
                 if self.chatty() {
-                    eprintln!("   DuckDB: {}", db_path.display());
+                    scrubbed_eprintln!("   DuckDB: {}", db_path.display());
                 }
 
                 // `command:` (canonical) or `query:` (alias), exactly one:
@@ -2159,7 +2208,7 @@ impl PlaybookRunner {
                     rendered_connection_string.as_ref().map(|s| s.expose()),
                 )?;
                 if self.chatty() {
-                    eprintln!("   Postgres: {}", source);
+                    scrubbed_eprintln!("   Postgres: {}", source);
                 }
                 let rendered_tool = Tool::Postgres {
                     command: Some(rendered_query),
@@ -2212,7 +2261,7 @@ impl PlaybookRunner {
                 // executor-crate-architecture wiki page for the
                 // architectural rationale.
                 if self.chatty() {
-                    eprintln!("   Auth: provider={}", provider);
+                    scrubbed_eprintln!("   Auth: provider={}", provider);
                 }
 
                 let rendered_project = match project {
@@ -2267,7 +2316,7 @@ impl PlaybookRunner {
                         let file_path = self.resolve_sink_path(&rendered_path)?;
 
                         if self.chatty() {
-                            eprintln!("   Sink to file: {}", file_path.display());
+                            scrubbed_eprintln!("   Sink to file: {}", file_path.display());
                         }
 
                         // Create parent directories if needed
@@ -2283,7 +2332,7 @@ impl PlaybookRunner {
                         let db_path = self.resolve_duckdb_path(&rendered_db)?;
 
                         if self.chatty() {
-                            eprintln!("   Sink to DuckDB: {} -> {}", db_path.display(), rendered_table);
+                            scrubbed_eprintln!("   Sink to DuckDB: {} -> {}", db_path.display(), rendered_table);
                         }
 
                         self.sink_to_duckdb(&db_path, &rendered_table, &data)?;
@@ -2295,7 +2344,7 @@ impl PlaybookRunner {
                         let gcs_uri = format!("gs://{}/{}", rendered_bucket, rendered_path);
 
                         if self.chatty() {
-                            eprintln!("   Sink to GCS: {}", gcs_uri);
+                            scrubbed_eprintln!("   Sink to GCS: {}", gcs_uri);
                         }
 
                         // R-3, noetl/ai-meta#31: replaced `gsutil cp` subprocess
@@ -2324,7 +2373,7 @@ impl PlaybookRunner {
                 let rendered_code = self.render_template(code, context)?;
 
                 if self.chatty() {
-                    eprintln!("   🦀 Executing Rhai script");
+                    scrubbed_eprintln!("   🦀 Executing Rhai script");
                 }
 
                 // R-1.1 PR-2c-3: dispatch through the noetl-tools
@@ -2420,7 +2469,7 @@ impl PlaybookRunner {
                 };
 
                 if self.chatty() {
-                    eprintln!("   ☁️  Executing provider action: {}", action);
+                    scrubbed_eprintln!("   ☁️  Executing provider action: {}", action);
                 }
 
                 let rendered_tool = Tool::Provider {
@@ -2463,6 +2512,8 @@ impl PlaybookRunner {
                 // run writes nothing).
                 if let (Some(out), Some(data_str)) = (&self.facts_out, outcome.result.as_ref()) {
                     if let Ok(data) = serde_json::from_str::<serde_json::Value>(data_str) {
+                        // A runtime-persisted file: scrubbed by value too.
+                        let data = noetl_executor::secret_scrubber::scrub_json(&data);
                         crate::provider_cli::append_applied_fact(out, &data)?;
                     }
                 }
@@ -2577,7 +2628,7 @@ impl PlaybookRunner {
                 })?;
 
                 if self.chatty() {
-                    eprintln!(
+                    scrubbed_eprintln!(
                         "   🤖 Agent: {} ({} tools)",
                         session.config().model,
                         session.config().tools.len()
@@ -2592,7 +2643,7 @@ impl PlaybookRunner {
                     match turn {
                         noetl_tools::tools::AgentTurn::Final(value) => {
                             if self.chatty() {
-                                eprintln!("   Agent finished after {} turn(s)", session.turns());
+                                scrubbed_eprintln!("   Agent finished after {} turn(s)", session.turns());
                             }
                             return Ok(Some(serde_json::to_string(&value)?));
                         }
@@ -2648,7 +2699,7 @@ impl PlaybookRunner {
                     protocol_version: opt(protocol_version)?,
                 };
                 if self.chatty() {
-                    eprintln!(
+                    scrubbed_eprintln!(
                         "   🔌 MCP {} {}",
                         match &rendered_tool {
                             Tool::Mcp { method, .. } => method.as_deref().unwrap_or("tools/call"),
@@ -2751,7 +2802,7 @@ impl PlaybookRunner {
         }
 
         if self.chatty() {
-            eprintln!("   🔧 Agent tool `{}` → {}", call.name, playbook_path.display());
+            scrubbed_eprintln!("   🔧 Agent tool `{}` → {}", call.name, playbook_path.display());
         }
 
         let sub_runner = PlaybookRunner::new(playbook_path)
@@ -2760,7 +2811,7 @@ impl PlaybookRunner {
             .with_verbose(self.verbose)
             .with_quiet(self.quiet)
             .with_strict(self.strict);
-        match sub_runner.run() {
+        match sub_runner.run_unscrubbed() {
             Ok(outcome) if outcome.status == "ok" => noetl_tools::tools::AgentToolOutput {
                 tool_use_id: call.id.clone(),
                 content: outcome

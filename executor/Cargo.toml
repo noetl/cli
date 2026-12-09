@@ -1,5 +1,17 @@
 [package]
 name = "noetl-executor"
+# 0.21.0 — run-level secret VALUE scrubber (additive: a new public module, a
+# 0.x MINOR).  New `secret_scrubber`: a process-wide registry of the secret
+# values resolved or minted during the active runs (`begin_run()` -> RAII
+# `RunGuard`; cleared and zeroized when the last guard drops), with derived
+# forms (JSON-escaped, percent-encoded, base64, basic-auth `user:password`),
+# longest-first replacement by `[REDACTED]`, and `scrub_str` / `scrub_json` /
+# `scrub_error`.  Registration points: `local_credentials::resolve` (every
+# returned value, plus sensitive-key leaves of JSON credentials and DSN
+# passwords), `google_access_token`, `tools_bridge::resolve_auth_to_bearer`,
+# `resolve_http_auth_header`, postgres connection strings / `password:` /
+# `PGPASSWORD`, agent / mcp basic auth.  Adds `zeroize` (already in the
+# dependency tree at 1.9.2).
 # 0.20.1 — `gsm://` credential references (additive, a PATCH).  A local
 # credential value (env `NOETL_CREDENTIAL_<ALIAS>` or the credentials file)
 # that starts with `gsm://` names a Google Secret Manager secret version
@@ -178,7 +190,7 @@ name = "noetl-executor"
 # replaces _prev/_results injection with explicit set:/input: forward-
 # only data binding.  Bumped from noetl-tools "2.21" → "3" so both the
 # CLI and noetl-worker resolve to the same major version.
-version = "0.20.1"
+version = "0.21.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
@@ -269,6 +281,9 @@ base64 = "0.22"
 # dependency tree through noetl-tools; no default features, so it changes no
 # feature set.
 tokio-postgres = { version = "0.7.19", default-features = false }
+# Wipes the secret scrubber's stored values on drop (`secret_scrubber`).
+# Already in the dependency tree at this version.
+zeroize = "1.9.2"
 
 [features]
 # Derive JsonSchema on the tool types.

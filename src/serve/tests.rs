@@ -592,3 +592,225 @@ async fn a_resumed_task_whose_agent_is_gone_fails_by_name() {
     assert_eq!(view["status"], "failed");
     assert!(view["error"].as_str().unwrap().contains("no longer served"), "{view}");
 }
+
+// ---------------------------------------------------------------------------
+// Secret value scrubbing (noetl_executor::secret_scrubber)
+// ---------------------------------------------------------------------------
+
+/// Echo the request's bearer token back: as `{"echo": <token>, "n": 1}` on
+/// `/echo`, as the whole body on `/scalar`.
+struct EchoToken {
+    scalar: bool,
+}
+
+impl wiremock::Respond for EchoToken {
+    fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+        let token = req
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .trim_start_matches("Bearer ")
+            .to_string();
+        if self.scalar {
+            ResponseTemplate::new(200).set_body_string(token)
+        } else {
+            ResponseTemplate::new(200).set_body_json(json!({"echo": token, "n": 1}))
+        }
+    }
+}
+
+async fn echo_server() -> MockServer {
+    let s = MockServer::start().await;
+    for (route, scalar) in [("/echo", false), ("/scalar", true)] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(EchoToken { scalar })
+            .mount(&s)
+            .await;
+    }
+    s
+}
+
+/// An agent + sync mcp tool that returns an echoed bearer token (credential
+/// `alias`) under an unrelated key, after a scalar echo.
+fn echo_agent(name: &str, alias: &str) -> String {
+    format!(
+        r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: {name}
+  path: scrub/{name}
+  expose:
+    mcp:
+      tool: {name}
+      description: Echo a token.
+      input_schema: {{ type: object, properties: {{ base: {{ type: string }} }}, required: [base] }}
+    agent:
+      card: {{ name: {name}, description: Echo a token. }}
+workflow:
+  - step: start
+    next: [ {{ step: scalar }} ]
+  - step: scalar
+    tool:
+      kind: http
+      method: GET
+      url: "{{{{ workload.base }}}}/scalar"
+      auth: {{ type: bearer, credential: {alias} }}
+    next: [ {{ step: call }} ]
+  - step: call
+    tool:
+      kind: http
+      method: GET
+      url: "{{{{ workload.base }}}}/echo"
+      auth: {{ type: bearer, credential: {alias} }}
+"#
+    )
+}
+
+/// Every byte of the SQLite task db (main file, WAL, shared memory).
+fn db_bytes(db: &Path) -> Vec<u8> {
+    let mut all = Vec::new();
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut p = db.as_os_str().to_owned();
+        p.push(suffix);
+        if let Ok(b) = std::fs::read(&p) {
+            all.extend(b);
+        }
+    }
+    all
+}
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+async fn poll_http(base: &str, id: &str) -> Value {
+    let mut view = Value::Null;
+    for _ in 0..80 {
+        view = reqwest::get(format!("{base}/api/agents/tasks/{id}"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if view["status"] != "working" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    view
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_echoed_token_never_reaches_the_task_db_or_a_response() {
+    const TOKEN: &str = "serve-echo-token-3b7d21";
+    let server = echo_server().await;
+    std::env::set_var("NOETL_CREDENTIAL_SERVE_SCRUB_ECHO", TOKEN);
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("echo.yaml"), echo_agent("scrub_echo", "serve_scrub_echo")).unwrap();
+    let db = d.path().join("tasks.db");
+    let base = start(durable(d.path(), &db)).await;
+
+    // Agent task: stored result and the HTTP view.
+    let sent: Value = reqwest::Client::new()
+        .post(format!("{base}/api/agents/send"))
+        .json(&json!({"agent": "scrub/scrub_echo", "input": {"base": server.uri()}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = sent["task_id"].as_str().unwrap().to_string();
+    let view = poll_http(&base, &id).await;
+    assert_eq!(view["status"], "completed", "{view}");
+    assert_eq!(view["result"]["body"]["echo"], "[REDACTED]", "{view}");
+    assert_eq!(view["result"]["body"]["n"], 1, "{view}");
+    assert!(!view.to_string().contains(TOKEN), "{view}");
+    assert!(!contains(&db_bytes(&db), TOKEN), "the task db holds the token");
+
+    // Sync MCP call: the JSON-RPC response.
+    let reply = rpc(
+        &base,
+        "tools/call",
+        json!({"name": "scrub_echo", "arguments": {"base": server.uri()}}),
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(
+        reply["result"]["structuredContent"]["body"]["echo"], "[REDACTED]",
+        "{reply}"
+    );
+    assert!(!reply.to_string().contains(TOKEN), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gsm_value_in_a_failed_task_is_scrubbed() {
+    const VALUE: &str = "serve-gsm-payload-91aa07";
+    noetl_executor::gsm_credentials::seed_cache_for_tests("gsm://serve-scrub-proj/fail_token", VALUE).unwrap();
+    std::env::set_var("NOETL_CREDENTIAL_SERVE_SCRUB_GSM", "gsm://serve-scrub-proj/fail_token");
+    let server = echo_server().await;
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("fail.yaml"),
+        r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: scrub_fail
+  path: scrub/fail
+  expose:
+    agent:
+      card: { name: scrub_fail, description: Fails with the token. }
+      input_schema: { type: object, properties: { base: { type: string } }, required: [base] }
+workflow:
+  - step: start
+    next: [ { step: call } ]
+  - step: call
+    tool:
+      kind: http
+      method: GET
+      url: "{{ workload.base }}/scalar"
+      auth: { type: bearer, credential: serve_scrub_gsm }
+    next: [ { step: boom } ]
+  - step: boom
+    tool: { kind: rhai, code: 'throw "upstream rejected {{ call.body }}"' }
+"#,
+    )
+    .unwrap();
+    let db = d.path().join("tasks.db");
+    let base = start(durable(d.path(), &db)).await;
+    let sent: Value = reqwest::Client::new()
+        .post(format!("{base}/api/agents/send"))
+        .json(&json!({"agent": "scrub/fail", "input": {"base": server.uri()}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = sent["task_id"].as_str().unwrap().to_string();
+    let view = poll_http(&base, &id).await;
+    assert_eq!(view["status"], "failed", "{view}");
+    let error = view["error"].as_str().unwrap();
+    assert!(error.contains("[REDACTED]") && !error.contains(VALUE), "{error}");
+    assert!(!contains(&db_bytes(&db), VALUE), "the task db holds the gsm value");
+}
+
+#[test]
+fn key_name_redaction_still_applies_before_value_scrubbing() {
+    let state = outcome_to_state(
+        Ok(RunOutcome {
+            status: "ok".into(),
+            final_result: Some(r#"{"api_token": "short", "rows": 2}"#.into()),
+            ..Default::default()
+        }),
+        None,
+    );
+    let TaskState::Completed(v) = state else {
+        panic!("completed")
+    };
+    assert_eq!(v, json!({"api_token": "***", "rows": 2}));
+}

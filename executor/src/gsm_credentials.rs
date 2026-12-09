@@ -782,6 +782,22 @@ pub(crate) fn dereference_in(
     Ok(out)
 }
 
+/// Tests only (other crates cannot inject a fetcher): put `value` in the
+/// process-wide cache for `reference` with the configured TTL, so a run that
+/// resolves a credential holding `reference` gets `value` without a fetch.
+#[doc(hidden)]
+pub fn seed_cache_for_tests(reference: &str, value: &str) -> Result<()> {
+    let secret = parse_reference(reference)?;
+    let ttl = cache_ttl_from(std::env::var(CACHE_TTL_ENV).ok().as_deref())?;
+    lock(global_cache()).put(
+        &secret.canonical(),
+        SecretValue::new(value.to_string()),
+        Instant::now(),
+        ttl,
+    );
+    Ok(())
+}
+
 fn lock(cache: &Mutex<Cache>) -> std::sync::MutexGuard<'_, Cache> {
     cache.lock().unwrap_or_else(|e| e.into_inner())
 }

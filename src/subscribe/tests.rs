@@ -305,3 +305,114 @@ async fn outage_buffers_to_local_disk_then_replays_in_order_on_recovery() {
 async fn futures_pending() {
     std::future::pending::<()>().await
 }
+
+// ---------------------------------------------------------------------------
+// Secret value scrubbing (noetl_executor::secret_scrubber)
+// ---------------------------------------------------------------------------
+
+/// A real in-process dispatch whose run fails with a resolved credential in
+/// its error: the `DispatchResult` error is scrubbed inside the message's
+/// scope, so the event trail written from it never holds the value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_dispatch_error_and_its_events_are_scrubbed() {
+    use super::dispatch::LocalDispatcher;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const TOKEN: &str = "subscribe-bearer-token-6ce0aa";
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(TOKEN))
+        .mount(&server)
+        .await;
+    std::env::set_var("NOETL_CREDENTIAL_SUBSCRIBE_SCRUB", TOKEN);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("fail.yaml"),
+        r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: subscribe_scrub }
+workflow:
+  - step: start
+    next: [ { step: call } ]
+  - step: call
+    tool:
+      kind: http
+      method: GET
+      url: "{{ workload.base }}/token"
+      auth: { type: bearer, credential: subscribe_scrub }
+    next: [ { step: boom } ]
+  - step: boom
+    tool: { kind: rhai, code: 'throw "rejected {{ call.body }}"' }
+"#,
+    )
+    .unwrap();
+    let dispatcher = LocalDispatcher::new(dir.path().to_path_buf(), false, Arc::new(LocalIdGen::new()));
+    let result = dispatcher
+        .dispatch(
+            "fail.yaml",
+            None,
+            &msg("m-1", serde_json::json!({ "base": server.uri() })),
+            &DispatchPlan::default(),
+            "message.json",
+            "subs/scrub",
+            "nats",
+        )
+        .await
+        .unwrap();
+    assert!(!result.ok());
+    let error = result.error.clone().unwrap();
+    assert!(error.contains("[REDACTED]") && !error.contains(TOKEN), "{error}");
+
+    // The trail records what the runtime emits from that result.
+    let trail = dir.path().join("trail.jsonl");
+    let sink = FileEventSink::create(&trail, false).unwrap();
+    sink.emit(ExecutorEvent {
+        execution_id: result.execution_id,
+        event_type: "playbook.failed".into(),
+        step: "ingress".into(),
+        status: "FAILED".into(),
+        created_at: chrono::Utc::now(),
+        context: serde_json::json!({ "error": result.error }),
+        event_id: None,
+        worker_id: Some("cli-local".into()),
+        meta: None,
+    })
+    .await
+    .unwrap();
+    let body = std::fs::read_to_string(&trail).unwrap();
+    assert!(body.contains("[REDACTED]") && !body.contains(TOKEN), "{body}");
+}
+
+/// The JSONL sink scrubs every line it writes while a run's scope is open,
+/// whatever field the value sits in.
+#[tokio::test]
+async fn the_file_event_sink_scrubs_registered_values() {
+    const TOKEN: &str = "sink-registered-token-11f2";
+    let dir = tempfile::tempdir().unwrap();
+    let trail = dir.path().join("trail.jsonl");
+    let sink = FileEventSink::create(&trail, false).unwrap();
+    {
+        let _g = noetl_executor::secret_scrubber::begin_run();
+        noetl_executor::secret_scrubber::register(TOKEN);
+        sink.emit(ExecutorEvent {
+            execution_id: 1,
+            event_type: "subscription.message.received".into(),
+            step: TOKEN.into(),
+            status: "OK".into(),
+            created_at: chrono::Utc::now(),
+            context: serde_json::json!({ "echo": TOKEN, TOKEN: [TOKEN] }),
+            event_id: None,
+            worker_id: None,
+            meta: None,
+        })
+        .await
+        .unwrap();
+    }
+    let body = std::fs::read_to_string(&trail).unwrap();
+    assert!(!body.contains(TOKEN), "{body}");
+    let event: ExecutorEvent = serde_json::from_str(body.trim()).expect("still one valid JSON line");
+    assert_eq!(event.step, "[REDACTED]");
+    assert_eq!(event.context["echo"], "[REDACTED]");
+}

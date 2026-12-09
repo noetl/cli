@@ -2929,7 +2929,12 @@ where
     match runtime.block_on(dispatch(cli)) {
         Ok(()) => 0,
         Err(err) => {
-            eprintln!("Error: {:?}", err);
+            // Errors from a run are already scrubbed inside its scope
+            // (`PlaybookRunner::run`); this is a no-op unless a scope is open.
+            eprintln!(
+                "Error: {}",
+                noetl_executor::secret_scrubber::scrub_str(&format!("{:?}", err))
+            );
             1
         }
     }
@@ -5054,6 +5059,11 @@ async fn handle_auth_command(config: &mut Config, base_url: &str, command: AuthC
             no_save,
             json,
         } => {
+            // A scrubbing scope for this login: the login token, the client
+            // secrets and the minted session token are registered below, so
+            // the value scrubber backs up the key-name redaction of everything
+            // this command prints.
+            let _scrub = noetl_executor::secret_scrubber::begin_run();
             let mut token =
                 auth0_token.or_else(|| auth0_callback_url.as_deref().and_then(extract_token_from_callback_url));
 
@@ -5310,16 +5320,20 @@ async fn handle_auth_command(config: &mut Config, base_url: &str, command: AuthC
             .into_iter()
             .flatten()
             .collect();
+            for secret in &login_secrets {
+                noetl_executor::secret_scrubber::register(secret);
+            }
 
             if !response.status().is_success() {
                 let status = response.status();
                 let text = response.text().await.unwrap_or_default();
-                anyhow::bail!(
+                // Scrubbed here: the scope closes before `main` prints it.
+                anyhow::bail!(noetl_executor::secret_scrubber::scrub_string(format!(
                     "Auth login failed at {}: {} - {}. Ensure this server URL points to Gateway (not NoETL API) and token/domain are valid.",
                     login_url,
                     status,
                     redact_error_body(&text, &login_secrets)
-                );
+                )));
             }
 
             let login_result: serde_json::Value = response
@@ -5332,6 +5346,7 @@ async fn handle_auth_command(config: &mut Config, base_url: &str, command: AuthC
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("Gateway response missing session_token"))?
                 .to_string();
+            noetl_executor::secret_scrubber::register(&session_token);
 
             let mut saved_context = None::<String>;
             if !no_save {
@@ -5363,6 +5378,7 @@ async fn handle_auth_command(config: &mut Config, base_url: &str, command: AuthC
                     &login_result,
                     &login_secrets,
                 );
+                let output = noetl_executor::secret_scrubber::scrub_json(&output);
                 println!("{}", serde_json::to_string(&output)?);
             } else {
                 for line in login_human_lines(
@@ -5373,7 +5389,7 @@ async fn handle_auth_command(config: &mut Config, base_url: &str, command: AuthC
                     &login_result,
                     &login_secrets,
                 ) {
-                    println!("{}", line);
+                    println!("{}", noetl_executor::secret_scrubber::scrub_str(&line));
                 }
             }
         }

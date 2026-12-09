@@ -146,7 +146,10 @@ impl FileEventSink {
 #[async_trait]
 impl EventSink for FileEventSink {
     async fn emit(&self, event: ExecutorEvent) -> Result<()> {
+        // A runtime-persisted trail: every registered secret value is
+        // replaced (a no-op unless a run's scrubbing scope is open).
         let line = serde_json::to_string(&event).context("serialize event")?;
+        let line = noetl_executor::secret_scrubber::scrub_string(line);
         {
             let mut f = self
                 .file
@@ -183,7 +186,7 @@ impl EventSink for StdoutEventSink {
             event.execution_id,
             event.step,
             event.status,
-            serde_json::to_string(&event.context).unwrap_or_default()
+            noetl_executor::secret_scrubber::scrub_string(serde_json::to_string(&event.context).unwrap_or_default())
         );
         Ok(())
     }

@@ -95,9 +95,14 @@ pub fn resolve(alias: &str) -> Result<String> {
 }
 
 /// [`resolve`] with the Secret Manager fetcher injected (tests).
+///
+/// Every returned value is registered with the run's
+/// [`crate::secret_scrubber`] ([`register_credential_value`]): the final,
+/// dereferenced value, never the `gsm://` reference text.
 pub(crate) fn resolve_with(alias: &str, fetcher: crate::gsm_credentials::Fetcher<'_>) -> Result<String> {
     let value = lookup(alias)?;
     if !crate::gsm_credentials::is_reference(&value) {
+        register_credential_value(&value);
         return Ok(value);
     }
     let fetched = crate::gsm_credentials::dereference_with(alias, &value, fetcher)?;
@@ -109,7 +114,85 @@ pub(crate) fn resolve_with(alias: &str, fetcher: crate::gsm_credentials::Fetcher
             .unwrap_or_default();
         anyhow::bail!("credential `{}`: Secret Manager secret `{}` is empty", alias, shown);
     }
+    register_credential_value(fetched);
     Ok(fetched.to_string())
+}
+
+/// Register a resolved credential value with the run's
+/// [`crate::secret_scrubber`] (a no-op outside a run):
+///
+/// - the whole value;
+/// - for a JSON document (postgres fields, `{"type": .., "data": {..}}`,
+///   `google_oauth`, ...), every string leaf under a sensitive-looking key
+///   ([`is_sensitive_key`]: password, secret, token, key, ...), and the
+///   password of any leaf that is a postgres DSN.  Hosts, users and database
+///   names are NOT registered: scrubbing them would wreck ordinary output;
+/// - for a postgres DSN (`postgres://user:pass@host/db` or libpq
+///   `key=value`), its password.
+pub fn register_credential_value(value: &str) {
+    if !crate::secret_scrubber::is_active() {
+        return;
+    }
+    crate::secret_scrubber::register(value);
+    let trimmed = value.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Ok(doc) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            register_json_leaves(&doc, false);
+        }
+    } else {
+        register_dsn_password(trimmed);
+    }
+}
+
+fn register_json_leaves(v: &serde_json::Value, sensitive: bool) {
+    match v {
+        serde_json::Value::String(s) => {
+            if sensitive {
+                crate::secret_scrubber::register(s);
+            }
+            register_dsn_password(s);
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|i| register_json_leaves(i, sensitive)),
+        serde_json::Value::Object(m) => m
+            .iter()
+            .for_each(|(k, v)| register_json_leaves(v, sensitive || is_sensitive_key(k))),
+        _ => {}
+    }
+}
+
+/// A postgres DSN's password (and the DSN itself), when `s` is one.
+fn register_dsn_password(s: &str) {
+    if let Some(password) = crate::tools_bridge::pg_dsn_password(s) {
+        crate::secret_scrubber::register(s);
+        crate::secret_scrubber::register(&password);
+    }
+}
+
+/// Whether a credential JSON key names a secret: it contains one of
+/// `pass` (password, passwd, db_password), `pwd`, `secret` (client_secret),
+/// `token` (refresh_token), `key` (private_key, api_key), `credential`,
+/// `private`, `authorization` or `refresh` — and is not a URL / URI, a type
+/// or an id (`token_uri`, `token_type`, `private_key_id`), whose values are
+/// public and would wreck output if scrubbed.
+pub fn is_sensitive_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    const PUBLIC_SUFFIXES: [&str; 5] = ["_uri", "_url", "_type", "_id", "_path"];
+    if matches!(k.as_str(), "type" | "kind") || PUBLIC_SUFFIXES.iter().any(|s| k.ends_with(s)) {
+        return false;
+    }
+    [
+        "pass",
+        "pwd",
+        "secret",
+        "token",
+        "key",
+        "credential",
+        "private",
+        "authorization",
+        "refresh",
+    ]
+    .iter()
+    .any(|w| k.contains(w))
 }
 
 /// The stored value of `alias` (trimmed), before any `gsm://` dereference.
@@ -282,6 +365,8 @@ fn token_cache() -> &'static Mutex<HashMap<String, (String, Instant)>> {
 pub async fn google_access_token(alias: &str) -> Result<String> {
     if let Some((token, until)) = token_cache().lock().unwrap().get(alias).cloned() {
         if Instant::now() < until {
+            // Cached across runs: register it with this run too.
+            crate::secret_scrubber::register(&token);
             return Ok(token);
         }
     }
@@ -334,6 +419,7 @@ pub async fn google_access_token(alias: &str) -> Result<String> {
         .filter(|t| !t.is_empty())
         .context("google token response has no access_token")?
         .to_string();
+    crate::secret_scrubber::register(&token);
     let ttl = body["expires_in"].as_u64().unwrap_or(3600).saturating_sub(60);
     token_cache().lock().unwrap().insert(
         alias.to_string(),
@@ -524,6 +610,88 @@ mod tests {
             .unwrap();
             assert_eq!(got, dsn);
         });
+    }
+
+    // ---- secret value scrubber registration ----
+
+    #[test]
+    fn resolved_values_are_registered_with_the_scrubber() {
+        use crate::secret_scrubber::{begin_run, scrub_str, test_lock};
+        let _s = test_lock();
+        with_store("scrub", |_| {
+            let _g = begin_run();
+            // gsm://: the dereferenced value, not the reference.
+            std::env::set_var("NOETL_CREDENTIAL_LC_SCRUB_GSM", "gsm://lc-scrub-proj/api");
+            let fetcher = fake_gsm(
+                "projects/lc-scrub-proj/secrets/api/versions/latest",
+                "gsm-value-31337\n",
+            );
+            assert_eq!(resolve_with("lc-scrub-gsm", &fetcher).unwrap(), "gsm-value-31337");
+            std::env::remove_var("NOETL_CREDENTIAL_LC_SCRUB_GSM");
+            assert_eq!(scrub_str("failed: gsm-value-31337"), "failed: [REDACTED]");
+
+            // A postgres JSON credential: the password, not host / user / db.
+            let doc = r#"{"type": "postgres", "data": {"host": "db.internal", "user": "app_user",
+                "password": "pg-json-pass", "database": "orders"}}"#;
+            std::env::set_var("NOETL_CREDENTIAL_LC_SCRUB_PG", doc);
+            resolve("lc-scrub-pg").unwrap();
+            std::env::remove_var("NOETL_CREDENTIAL_LC_SCRUB_PG");
+            assert_eq!(
+                scrub_str("app_user@db.internal/orders pw=pg-json-pass"),
+                "app_user@db.internal/orders pw=[REDACTED]"
+            );
+
+            // google_oauth: client_secret and refresh_token, not token_uri.
+            let doc = serde_json::json!({
+                "type": "google_oauth", "client_id": "client-id-public", "client_secret": "cs-secret-9",
+                "refresh_token": "rt-secret-9", "token_uri": GOOGLE_TOKEN_URI,
+            })
+            .to_string();
+            std::env::set_var("NOETL_CREDENTIAL_LC_SCRUB_GOOGLE", &doc);
+            resolve("lc-scrub-google").unwrap();
+            std::env::remove_var("NOETL_CREDENTIAL_LC_SCRUB_GOOGLE");
+            assert_eq!(
+                scrub_str(&format!("client-id-public cs-secret-9 rt-secret-9 {GOOGLE_TOKEN_URI}")),
+                format!("client-id-public [REDACTED] [REDACTED] {GOOGLE_TOKEN_URI}")
+            );
+
+            // A DSN: the whole DSN and its password.
+            std::env::set_var(
+                "NOETL_CREDENTIAL_LC_SCRUB_DSN",
+                "postgresql://app:dsn-pass-77@db.internal:5432/orders",
+            );
+            resolve("lc-scrub-dsn").unwrap();
+            std::env::remove_var("NOETL_CREDENTIAL_LC_SCRUB_DSN");
+            assert_eq!(scrub_str("auth failed for dsn-pass-77"), "auth failed for [REDACTED]");
+            assert_eq!(scrub_str("db.internal:5432"), "db.internal:5432");
+        });
+    }
+
+    #[test]
+    fn sensitive_keys() {
+        for k in [
+            "password",
+            "db_password",
+            "passwd",
+            "client_secret",
+            "refresh_token",
+            "private_key",
+            "api_key",
+        ] {
+            assert!(is_sensitive_key(k), "{k}");
+        }
+        for k in [
+            "host",
+            "user",
+            "database",
+            "type",
+            "token_uri",
+            "token_type",
+            "private_key_id",
+            "client_id",
+        ] {
+            assert!(!is_sensitive_key(k), "{k}");
+        }
     }
 
     // ---- resolve from every runtime context ----

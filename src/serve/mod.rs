@@ -40,6 +40,18 @@
 //! that task alone. Results pass through a key-based redaction of credential
 //! fields before they leave the process.
 //!
+//! # Secret values
+//!
+//! Each run (an MCP call, an agent task, a resumed task) holds its own
+//! scope of the value scrubber ([`noetl_executor::secret_scrubber`]): every
+//! secret the run resolves or mints (credential values, `gsm://` payloads,
+//! access tokens, ...) is replaced by `[REDACTED]` in its result and error
+//! **before** they enter the task state, the `--task-db` SQLite file, an HTTP
+//! / MCP response or a callback, whatever key they appear under. The
+//! key-based redaction stays as a second layer. Runs in flight at the same time
+//! share one registry, so they may also scrub each other's values; no value
+//! outlives the last run in flight.
+//!
 //! # What this is not
 //!
 //! By default tasks live in memory: they are lost on restart, and the oldest
@@ -617,15 +629,28 @@ async fn run_playbook(file: PathBuf, args: Map<String, Value>, verbose: bool) ->
     .map_err(|e| format!("{e:#}"))
 }
 
+/// The task state for a finished run: the selected result, key-redacted
+/// ([`redact`]) and value-scrubbed, or the scrubbed error.  Call it inside the
+/// run's scrubbing scope ([`run_scoped`]).
 fn outcome_to_state(outcome: Result<RunOutcome, String>, result_step: Option<&str>) -> TaskState {
+    use noetl_executor::secret_scrubber::{scrub_json, scrub_string};
     match outcome {
         Ok(o) if o.status == "ok" => match select_result(&o, result_step) {
-            Ok(v) => TaskState::Completed(redact(&v)),
-            Err(e) => TaskState::Failed(e),
+            Ok(v) => TaskState::Completed(scrub_json(&redact(&v))),
+            Err(e) => TaskState::Failed(scrub_string(e)),
         },
-        Ok(o) => TaskState::Failed(o.error.unwrap_or_else(|| "the playbook failed".into())),
-        Err(e) => TaskState::Failed(e),
+        Ok(o) => TaskState::Failed(scrub_string(o.error.unwrap_or_else(|| "the playbook failed".into()))),
+        Err(e) => TaskState::Failed(scrub_string(e)),
     }
+}
+
+/// Run one playbook and turn its outcome into a [`TaskState`] inside one
+/// scrubbing scope, so its secrets are still registered when the result and
+/// error are scrubbed, and are wiped once no other run is in flight.
+async fn run_scoped(file: PathBuf, args: Map<String, Value>, verbose: bool, result_step: Option<&str>) -> TaskState {
+    let _scrub = noetl_executor::secret_scrubber::begin_run();
+    let outcome = run_playbook(file, args, verbose).await;
+    outcome_to_state(outcome, result_step)
 }
 
 pub(crate) fn task_view(id: &str, t: &Task) -> Value {
@@ -686,9 +711,8 @@ fn spawn_run(
     let span = tracing::info_span!("serve.run", agent = %input.agent, task_id = %task_id);
     tokio::spawn(
         async move {
-            let outcome = run_playbook(file, input.args.clone(), st.cfg.verbose).await;
+            let new_state = run_scoped(file, input.args.clone(), st.cfg.verbose, input.result_step.as_deref()).await;
             drop(permit);
-            let new_state = outcome_to_state(outcome, input.result_step.as_deref());
             if let Err(e) = st.tasks.finish(&task_id, &input.agent, new_state.clone()) {
                 tracing::error!(task_id = %task_id, error = %e, "task store update failed");
             }
@@ -907,7 +931,7 @@ async fn handle_rpc_inner(state: &AppState, msg: &Value) -> Option<Value> {
                             tool_result(&json!("all run slots are busy; retry later"), true, json!({})),
                         ));
                     };
-                    let run = run_playbook(p.file.clone(), args, state.cfg.verbose);
+                    let run = run_scoped(p.file.clone(), args, state.cfg.verbose, m.result_step.as_deref());
                     let outcome = tokio::time::timeout(Duration::from_secs(m.timeout), run).await;
                     drop(permit);
                     match outcome {
@@ -922,7 +946,7 @@ async fn handle_rpc_inner(state: &AppState, msg: &Value) -> Option<Value> {
                                 json!({}),
                             ),
                         ),
-                        Ok(o) => match outcome_to_state(o, m.result_step.as_deref()) {
+                        Ok(state) => match state {
                             TaskState::Completed(v) => {
                                 rpc_result(&id, tool_result(&v, false, json!({"noetl/playbook": p.path})))
                             }
