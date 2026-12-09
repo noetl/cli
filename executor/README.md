@@ -43,6 +43,8 @@ But each binary keeps its own:
 | `runtime` | `ExecutionContext` (executor-side variant with async `step_results` + `Arc<dyn CredentialResolver>`); `CredentialResolver` trait. |
 | `events` | `ExecutorEvent` (mirrors the Python `noetl.runtime.events.report_event` envelope), `EventSink` trait, `NoopSink`, `EventEmitter`. |
 | `tools_bridge` | Adapter layer between the CLI's YAML-parsed `Tool` enum and the `noetl-tools` registry.  Wires `Tool::Rhai` / `Tool::Shell` / `Tool::Http` / `Tool::DuckDb` / `Tool::Postgres` through the registry (`postgres_connection_string` resolves a postgres step's connection from its credential alias, explicit fields or the `PG*` environment); `Tool::Playbook` / `Tool::Auth` / `Tool::Sink` stay inline per § H.10 with pure helpers (`sub_playbook_workload`, `resolve_auth_to_bearer`, `auth_context_updates`, `format_sink_payload`, `json_to_csv`). |
+| `local_credentials` | The CLI local runtime's credential store: an alias resolves from `NOETL_CREDENTIAL_<ALIAS>`, then the `600` file `<credentials dir>/<alias>`; `google_oauth` refresh-token exchange. A value starting with `gsm://` is dereferenced through `gsm_credentials`. |
+| `gsm_credentials` | Google Secret Manager references (`gsm://projects/<p>/secrets/<s>/versions/<v>`, `<v>` = `latest` or a number, or `gsm://<p>/<s>`): strict parsing, fetch through Application Default Credentials (noetl-tools `GcpAuth`) on a private thread + runtime, in-memory cache (`NOETL_GSM_CACHE_TTL_SECS`, default 300 s), redacted values and fixed-text errors. |
 | `worker::source` | Worker-only — `Command` envelope + `CommandSource` trait.  CLI's tree walker does NOT consume this. |
 
 ## R-1.1 PR landing history

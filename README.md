@@ -337,6 +337,54 @@ as an alias), or `step fields / PG* environment`.
 - A SQL error fails the step with the server's message and SQLSTATE, for
   example `relation "x" does not exist (SQLSTATE 42P01)`.
 
+#### Credentials from Google Secret Manager
+
+A local credential value can be a reference to a Google Secret Manager secret
+instead of the secret itself. Put the reference where the value would go, in
+`NOETL_CREDENTIAL_<ALIAS>` or the credentials file:
+
+```bash
+# long form: a specific version, or `latest`
+export NOETL_CREDENTIAL_PG_MAIN=gsm://projects/my-project/secrets/pg_dsn/versions/latest
+# short form: gsm://<project>/<secret>, always `latest`
+echo gsm://my-project/api_token | noetl credential set api
+```
+
+- **Where it works:** everywhere the local runtime resolves a credential alias
+  through the local store (`noetl_executor::local_credentials::resolve`):
+  `kind: postgres` (`auth:` / `credential:`, as JSON or a DSN), http bearer
+  auth, agent sessions and their tool sources, `google_oauth` documents, and
+  the other `auth:` aliases. The fetched payload replaces the value and is
+  trimmed like any other credential, so it may hold any shape the alias
+  normally holds.
+- **Not covered:** values that do not go through the local store, for example
+  the JSON file `noetl subscribe --credential <file>` reads, step fields such
+  as `connection_string:` or `password:`, and the libpq `PG*` environment.
+- **Single dereference:** a fetched payload that itself starts with `gsm://`
+  is used as-is, never followed.
+- **Validation:** project `[A-Za-z0-9._:-]` (no `..`), secret name
+  `[A-Za-z0-9_-]{1,255}`, version `latest` or a number; anything else
+  (including `/`, `?`, `#`, `%` or whitespace inside a segment, or extra
+  segments) is an error naming the alias and the accepted forms.
+  `noetl credential set` checks the reference when you store it, and `noetl
+  credential list` shows such aliases with type `gsm` (without fetching them).
+- **Authentication:** Application Default Credentials: `gcloud auth
+  application-default login`, `GOOGLE_APPLICATION_CREDENTIALS`, or a service
+  account on GCP (metadata server). The principal needs
+  `roles/secretmanager.secretAccessor` on the secret, and the Secret Manager
+  API must be enabled on the project. The endpoint is fixed
+  (`https://secretmanager.googleapis.com`); no environment variable redirects
+  it.
+- **Caching:** values are cached in memory for `NOETL_GSM_CACHE_TTL_SECS`
+  seconds (default `300`; `0` disables the cache), keyed by the full resource
+  name, so the long and short forms share an entry. They are never written to
+  disk or logged. A cache miss fetches synchronously (timeouts: 15 s per
+  request, 30 s overall).
+- **Errors** name the alias and the reference, with a fixed hint per failure
+  (no ADC, token rejected, permission denied, not found, version disabled,
+  transient/retry). They never include the secret, the response body or the
+  server's message.
+
 #### Checking playbooks: `noetl dsl validate`
 
 ```bash

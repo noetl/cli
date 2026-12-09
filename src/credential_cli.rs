@@ -7,6 +7,7 @@
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
+use noetl_executor::gsm_credentials;
 use noetl_executor::local_credentials::{self, GoogleOauthCredential, GOOGLE_TOKEN_URI};
 use std::io::Read;
 use tokio::net::TcpListener;
@@ -18,10 +19,12 @@ const GMAIL_PROFILE_URL: &str = "https://gmail.googleapis.com/gmail/v1/users/me/
 #[derive(Subcommand, Debug)]
 pub(crate) enum CredentialCommand {
     /// Store a secret (API key, token) under an alias.  Reads a hidden prompt,
-    /// or stdin when piped.
+    /// or stdin when piped.  A value starting with gsm:// is stored as a
+    /// Google Secret Manager reference (checked now, fetched at use).
     /// Examples:
     ///     noetl credential set anthropic
     ///     noetl credential set anthropic < key.txt
+    ///     echo gsm://my-project/pg_dsn | noetl credential set pg-main
     #[command(verbatim_doc_comment)]
     Set {
         /// Alias playbooks reference with `credential: <alias>`
@@ -101,8 +104,21 @@ fn set(alias: &str) -> Result<()> {
     if value.trim().is_empty() {
         anyhow::bail!("empty value; nothing stored");
     }
+    let gsm = if gsm_credentials::is_reference(&value) {
+        Some(gsm_credentials::parse_reference(&value).with_context(|| format!("not storing `{}`", alias))?)
+    } else {
+        None
+    };
     let path = local_credentials::store(alias, &value)?;
     println!("Stored `{}` at {} (mode 600)", alias, path.display());
+    if let Some(reference) = gsm {
+        println!(
+            "Note: `{}` is a Google Secret Manager reference ({}). Only the reference is stored; \
+             the secret is fetched at use with Application Default Credentials \
+             (needs roles/secretmanager.secretAccessor).",
+            alias, reference
+        );
+    }
     Ok(())
 }
 

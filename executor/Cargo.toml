@@ -1,5 +1,16 @@
 [package]
 name = "noetl-executor"
+# 0.20.1 — `gsm://` credential references (additive, a PATCH).  A local
+# credential value (env `NOETL_CREDENTIAL_<ALIAS>` or the credentials file)
+# that starts with `gsm://` names a Google Secret Manager secret version
+# (`gsm://projects/<p>/secrets/<s>/versions/<v|latest>` or `gsm://<p>/<s>`);
+# `local_credentials::resolve` fetches it once through Application Default
+# Credentials (noetl-tools' `GcpAuth`) on a private thread + runtime, so every
+# caller gets it transparently.  New module `gsm_credentials` (strict reference
+# parsing, redacted `SecretValue`, fixed-text errors that never echo a response
+# body, an in-memory cache with `NOETL_GSM_CACHE_TTL_SECS`, default 300 s).
+# `local_credentials::list` reports such files as type `gsm`.  Adds `base64`
+# (already in the dependency tree).
 # 0.20.0 — `kind: postgres` runs locally (noetl/cli#145).  `Tool` gains a
 # `Postgres { .. }` variant (a new variant on a public, exhaustive enum, so a
 # 0.x MINOR) and `RuntimeCapabilities::local()` lists `postgres`.  The bridge
@@ -167,7 +178,7 @@ name = "noetl-executor"
 # replaces _prev/_results injection with explicit set:/input: forward-
 # only data binding.  Bumped from noetl-tools "2.21" → "3" so both the
 # CLI and noetl-worker resolve to the same major version.
-version = "0.20.0"
+version = "0.20.1"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
@@ -248,6 +259,9 @@ bytes = "1"
 # (`local_credentials::google_access_token`).  Already in the dependency tree
 # through noetl-tools, so it adds no compile weight.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Decodes Secret Manager `:access` payloads (`gsm_credentials`).  Same version
+# already in the dependency tree.
+base64 = "0.22"
 # Parses a postgres DSN credential (URL or libpq key=value) the way the
 # noetl-tools `PostgresTool` will (deadpool-postgres hands its `url` to
 # `tokio_postgres::Config::from_str`), so a malformed DSN fails before
