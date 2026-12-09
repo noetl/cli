@@ -2082,6 +2082,85 @@ impl PlaybookRunner {
                 })?;
                 Ok(outcome.result)
             }
+            Tool::Postgres {
+                command,
+                query,
+                params,
+                auth,
+                credential,
+                connection_string,
+                host,
+                port,
+                database,
+                user,
+                password,
+                schema,
+                as_objects,
+            } => {
+                // noetl/cli#145: noetl-tools' PostgresTool through the bridge,
+                // the code the worker runs.  The CLI renders the step once (as
+                // the server's command builder does); the bridge resolves the
+                // connection (credential alias / explicit fields / PG* env)
+                // and hands the tool the rendered values verbatim.
+                let sql = noetl_executor::tools_bridge::postgres_sql(command.as_deref(), query.as_deref())?;
+                let rendered_query = self.render_template(sql, context)?;
+                // Params render once, typed like duckdb's (the server's
+                // command builder): `{{ n }}` bound to 3 is the number 3, a
+                // JSON container text the container.
+                let rendered_params: Vec<serde_json::Value> = params
+                    .iter()
+                    .map(|p| noetl_executor::template::render_value(p, &context.variables, &context.step_results))
+                    .collect::<Result<Vec<_>>>()?;
+                let opt = |v: &Option<String>| -> Result<Option<String>> {
+                    v.as_ref().map(|s| self.render_template(s, context)).transpose()
+                };
+                let rendered_port = match port {
+                    Some(serde_yaml::Value::String(s)) => {
+                        Some(serde_yaml::Value::String(self.render_template(s, context)?))
+                    }
+                    other => other.clone(),
+                };
+                let rendered_auth = opt(auth)?;
+                let rendered_credential = opt(credential)?;
+                if self.chatty() {
+                    // The alias only: never the DSN or a password.
+                    match rendered_auth.as_deref().or(rendered_credential.as_deref()) {
+                        Some(alias) => eprintln!("   Postgres: credential `{}`", alias),
+                        None => eprintln!("   Postgres: step fields / PG* environment"),
+                    }
+                }
+                let rendered_tool = Tool::Postgres {
+                    command: Some(rendered_query),
+                    query: None,
+                    params: rendered_params,
+                    auth: rendered_auth,
+                    credential: rendered_credential,
+                    connection_string: opt(connection_string)?,
+                    host: opt(host)?,
+                    port: rendered_port,
+                    database: opt(database)?,
+                    user: opt(user)?,
+                    password: opt(password)?,
+                    schema: opt(schema)?,
+                    as_objects: *as_objects,
+                };
+                let bridge_ctx = noetl_executor::tools_bridge::BridgeContext {
+                    execution_id: 0,
+                    step: "<cli-local>",
+                    variables: &context.variables,
+                    server_url: String::new(),
+                    worker_id: None,
+                    command_id: None,
+                };
+                let outcome = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
+                        &rendered_tool,
+                        &bridge_ctx,
+                        retry,
+                    ))
+                })?;
+                Ok(outcome.result)
+            }
             Tool::Auth {
                 provider,
                 scopes,

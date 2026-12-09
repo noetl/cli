@@ -1318,6 +1318,23 @@ pub fn local_tool_keys(kind: &str) -> Option<&'static [&'static str]> {
         "http" => &["method", "url", "headers", "params", "body", "auth"],
         "playbook" => &["path", "args", "input", "return_result", "result_step"],
         "duckdb" => &["db", "db_path", "command", "query", "params"],
+        // noetl-tools `PostgresConfig` (`query` aliased `command`) plus the
+        // worker's credential slots `auth` / `credential` (string aliases).
+        "postgres" => &[
+            "command",
+            "query",
+            "params",
+            "auth",
+            "credential",
+            "connection_string",
+            "host",
+            "port",
+            "database",
+            "user",
+            "password",
+            "schema",
+            "as_objects",
+        ],
         "rhai" => &["code", "args"],
         "noop" => &["message", "result"],
         "agent" => &[

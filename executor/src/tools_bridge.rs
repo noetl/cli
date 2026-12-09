@@ -64,7 +64,9 @@ use noetl_tools::error::ToolError;
 pub use noetl_tools::registry::RetryConfig;
 use noetl_tools::registry::{AuthConfig as ToolsAuthConfig, Tool as ToolsRegistryTool, ToolConfig, ToolRegistry};
 use noetl_tools::result::{ToolResult, ToolStatus};
-use noetl_tools::tools::{AgentSession, DuckdbTool, HttpTool, McpTool, ProviderTool, RhaiTool, ShellTool};
+use noetl_tools::tools::{
+    AgentSession, DuckdbTool, HttpTool, McpTool, PostgresTool, ProviderTool, RhaiTool, ShellTool,
+};
 use object_store::path::Path as StorePath;
 use object_store::ObjectStore;
 use object_store::PutPayload;
@@ -319,6 +321,49 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
                 "as_objects": true,
             }),
         ),
+        Tool::Postgres {
+            command,
+            query,
+            params,
+            connection_string,
+            host,
+            port,
+            database,
+            user,
+            password,
+            schema,
+            as_objects,
+            // Credential slots: resolved by `postgres_tool_config`, never
+            // handed to the tool.
+            auth: _,
+            credential: _,
+        } => {
+            // The step as written, in noetl-tools' `PostgresConfig` shape
+            // (no credential resolution).  The dispatch arm does not use
+            // this: it builds its config with `postgres_tool_config`.
+            let mut cfg = serde_json::json!({
+                "query": command.clone().or_else(|| query.clone()).unwrap_or_default(),
+                "params": params,
+                "as_objects": as_objects.unwrap_or(true),
+            });
+            let fields = [
+                ("connection_string", connection_string),
+                ("host", host),
+                ("database", database),
+                ("user", user),
+                ("password", password),
+                ("schema", schema),
+            ];
+            for (k, v) in fields {
+                if let Some(v) = v {
+                    cfg[k] = serde_json::json!(v);
+                }
+            }
+            if let Some(p) = port {
+                cfg["port"] = yaml_to_json(p);
+            }
+            ("postgres", cfg)
+        }
         Tool::Rhai { code, args } => (
             "rhai",
             serde_json::json!({
@@ -801,17 +846,483 @@ fn duckdb_tool_config(db_path: &str, query: &str, params: &[serde_json::Value]) 
 /// A step with neither used to succeed without running anything; the worker
 /// refuses it (`DuckdbConfig.query` is required), and so does the CLI now.
 pub fn duckdb_sql<'a>(command: Option<&'a str>, query: Option<&'a str>) -> Result<&'a str> {
+    sql_field("duckdb", command, query)
+}
+
+/// `command:` or its alias `query:`, exactly one, non-blank; `kind` names the
+/// tool in the error.
+fn sql_field<'a>(kind: &str, command: Option<&'a str>, query: Option<&'a str>) -> Result<&'a str> {
     let sql = match (command, query) {
         (Some(_), Some(_)) => {
-            anyhow::bail!("duckdb: set `command:` or its alias `query:`, not both")
+            anyhow::bail!("{kind}: set `command:` or its alias `query:`, not both")
         }
         (Some(s), None) | (None, Some(s)) => s,
-        (None, None) => anyhow::bail!("duckdb: the step has no SQL; set `command:` (or its alias `query:`)"),
+        (None, None) => anyhow::bail!("{kind}: the step has no SQL; set `command:` (or its alias `query:`)"),
     };
     if sql.trim().is_empty() {
-        anyhow::bail!("duckdb: `command:` is empty");
+        anyhow::bail!("{kind}: `command:` is empty");
     }
     Ok(sql)
+}
+
+// ---------------------------------------------------------------------------
+// kind: postgres (noetl/cli#145)
+// ---------------------------------------------------------------------------
+
+/// The SQL of a `kind: postgres` step: `command:` (canonical) or its alias
+/// `query:`, exactly one, non-blank (the same rule as [`duckdb_sql`]).
+pub fn postgres_sql<'a>(command: Option<&'a str>, query: Option<&'a str>) -> Result<&'a str> {
+    sql_field("postgres", command, query)
+}
+
+/// Connection fields of a `kind: postgres` step, a JSON credential or the
+/// libpq environment.  `Debug` never prints the password.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct PgConnFields {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub user: Option<String>,
+    pub password: Option<String>,
+    pub database: Option<String>,
+    /// libpq `sslmode`.  Only `disable` / `allow` / `prefer` are accepted:
+    /// noetl-tools connects without TLS (`NoTls`).
+    pub sslmode: Option<String>,
+}
+
+impl std::fmt::Debug for PgConnFields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgConnFields")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("database", &self.database)
+            .field("sslmode", &self.sslmode)
+            .finish()
+    }
+}
+
+impl PgConnFields {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// `self` over `base`: a field set here wins.  This is the worker's
+    /// don't-clobber rule (explicit playbook fields beat the credential's).
+    fn over(&self, base: PgConnFields) -> PgConnFields {
+        PgConnFields {
+            host: self.host.clone().or(base.host),
+            port: self.port.or(base.port),
+            user: self.user.clone().or(base.user),
+            password: self.password.clone().or(base.password),
+            database: self.database.clone().or(base.database),
+            sslmode: self.sslmode.clone().or(base.sslmode),
+        }
+    }
+}
+
+/// JSON credential field → connection field.  The worker's
+/// `POSTGRES_FIELD_MAP` (noetl/worker `executor/auth_alias.rs`: prefixed
+/// `db_*` names, then the unprefixed ones), plus libpq's `dbname` and
+/// `sslmode`.  The first entry present wins, as on the worker.
+const PG_CREDENTIAL_FIELDS: &[(&str, &str)] = &[
+    ("db_host", "host"),
+    ("db_port", "port"),
+    ("db_user", "user"),
+    ("db_password", "password"),
+    ("db_name", "database"),
+    ("host", "host"),
+    ("port", "port"),
+    ("user", "user"),
+    ("password", "password"),
+    ("database", "database"),
+    ("dbname", "database"),
+    ("sslmode", "sslmode"),
+];
+
+/// A port given as a number or a string holding one.  `what` names the
+/// source in the error (a port is not a secret, so its value is shown).
+fn coerce_pg_port(value: &serde_json::Value, what: &str) -> Result<u16> {
+    let parsed = match value {
+        serde_json::Value::Number(n) => n.as_u64().and_then(|n| u16::try_from(n).ok()),
+        serde_json::Value::String(s) => s.trim().parse::<u16>().ok(),
+        _ => None,
+    };
+    match parsed {
+        Some(p) if p > 0 => Ok(p),
+        _ => anyhow::bail!("postgres: {what} is not a port number (1-65535): {value}"),
+    }
+}
+
+/// Connection fields from a JSON credential object.  Values may be strings or
+/// numbers; `null` counts as unset.  Errors name the alias and field, never a
+/// value (except a port's).
+fn pg_fields_from_json(alias: &str, obj: &serde_json::Map<String, serde_json::Value>) -> Result<PgConnFields> {
+    let mut out = PgConnFields::default();
+    for (src, dst) in PG_CREDENTIAL_FIELDS {
+        let Some(value) = obj.get(*src).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        if *dst == "port" {
+            if out.port.is_none() {
+                out.port = Some(coerce_pg_port(value, &format!("credential `{alias}` field `{src}`"))?);
+            }
+            continue;
+        }
+        let text = match value {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Number(n) => n.to_string(),
+            _ => anyhow::bail!("postgres: credential `{alias}` field `{src}` must be a string"),
+        };
+        let slot = match *dst {
+            "host" => &mut out.host,
+            "user" => &mut out.user,
+            "password" => &mut out.password,
+            "database" => &mut out.database,
+            _ => &mut out.sslmode,
+        };
+        if slot.is_none() {
+            *slot = Some(text);
+        }
+    }
+    Ok(out)
+}
+
+/// Connection fields from the libpq environment (`PGHOST`, `PGPORT`,
+/// `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`); blank counts as unset.
+fn pg_fields_from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<PgConnFields> {
+    let get = |k: &str| env(k).filter(|v| !v.trim().is_empty());
+    Ok(PgConnFields {
+        host: get("PGHOST"),
+        port: get("PGPORT")
+            .map(|p| coerce_pg_port(&serde_json::Value::String(p), "`PGPORT`"))
+            .transpose()?,
+        user: get("PGUSER"),
+        password: env("PGPASSWORD").filter(|v| !v.is_empty()),
+        database: get("PGDATABASE"),
+        sslmode: get("PGSSLMODE"),
+    })
+}
+
+/// The `sslmode` to hand tokio-postgres for a libpq `sslmode`.  noetl-tools
+/// connects with `NoTls`, so a mode that demands TLS is refused before any
+/// connection is attempted; `allow` (TLS only if the server insists) is
+/// `disable` without TLS support, and tokio-postgres does not parse `allow`.
+fn pg_sslmode(mode: &str, what: &str) -> Result<&'static str> {
+    match mode.trim() {
+        "disable" | "allow" => Ok("disable"),
+        "prefer" => Ok("prefer"),
+        m @ ("require" | "verify-ca" | "verify-full") => anyhow::bail!(
+            "postgres: {what} sets sslmode={m}, but the local runtime has no TLS support for postgres yet \
+             (noetl-tools connects without TLS); use sslmode=disable or prefer, or run the step on a cluster"
+        ),
+        m => anyhow::bail!("postgres: {what} has an unknown sslmode `{m}` (use disable, allow or prefer)"),
+    }
+}
+
+/// `s` as a single-quoted libpq key=value value: `\` and `'` are
+/// backslash-escaped, everything else is literal.
+fn pg_kv_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        if c == '\\' || c == '\'' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
+/// Render `f` as a libpq key=value connection string, filling the
+/// noetl-tools defaults (`localhost`, `5432`, user and database `postgres`)
+/// for anything unset.  Every text value is quoted, so a password with
+/// `@ / : ? # ' \` or spaces needs no URL encoding (noetl-tools'
+/// `build_connection_string` does not encode).
+fn pg_key_value(f: &PgConnFields, what: &str) -> Result<String> {
+    let mut parts = vec![
+        format!("host={}", pg_kv_quote(f.host.as_deref().unwrap_or("localhost"))),
+        format!("port={}", f.port.unwrap_or(5432)),
+        format!("user={}", pg_kv_quote(f.user.as_deref().unwrap_or("postgres"))),
+    ];
+    if let Some(pw) = f.password.as_deref().filter(|p| !p.is_empty()) {
+        parts.push(format!("password={}", pg_kv_quote(pw)));
+    }
+    parts.push(format!(
+        "dbname={}",
+        pg_kv_quote(f.database.as_deref().unwrap_or("postgres"))
+    ));
+    if let Some(mode) = f.sslmode.as_deref() {
+        parts.push(format!("sslmode={}", pg_sslmode(mode, what)?));
+    }
+    Ok(parts.join(" "))
+}
+
+/// Whether `s` is a postgres DSN: a `postgres://` / `postgresql://` URL or a
+/// libpq key=value string.
+fn is_pg_dsn(s: &str) -> bool {
+    s.starts_with("postgresql://") || s.starts_with("postgres://") || s.contains('=')
+}
+
+/// The last `sslmode` a DSN sets (URL query or key=value), if any.
+fn dsn_sslmode(dsn: &str) -> Option<String> {
+    let mut found = None;
+    let mut rest = dsn;
+    while let Some(i) = rest.find("sslmode") {
+        let after = rest[i + "sslmode".len()..].trim_start();
+        rest = &rest[i + "sslmode".len()..];
+        let Some(value) = after.strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim_start().trim_start_matches('\'');
+        let mode: String = value
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        found = Some(mode);
+    }
+    found
+}
+
+/// A DSN (credential or `connection_string:`) as the connection string.
+///
+/// Its `sslmode` is checked first, then it is parsed the way the tool will
+/// parse it (`tokio_postgres::Config`), so a malformed DSN fails here with a
+/// message that names `what` but never the DSN.  With no explicit fields it is
+/// passed through as written (keeping any other libpq options); otherwise it
+/// is decomposed, the explicit fields win, and the result is rebuilt as
+/// key=value (only host, port, user, password, dbname and sslmode survive).
+fn pg_dsn_connection(dsn: &str, what: &str, explicit: &PgConnFields) -> Result<String> {
+    if let Some(mode) = dsn_sslmode(dsn) {
+        if mode == "allow" {
+            anyhow::bail!(
+                "postgres: {what} sets sslmode=allow, which the local runtime's postgres driver does not parse; \
+                 use sslmode=disable (the same thing without TLS support)"
+            );
+        }
+        pg_sslmode(&mode, what)?;
+    }
+    let cfg = <tokio_postgres::Config as std::str::FromStr>::from_str(dsn).map_err(|e| {
+        anyhow::anyhow!(
+            "postgres: {what} is not a valid postgres connection string (postgresql://... or libpq key=value): {e}"
+        )
+    })?;
+    if explicit.is_empty() {
+        return Ok(dsn.to_string());
+    }
+    let hosts: Vec<String> = cfg
+        .get_hosts()
+        .iter()
+        .map(|h| match h {
+            tokio_postgres::config::Host::Tcp(s) => s.clone(),
+            #[cfg(unix)]
+            tokio_postgres::config::Host::Unix(p) => p.display().to_string(),
+        })
+        .collect();
+    if hosts.len() > 1 || cfg.get_ports().len() > 1 {
+        anyhow::bail!(
+            "postgres: {what} names several hosts, which cannot be combined with explicit connection fields \
+             (host, port, user, password, database) on the step; drop those fields or use one host"
+        );
+    }
+    let password = match cfg.get_password() {
+        Some(b) => Some(
+            String::from_utf8(b.to_vec())
+                .map_err(|_| anyhow::anyhow!("postgres: {what} has a password that is not UTF-8"))?,
+        ),
+        None => None,
+    };
+    let base = PgConnFields {
+        host: hosts.into_iter().next(),
+        port: cfg.get_ports().first().copied(),
+        user: cfg.get_user().map(str::to_string),
+        password,
+        database: cfg.get_dbname().map(str::to_string),
+        sslmode: match cfg.get_ssl_mode() {
+            tokio_postgres::config::SslMode::Disable => Some("disable".to_string()),
+            _ => None,
+        },
+    };
+    pg_key_value(&explicit.over(base), what)
+}
+
+/// The connection string a `kind: postgres` step hands noetl-tools'
+/// `PostgresTool` as `connection_string`.
+///
+/// Sources, first match wins:
+///
+/// 1. the step's `connection_string:` (a DSN); explicit fields override parts
+///    of it;
+/// 2. the step's credential (`auth:` / `credential:` alias), already resolved
+///    from the local credential store by the caller as `(alias, raw value)`:
+///    - a JSON object: fields mapped like the worker's `POSTGRES_FIELD_MAP`
+///      (`db_host` / `host`, `db_port` / `port`, `db_user` / `user`,
+///      `db_password` / `password`, `db_name` / `database` / `dbname`,
+///      `sslmode`); explicit step fields win;
+///    - a DSN (`postgresql://`, `postgres://` or libpq key=value): passed
+///      through as written, or decomposed when explicit fields override it;
+/// 3. no credential: the libpq environment (`PGHOST`, `PGPORT`, `PGUSER`,
+///    `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, read through `env`), with
+///    explicit step fields winning.
+///
+/// Anything still unset takes noetl-tools' defaults (`localhost:5432`, user
+/// and database `postgres`), so a step with no connection settings at all
+/// behaves as on the worker.  Built strings are libpq key=value with every
+/// value quoted.  `sslmode` `require` / `verify-ca` / `verify-full` is refused
+/// before connecting: noetl-tools has no TLS for postgres.  No error message
+/// contains a password or a DSN.
+pub fn postgres_connection_string(
+    explicit: &PgConnFields,
+    connection_string: Option<&str>,
+    credential: Option<(&str, &str)>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<String> {
+    if let Some(dsn) = connection_string.map(str::trim).filter(|s| !s.is_empty()) {
+        return pg_dsn_connection(dsn, "`connection_string`", explicit);
+    }
+    let (base, what) = match credential {
+        Some((alias, raw)) => {
+            let raw = raw.trim();
+            let what = format!("credential `{alias}`");
+            if raw.starts_with('{') {
+                match serde_json::from_str::<serde_json::Value>(raw) {
+                    Ok(serde_json::Value::Object(m)) => (pg_fields_from_json(alias, &m)?, what),
+                    _ => anyhow::bail!("postgres: {what} starts with `{{` but is not a JSON object"),
+                }
+            } else if is_pg_dsn(raw) {
+                return pg_dsn_connection(raw, &what, explicit);
+            } else {
+                anyhow::bail!(
+                    "postgres: {what} is neither a connection string (postgresql://user:pass@host:5432/db or libpq \
+                     `host=... user=...`) nor a JSON object of connection fields \
+                     ({{\"host\", \"port\", \"user\", \"password\", \"database\"}})"
+                );
+            }
+        }
+        None => (pg_fields_from_env(env)?, "the PG* environment".to_string()),
+    };
+    pg_key_value(&explicit.over(base), &what)
+}
+
+/// Hand `value` to noetl-tools verbatim through its own template pass.
+///
+/// `PostgresTool` renders its whole config again (minijinja).  For a string
+/// with `{{` / `{%` that pass is not a no-op even after
+/// [`escape_template_markers`]: noetl-tools JSON-parses a rendered
+/// marker-bearing string, so a JSON text param holding `{{` would reach the
+/// database as a re-serialized object (keys reordered, whitespace changed).
+/// Instead the value goes into the tool's context under a private name and the
+/// config holds the single interpolation `{{ _noetl_pg_<name> }}`, which
+/// noetl-tools evaluates as a typed expression: the exact string comes back.
+fn pg_pass_through(ctx: &mut ToolsExecutionContext, name: &str, value: &str) -> serde_json::Value {
+    let var = format!("_noetl_pg_{name}");
+    ctx.variables
+        .insert(var.clone(), serde_json::Value::String(value.to_string()));
+    serde_json::Value::String(format!("{{{{ {var} }}}}"))
+}
+
+/// The noetl-tools config and context for a (template-rendered)
+/// `Tool::Postgres`.
+///
+/// The connection comes from [`postgres_connection_string`]; the step's alias
+/// (`auth:`, else `credential:`) is resolved from the local credential store
+/// (`NOETL_CREDENTIAL_<ALIAS>`, then the 0600 file) and only when the step has
+/// no `connection_string:`.  The config holds `query`, `params`,
+/// `connection_string`, `schema` and `as_objects`; never `auth` /
+/// `credential` or the separate connection fields.
+///
+/// Params: strings go through [`pg_pass_through`]; an object or array is
+/// serialized to its JSON text first, exactly as the tool would bind it
+/// (`value.to_string()`), and passed the same way; numbers, booleans and
+/// `null` pass as they are (the tool binds `i64` / `f64` / `bool` / NULL).
+pub fn postgres_tool_config(tool: &Tool, bridge: &BridgeContext<'_>) -> Result<(ToolConfig, ToolsExecutionContext)> {
+    let Tool::Postgres {
+        command,
+        query,
+        params,
+        auth,
+        credential,
+        connection_string,
+        host,
+        port,
+        database,
+        user,
+        password,
+        schema,
+        as_objects,
+    } = tool
+    else {
+        anyhow::bail!("postgres_tool_config called with a non-postgres tool");
+    };
+    let sql = postgres_sql(command.as_deref(), query.as_deref())?;
+    let nonblank = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let explicit = PgConnFields {
+        host: nonblank(host),
+        port: match port {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(p) => Some(coerce_pg_port(&yaml_to_json(p), "`port`")?),
+        },
+        user: nonblank(user),
+        password: password.clone().filter(|p| !p.is_empty()),
+        database: nonblank(database),
+        sslmode: None,
+    };
+    let has_dsn = connection_string.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let alias = [auth, credential]
+        .into_iter()
+        .flatten()
+        .map(|a| a.trim())
+        .find(|a| !a.is_empty());
+    let raw = match alias {
+        Some(a) if !has_dsn => Some(crate::local_credentials::resolve(a)?),
+        _ => None,
+    };
+    let dsn = postgres_connection_string(
+        &explicit,
+        connection_string.as_deref(),
+        alias.zip(raw.as_deref()),
+        &|k| std::env::var(k).ok(),
+    )?;
+
+    let mut ctx = to_tools_context(bridge);
+    let mut cfg = serde_json::Map::new();
+    cfg.insert("query".into(), pg_pass_through(&mut ctx, "query", sql));
+    cfg.insert(
+        "connection_string".into(),
+        pg_pass_through(&mut ctx, "connection_string", &dsn),
+    );
+    if let Some(s) = nonblank(schema) {
+        cfg.insert("schema".into(), pg_pass_through(&mut ctx, "schema", &s));
+    }
+    let params: Vec<serde_json::Value> = params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| match p {
+            serde_json::Value::String(s) => pg_pass_through(&mut ctx, &format!("param_{i}"), s),
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                pg_pass_through(&mut ctx, &format!("param_{i}"), &p.to_string())
+            }
+            other => other.clone(),
+        })
+        .collect();
+    cfg.insert("params".into(), serde_json::Value::Array(params));
+    cfg.insert("as_objects".into(), serde_json::Value::Bool(as_objects.unwrap_or(true)));
+    Ok((
+        ToolConfig {
+            kind: "postgres".to_string(),
+            config: serde_json::Value::Object(cfg),
+            timeout: None,
+            retry: None,
+            auth: None,
+        },
+        ctx,
+    ))
 }
 
 /// Reshape noetl-tools' DuckDB result envelope back to the CLI's
@@ -1472,6 +1983,27 @@ pub async fn dispatch_with_retry(
                 .await
                 .map_err(|e| anyhow::anyhow!("duckdb dispatch failed: {}", e))?;
             reshape_duckdb_result(result)
+        }
+        Tool::Postgres { .. } => {
+            // noetl/cli#145: noetl-tools' PostgresTool, the code the worker
+            // runs for `kind: postgres`.  The CLI owns only the connection
+            // (credential alias / explicit fields / PG* env → one quoted
+            // key=value `connection_string`, see `postgres_tool_config`).
+            // The tool owns everything else: param binding, multi-statement
+            // `command:` (leading statements via `batch_execute`, only when
+            // `params` is empty), the SELECT/WITH detection and the result.
+            //
+            // Result shape = the tool's `data`, unreshaped, as the worker
+            // binds it at step level:
+            //   SELECT / WITH: {"columns": [..], "rows": [{..}], "row_count": N}
+            //   otherwise:     {"affected_rows": N}
+            // A failure is the tool's `Database` error, which carries the
+            // server's `severity: message (SQLSTATE code)` (+ DETAIL / HINT).
+            let (config, ctx) = postgres_tool_config(tool, bridge)?;
+            let result = run_registered(PostgresTool::new(), config, retry, &ctx)
+                .await
+                .map_err(|e| anyhow::anyhow!("postgres dispatch failed: {}", e))?;
+            from_tools_result(result)
         }
         Tool::Playbook { .. } => {
             // PR-2c-7: encodes the § H.10 architectural finding.
@@ -3496,5 +4028,428 @@ mod tests {
         escape_template_value(&mut escaped);
         let rendered = engine.render_value(&escaped, &secret_template_ctx()).unwrap();
         assert_eq!(rendered, original);
+    }
+}
+
+/// `kind: postgres` (noetl/cli#145): connection resolution and the params
+/// pass-through.  No database needed; the live test is
+/// `executor/tests/postgres_live.rs`.
+#[cfg(test)]
+mod postgres_tests {
+    use super::*;
+    use std::str::FromStr;
+
+    const TRICKY_PW: &str = "p@ss:/w'o\\rd #?& x";
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    fn parse(cs: &str) -> tokio_postgres::Config {
+        tokio_postgres::Config::from_str(cs).unwrap_or_else(|e| panic!("tokio-postgres refused the string: {e}"))
+    }
+
+    fn host_of(cfg: &tokio_postgres::Config) -> String {
+        match &cfg.get_hosts()[0] {
+            tokio_postgres::config::Host::Tcp(h) => h.clone(),
+            #[cfg(unix)]
+            tokio_postgres::config::Host::Unix(p) => p.display().to_string(),
+        }
+    }
+
+    fn assert_conn(cs: &str, host: &str, port: u16, user: &str, password: Option<&str>, db: &str) {
+        let cfg = parse(cs);
+        assert_eq!(host_of(&cfg), host, "{cs}");
+        assert_eq!(cfg.get_ports(), &[port], "{cs}");
+        assert_eq!(cfg.get_user(), Some(user), "{cs}");
+        assert_eq!(cfg.get_password(), password.map(str::as_bytes), "password");
+        assert_eq!(cfg.get_dbname(), Some(db), "{cs}");
+    }
+
+    fn bridge(vars: &HashMap<String, String>) -> BridgeContext<'_> {
+        BridgeContext {
+            execution_id: 0,
+            step: "pg",
+            variables: vars,
+            server_url: String::new(),
+            worker_id: None,
+            command_id: None,
+        }
+    }
+
+    fn pg_tool(params: Vec<serde_json::Value>, connection_string: &str) -> Tool {
+        Tool::Postgres {
+            command: Some("INSERT INTO t (a) VALUES ($1)".into()),
+            query: None,
+            params,
+            auth: None,
+            credential: None,
+            connection_string: Some(connection_string.into()),
+            host: None,
+            port: None,
+            database: None,
+            user: None,
+            password: None,
+            schema: None,
+            as_objects: None,
+        }
+    }
+
+    #[test]
+    fn decodes_the_issue_step() {
+        let yaml = r#"
+kind: postgres
+auth: app_db
+query: |
+  INSERT INTO records (tenant_id, raw_data) SELECT $1, e FROM jsonb_array_elements($2::text::jsonb -> 'data') AS e
+params: ["{{ tenant_id }}", "{{ fetch.body }}"]
+"#;
+        match serde_yaml::from_str::<Tool>(yaml).unwrap() {
+            Tool::Postgres {
+                auth, query, params, ..
+            } => {
+                assert_eq!(auth.as_deref(), Some("app_db"));
+                assert!(query.unwrap().starts_with("INSERT INTO records"));
+                assert_eq!(params.len(), 2);
+            }
+            other => panic!("expected postgres, got {other:?}"),
+        }
+        let port: Tool = serde_yaml::from_str("kind: postgres\ncommand: select 1\nport: \"6543\"\n").unwrap();
+        assert!(matches!(port, Tool::Postgres { port: Some(_), .. }));
+    }
+
+    #[test]
+    fn sql_is_command_or_query_exactly_once() {
+        assert_eq!(postgres_sql(Some("select 1"), None).unwrap(), "select 1");
+        assert_eq!(postgres_sql(None, Some("select 2")).unwrap(), "select 2");
+        assert!(postgres_sql(Some("a"), Some("b"))
+            .unwrap_err()
+            .to_string()
+            .contains("not both"));
+        assert!(postgres_sql(None, None)
+            .unwrap_err()
+            .to_string()
+            .starts_with("postgres:"));
+        assert!(postgres_sql(Some(" \n"), None).is_err());
+        // duckdb keeps its wording.
+        assert_eq!(
+            duckdb_sql(None, None).unwrap_err().to_string(),
+            "duckdb: the step has no SQL; set `command:` (or its alias `query:`)"
+        );
+    }
+
+    #[test]
+    fn dsn_credential_passes_through_as_written() {
+        for dsn in [
+            "postgresql://app:secret@db.internal:5433/orders?application_name=noetl",
+            "postgres://app@db.internal/orders",
+            "host=db.internal port=5433 user=app password=secret dbname=orders",
+        ] {
+            let got =
+                postgres_connection_string(&PgConnFields::default(), None, Some(("app_db", dsn)), &no_env).unwrap();
+            assert_eq!(got, dsn);
+        }
+    }
+
+    #[test]
+    fn json_credential_maps_prefixed_and_unprefixed_fields() {
+        let prefixed = r#"{"type": "postgres", "db_host": "pg.local", "db_port": "6543", "db_user": "app",
+                           "db_password": "s3cret", "db_name": "orders"}"#;
+        let cs =
+            postgres_connection_string(&PgConnFields::default(), None, Some(("app_db", prefixed)), &no_env).unwrap();
+        assert_conn(&cs, "pg.local", 6543, "app", Some("s3cret"), "orders");
+
+        let unprefixed =
+            r#"{"host": "pg2", "port": 5544, "user": "u", "password": "p", "dbname": "d", "sslmode": "prefer"}"#;
+        let cs = postgres_connection_string(&PgConnFields::default(), None, Some(("x", unprefixed)), &no_env).unwrap();
+        assert_conn(&cs, "pg2", 5544, "u", Some("p"), "d");
+        assert!(cs.ends_with("sslmode=prefer"), "{cs}");
+
+        // Prefixed wins over unprefixed, as in the worker's map order.
+        let both = r#"{"db_host": "prefixed", "host": "plain", "database": "db1", "dbname": "db2"}"#;
+        let cs = postgres_connection_string(&PgConnFields::default(), None, Some(("x", both)), &no_env).unwrap();
+        let cfg = parse(&cs);
+        assert_eq!(host_of(&cfg), "prefixed");
+        assert_eq!(cfg.get_dbname(), Some("db1"));
+    }
+
+    #[test]
+    fn explicit_step_fields_override_the_credential() {
+        let explicit = PgConnFields {
+            port: Some(6543),
+            database: Some("override_db".into()),
+            ..Default::default()
+        };
+        let json =
+            r#"{"db_host": "pg.local", "db_port": 5432, "db_user": "app", "db_password": "pw", "db_name": "orders"}"#;
+        let cs = postgres_connection_string(&explicit, None, Some(("c", json)), &no_env).unwrap();
+        assert_conn(&cs, "pg.local", 6543, "app", Some("pw"), "override_db");
+
+        // Over a DSN credential: decomposed, overridden, rebuilt.
+        let dsn = "postgresql://app:pw@pg.local:5432/orders";
+        let cs = postgres_connection_string(&explicit, None, Some(("c", dsn)), &no_env).unwrap();
+        assert_conn(&cs, "pg.local", 6543, "app", Some("pw"), "override_db");
+
+        // And over the step's own connection_string.
+        let cs = postgres_connection_string(&explicit, Some(dsn), None, &no_env).unwrap();
+        assert_conn(&cs, "pg.local", 6543, "app", Some("pw"), "override_db");
+    }
+
+    #[test]
+    fn without_a_credential_the_pg_environment_is_the_base() {
+        let env: HashMap<&str, &str> = [
+            ("PGHOST", "envhost"),
+            ("PGPORT", "6000"),
+            ("PGUSER", "envuser"),
+            ("PGPASSWORD", "envpw"),
+            ("PGDATABASE", "envdb"),
+            ("PGSSLMODE", "disable"),
+        ]
+        .into_iter()
+        .collect();
+        let env = |k: &str| env.get(k).map(|v| v.to_string());
+        let cs = postgres_connection_string(&PgConnFields::default(), None, None, &env).unwrap();
+        assert_conn(&cs, "envhost", 6000, "envuser", Some("envpw"), "envdb");
+        assert!(cs.ends_with("sslmode=disable"), "{cs}");
+
+        let explicit = PgConnFields {
+            host: Some("stephost".into()),
+            ..Default::default()
+        };
+        let cs = postgres_connection_string(&explicit, None, None, &env).unwrap();
+        assert_conn(&cs, "stephost", 6000, "envuser", Some("envpw"), "envdb");
+    }
+
+    #[test]
+    fn nothing_set_uses_the_tool_defaults() {
+        let cs = postgres_connection_string(&PgConnFields::default(), None, None, &no_env).unwrap();
+        assert_conn(&cs, "localhost", 5432, "postgres", None, "postgres");
+    }
+
+    #[test]
+    fn any_password_survives_the_key_value_string() {
+        for pw in [TRICKY_PW, "'", "\\", "a b", "{{ x }}", "%40%2F", "trailing\\"] {
+            let explicit = PgConnFields {
+                password: Some(pw.to_string()),
+                user: Some("o'neil".into()),
+                ..Default::default()
+            };
+            let cs = postgres_connection_string(&explicit, None, None, &no_env).unwrap();
+            assert_conn(&cs, "localhost", 5432, "o'neil", Some(pw), "postgres");
+        }
+        let json = serde_json::json!({"host": "h", "user": "u", "password": TRICKY_PW, "database": "d"}).to_string();
+        let cs = postgres_connection_string(&PgConnFields::default(), None, Some(("c", &json)), &no_env).unwrap();
+        assert_conn(&cs, "h", 5432, "u", Some(TRICKY_PW), "d");
+    }
+
+    #[test]
+    fn tls_modes_are_refused_before_connecting() {
+        let json = serde_json::json!({"host": "h", "password": TRICKY_PW, "sslmode": "require"}).to_string();
+        let err = postgres_connection_string(&PgConnFields::default(), None, Some(("c", &json)), &no_env)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sslmode=require") && err.contains("no TLS"), "{err}");
+        assert!(!err.contains(TRICKY_PW), "password leaked: {err}");
+
+        for dsn in [
+            "postgresql://u:hunter2@h/d?sslmode=verify-full",
+            "host=h user=u password=hunter2 sslmode = 'verify-ca'",
+            "postgresql://u:hunter2@h/d?sslmode=require",
+        ] {
+            let err = postgres_connection_string(&PgConnFields::default(), None, Some(("c", dsn)), &no_env)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("no TLS"), "{err}");
+            assert!(!err.contains("hunter2"), "password leaked: {err}");
+        }
+        let env = |k: &str| (k == "PGSSLMODE").then(|| "verify-full".to_string());
+        assert!(postgres_connection_string(&PgConnFields::default(), None, None, &env).is_err());
+
+        // allow: fine as a field (no TLS), refused in a DSN with a hint.
+        let json = r#"{"host": "h", "sslmode": "allow"}"#;
+        let cs = postgres_connection_string(&PgConnFields::default(), None, Some(("c", json)), &no_env).unwrap();
+        assert!(cs.ends_with("sslmode=disable"), "{cs}");
+        let err = postgres_connection_string(
+            &PgConnFields::default(),
+            None,
+            Some(("c", "host=h sslmode=allow")),
+            &no_env,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("sslmode=disable"), "{err}");
+    }
+
+    #[test]
+    fn errors_never_show_the_password_or_the_dsn() {
+        let cases = [
+            // malformed DSN
+            "postgresql://u:hunter2@h:notaport/d",
+            "host=h password=hunter2 port=",
+            // neither DSN nor JSON
+            "hunter2",
+            // broken JSON
+            "{\"password\": \"hunter2\"",
+        ];
+        for raw in cases {
+            let err = postgres_connection_string(&PgConnFields::default(), None, Some(("c", raw)), &no_env)
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("hunter2"), "password leaked for {raw:?}: {err}");
+            assert!(err.contains("credential `c`"), "{err}");
+        }
+        let json = r#"{"password": {"nested": "hunter2"}}"#;
+        let err = postgres_connection_string(&PgConnFields::default(), None, Some(("c", json)), &no_env)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("`password` must be a string") && !err.contains("hunter2"),
+            "{err}"
+        );
+
+        let port = r#"{"db_port": "54x2"}"#;
+        let err = postgres_connection_string(&PgConnFields::default(), None, Some(("c", port)), &no_env)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`db_port`") && err.contains("not a port number"), "{err}");
+
+        let fields = PgConnFields {
+            password: Some("hunter2".into()),
+            ..Default::default()
+        };
+        assert!(!format!("{fields:?}").contains("hunter2"));
+    }
+
+    #[tokio::test]
+    async fn missing_alias_names_the_variable_and_tls_fails_before_connecting() {
+        let vars = HashMap::new();
+        let mut tool = pg_tool(vec![], "");
+        if let Tool::Postgres {
+            auth,
+            connection_string,
+            ..
+        } = &mut tool
+        {
+            *auth = Some("pg-test-145-missing-alias".into());
+            *connection_string = None;
+        }
+        let err = dispatch_via_registry(&tool, &bridge(&vars))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("NOETL_CREDENTIAL_PG_TEST_145_MISSING_ALIAS"), "{err}");
+
+        let tool = pg_tool(vec![], "postgresql://u:hunter2@127.0.0.1:1/d?sslmode=require");
+        let err = dispatch_via_registry(&tool, &bridge(&vars))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no TLS") && !err.contains("hunter2"), "{err}");
+    }
+
+    #[test]
+    fn auth_alias_resolves_from_the_credential_env_var() {
+        // Unique variable: no other test reads it.
+        let var = "NOETL_CREDENTIAL_PG_TEST_145_ENV_ALIAS";
+        std::env::set_var(
+            var,
+            r#"{"db_host": "envcred", "db_port": "7000", "db_user": "u", "db_name": "d"}"#,
+        );
+        let vars = HashMap::new();
+        let mut tool = pg_tool(vec![], "");
+        if let Tool::Postgres {
+            credential,
+            connection_string,
+            port,
+            ..
+        } = &mut tool
+        {
+            *credential = Some("pg-test-145-env-alias".into());
+            *connection_string = None;
+            *port = Some(serde_yaml::Value::String("7001".into()));
+        }
+        let got = postgres_tool_config(&tool, &bridge(&vars));
+        std::env::remove_var(var);
+        let (config, ctx) = got.unwrap();
+        let rendered = noetl_tools::template::TemplateEngine::new()
+            .render_value(&config.config, &ctx.to_template_context())
+            .unwrap();
+        assert_conn(
+            rendered["connection_string"].as_str().unwrap(),
+            "envcred",
+            7001,
+            "u",
+            None,
+            "d",
+        );
+        for k in ["auth", "credential", "host", "port", "user", "password", "database"] {
+            assert!(
+                config.config.get(k).is_none(),
+                "`{k}` handed to the tool: {}",
+                config.config
+            );
+        }
+    }
+
+    /// The tricky strings must reach the tool's final config byte-for-byte:
+    /// first the CLI render (`template::render_value`, as the runner does),
+    /// then noetl-tools' own render of the config (`PostgresTool::parse_config`
+    /// is `TemplateEngine::render_value` + deserialize).
+    #[test]
+    fn params_survive_both_render_passes_unchanged() {
+        let text = "it's \"quoted\" \\ back\\\\slash {{ x }} }} {% raw %} {# c #} \\u0000 end";
+        let json_text = r#"{"data": [{"note": "{{ hi }}", "q": "'\"", "bs": "\\", "nul": "\u0000", "z": 1}], "a": 2}"#;
+        let mut vars = HashMap::new();
+        vars.insert("payload".to_string(), text.to_string());
+        vars.insert("body".to_string(), json_text.to_string());
+
+        // Pass 1: the CLI renders the step params.
+        let step_params = [
+            serde_json::json!("{{ payload }}"),
+            serde_json::json!("{{ body }}"),
+            serde_json::json!(42),
+            serde_json::json!(null),
+            serde_json::json!(true),
+        ];
+        let rendered: Vec<serde_json::Value> = step_params
+            .iter()
+            .map(|p| crate::template::render_value(p, &vars, &HashMap::new()).unwrap())
+            .collect();
+        assert_eq!(rendered[0], serde_json::json!(text));
+        // A JSON text renders to the container (server parity); the tool
+        // binds a container as its JSON text, so that is what must arrive.
+        assert!(rendered[1].is_object());
+        let body_as_bound = rendered[1].to_string();
+
+        // Pass 2: noetl-tools renders the config the bridge hands it.
+        let (config, ctx) = postgres_tool_config(&pg_tool(rendered, "host=h user=u"), &bridge(&vars)).unwrap();
+        let engine = noetl_tools::template::TemplateEngine::new();
+        let tool_view = engine.render_value(&config.config, &ctx.to_template_context()).unwrap();
+        assert_eq!(
+            tool_view["params"],
+            serde_json::json!([text, body_as_bound, 42, null, true]),
+            "config: {}",
+            config.config
+        );
+        assert_eq!(tool_view["query"], "INSERT INTO t (a) VALUES ($1)");
+        assert_eq!(tool_view["connection_string"], "host=h user=u");
+        assert_eq!(tool_view["as_objects"], true);
+
+        // A raw JSON text string param (not typed by pass 1) stays the exact
+        // string too.  The escape used for other kinds would not do that:
+        // noetl-tools JSON-parses the rendered text back into an object.
+        let (config, ctx) =
+            postgres_tool_config(&pg_tool(vec![serde_json::json!(json_text)], "host=h"), &bridge(&vars)).unwrap();
+        let tool_view = engine.render_value(&config.config, &ctx.to_template_context()).unwrap();
+        assert_eq!(tool_view["params"][0], serde_json::json!(json_text));
+        let escaped = escape_prerendered(ToolConfig {
+            kind: "postgres".into(),
+            config: serde_json::json!({ "params": [json_text] }),
+            timeout: None,
+            retry: None,
+            auth: None,
+        });
+        let via_escape = engine.render_value(&escaped.config, &HashMap::new()).unwrap();
+        assert!(via_escape["params"][0].is_object(), "escape path: {via_escape}");
     }
 }

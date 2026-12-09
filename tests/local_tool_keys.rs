@@ -49,7 +49,10 @@ fn shared_tool_key_lists_match_the_executor_tool_model() {
         );
         checked += 1;
     }
-    assert_eq!(checked, 8, "shell, http, playbook, duckdb, rhai, agent, mcp, noop");
+    assert_eq!(
+        checked, 9,
+        "shell, http, playbook, duckdb, postgres, rhai, agent, mcp, noop"
+    );
 }
 
 /// Review r7 #4: `noetl::dsl::local_auth_keys` stays equal to the structs the

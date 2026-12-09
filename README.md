@@ -147,6 +147,7 @@ step runs. The local runtime then executes it with the server's semantics:
 | tool `eval:`, tool `spec.policy` | Refused at load time (worker flow control) |
 | `kind: shell` `command:` | One process, as on the worker ([noetl/tools#126](https://github.com/noetl/tools/pull/126)). A multi-line `command` runs as one script, so a variable, `cd` or function from one line is visible on the next |
 | `kind: shell` `cmds:` (CLI spelling) | A string is one process, like `command:`. A list runs one process per entry, in order, and stops at the first failure. Setting both `command` and `cmds` is a load-time error |
+| `kind: postgres` | Runs noetl-tools' `PostgresTool`, the code the worker runs. The connection comes from the step's `auth:` (or `credential:`) alias in the local credential store, else the libpq `PG*` environment; see [`kind: postgres` locally](#kind-postgres-locally) |
 | tool `retry:` (on a tool or a pipeline task) | Parsed when the playbook loads, and a malformed block is a load-time error. It is handed to noetl-tools as `ToolConfig.retry` and applied by the noetl-tools retry engine ([noetl/tools#127](https://github.com/noetl/tools/pull/127)), the same one the worker uses. The CLI has no retry loop of its own. Ignored with a warning on `kind: playbook` and `kind: agent`, because a retry would start a second child execution |
 | unknown keys | A warning naming the key path |
 | a tool key the local tool does not read (`kind: shell` with `commmand:`, a worker-only field) | A `local_runtime` warning naming the key path and the keys the local tool reads. The server passes every tool key through to the worker, so only the local runtime can tell |
@@ -230,6 +231,53 @@ owner-approved change. Unknown keys stay warnings until then.
   and an unmatched entry with an `else:` runs that `else:` (later entries are
   then not evaluated). Either way the step's own `next:` does not also run; it
   runs only when no entry matched and none took an `else:`.
+
+#### `kind: postgres` locally
+
+A `kind: postgres` step runs through noetl-tools' `PostgresTool`, the same code
+the worker runs (`examples/postgres/pg_local.yaml` is a runnable example). The
+CLI resolves only the connection:
+
+1. `connection_string:` on the step, if set.
+2. Otherwise the step's `auth:` alias (or `credential:`; `auth` wins), read from
+   `NOETL_CREDENTIAL_<ALIAS>` and then the credentials file (`noetl credential
+   set <alias>`). The value is either a DSN (`postgresql://...`,
+   `postgres://...` or libpq `host=... user=...`) or a JSON object with the
+   worker's field names: `db_host`/`host`, `db_port`/`port` (a number or a
+   string), `db_user`/`user`, `db_password`/`password`,
+   `db_name`/`database`/`dbname`, and `sslmode`.
+3. Without an alias, the libpq environment: `PGHOST`, `PGPORT`, `PGUSER`,
+   `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`.
+
+`host`, `port`, `user`, `password` and `database` on the step override the
+credential (or the environment), as on the worker. Anything still unset uses
+the tool's defaults: `localhost:5432`, user and database `postgres`. The CLI
+passes the tool a quoted libpq key=value string, so a password may contain any
+character. A DSN credential with no step overrides is passed through
+unchanged. `sslmode=require`, `verify-ca` and `verify-full` are refused before
+connecting, because the local runtime has no TLS for postgres yet; use
+`disable`, `allow` or `prefer`. Passwords and DSNs never appear in errors or
+output.
+
+- `params:` are bound positionally (`$1`, `$2`, ...), never spliced into the
+  SQL. They are rendered once, like `duckdb` params, and reach the tool
+  unchanged, including `{{ }}`, quotes and backslashes in the values. A string
+  param is bound as text, so cast it where the server would infer another
+  type: `$1::text::jsonb`, `$1::text::uuid`. A bare `$1::jsonb` fails with
+  "cannot convert between the Rust type `alloc::string::String` and the
+  Postgres type `jsonb`". A param that renders as a number is bound as a
+  `bigint`.
+- The result is the tool's own shape, the worker's:
+  `{"columns": [...], "rows": [{...}], "row_count": N}` when the statement
+  starts with `SELECT` or `WITH` (rows are arrays with `as_objects: false`),
+  otherwise `{"affected_rows": N}`. Read it as `{{ step.rows }}`,
+  `{{ step.row_count }}` or `{{ step.affected_rows }}`.
+- A `command:` with several `;`-separated statements and no `params` runs
+  them in order. Each statement commits on its own; they do not share one
+  transaction. Only the last statement produces the result, and it must not
+  start with a comment, or its rows are not returned.
+- A SQL error fails the step with the server's message and SQLSTATE, for
+  example `relation "x" does not exist (SQLSTATE 42P01)`.
 
 #### Checking playbooks: `noetl dsl validate`
 
@@ -374,7 +422,7 @@ not resolve), and the same holds locally.
 | `mcp` | becomes the call's `arguments` |
 | `rhai` | becomes the script's `args` (values as strings) |
 | `agent` | becomes `input`: the remote agent's input for `framework: remote`; a non-empty one on another framework is the agent tool's configuration error |
-| `shell`, `http`, `duckdb`, `provider`, `auth`, `sink` | passed to the tool, which has no `args` field, so nothing reads it (`warning[dialect]`) |
+| `shell`, `http`, `duckdb`, `postgres`, `provider`, `auth`, `sink` | passed to the tool, which has no `args` field, so nothing reads it (`warning[dialect]`) |
 | a tool pipeline | passed to `task_sequence`, which reads each task's own `input:`, not this field (`warning[dialect]`) |
 | `container` | never injected (`args` is argv); `warning[dialect]` (the local runtime does not run containers) |
 | any tool with its own `args` / `input` | the tool's own value wins; `warning[dialect]` |

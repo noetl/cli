@@ -1,0 +1,200 @@
+//! `kind: postgres` against a real database (noetl/cli#145).
+//!
+//! Ignored by default, and a no-op unless `NOETL_TEST_PG_DSN` is set.  Run:
+//!
+//! ```sh
+//! NOETL_TEST_PG_DSN='postgresql://postgres:postgres@localhost:5432/postgres' \
+//!   cargo test -p noetl --test postgres_live -- --ignored --nocapture
+//! ```
+//!
+//! The DSN reaches the playbooks the way a user's would: as the local
+//! credential `pg_live_145` (`NOETL_CREDENTIAL_PG_LIVE_145`).  It must not ask
+//! for TLS (`sslmode=require` is refused locally).  Each run creates and drops
+//! its own table, `noetl_pg145_<pid>`.
+
+use noetl::PlaybookRunner;
+use std::collections::HashMap;
+
+const ALIAS: &str = "pg_live_145";
+const ALIAS_VAR: &str = "NOETL_CREDENTIAL_PG_LIVE_145";
+
+/// Text with every character the two render passes and the SQL layer could
+/// mangle: quotes, backslashes, template markers and a `\u0000` escape (the
+/// six characters, not a NUL, which postgres text cannot hold).
+const NOTE: &str = "it's \"quoted\" \\ back\\\\slash {{ x }} }} {% raw %} {# c #} \\u0000 caf\u{e9}";
+
+/// A JSON payload with the same hazards inside its strings, plus a JSON
+/// unicode escape.
+const PAYLOAD: &str = r#"{"data": [{"subjectId": 7, "note": "it's \"q\" \\ {{ hi }} }}", "esc": "é\\u0000"}]}"#;
+
+fn dsn() -> Option<String> {
+    std::env::var("NOETL_TEST_PG_DSN").ok().filter(|v| !v.trim().is_empty())
+}
+
+fn write(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+fn run(path: std::path::PathBuf, vars: &HashMap<String, String>) -> anyhow::Result<noetl::playbook_runner::RunOutcome> {
+    PlaybookRunner::new(path)
+        .with_variables(vars.clone())
+        .with_quiet(true)
+        .run()
+}
+
+fn json(outcome: &noetl::playbook_runner::RunOutcome, step: &str) -> serde_json::Value {
+    serde_json::from_str(&outcome.step_results[step])
+        .unwrap_or_else(|e| panic!("step `{step}` result is not JSON ({e}): {}", outcome.step_results[step]))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a database: set NOETL_TEST_PG_DSN and pass --ignored"]
+async fn postgres_steps_run_against_a_real_database() {
+    let Some(dsn) = dsn() else {
+        eprintln!("NOETL_TEST_PG_DSN is not set; skipping");
+        return;
+    };
+    std::env::set_var(ALIAS_VAR, &dsn);
+    let dir = std::env::temp_dir().join(format!("noetl-pg-live-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let table = format!("noetl_pg145_{}", std::process::id());
+    let vars: HashMap<String, String> = [
+        ("tbl".to_string(), table.clone()),
+        ("note".to_string(), NOTE.to_string()),
+        ("payload".to_string(), PAYLOAD.to_string()),
+    ]
+    .into_iter()
+    .collect();
+
+    let main = write(
+        &dir,
+        "main.yaml",
+        &format!(
+            r#"apiVersion: noetl.io/v2
+kind: Playbook
+metadata: {{ name: pg_live }}
+workflow:
+  - step: start
+    tool: {{ kind: noop }}
+    next: [ {{ step: setup }} ]
+  # Multi-statement command (no params): leading statements via batch_execute,
+  # the last one returns rows.  (noetl-tools picks rows vs affected_rows from
+  # the last statement's first word, so a comment must not start it.)
+  - step: setup
+    tool:
+      kind: postgres
+      auth: {ALIAS}
+      command: |
+        DROP TABLE IF EXISTS {{{{ tbl }}}};
+        -- a comment with an apostrophe: it's fine
+        CREATE TABLE {{{{ tbl }}}} (id serial PRIMARY KEY, doc jsonb NOT NULL, note text NOT NULL);
+        SELECT 'ready'::text AS state
+    next: [ {{ step: insert }} ]
+  - step: insert
+    tool:
+      kind: postgres
+      auth: {ALIAS}
+      command: "INSERT INTO {{{{ tbl }}}} (doc, note) VALUES ($1::text::jsonb, $2), ($1::text::jsonb, $2)"
+      params: ["{{{{ payload }}}}", "{{{{ note }}}}"]
+    next: [ {{ step: read }} ]
+  - step: read
+    tool:
+      kind: postgres
+      auth: {ALIAS}
+      query: "SELECT id, doc::text AS doc, note, note = $1 AS same FROM {{{{ tbl }}}} ORDER BY id"
+      params: ["{{{{ note }}}}"]
+    next: [ {{ step: as_arrays }} ]
+  - step: as_arrays
+    tool:
+      kind: postgres
+      auth: {ALIAS}
+      query: "SELECT count(*) AS n FROM {{{{ tbl }}}}"
+      as_objects: false
+    next: [ {{ step: cleanup }} ]
+  - step: cleanup
+    tool:
+      kind: postgres
+      auth: {ALIAS}
+      command: "DROP TABLE {{{{ tbl }}}}"
+"#
+        ),
+    );
+    let outcome = run(main, &vars).expect("the postgres playbook runs");
+    assert_eq!(outcome.status, "ok");
+
+    assert_eq!(
+        json(&outcome, "setup"),
+        serde_json::json!({"columns": ["state"], "rows": [{"state": "ready"}], "row_count": 1})
+    );
+    assert_eq!(json(&outcome, "insert"), serde_json::json!({"affected_rows": 2}));
+
+    let read = json(&outcome, "read");
+    assert_eq!(read["columns"], serde_json::json!(["id", "doc", "note", "same"]));
+    assert_eq!(read["row_count"], 2);
+    for row in read["rows"].as_array().unwrap() {
+        // Byte-equal text, and the server agrees ($1 compared in SQL).
+        assert_eq!(row["note"].as_str().unwrap(), NOTE);
+        assert_eq!(row["same"], true);
+        // jsonb normalizes whitespace / key order, so compare as JSON.
+        let stored: serde_json::Value = serde_json::from_str(row["doc"].as_str().unwrap()).unwrap();
+        let sent: serde_json::Value = serde_json::from_str(PAYLOAD).unwrap();
+        assert_eq!(stored, sent);
+        assert_eq!(stored["data"][0]["note"], "it's \"q\" \\ {{ hi }} }}");
+        assert_eq!(stored["data"][0]["esc"], "\u{e9}\\u0000");
+    }
+    assert_eq!(
+        json(&outcome, "as_arrays"),
+        serde_json::json!({"columns": ["n"], "rows": [[2]], "row_count": 1})
+    );
+
+    // An SQL error fails the step with the server's message and SQLSTATE.
+    let missing = format!("{table}_missing");
+    let bad = write(
+        &dir,
+        "bad.yaml",
+        &format!(
+            r#"apiVersion: noetl.io/v2
+kind: Playbook
+metadata: {{ name: pg_live_bad }}
+workflow:
+  - step: start
+    tool:
+      kind: postgres
+      auth: {ALIAS}
+      command: "INSERT INTO {missing} (a) VALUES ($1)"
+      params: [1]
+"#
+        ),
+    );
+    let msg = format!("{:#}", run(bad, &vars).unwrap_err());
+    assert!(msg.contains("42P01") && msg.contains("does not exist"), "{msg}");
+    assert!(!msg.contains(&dsn), "the DSN leaked into the error: {msg}");
+
+    // The binding hypothesis behind the `$n::text::jsonb` advice: noetl-tools
+    // binds a string param as a Rust String, so a parameter the server types
+    // as jsonb is refused before the statement runs.
+    let uncast = write(
+        &dir,
+        "uncast.yaml",
+        &format!(
+            r#"apiVersion: noetl.io/v2
+kind: Playbook
+metadata: {{ name: pg_live_uncast }}
+workflow:
+  - step: start
+    tool:
+      kind: postgres
+      auth: {ALIAS}
+      query: "SELECT $1::jsonb AS doc"
+      params: ['{{"a": 1}}']
+"#
+        ),
+    );
+    let msg = format!("{:#}", run(uncast, &vars).unwrap_err());
+    assert!(msg.contains("jsonb"), "expected a String-vs-jsonb binding error: {msg}");
+
+    std::env::remove_var(ALIAS_VAR);
+    std::fs::remove_dir_all(&dir).ok();
+}
