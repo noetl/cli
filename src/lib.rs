@@ -4280,17 +4280,24 @@ fn prompt_input(prompt: &str) -> Result<String> {
 
 fn mask_token(token: &str) -> String {
     let chars: Vec<char> = token.chars().collect();
-    if chars.len() <= 12 {
-        return "[redacted]".to_string();
-    }
-    let head: String = chars[..6].iter().collect();
-    let tail: String = chars[chars.len() - 4..].iter().collect();
-    let masked = format!("{}...{}", head, tail);
-    // A 13-char token whose middle three chars are "..." would be returned unchanged.
+    let masked = if chars.len() <= 12 {
+        "[redacted]".to_string()
+    } else {
+        let head: String = chars[..6].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{}...{}", head, tail)
+    };
+    // The masked form must never equal the token itself (e.g. a 13-char token whose
+    // middle is "...", or a short token that is literally "[redacted]").
     if masked == token {
-        return "[redacted]".to_string();
+        if token == "[hidden]" {
+            "[redacted]".to_string()
+        } else {
+            "[hidden]".to_string()
+        }
+    } else {
+        masked
     }
-    masked
 }
 
 /// True for JSON keys whose values are credentials and must never be printed.
@@ -4315,9 +4322,6 @@ fn is_secret_key(key: &str) -> bool {
     .any(|s| k.ends_with(s))
 }
 
-/// Minimum length for a known secret value to be scrubbed out of free text (avoids over-redaction).
-const MIN_REDACT_VALUE_LEN: usize = 8;
-
 /// Replace every occurrence of a known secret value in `text` with `"[redacted]"`.
 fn redact_known_values(text: &str, known_secrets: &[&str]) -> String {
     // Longest first, so a shorter secret that is contained in a longer one cannot
@@ -4325,7 +4329,7 @@ fn redact_known_values(text: &str, known_secrets: &[&str]) -> String {
     let mut secrets: Vec<&str> = known_secrets
         .iter()
         .map(|s| s.trim())
-        .filter(|s| s.chars().count() >= MIN_REDACT_VALUE_LEN)
+        .filter(|s| !s.is_empty())
         .collect();
     secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
     let mut out = text.to_string();
@@ -5340,10 +5344,11 @@ async fn handle_auth_command(config: &mut Config, base_url: &str, command: AuthC
                         config.save()?;
                         saved_context = Some(context_name);
                     } else {
-                        eprintln!(
-                            "Warning: context '{}' not found, token not saved to config.",
-                            context_name
-                        );
+                        eprintln!("Warning: context '{}' not found, token not saved to config.", {
+                            let mut known: Vec<&str> = vec![session_token.as_str()];
+                            known.extend_from_slice(&login_secrets);
+                            redact_known_values(context_name.as_str(), &known)
+                        });
                     }
                 } else {
                     eprintln!("Warning: no current context selected, token not saved to config.");
@@ -9603,8 +9608,23 @@ mod tests {
     #[test]
     fn auth_login_mask_token_never_returns_the_token_itself() {
         // 13 chars whose middle is literally "...": the mask would reproduce the token.
-        assert_eq!(crate::mask_token("abcdef...jklm"), "[redacted]");
+        assert_eq!(crate::mask_token("abcdef...jklm"), "[hidden]");
         assert_eq!(crate::mask_token("abcdefghijklm"), "abcdef...jklm");
+    }
+
+    #[test]
+    fn auth_login_mask_token_placeholder_is_not_the_token() {
+        assert_eq!(crate::mask_token("[redacted]"), "[hidden]");
+        assert_eq!(crate::mask_token("[hidden]"), "[redacted]");
+        assert_ne!(crate::mask_token("[redacted]"), "[redacted]");
+    }
+
+    #[test]
+    fn auth_login_short_known_secrets_are_scrubbed_from_text() {
+        let out = crate::redact_known_values("id=abc next", &["abc"]);
+        assert_eq!(out, "id=[redacted] next");
+        // Empty known values are ignored (no insertion between characters).
+        assert_eq!(crate::redact_known_values("plain", &[""]), "plain");
     }
 
     #[test]
