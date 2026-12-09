@@ -4,7 +4,7 @@
 # database with a local credential (the alias in `auth:`), then run it:
 #
 #   export NOETL_CREDENTIAL_APP_DB='postgresql://postgres:postgres@localhost:5432/postgres'
-#   # or store it (a DSN or a JSON object with the worker's field names,
+#   # or store it (a DSN, or a JSON object with the worker's field names,
 #   # `db_host`/`host`, `db_port`/`port`, `db_user`/`user`,
 #   # `db_password`/`password`, `db_name`/`database`/`dbname`, `sslmode`):
 #   #   echo '{"db_host":"localhost","db_port":"5432","db_user":"postgres","db_password":"...","db_name":"postgres"}' \
@@ -12,9 +12,16 @@
 #   noetl dsl validate --strict examples/postgres/pg_local.yaml
 #   noetl run examples/postgres/pg_local.yaml
 #
-# Only without `auth:` / `credential:` and without `connection_string:` is the
-# libpq environment read: PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE,
-# PGSSLMODE (host/port/user/password/database on the step still win).
+# Where the connection comes from (the first that applies):
+#   1. `connection_string:` on the step, used as written (as on the worker);
+#      `auth:` / `credential:` and host/port/user/password/database beside it
+#      are ignored (`noetl dsl validate` names them).
+#   2. `auth:` (else `credential:`): the local credential, a DSN or JSON
+#      (flat, or {"type": "postgres", "data": {...}} as the server stores it).
+#      host/port/user/password/database set on the step override its fields.
+#   3. neither: the libpq environment PGHOST, PGPORT, PGUSER, PGPASSWORD,
+#      PGDATABASE, PGSSLMODE, with fields set on the step overriding it.
+#      PG* is never read in cases 1 and 2.
 # sslmode require / verify-* is refused: the local runtime has no TLS for
 # postgres yet.  In a DSN use sslmode=disable or prefer.
 #

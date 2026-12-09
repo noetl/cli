@@ -1,6 +1,7 @@
 //! `kind: postgres` against a real database (noetl/cli#145).
 //!
-//! Ignored by default, and a no-op unless `NOETL_TEST_PG_DSN` is set.  Run:
+//! Ignored by default.  Selected with `--ignored`, it needs `NOETL_TEST_PG_DSN`
+//! and fails (with these instructions) when it is missing.  Run:
 //!
 //! ```sh
 //! NOETL_TEST_PG_DSN='postgresql://postgres:postgres@localhost:5432/postgres' \
@@ -10,7 +11,8 @@
 //! The DSN reaches the playbooks the way a user's would: as the local
 //! credential `pg_live_145` (`NOETL_CREDENTIAL_PG_LIVE_145`).  It must not ask
 //! for TLS (`sslmode=require` is refused locally).  Each run creates and drops
-//! its own table, `noetl_pg145_<pid>`.
+//! its own table, `noetl_pg145_<pid>`; a guard drops it, unsets the credential
+//! variable and removes the temp dir even when an assertion fails.
 
 use noetl::PlaybookRunner;
 use std::collections::HashMap;
@@ -41,8 +43,47 @@ const EXACT: [&str; 9] = [
     "{ \"b\" : 1,\n  \"a\":\"caf\\u00e9 {{ x }} }} it's \\\"q\\\" \\\\ \\\\u0000\",  \"n\": 123456789012345678901234567890.10 }",
 ];
 
-fn dsn() -> Option<String> {
-    std::env::var("NOETL_TEST_PG_DSN").ok().filter(|v| !v.trim().is_empty())
+/// The test database.  Only reached when the test was selected with
+/// `--ignored`, so a missing DSN is a setup mistake, not a skip.
+fn dsn() -> String {
+    std::env::var("NOETL_TEST_PG_DSN")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| {
+            panic!(
+                "postgres_live was selected (--ignored) but NOETL_TEST_PG_DSN is not set. Point it at a \
+                 disposable database without TLS, e.g.\n  NOETL_TEST_PG_DSN='postgresql://postgres:postgres@\
+                 localhost:5432/postgres?sslmode=disable' cargo test -p noetl --test postgres_live -- --ignored\n\
+                 or skip this test by not passing --ignored"
+            )
+        })
+}
+
+/// Undoes the test's side effects on drop, so a failed assertion still
+/// leaves no table, no credential variable and no temp dir behind.
+struct Cleanup {
+    dir: std::path::PathBuf,
+    table: String,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        // Needs the credential variable, so it runs before that is removed.
+        let body = format!(
+            "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: {{ name: pg_live_cleanup }}\nworkflow:\n  \
+             - step: start\n    tool:\n      kind: postgres\n      auth: {ALIAS}\n      \
+             command: \"DROP TABLE IF EXISTS {}\"\n",
+            self.table
+        );
+        let path = self.dir.join("cleanup.yaml");
+        if std::fs::write(&path, body).is_ok() {
+            if let Err(e) = run(path, &HashMap::new()) {
+                eprintln!("postgres_live cleanup: could not drop {}: {e:#}", self.table);
+            }
+        }
+        std::env::remove_var(ALIAS_VAR);
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
 }
 
 fn write(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
@@ -66,18 +107,20 @@ fn json(outcome: &noetl::playbook_runner::RunOutcome, step: &str) -> serde_json:
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a database: set NOETL_TEST_PG_DSN and pass --ignored"]
 async fn postgres_steps_run_against_a_real_database() {
-    let Some(dsn) = dsn() else {
-        eprintln!("NOETL_TEST_PG_DSN is not set; skipping");
-        return;
-    };
+    let dsn = dsn();
     std::env::set_var(ALIAS_VAR, &dsn);
     let dir = std::env::temp_dir().join(format!("noetl-pg-live-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let table = format!("noetl_pg145_{}", std::process::id());
+    let _cleanup = Cleanup {
+        dir: dir.clone(),
+        table: table.clone(),
+    };
     let vars: HashMap<String, String> = [
         ("tbl".to_string(), table.clone()),
         ("note".to_string(), NOTE.to_string()),
         ("payload".to_string(), PAYLOAD.to_string()),
+        ("objects".to_string(), "false".to_string()),
     ]
     .into_iter()
     .collect();
@@ -125,7 +168,8 @@ workflow:
       kind: postgres
       auth: {ALIAS}
       query: "SELECT count(*) AS n FROM {{{{ tbl }}}}"
-      as_objects: false
+      # A template, as the server accepts; renders to `false`.
+      as_objects: "{{{{ objects }}}}"
     next: [ {{ step: cleanup }} ]
   - step: cleanup
     tool:
@@ -255,7 +299,4 @@ workflow:
     );
     let msg = format!("{:#}", run(uncast, &vars).unwrap_err());
     assert!(msg.contains("jsonb"), "expected a String-vs-jsonb binding error: {msg}");
-
-    std::env::remove_var(ALIAS_VAR);
-    std::fs::remove_dir_all(&dir).ok();
 }

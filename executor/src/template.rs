@@ -33,6 +33,24 @@ pub fn render_template(
     Ok(render_tokens(template, variables, step_results, None))
 }
 
+/// [`render_template`] for a value whose surrounding whitespace is data (a
+/// password, a connection string): returned unchanged when it holds no `{{`,
+/// otherwise rendered with the same tokens but never trimmed.
+pub fn render_template_verbatim(
+    template: &str,
+    variables: &HashMap<String, String>,
+    step_results: &HashMap<String, String>,
+) -> String {
+    if !template.contains("{{") {
+        return template.to_string();
+    }
+    match render_template_tokens_with(template, variables, step_results, &|v| Some(v.to_string())) {
+        Ok((rendered, _)) => rendered,
+        // `wrap` never refuses, so this is unreachable; keep the input.
+        Err(_) => template.to_string(),
+    }
+}
+
 /// The JSON value the server's core renderer
 /// (`noetl_orchestrate_core::template::TemplateRenderer::render_to_value`)
 /// makes of a rendered string: a JSON object / array text parses as JSON;
@@ -364,6 +382,25 @@ mod tests {
 
     fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn verbatim_render_keeps_surrounding_whitespace() {
+        let v = vars(&[("workload.pw", "  inner pw  ")]);
+        let none = HashMap::new();
+        // No `{{`: returned unchanged, spaces included.
+        assert_eq!(render_template_verbatim("  lit pw  ", &v, &none), "  lit pw  ");
+        assert_eq!(render_template_verbatim("\tx\n", &v, &none), "\tx\n");
+        // With a token: rendered, neither the value nor the text trimmed.
+        assert_eq!(
+            render_template_verbatim(" {{ workload.pw }} ", &v, &none),
+            "   inner pw   "
+        );
+        assert_eq!(render_template_verbatim("{{ workload.pw }}", &v, &none), "  inner pw  ");
+        // The trimming renderer, for contrast.
+        assert_eq!(render_template(" {{ workload.pw }} ", &v, &none).unwrap(), "inner pw");
+        // An unknown token stays as written.
+        assert_eq!(render_template_verbatim(" {{ nope }} ", &v, &none), " {{ nope }} ");
     }
 
     #[test]

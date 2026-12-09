@@ -6,11 +6,14 @@ name = "noetl-executor"
 # dispatches it into noetl-tools' `PostgresTool` (the worker's code); new
 # `tools_bridge::{postgres_sql, postgres_connection_string, PgConnFields}`
 # resolve the connection from the step's `auth:` alias (local credential
-# store), explicit fields, or the libpq `PG*` environment, and hand the tool a
-# libpq key=value `connection_string` (quoted, so any password works).
+# store, flat or `{"type": "postgres", "data": {...}}` JSON, or a DSN),
+# explicit fields (by key presence, as on the worker), or the libpq `PG*`
+# environment, and hand the tool a libpq key=value `connection_string` (quoted,
+# so any password works); a step `connection_string:` is passed unchanged, as
+# on the worker.  `as_objects` may be a template; `schema` must be identifiers.
 # Adds `tokio-postgres` (already in the graph through noetl-tools) to parse
 # DSN credentials.
-# 0.19.2 —`RuntimeCapabilities::distributed` no longer advertises `iterator`
+# 0.19.2 — `RuntimeCapabilities::distributed` no longer advertises `iterator`
 # (server 4.x refuses it; `ToolKind::retirement`). Also,
 # `escape_template_markers` escapes tag closers so a second render under
 # noetl-tools 6.1.1 does not panic in minijinja (`empty lexer stack`).

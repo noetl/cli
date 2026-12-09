@@ -1136,6 +1136,7 @@ fn decode_step_tool(
             }
             unknown_nested_tool_keys(label, &format!("{path}.tool"), tool_val, &kind, warnings);
             duckdb_database_finding(label, &format!("{path}.tool"), tool_val, &kind, warnings);
+            postgres_ignored_keys_finding(label, &format!("{path}.tool"), tool_val, &kind, warnings);
             let tool = decode_tool(label, &format!("{path}.tool"), tool_val, &mut errors);
             let retry = decode_retry(
                 label,
@@ -1229,6 +1230,7 @@ fn decode_step_tool(
                 }
                 unknown_nested_tool_keys(label, &ipath, spec, &kind, warnings);
                 duckdb_database_finding(label, &ipath, spec, &kind, warnings);
+                postgres_ignored_keys_finding(label, &ipath, spec, &kind, warnings);
                 let tool = decode_tool(label, &ipath, spec, &mut errors);
                 let retry = decode_retry(label, &ipath, spec, &kind, local_only, &mut errors, warnings);
                 if let Some(Tool::Unsupported) = &tool {
@@ -1465,6 +1467,47 @@ fn duckdb_database_finding(label: &str, path: &str, spec: &Value, kind: &str, ou
         step: Some(label.to_string()),
         path: format!("{path}.{field}"),
         message: message.to_string(),
+    });
+}
+
+/// Connection keys of a `kind: postgres` tool that are set but not used (see
+/// `tools_bridge::postgres_ignored_keys`): with `connection_string:`, the
+/// worker passes it unchanged and ignores `auth` / `credential` and the
+/// explicit host / port / user / password / database, and so does the local
+/// runtime; with both aliases, `credential:` loses to `auth:`.  One
+/// `local_runtime` finding per tool naming only the keys (`--strict` refuses
+/// it).
+fn postgres_ignored_keys_finding(label: &str, path: &str, spec: &Value, kind: &str, out: &mut Vec<Finding>) {
+    let Some(m) = spec.as_mapping().filter(|_| kind == "postgres") else {
+        return;
+    };
+    let set = |k: &str| m.get(Value::from(k)).is_some_and(|v| !v.is_null());
+    let ignored = noetl_executor::tools_bridge::postgres_ignored_keys(&set);
+    if ignored.is_empty() {
+        return;
+    }
+    let keys = ignored.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>().join(", ");
+    let (field, message) = if set("connection_string") {
+        (
+            "connection_string",
+            format!(
+                "`connection_string:` is used as written (as on the worker), so {keys} on this tool are ignored; \
+                 drop them, or drop `connection_string:` and use a credential alias and fields"
+            ),
+        )
+    } else {
+        (
+            "credential",
+            "both `auth:` and `credential:` are set; `auth:` is used (as on the worker) and `credential:` is \
+             ignored"
+                .to_string(),
+        )
+    };
+    out.push(Finding {
+        rule: RULE_LOCAL_RUNTIME,
+        step: Some(label.to_string()),
+        path: format!("{path}.{field}"),
+        message,
     });
 }
 
@@ -1781,6 +1824,18 @@ fn decode_tool(label: &str, path: &str, spec: &Value, errors: &mut Vec<String>) 
                 if let Err(e) = noetl_executor::tools_bridge::shell_processes(command.as_deref(), cmds) {
                     errors.push(format!("step '{label}': {path}: {e}"));
                     return None;
+                }
+            }
+            // A literal `schema:` is checked now; a template one at dispatch.
+            if let Tool::Postgres {
+                schema: Some(schema), ..
+            } = &t
+            {
+                if !schema.contains("{{") {
+                    if let Err(e) = noetl_executor::tools_bridge::postgres_check_schema(schema) {
+                        errors.push(format!("step '{label}': {path}.schema: {e}"));
+                        return None;
+                    }
                 }
             }
             Some(t)

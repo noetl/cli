@@ -778,13 +778,15 @@ pub enum Tool {
         /// block is refused: the worker reads only a string alias here.
         #[serde(default, deserialize_with = "pg_credential_alias")]
         auth: Option<String>,
-        /// The v10 spelling of the alias slot; `auth` wins when both are set
-        /// (as on the worker).
+        /// The v10 spelling of the alias slot; `auth` wins when both keys are
+        /// set (as on the worker), even when `auth` is empty (an error then).
         #[serde(default, deserialize_with = "pg_credential_alias")]
         credential: Option<String>,
-        /// A full DSN (`postgresql://...` or libpq `key=value`).  Explicit
-        /// fields below override its parts.  Setting it together with a
-        /// credential alias is an error at dispatch.  `Debug` redacts it.
+        /// A full DSN (`postgresql://...` or libpq `key=value`), used as
+        /// written, as on the worker (`build_connection_string` returns it
+        /// as-is): when it is set, `auth` / `credential` and the explicit
+        /// fields below are ignored (`noetl dsl validate` names the ignored
+        /// keys).  Rendered without trimming.  `Debug` redacts it.
         #[serde(default)]
         #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
         connection_string: Option<SecretString>,
@@ -798,16 +800,25 @@ pub enum Tool {
         database: Option<String>,
         #[serde(default)]
         user: Option<String>,
-        /// `Debug` redacts it.
+        /// Used literally (the worker first looks it up as a secret name).
+        /// Set, even to `""`, it replaces a credential's password.  Rendered
+        /// without trimming.  `Debug` redacts it.
         #[serde(default)]
         #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
         password: Option<SecretString>,
-        /// `SET search_path TO <schema>` before the statement (the tool's).
+        /// `SET search_path TO <schema>` before the statement (the tool's,
+        /// spliced unquoted, so it is checked to be a comma-separated list of
+        /// identifiers: `tools_bridge::postgres_check_schema`).
         #[serde(default)]
         schema: Option<String>,
-        /// Rows as objects keyed by column (default) or as arrays.
-        #[serde(default)]
-        as_objects: Option<bool>,
+        /// Rows as objects keyed by column (default) or as arrays.  A boolean,
+        /// or a template (`"{{ workload.objects }}"`, as the server accepts)
+        /// that the runner renders and `tools_bridge::postgres_as_objects`
+        /// checks at dispatch.  A literal string other than true / false is
+        /// refused at load.
+        #[serde(default, deserialize_with = "pg_as_objects")]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        as_objects: Option<serde_json::Value>,
     },
     Auth {
         provider: String,
@@ -1051,6 +1062,24 @@ impl From<&str> for SecretString {
 impl std::fmt::Debug for SecretString {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("<redacted>")
+    }
+}
+
+/// A `kind: postgres` `as_objects:`: a boolean, a template string (holding
+/// `{{`) rendered at dispatch, or a literal `true` / `True` / `false` /
+/// `False` string (what the server's renderer types as a boolean).
+fn pg_as_objects<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    match Option::<serde_yaml::Value>::deserialize(d)? {
+        None | Some(serde_yaml::Value::Null) => Ok(None),
+        Some(serde_yaml::Value::Bool(b)) => Ok(Some(serde_json::Value::Bool(b))),
+        Some(serde_yaml::Value::String(s))
+            if s.contains("{{") || matches!(s.trim(), "true" | "True" | "false" | "False") =>
+        {
+            Ok(Some(serde_json::Value::String(s)))
+        }
+        Some(_) => Err(serde::de::Error::custom(
+            "kind: postgres `as_objects:` must be true, false or a template (`\"{{ workload.objects }}\"`)",
+        )),
     }
 }
 

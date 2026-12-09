@@ -2117,12 +2117,27 @@ impl PlaybookRunner {
                 let opt = |v: &Option<String>| -> Result<Option<String>> {
                     v.as_ref().map(|s| self.render_template(s, context)).transpose()
                 };
-                let opt_secret = |v: &Option<noetl_executor::playbook::SecretString>| -> Result<
-                    Option<noetl_executor::playbook::SecretString>,
-                > {
-                    v.as_ref()
-                        .map(|s| self.render_template(s.expose(), context).map(Into::into))
-                        .transpose()
+                // A password or connection string is data to its last byte:
+                // rendered without the trim the other fields get, and left
+                // untouched when it holds no `{{` (noetl/cli#145).
+                let opt_secret =
+                    |v: &Option<noetl_executor::playbook::SecretString>| -> Option<noetl_executor::playbook::SecretString> {
+                        v.as_ref().map(|s| {
+                            noetl_executor::template::render_template_verbatim(
+                                s.expose(),
+                                &context.variables,
+                                &context.step_results,
+                            )
+                            .into()
+                        })
+                    };
+                // `as_objects:` may be a template; the bridge checks the
+                // rendered value is a boolean.
+                let rendered_as_objects = match as_objects {
+                    Some(serde_json::Value::String(s)) => {
+                        Some(serde_json::Value::String(self.render_template(s, context)?))
+                    }
+                    other => other.clone(),
                 };
                 let rendered_port = match port {
                     Some(serde_yaml::Value::String(s)) => {
@@ -2132,11 +2147,12 @@ impl PlaybookRunner {
                 };
                 let rendered_auth = opt(auth)?;
                 let rendered_credential = opt(credential)?;
-                let rendered_connection_string = opt_secret(connection_string)?;
+                let rendered_connection_string = opt_secret(connection_string);
                 // Validated before anything is printed: an alias is shown
                 // only once it is known to be an alias (never a DSN pasted
-                // into `auth:`), and `connection_string:` plus an alias is
-                // refused instead of silently ignoring the alias.
+                // into `auth:`).  With `connection_string:` the aliases and
+                // explicit fields are ignored, as on the worker (`noetl dsl
+                // validate` names them as a local_runtime finding).
                 let source = noetl_executor::tools_bridge::postgres_connection_source(
                     rendered_auth.as_deref(),
                     rendered_credential.as_deref(),
@@ -2156,9 +2172,9 @@ impl PlaybookRunner {
                     port: rendered_port,
                     database: opt(database)?,
                     user: opt(user)?,
-                    password: opt_secret(password)?,
+                    password: opt_secret(password),
                     schema: opt(schema)?,
-                    as_objects: *as_objects,
+                    as_objects: rendered_as_objects,
                 };
                 let bridge_ctx = noetl_executor::tools_bridge::BridgeContext {
                     execution_id: 0,

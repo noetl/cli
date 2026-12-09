@@ -29,7 +29,7 @@ workflow:
 {extra_tool_keys}      query: |
         INSERT INTO records (tenant_id, subject_id, record_id, raw_data, event_type, source_code)
         SELECT $1, (e->>'subjectId')::int, (e->>'recordId')::int, e, $2, $3
-        FROM jsonb_array_elements($4::jsonb -> 'data') AS e
+        FROM jsonb_array_elements($4::text::jsonb -> 'data') AS e
         ON CONFLICT (content_hash) DO NOTHING
       params: ["{{{{ tenant_id }}}}", "{{{{ event_type }}}}", "{{{{ source_code }}}}", "{{{{ fetch.body }}}}"]
 "#
@@ -53,13 +53,111 @@ fn the_issue_playbook_is_valid_locally_and_on_the_server() {
 
 #[test]
 fn every_postgres_key_is_read_locally() {
-    let keys =
-        "      credential: other\n      connection_string: \"host=h\"\n      host: h\n      port: \"5432\"\n      \
-                database: d\n      user: u\n      password: p\n      schema: public\n      as_objects: false\n      \
-                retry: { max_attempts: 2 }\n";
+    // Every key at once, minus the combinations the worker ignores (see
+    // `connection_string_makes_the_explicit_fields_a_finding`).
+    let keys = "      host: h\n      port: \"5432\"\n      database: d\n      user: u\n      password: p\n      \
+                schema: public\n      as_objects: false\n      retry: { max_attempts: 2 }\n";
     let (errors, warnings) = validate(&issue_playbook(keys), Runtime::Local, true);
     assert!(errors.is_empty(), "{errors:?}");
     assert!(warnings.is_empty(), "{warnings:?}");
+    let dsn_only = issue_playbook("      connection_string: \"host=h\"\n").replace("auth: app_db ", "");
+    let (errors, warnings) = validate(&dsn_only, Runtime::Local, true);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let cred_only = issue_playbook("").replace("auth: app_db ", "credential: app_db ");
+    let (errors, warnings) = validate(&cred_only, Runtime::Local, true);
+    assert!(errors.is_empty() && warnings.is_empty(), "{errors:?} {warnings:?}");
+}
+
+/// As on the worker, `connection_string:` is used as written: the aliases and
+/// explicit connection fields beside it are ignored.  `noetl dsl validate`
+/// names the ignored keys (never their values); `--strict` refuses it.
+#[test]
+fn connection_string_makes_the_explicit_fields_a_finding() {
+    let keys = "      credential: other\n      connection_string: \"host=h password=hunter2\"\n      host: h\n      \
+                port: \"5432\"\n      password: hunter3\n      schema: public\n";
+    let text = issue_playbook(keys);
+    let (errors, warnings) = validate(&text, Runtime::Local, false);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let w = &warnings[0];
+    assert!(
+        w.contains("step 'load'") && w.contains("`connection_string:` is used as written"),
+        "{w}"
+    );
+    assert!(
+        w.contains("`auth`, `credential`, `host`, `port`, `password` on this tool are ignored"),
+        "{w}"
+    );
+    assert!(
+        !w.contains("hunter2") && !w.contains("hunter3") && !w.contains("schema"),
+        "{w}"
+    );
+    let (errors, _) = validate(&text, Runtime::Local, true);
+    assert!(errors.iter().any(|e| e.contains("strict mode refuses")), "{errors:?}");
+
+    // Both aliases: `credential:` loses to `auth:`.
+    let both = issue_playbook("      credential: other\n");
+    let (_, warnings) = validate(&both, Runtime::Local, false);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("step 'load'") && w.contains("`credential:` is ignored")),
+        "{warnings:?}"
+    );
+}
+
+/// `as_objects:` may be a template (server-valid); a literal that is not a
+/// boolean is refused at load, locally and under --strict.
+#[test]
+fn as_objects_takes_a_template() {
+    for v in ["\"{{ workload.objects }}\"", "true", "\"False\""] {
+        let text = issue_playbook(&format!("      as_objects: {v}\n"));
+        for strict in [false, true] {
+            let (errors, warnings) = validate(&text, Runtime::Local, strict);
+            assert!(errors.is_empty(), "{v} strict={strict}: {errors:?}");
+            assert!(warnings.is_empty(), "{v} strict={strict}: {warnings:?}");
+        }
+        let (errors, _) = validate(&text, Runtime::Distributed, true);
+        assert!(errors.is_empty(), "{v} distributed: {errors:?}");
+    }
+    for v in ["\"yes\"", "1"] {
+        let text = issue_playbook(&format!("      as_objects: {v}\n"));
+        for strict in [false, true] {
+            let (errors, _) = validate(&text, Runtime::Local, strict);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("step 'load'") && e.contains("`as_objects:` must be true, false or a template")),
+                "{v} strict={strict}: {errors:?}"
+            );
+        }
+    }
+}
+
+/// A literal `schema:` is checked at load (it is spliced unquoted into
+/// `SET search_path TO ...`); a template one at dispatch.
+#[test]
+fn a_literal_schema_must_be_identifiers() {
+    let (errors, _) = validate(
+        &issue_playbook("      schema: \"public; DROP TABLE hunter2\"\n"),
+        Runtime::Local,
+        false,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("tool.schema") && e.contains("comma-separated list of identifiers")),
+        "{errors:?}"
+    );
+    assert!(errors.iter().all(|e| !e.contains("hunter2")), "{errors:?}");
+    for ok in ["app, public", "\"{{ workload.schema }}\""] {
+        let (errors, warnings) = validate(&issue_playbook(&format!("      schema: {ok}\n")), Runtime::Local, true);
+        assert!(
+            errors.is_empty() && warnings.is_empty(),
+            "{ok}: {errors:?} {warnings:?}"
+        );
+    }
 }
 
 #[test]
