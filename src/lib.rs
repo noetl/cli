@@ -4315,12 +4315,17 @@ const MIN_REDACT_VALUE_LEN: usize = 8;
 
 /// Replace every occurrence of a known secret value in `text` with `"[redacted]"`.
 fn redact_known_values(text: &str, known_secrets: &[&str]) -> String {
+    // Longest first, so a shorter secret that is contained in a longer one cannot
+    // split the longer one and leave part of it visible.
+    let mut secrets: Vec<&str> = known_secrets
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| s.chars().count() >= MIN_REDACT_VALUE_LEN)
+        .collect();
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
     let mut out = text.to_string();
-    for secret in known_secrets {
-        let secret = secret.trim();
-        if secret.chars().count() >= MIN_REDACT_VALUE_LEN {
-            out = out.replace(secret, "[redacted]");
-        }
+    for secret in secrets {
+        out = out.replace(secret, "[redacted]");
     }
     out
 }
@@ -4403,8 +4408,8 @@ fn login_human_lines(
         .unwrap_or("unknown");
     let mut lines = vec![
         "Gateway login successful.".to_string(),
-        format!("  Gateway: {}", gateway_base),
-        format!("  User:    {}", user_email),
+        format!("  Gateway: {}", redact_known_values(gateway_base, &[session_token])),
+        format!("  User:    {}", redact_known_values(user_email, &[session_token])),
         format!("  Token:   {}", mask_token(session_token)),
     ];
     match saved_context {
@@ -4424,7 +4429,7 @@ fn login_human_lines(
             }
             lines.push(String::new());
             lines.push(
-                "The session token was not saved and is shown only masked. To use it, rerun 'noetl auth login' without --no-save and with a context selected (--context <name> or 'noetl context use <name>')."
+                "The session token was not saved and is shown only masked. To use it, rerun 'noetl auth login' without --no-save and with an existing context (--context <name> or 'noetl context use <name>')."
                     .to_string(),
             );
         }
@@ -9559,6 +9564,29 @@ mod tests {
             "日本語トーク...トークン"
         );
         assert_eq!(crate::mask_token("a€€€€€€€€€€€€b"), "a€€€€€...€€€b");
+    }
+
+    #[test]
+    fn auth_login_redacts_contained_secrets_longest_first() {
+        // The shorter secret is a prefix of the longer one and is listed first.
+        let short = "abcdefgh";
+        let long = "abcdefgh-LONG-TAIL-XYZ";
+        let out = crate::redact_known_values(&format!("a={short} b={long}"), &[short, long]);
+        assert_eq!(out, "a=[redacted] b=[redacted]");
+        assert!(!out.contains("LONG-TAIL"));
+    }
+
+    #[test]
+    fn auth_login_human_output_redacts_token_in_gateway_supplied_fields() {
+        let login = serde_json::json!({
+            "user": {"email": format!("alice+{LOGIN_RAW_TOKEN}@example.com")}
+        });
+        let gateway = format!("https://gw.example.com/?t={LOGIN_RAW_TOKEN}");
+        let lines = crate::login_human_lines(&gateway, None, true, LOGIN_RAW_TOKEN, &login);
+        let all = lines.join("\n");
+        assert!(!all.contains(LOGIN_RAW_TOKEN), "raw token leaked: {all}");
+        assert!(all.contains("alice+[redacted]@example.com"));
+        assert!(all.contains("https://gw.example.com/?t=[redacted]"));
     }
 
     // ---- catalog bulk load (noetl/ai-meta#311 step 2 / catalog programme) ----
