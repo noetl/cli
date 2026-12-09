@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.3.0](https://github.com/noetl/cli/compare/v9.2.2...v9.3.0) (2026-12-09)
+
+### Features
+
+* run kind: postgres in the local runtime ([#146](https://github.com/noetl/cli/issues/146)) ([ce1c1c2](https://github.com/noetl/cli/commit/ce1c1c2fbb37a036a1152ec237025e8731dcc2c5)), closes [#145](https://github.com/noetl/cli/issues/145)
+
 ## [9.2.2](https://github.com/noetl/cli/compare/v9.2.1...v9.2.2) (2026-12-09)
 
 ### Bug Fixes
