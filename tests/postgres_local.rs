@@ -96,10 +96,10 @@ fn strict_mode_still_refuses_other_problems() {
 
 #[test]
 fn a_server_only_kind_is_still_refused_with_postgres_in_the_list() {
-    let text = format!("{HEAD}workflow:\n  - step: start\n    tool: {{ kind: snowflake, query: 'select 1' }}\n");
+    let text = format!("{HEAD}workflow:\n  - step: start\n    tool: {{ kind: python, code: 'x = 1' }}\n");
     let (errors, _) = validate(&text, Runtime::Local, false);
     let msg = errors.join("\n");
-    assert!(msg.contains("step `start`: kind `snowflake`"), "{msg}");
+    assert!(msg.contains("step `start`: kind `python`"), "{msg}");
     assert!(
         msg.contains("Local tool kinds: shell, http, playbook, duckdb, postgres,"),
         "{msg}"

@@ -27,6 +27,20 @@ const NOTE: &str = "it's \"quoted\" \\ back\\\\slash {{ x }} }} {% raw %} {# c #
 /// unicode escape.
 const PAYLOAD: &str = r#"{"data": [{"subjectId": 7, "note": "it's \"q\" \\ {{ hi }} }}", "esc": "é\\u0000"}]}"#;
 
+/// Values the duckdb / server command builder would retype, trim or
+/// re-serialize; as postgres params they must arrive byte for byte.
+const EXACT: [&str; 9] = [
+    "007",
+    "",
+    "null",
+    "None",
+    "True",
+    "1.50",
+    "123456789012345678901234567890",
+    "  padded  ",
+    "{ \"b\" : 1,\n  \"a\":\"caf\\u00e9 {{ x }} }} it's \\\"q\\\" \\\\ \\\\u0000\",  \"n\": 123456789012345678901234567890.10 }",
+];
+
 fn dsn() -> Option<String> {
     std::env::var("NOETL_TEST_PG_DSN").ok().filter(|v| !v.trim().is_empty())
 }
@@ -148,6 +162,53 @@ workflow:
         json(&outcome, "as_arrays"),
         serde_json::json!({"columns": ["n"], "rows": [[2]], "row_count": 1})
     );
+
+    // Review P1-a: string params are never retyped.  Each value goes in twice,
+    // as a literal YAML string and through a variable, comes back through a
+    // `$n::text` round-trip and must be byte-equal (not parsed-JSON equal).
+    let exact_values: Vec<&str> = EXACT.to_vec();
+    let mut exact_vars = vars.clone();
+    let mut params = Vec::new();
+    let mut cols = Vec::new();
+    for (i, v) in exact_values.iter().enumerate() {
+        exact_vars.insert(format!("x{i}"), v.to_string());
+        // A JSON string literal is a valid YAML double-quoted scalar.
+        params.push(serde_json::to_string(v).unwrap());
+        params.push(format!("\"{{{{ x{i} }}}}\""));
+        cols.push(format!("${}::text AS lit{i}", 2 * i + 1));
+        cols.push(format!("${}::text AS var{i}", 2 * i + 2));
+    }
+    let exact = write(
+        &dir,
+        "exact.yaml",
+        &format!(
+            r#"apiVersion: noetl.io/v2
+kind: Playbook
+metadata: {{ name: pg_live_exact }}
+workflow:
+  - step: start
+    tool:
+      kind: postgres
+      auth: {ALIAS}
+      query: "SELECT {cols}"
+      params: [{params}]
+"#,
+            cols = cols.join(", "),
+            params = params.join(", "),
+        ),
+    );
+    let outcome = run(exact, &exact_vars).expect("the byte-exact playbook runs");
+    let row = &json(&outcome, "start")["rows"][0];
+    for (i, v) in exact_values.iter().enumerate() {
+        for col in [format!("lit{i}"), format!("var{i}")] {
+            assert_eq!(
+                row[&col].as_str(),
+                Some(*v),
+                "`{col}` came back changed: sent {v:?}, got {}",
+                row[&col]
+            );
+        }
+    }
 
     // An SQL error fails the step with the server's message and SQLSTATE.
     let missing = format!("{table}_missing");

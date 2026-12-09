@@ -12,18 +12,21 @@
 #   noetl dsl validate --strict examples/postgres/pg_local.yaml
 #   noetl run examples/postgres/pg_local.yaml
 #
-# Without `auth:` (and without host/port/user/password/database on the step)
-# the libpq environment is used: PGHOST, PGPORT, PGUSER, PGPASSWORD,
-# PGDATABASE, PGSSLMODE.  sslmode require / verify-* is refused: the local
-# runtime has no TLS for postgres yet.
+# Only without `auth:` / `credential:` and without `connection_string:` is the
+# libpq environment read: PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE,
+# PGSSLMODE (host/port/user/password/database on the step still win).
+# sslmode require / verify-* is refused: the local runtime has no TLS for
+# postgres yet.  In a DSN use sslmode=disable or prefer.
 #
 # Params are bound positionally ($1, $2, ...), never spliced into the SQL.
-# noetl-tools binds a string param as a Rust String, which postgres accepts
-# only for a text-typed parameter.  So cast through text where the server would
-# infer another type: `$4::text::jsonb`, `$1::text::uuid` (a bare `$4::jsonb`
-# fails with "cannot convert between the Rust type `alloc::string::String` and
-# the Postgres type `jsonb`").  A param that renders as a number is bound as a
-# BIGINT (`$n::bigint`, or `$n::text` after quoting it in the workload).
+# A string param is rendered once and bound as text, byte for byte (never
+# retyped: "007" stays "007", a JSON text keeps its exact bytes).  postgres
+# accepts text only for a text-typed parameter, so cast through text where the
+# server would infer another type: `$4::text::jsonb`, `$1::text::uuid`,
+# `$2::text::int` (a bare `$4::jsonb` fails with "cannot convert between the
+# Rust type `alloc::string::String` and the Postgres type `jsonb`").  Only a
+# native YAML number / boolean / null param keeps its type (a number binds as
+# BIGINT).
 #
 # Result shapes (same as the worker's, at step level):
 #   SELECT / WITH -> {"columns": [...], "rows": [{...}], "row_count": N}
@@ -36,7 +39,7 @@ metadata:
 workload:
   tenant_id: "6f1c2b9e-1d2a-4c7e-9a43-0b1f5d8e2a11"
   event_type: "record.updated"
-  source_code: "ACME"
+  source_code: "demo"
   payload: '{"data": [{"subjectId": 101, "recordId": 9001, "note": "it''s \"fine\""}, {"subjectId": 102, "recordId": 9002, "note": "café"}]}'
 workflow:
   - step: start

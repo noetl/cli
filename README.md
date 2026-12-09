@@ -246,27 +246,41 @@ CLI resolves only the connection:
    worker's field names: `db_host`/`host`, `db_port`/`port` (a number or a
    string), `db_user`/`user`, `db_password`/`password`,
    `db_name`/`database`/`dbname`, and `sslmode`.
-3. Without an alias, the libpq environment: `PGHOST`, `PGPORT`, `PGUSER`,
-   `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`.
+3. Only when the step has neither `connection_string:` nor an alias, the libpq
+   environment: `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`,
+   `PGSSLMODE`. The `PG*` variables are not read at all in cases 1 and 2.
 
-`host`, `port`, `user`, `password` and `database` on the step override the
-credential (or the environment), as on the worker. Anything still unset uses
-the tool's defaults: `localhost:5432`, user and database `postgres`. The CLI
-passes the tool a quoted libpq key=value string, so a password may contain any
-character. A DSN credential with no step overrides is passed through
-unchanged. `sslmode=require`, `verify-ca` and `verify-full` are refused before
-connecting, because the local runtime has no TLS for postgres yet; use
-`disable`, `allow` or `prefer`. Passwords and DSNs never appear in errors or
-output.
+Setting both `connection_string:` and an alias is an error (the alias would
+otherwise be ignored). `host`, `port`, `user`, `password` and `database` on
+the step override the connection string, the credential or the environment,
+as on the worker. Anything still unset uses the tool's defaults:
+`localhost:5432`, user and database `postgres`. The CLI passes the tool a
+quoted libpq key=value string, so a password may contain any character. A DSN
+with no step overrides is passed through unchanged.
+
+TLS: the local runtime has no TLS for postgres yet, so `sslmode=require`,
+`verify-ca` and `verify-full` are refused before connecting. Inside a DSN use
+`sslmode=disable` or `prefer` (the driver does not parse `allow`, and a DSN
+with `sslmode=allow` is refused with that hint). As a separate field, in a
+JSON credential's `sslmode` or in `PGSSLMODE`, `disable`, `prefer` and `allow`
+are accepted; `allow` is handled as `disable`. Passwords, DSNs and alias values
+that are not valid aliases never appear in errors or output. Verbose output names
+only the source: `connection_string`, the credential alias (after it validated
+as an alias), or `step fields / PG* environment`.
 
 - `params:` are bound positionally (`$1`, `$2`, ...), never spliced into the
-  SQL. They are rendered once, like `duckdb` params, and reach the tool
-  unchanged, including `{{ }}`, quotes and backslashes in the values. A string
-  param is bound as text, so cast it where the server would infer another
-  type: `$1::text::jsonb`, `$1::text::uuid`. A bare `$1::jsonb` fails with
-  "cannot convert between the Rust type `alloc::string::String` and the
-  Postgres type `jsonb`". A param that renders as a number is bound as a
-  `bigint`.
+  SQL. A YAML string param is rendered once (its `{{ }}` tokens substituted)
+  and bound as text, byte for byte: it is never retyped, trimmed or parsed, so
+  `"007"`, `""`, `"null"`, `"True"`, `"1.50"`, a number wider than 64 bits and
+  a JSON text (whitespace, key order, `\u00e9` escapes, `{{ }}`, quotes and
+  backslashes included) all reach the database exactly as written or as the
+  variable holds them. Only a native YAML number, boolean or null keeps its
+  type (`params: [42, true, null]`; a number binds as `bigint`); a YAML list
+  or map binds as its JSON text. Template variables are strings, so
+  `"{{ n }}"` is text even when the workload wrote `n: 3`. Cast in SQL where
+  the server would infer another type: `$1::text::int`, `$1::text::jsonb`,
+  `$1::text::uuid`. A bare `$1::jsonb` fails with "cannot convert between the
+  Rust type `alloc::string::String` and the Postgres type `jsonb`".
 - The result is the tool's own shape, the worker's:
   `{"columns": [...], "rows": [{...}], "row_count": N}` when the statement
   starts with `SELECT` or `WITH` (rows are arrays with `as_objects: false`),

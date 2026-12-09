@@ -2104,15 +2104,25 @@ impl PlaybookRunner {
                 // and hands the tool the rendered values verbatim.
                 let sql = noetl_executor::tools_bridge::postgres_sql(command.as_deref(), query.as_deref())?;
                 let rendered_query = self.render_template(sql, context)?;
-                // Params render once, typed like duckdb's (the server's
-                // command builder): `{{ n }}` bound to 3 is the number 3, a
-                // JSON container text the container.
-                let rendered_params: Vec<serde_json::Value> = params
-                    .iter()
-                    .map(|p| noetl_executor::template::render_value(p, &context.variables, &context.step_results))
-                    .collect::<Result<Vec<_>>>()?;
+                // Params render once as text, never retyped (noetl/cli#145
+                // review): a YAML string binds byte for byte ("007" stays
+                // "007", a JSON text keeps its exact bytes); only a native
+                // YAML number / boolean / null keeps its type.  See
+                // `tools_bridge::postgres_render_params`.
+                let rendered_params = noetl_executor::tools_bridge::postgres_render_params(
+                    params,
+                    &context.variables,
+                    &context.step_results,
+                )?;
                 let opt = |v: &Option<String>| -> Result<Option<String>> {
                     v.as_ref().map(|s| self.render_template(s, context)).transpose()
+                };
+                let opt_secret = |v: &Option<noetl_executor::playbook::SecretString>| -> Result<
+                    Option<noetl_executor::playbook::SecretString>,
+                > {
+                    v.as_ref()
+                        .map(|s| self.render_template(s.expose(), context).map(Into::into))
+                        .transpose()
                 };
                 let rendered_port = match port {
                     Some(serde_yaml::Value::String(s)) => {
@@ -2122,12 +2132,18 @@ impl PlaybookRunner {
                 };
                 let rendered_auth = opt(auth)?;
                 let rendered_credential = opt(credential)?;
+                let rendered_connection_string = opt_secret(connection_string)?;
+                // Validated before anything is printed: an alias is shown
+                // only once it is known to be an alias (never a DSN pasted
+                // into `auth:`), and `connection_string:` plus an alias is
+                // refused instead of silently ignoring the alias.
+                let source = noetl_executor::tools_bridge::postgres_connection_source(
+                    rendered_auth.as_deref(),
+                    rendered_credential.as_deref(),
+                    rendered_connection_string.as_ref().map(|s| s.expose()),
+                )?;
                 if self.chatty() {
-                    // The alias only: never the DSN or a password.
-                    match rendered_auth.as_deref().or(rendered_credential.as_deref()) {
-                        Some(alias) => eprintln!("   Postgres: credential `{}`", alias),
-                        None => eprintln!("   Postgres: step fields / PG* environment"),
-                    }
+                    eprintln!("   Postgres: {}", source);
                 }
                 let rendered_tool = Tool::Postgres {
                     command: Some(rendered_query),
@@ -2135,12 +2151,12 @@ impl PlaybookRunner {
                     params: rendered_params,
                     auth: rendered_auth,
                     credential: rendered_credential,
-                    connection_string: opt(connection_string)?,
+                    connection_string: rendered_connection_string,
                     host: opt(host)?,
                     port: rendered_port,
                     database: opt(database)?,
                     user: opt(user)?,
-                    password: opt(password)?,
+                    password: opt_secret(password)?,
                     schema: opt(schema)?,
                     as_objects: *as_objects,
                 };

@@ -766,8 +766,11 @@ pub enum Tool {
         /// Setting both, or neither, is an error at dispatch.
         #[serde(default)]
         query: Option<String>,
-        /// Positional parameters (`$1`, `$2`, ...), any JSON value, bound by
-        /// the tool, never spliced into the SQL.
+        /// Positional parameters (`$1`, `$2`, ...), bound by the tool, never
+        /// spliced into the SQL.  A YAML string binds as text, byte for byte
+        /// (rendered, never retyped: see
+        /// `tools_bridge::postgres_render_params`); a YAML number / boolean /
+        /// null binds with its type; a YAML list or map as its JSON text.
         #[serde(default)]
         params: Vec<serde_json::Value>,
         /// Credential alias (a string), resolved from the local credential
@@ -780,9 +783,11 @@ pub enum Tool {
         #[serde(default, deserialize_with = "pg_credential_alias")]
         credential: Option<String>,
         /// A full DSN (`postgresql://...` or libpq `key=value`).  Explicit
-        /// fields below override its parts.
+        /// fields below override its parts.  Setting it together with a
+        /// credential alias is an error at dispatch.  `Debug` redacts it.
         #[serde(default)]
-        connection_string: Option<String>,
+        #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
+        connection_string: Option<SecretString>,
         #[serde(default)]
         host: Option<String>,
         /// A number or a string holding one (templates render to strings).
@@ -793,8 +798,10 @@ pub enum Tool {
         database: Option<String>,
         #[serde(default)]
         user: Option<String>,
+        /// `Debug` redacts it.
         #[serde(default)]
-        password: Option<String>,
+        #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
+        password: Option<SecretString>,
         /// `SET search_path TO <schema>` before the statement (the tool's).
         #[serde(default)]
         schema: Option<String>,
@@ -1009,6 +1016,42 @@ pub enum Tool {
     },
     #[serde(other)]
     Unsupported,
+}
+
+/// A string that may hold connection material (a password, a DSN with one).
+/// Deserializes as a plain string; `Debug` prints `<redacted>` so a
+/// `{:?}` of a [`Tool`] never shows it.
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+
+    /// The secret text.  Never log it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
 }
 
 /// A `kind: postgres` credential slot: a string alias, or unset.

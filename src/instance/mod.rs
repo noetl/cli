@@ -813,7 +813,7 @@ mod tests {
                 "`{kind}` is advertised but the local runtime does not know it"
             );
         }
-        let unknown: noetl_executor::playbook::Tool = serde_yaml::from_str("kind: snowflake").unwrap();
+        let unknown: noetl_executor::playbook::Tool = serde_yaml::from_str("kind: python").unwrap();
         assert!(
             matches!(unknown, noetl_executor::playbook::Tool::Unsupported),
             "control: an unknown kind is Unsupported"
