@@ -9,6 +9,15 @@
 //!    not be readable by group or others (mode `600`).
 //!
 //! The playbook always names the alias; neither source is an ambient default.
+//!
+//! A value from either source that starts with `gsm://` is a Google Secret
+//! Manager reference (`gsm://projects/<project>/secrets/<name>/versions/<v>`
+//! or `gsm://<project>/<name>`): [`resolve`] fetches that secret through
+//! Application Default Credentials and returns its payload (trimmed) instead,
+//! so every consumer of [`resolve`] (postgres, http bearer, agent sessions,
+//! `google_oauth`, ...) can keep its credential in Secret Manager.  One level
+//! only; fetched values are cached in memory, never on disk.  See
+//! [`crate::gsm_credentials`].
 //! Files are written by `noetl credential set|google`, which create them with
 //! the right modes.
 //!
@@ -78,7 +87,33 @@ pub fn validate_alias(alias: &str) -> Result<()> {
 
 /// Resolve `alias` to its secret value (trimmed).  See the module docs for
 /// the lookup order.  An alias found nowhere is an error naming both places.
+/// A `gsm://` value is dereferenced from Secret Manager (this blocks the
+/// calling thread on a cache miss for up to ~30 s overall plus at most 1 s of
+/// runtime shutdown; see the `gsm_credentials` timeouts).
 pub fn resolve(alias: &str) -> Result<String> {
+    resolve_with(alias, &crate::gsm_credentials::fetch)
+}
+
+/// [`resolve`] with the Secret Manager fetcher injected (tests).
+pub(crate) fn resolve_with(alias: &str, fetcher: crate::gsm_credentials::Fetcher<'_>) -> Result<String> {
+    let value = lookup(alias)?;
+    if !crate::gsm_credentials::is_reference(&value) {
+        return Ok(value);
+    }
+    let fetched = crate::gsm_credentials::dereference_with(alias, &value, fetcher)?;
+    let fetched = fetched.trim();
+    if fetched.is_empty() {
+        // `value` parsed in `dereference_with`; show only its canonical form.
+        let shown = crate::gsm_credentials::parse_reference(&value)
+            .map(|r| r.to_string())
+            .unwrap_or_default();
+        anyhow::bail!("credential `{}`: Secret Manager secret `{}` is empty", alias, shown);
+    }
+    Ok(fetched.to_string())
+}
+
+/// The stored value of `alias` (trimmed), before any `gsm://` dereference.
+fn lookup(alias: &str) -> Result<String> {
     validate_alias(alias)?;
     let var = env_var(alias);
     if let Some(v) = std::env::var(&var)
@@ -169,7 +204,8 @@ pub fn store(alias: &str, value: &str) -> Result<PathBuf> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredCredential {
     pub alias: String,
-    /// `google_oauth` for a Google refresh-token credential, else `secret`.
+    /// `google_oauth` for a Google refresh-token credential, `gsm` for a
+    /// Secret Manager reference (not resolved by `list`), else `secret`.
     pub kind: String,
     pub mode: u32,
 }
@@ -193,12 +229,12 @@ pub fn list() -> Result<Vec<StoredCredential>> {
         };
         #[cfg(not(unix))]
         let mode = 0;
-        let kind = std::fs::read_to_string(entry.path())
-            .ok()
-            .and_then(|v| serde_json::from_str::<GoogleOauthCredential>(v.trim()).ok())
-            .filter(|c| c.kind == "google_oauth")
-            .map(|_| "google_oauth".to_string())
-            .unwrap_or_else(|| "secret".to_string());
+        let content = std::fs::read_to_string(entry.path()).ok();
+        let kind = match content.as_deref().map(str::trim) {
+            Some(v) if crate::gsm_credentials::is_reference(v) => "gsm".to_string(),
+            Some(v) if is_google_oauth(v) => "google_oauth".to_string(),
+            _ => "secret".to_string(),
+        };
         out.push(StoredCredential { alias, kind, mode });
     }
     out.sort_by(|a, b| a.alias.cmp(&b.alias));
@@ -384,6 +420,212 @@ mod tests {
             let err = resolve("lc-test-missing").unwrap_err().to_string();
             assert!(err.contains("NOETL_CREDENTIAL_LC_TEST_MISSING"), "{err}");
             assert!(err.contains("lc-test-missing"), "{err}");
+        });
+    }
+
+    fn fake_gsm(
+        expect: &'static str,
+        value: &'static str,
+    ) -> impl Fn(
+        &crate::gsm_credentials::SecretRef,
+    ) -> Result<crate::gsm_credentials::SecretValue, crate::gsm_credentials::GsmError> {
+        move |r| {
+            assert_eq!(r.canonical(), expect);
+            Ok(crate::gsm_credentials::SecretValue::new(value.to_string()))
+        }
+    }
+
+    #[test]
+    fn gsm_reference_in_env_var_is_dereferenced_and_trimmed() {
+        with_store("gsm-env", |_| {
+            std::env::set_var("NOETL_CREDENTIAL_LC_TEST_GSM_ENV", " gsm://lc-env-proj/api_token \n");
+            let fetcher = fake_gsm("projects/lc-env-proj/secrets/api_token/versions/latest", "tok-123\n");
+            let got = resolve_with("lc-test-gsm-env", &fetcher);
+            std::env::remove_var("NOETL_CREDENTIAL_LC_TEST_GSM_ENV");
+            assert_eq!(got.unwrap(), "tok-123");
+        });
+    }
+
+    #[test]
+    fn gsm_reference_in_file_is_dereferenced_and_listed_as_gsm() {
+        with_store("gsm-file", |_| {
+            store("lc-test-gsm-file", "gsm://projects/lc-file-proj/secrets/db/versions/3").unwrap();
+            store("lc-test-plain-file", "plain").unwrap();
+            let fetcher = fake_gsm("projects/lc-file-proj/secrets/db/versions/3", "from-gsm");
+            assert_eq!(resolve_with("lc-test-gsm-file", &fetcher).unwrap(), "from-gsm");
+            // Plain values never reach the fetcher.
+            assert_eq!(
+                resolve_with("lc-test-plain-file", &|_| unreachable!()).unwrap(),
+                "plain"
+            );
+            let listed = list().unwrap();
+            let kinds: Vec<(&str, &str)> = listed.iter().map(|c| (c.alias.as_str(), c.kind.as_str())).collect();
+            assert_eq!(
+                kinds,
+                vec![("lc-test-gsm-file", "gsm"), ("lc-test-plain-file", "secret")]
+            );
+        });
+    }
+
+    #[test]
+    fn gsm_errors_name_alias_and_reference_only() {
+        with_store("gsm-err", |_| {
+            std::env::set_var("NOETL_CREDENTIAL_LC_TEST_GSM_ERR", "gsm://lc-err-proj/s");
+            let err = resolve_with("lc-test-gsm-err", &|_| {
+                Err(crate::gsm_credentials::GsmError::PermissionDenied)
+            })
+            .unwrap_err()
+            .to_string();
+            const MARKER: &str = "LCLEAKMARKER-91c2";
+            std::env::set_var(
+                "NOETL_CREDENTIAL_LC_TEST_GSM_ERR",
+                format!("gsm://lc-err-proj/{MARKER}/.."),
+            );
+            let bad_err = resolve_with("lc-test-gsm-err", &|_| unreachable!()).unwrap_err();
+            for text in [format!("{bad_err}"), format!("{bad_err:?}"), format!("{bad_err:#}")] {
+                assert!(!text.contains(MARKER), "malformed reference echoed: {text}");
+            }
+            let bad = bad_err.to_string();
+            std::env::set_var("NOETL_CREDENTIAL_LC_TEST_GSM_ERR", "gsm://lc-err-proj/empty");
+            let empty = resolve_with(
+                "lc-test-gsm-err",
+                &fake_gsm("projects/lc-err-proj/secrets/empty/versions/latest", " \n"),
+            )
+            .unwrap_err()
+            .to_string();
+            std::env::remove_var("NOETL_CREDENTIAL_LC_TEST_GSM_ERR");
+            assert!(
+                err.contains("lc-test-gsm-err") && err.contains("roles/secretmanager.secretAccessor"),
+                "{err}"
+            );
+            assert!(
+                bad.contains("lc-test-gsm-err") && bad.contains("expected gsm://"),
+                "{bad}"
+            );
+            assert!(empty.contains("is empty"), "{empty}");
+        });
+    }
+
+    #[test]
+    fn gsm_postgres_dsn_flows_through_to_the_connection() {
+        with_store("gsm-pg", |_| {
+            let dsn = "postgresql://app:s3cret@db.internal:5433/orders";
+            std::env::set_var("NOETL_CREDENTIAL_LC_TEST_GSM_PG", "gsm://lc-pg-proj/orders_dsn");
+            let fetcher = fake_gsm("projects/lc-pg-proj/secrets/orders_dsn/versions/latest", dsn);
+            let raw = resolve_with("lc-test-gsm-pg", &fetcher);
+            std::env::remove_var("NOETL_CREDENTIAL_LC_TEST_GSM_PG");
+            let raw = raw.unwrap();
+            let got = crate::tools_bridge::postgres_connection_string(
+                &crate::tools_bridge::PgConnFields::default(),
+                None,
+                Some(("lc-test-gsm-pg", raw.as_str())),
+                &|_| None,
+            )
+            .unwrap();
+            assert_eq!(got, dsn);
+        });
+    }
+
+    // ---- resolve from every runtime context ----
+
+    /// A fetcher that goes through the real private-runtime thread (the part
+    /// that used to call `block_in_place`) and returns a value derived from
+    /// the reference.
+    fn private_runtime_fetcher(
+        r: &crate::gsm_credentials::SecretRef,
+    ) -> Result<crate::gsm_credentials::SecretValue, crate::gsm_credentials::GsmError> {
+        let secret = r.secret().to_string();
+        crate::gsm_credentials::on_private_runtime(move || async move {
+            tokio::task::yield_now().await;
+            Ok(crate::gsm_credentials::SecretValue::new(format!("value-of-{secret}")))
+        })
+    }
+
+    /// Resolve a fresh `gsm://` alias (unique secret, so never a cache hit)
+    /// through [`private_runtime_fetcher`] and check the value.
+    fn resolve_in_context(tag: &str) {
+        let alias = format!("lc-ctx-{tag}");
+        let var = env_var(&alias);
+        std::env::set_var(&var, format!("gsm://lc-ctx-proj/{tag}"));
+        let got = resolve_with(&alias, &private_runtime_fetcher);
+        std::env::remove_var(&var);
+        assert_eq!(got.unwrap(), format!("value-of-{tag}"));
+    }
+
+    fn multi_thread_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn resolve_from_a_plain_thread() {
+        with_store("ctx-plain", |_| resolve_in_context("plain_thread"));
+    }
+
+    #[test]
+    fn resolve_from_a_multi_thread_runtime_task() {
+        with_store("ctx-mt", |_| {
+            multi_thread_runtime()
+                .block_on(async { tokio::spawn(async { resolve_in_context("mt_task") }).await })
+                .unwrap()
+        });
+    }
+
+    #[test]
+    fn resolve_from_a_current_thread_runtime() {
+        with_store("ctx-ct", |_| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async { resolve_in_context("ct_task") })
+        });
+    }
+
+    /// `block_in_place` panics here even though the runtime flavour is
+    /// MultiThread: the regression this guards against.
+    #[test]
+    fn resolve_from_a_local_set_inside_a_multi_thread_runtime() {
+        with_store("ctx-localset", |_| {
+            multi_thread_runtime().block_on(async {
+                tokio::task::LocalSet::new()
+                    .run_until(async {
+                        tokio::task::spawn_local(async { resolve_in_context("localset") })
+                            .await
+                            .unwrap()
+                    })
+                    .await
+            })
+        });
+    }
+
+    #[test]
+    fn resolve_from_spawn_blocking() {
+        with_store("ctx-blocking", |_| {
+            multi_thread_runtime()
+                .block_on(async { tokio::task::spawn_blocking(|| resolve_in_context("spawn_blocking")).await })
+                .unwrap()
+        });
+    }
+
+    /// The local runner's pattern (src/playbook_runner.rs): block_in_place +
+    /// Handle::block_on around the tool dispatch.
+    #[test]
+    fn resolve_from_block_in_place_block_on() {
+        with_store("ctx-bip", |_| {
+            multi_thread_runtime()
+                .block_on(async {
+                    tokio::spawn(async {
+                        tokio::task::block_in_place(|| {
+                            tokio::runtime::Handle::current().block_on(async { resolve_in_context("block_in_place") })
+                        })
+                    })
+                    .await
+                })
+                .unwrap()
         });
     }
 

@@ -337,6 +337,123 @@ as an alias), or `step fields / PG* environment`.
 - A SQL error fails the step with the server's message and SQLSTATE, for
   example `relation "x" does not exist (SQLSTATE 42P01)`.
 
+#### Credentials from Google Secret Manager
+
+A local credential value can be a reference to a Google Secret Manager secret
+instead of the secret itself. Put the reference where the value would go, in
+`NOETL_CREDENTIAL_<ALIAS>` or the credentials file:
+
+```bash
+# long form: a specific version, or `latest`
+export NOETL_CREDENTIAL_PG_MAIN=gsm://projects/my-project/secrets/pg_dsn/versions/latest
+# short form: gsm://<project>/<secret>, always `latest`
+echo gsm://my-project/api_token | noetl credential set api
+```
+
+- **Where it works:** everywhere the local runtime resolves a credential alias
+  through the local store (`noetl_executor::local_credentials::resolve`):
+  `kind: postgres` (`auth:` / `credential:`, as JSON or a DSN), http bearer
+  auth, agent sessions and their tool sources, `google_oauth` documents, and
+  the other `auth:` aliases. The fetched payload replaces the value and is
+  trimmed like any other credential, so it may hold any shape the alias
+  normally holds.
+- **Text only:** the payload must be valid UTF-8 text. A binary secret (for
+  example a DER key or a keystore) fails with "the secret payload is not valid
+  UTF-8 text"; store it base64- or PEM-encoded instead.
+- **Not covered:** values that do not go through the local store, for example
+  the JSON file `noetl subscribe --credential <file>` reads, step fields such
+  as `connection_string:` or `password:`, and the libpq `PG*` environment.
+- **Provider tools (`kind: provider`) do not use the local store at all.**
+  This predates `gsm://` and applies to plain `NOETL_CREDENTIAL_<ALIAS>` and
+  credential-file aliases too: the provider step's `auth:` block is handed to
+  the shared provider tool as-is, and that tool looks a `credential:` alias up
+  only in the tool context's secrets, which the local runtime leaves empty.
+  So `type: bearer` / `basic` / `api_key` with `credential: <alias>` fails
+  with "Credential '<alias>' not found in context", and `type: gcp_adc`
+  ignores `credential:` and uses Application Default Credentials directly.
+- **Single dereference:** a fetched payload that itself starts with `gsm://`
+  is used as-is, never followed.
+- **Validation:** project `[A-Za-z0-9._:-]` (no `..`), secret name
+  `[A-Za-z0-9_-]{1,255}`, version `latest` or a number; anything else
+  (including `/`, `?`, `#`, `%` or whitespace inside a segment, or extra
+  segments) is an error naming the alias and the accepted forms.
+  `noetl credential set` checks the reference when you store it, and `noetl
+  credential list` shows such aliases with type `gsm` (without fetching them).
+- **Authentication:** Application Default Credentials: `gcloud auth
+  application-default login`, `GOOGLE_APPLICATION_CREDENTIALS`, or a service
+  account on GCP (metadata server). The principal needs
+  `roles/secretmanager.secretAccessor` on the secret, and the Secret Manager
+  API must be enabled on the project. The endpoint is fixed
+  (`https://secretmanager.googleapis.com`); no environment variable redirects
+  it.
+- **Caching:** values are cached in memory for `NOETL_GSM_CACHE_TTL_SECS`
+  seconds (default `300`; `0` disables the cache), keyed by the full resource
+  name, so the long and short forms share an entry. They are never written to
+  disk or logged. The TTL may be at most `86400` (24 hours); a larger or
+  non-numeric value is an error naming the variable, the alias and the
+  reference. Expired entries are purged on every cache access, and at most
+  256 entries are kept (oldest evicted first). Requests are HTTPS only,
+  redirects are not followed, and a response body over 1 MiB is rejected while
+  it is read.
+- **Integrity check:** when the response carries the payload's CRC-32C
+  checksum (`dataCrc32c`), the decoded payload is verified against it and a
+  mismatch fails with "payload checksum mismatch; retry" (no value shown).
+  Older secret versions without a checksum are accepted as-is.
+- **Blocking:** on a cache miss, `resolve()` blocks the calling thread until
+  the fetch finishes (timeouts: 10 s to obtain the ADC token, 15 s per
+  request, 30 s overall). The fetch runs on its own thread and runtime, so
+  this is safe from any context (plain thread, current- or multi-thread
+  runtime, `LocalSet`, `spawn_blocking`, `block_in_place`); the known
+  trade-off is that, called from an async task, it holds that executor thread
+  for the duration of the fetch.
+- **Errors** name the alias and the canonical reference, with a fixed hint
+  per failure (no ADC or no token within 10 s, token rejected, permission
+  denied, not found, version disabled, transient/retry). They never include
+  the secret, the response body or the server's message.
+- **Troubleshooting 403s:** the hint follows the reason code Secret Manager
+  reports (the code itself is never shown):
+  - *API not enabled*: enable `secretmanager.googleapis.com` on the project
+    (`gcloud services enable secretmanager.googleapis.com --project
+    <project>`). With user credentials this can be the ADC quota project
+    rather than the secret's project.
+  - *No usable quota project* (user ADC): set
+    `GOOGLE_CLOUD_QUOTA_PROJECT=<project>`; you need
+    `serviceusage.services.use` on that project. noetl sends the
+    `x-goog-user-project` header **only** from that variable (an invalid
+    value is silently not sent); it does not read `quota_project_id` from the
+    ADC file. `gcloud auth application-default set-quota-project <project>`
+    fixes this for tools that do read the ADC file, but not for noetl.
+  - *Token scope*: the ADC token lacks the `cloud-platform` scope; re-run
+    `gcloud auth application-default login`.
+  - *Security policy*: the request was blocked by an organization security
+    policy such as a VPC Service Controls perimeter; IAM roles cannot fix
+    that, so ask the project administrator.
+  - *Anything else*: grant `roles/secretmanager.secretAccessor` on the
+    secret.
+- **Malformed references:** a value that starts with `gsm://` but does not
+  parse is never echoed back (it may be a mistyped secret): the error names
+  the alias and the accepted syntax only, both at resolve time and in `noetl
+  credential set`.
+- **Known limitation:** the cache is filled after a fetch completes, so
+  parallel steps that miss on the same reference at the same time each fetch
+  it once (a duplicate read, not a wrong value).
+- **What this does not do: no value-based scrubbing.** A fetched value is
+  handed to the tool like any other local credential. Step results, verbose
+  output and the `noetl serve` task stores are redacted by key name only;
+  nothing scans them for secret values. So a playbook whose endpoint echoes
+  its bearer token back under a non-sensitive key would record that token,
+  exactly as it would for an env or credentials-file credential today.
+- **Live test:** with ADC and a secret whose value you know, it resolves
+  the reference, checks the cache, and checks the error for a missing secret.
+  Type the expected value at a silent prompt so it never appears on the
+  command line or in shell history; the test never prints resolved values:
+
+  ```bash
+  export NOETL_TEST_GSM_REF=gsm://<project>/<secret>
+  read -rs NOETL_TEST_GSM_EXPECT; export NOETL_TEST_GSM_EXPECT
+  cargo test -p noetl-executor --test gsm_live -- --ignored
+  ```
+
 #### Checking playbooks: `noetl dsl validate`
 
 ```bash

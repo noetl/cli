@@ -42,6 +42,9 @@
 //!   `auth_context_updates`, `format_sink_payload`, `json_to_csv`)
 //!   for the inline tool kinds (`Tool::Playbook` / `Tool::Auth` /
 //!   `Tool::Sink`) that stay in the CLI by design per § H.10.
+//! - [`local_credentials`] — the CLI local runtime's credential store
+//!   (env var, then `600` file); `gsm://` values dereference through
+//!   [`gsm_credentials`] (Google Secret Manager via ADC, in-memory cache).
 //! - [`worker`] — worker-only abstractions: [`worker::source`]
 //!   contains the `Command` struct + `CommandSource` trait.  The CLI
 //!   does NOT consume these; they exist for the worker's NATS pull
@@ -59,6 +62,7 @@
 pub mod capabilities;
 pub mod condition;
 pub mod events;
+pub mod gsm_credentials;
 pub mod local_credentials;
 pub mod playbook;
 pub mod runtime;
