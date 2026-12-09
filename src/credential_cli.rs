@@ -104,11 +104,7 @@ fn set(alias: &str) -> Result<()> {
     if value.trim().is_empty() {
         anyhow::bail!("empty value; nothing stored");
     }
-    let gsm = if gsm_credentials::is_reference(&value) {
-        Some(gsm_credentials::parse_reference(&value).with_context(|| format!("not storing `{}`", alias))?)
-    } else {
-        None
-    };
+    let gsm = check_gsm_reference(alias, &value)?;
     let path = local_credentials::store(alias, &value)?;
     println!("Stored `{}` at {} (mode 600)", alias, path.display());
     if let Some(reference) = gsm {
@@ -120,6 +116,18 @@ fn set(alias: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// A value that looks like a `gsm://` reference must parse before it is
+/// stored.  The error names the alias and the accepted syntax only, never the
+/// value (a rejected value may be a mistyped secret).
+fn check_gsm_reference(alias: &str, value: &str) -> Result<Option<gsm_credentials::SecretRef>> {
+    if !gsm_credentials::is_reference(value) {
+        return Ok(None);
+    }
+    gsm_credentials::parse_reference(value)
+        .map(Some)
+        .with_context(|| format!("not storing `{}`", alias))
 }
 
 fn atty_stdin() -> bool {
@@ -296,6 +304,32 @@ async fn google(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_validation_never_echoes_a_malformed_reference() {
+        const MARKER: &str = "LEAKMARKER-c41d2e";
+        for bad in [
+            format!("gsm://p/s?token={MARKER}"),
+            format!("gsm://p/s#{MARKER}"),
+            format!("gsm://p/s/{MARKER}"),
+            format!("gsm://p/s {MARKER}"),
+            format!("gsm://user:{MARKER}@p/s"),
+            format!("  gsm://projects/p/secrets/s/versions/{MARKER}\n"),
+        ] {
+            let err = check_gsm_reference("my-alias", &bad).unwrap_err();
+            for text in [format!("{err}"), format!("{err:?}"), format!("{err:#}")] {
+                assert!(!text.contains(MARKER), "{bad:?} leaked: {text}");
+            }
+            let full = format!("{err:#}");
+            assert!(
+                full.contains("my-alias") && full.contains("gsm://<project>/<name>"),
+                "{full}"
+            );
+        }
+        let ok = check_gsm_reference("a", "gsm://p/s\n").unwrap().unwrap();
+        assert_eq!(ok.to_string(), "gsm://projects/p/secrets/s/versions/latest");
+        assert!(check_gsm_reference("a", "plain-secret").unwrap().is_none());
+    }
 
     #[test]
     fn scope_short_names_expand() {

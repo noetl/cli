@@ -102,7 +102,11 @@ pub(crate) fn resolve_with(alias: &str, fetcher: crate::gsm_credentials::Fetcher
     let fetched = crate::gsm_credentials::dereference_with(alias, &value, fetcher)?;
     let fetched = fetched.trim();
     if fetched.is_empty() {
-        anyhow::bail!("credential `{}`: Secret Manager secret `{}` is empty", alias, value);
+        // `value` parsed in `dereference_with`; show only its canonical form.
+        let shown = crate::gsm_credentials::parse_reference(&value)
+            .map(|r| r.to_string())
+            .unwrap_or_default();
+        anyhow::bail!("credential `{}`: Secret Manager secret `{}` is empty", alias, shown);
     }
     Ok(fetched.to_string())
 }

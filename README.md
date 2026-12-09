@@ -357,9 +357,20 @@ echo gsm://my-project/api_token | noetl credential set api
   the other `auth:` aliases. The fetched payload replaces the value and is
   trimmed like any other credential, so it may hold any shape the alias
   normally holds.
+- **Text only:** the payload must be valid UTF-8 text. A binary secret (for
+  example a DER key or a keystore) fails with "the secret payload is not valid
+  UTF-8 text"; store it base64- or PEM-encoded instead.
 - **Not covered:** values that do not go through the local store, for example
   the JSON file `noetl subscribe --credential <file>` reads, step fields such
   as `connection_string:` or `password:`, and the libpq `PG*` environment.
+- **Provider tools (`kind: provider`) do not use the local store at all.**
+  This predates `gsm://` and applies to plain `NOETL_CREDENTIAL_<ALIAS>` and
+  credential-file aliases too: the provider step's `auth:` block is handed to
+  the shared provider tool as-is, and that tool looks a `credential:` alias up
+  only in the tool context's secrets, which the local runtime leaves empty.
+  So `type: bearer` / `basic` / `api_key` with `credential: <alias>` fails
+  with "Credential '<alias>' not found in context", and `type: gcp_adc`
+  ignores `credential:` and uses Application Default Credentials directly.
 - **Single dereference:** a fetched payload that itself starts with `gsm://`
   is used as-is, never followed.
 - **Validation:** project `[A-Za-z0-9._:-]` (no `..`), secret name
@@ -378,12 +389,27 @@ echo gsm://my-project/api_token | noetl credential set api
 - **Caching:** values are cached in memory for `NOETL_GSM_CACHE_TTL_SECS`
   seconds (default `300`; `0` disables the cache), keyed by the full resource
   name, so the long and short forms share an entry. They are never written to
-  disk or logged. A cache miss fetches synchronously (timeouts: 15 s per
-  request, 30 s overall).
-- **Errors** name the alias and the reference, with a fixed hint per failure
-  (no ADC, token rejected, permission denied, not found, version disabled,
-  transient/retry). They never include the secret, the response body or the
-  server's message.
+  disk or logged. The TTL may be at most `86400` (24 hours); a larger or
+  non-numeric value is an error naming the variable, the alias and the
+  reference. Expired entries are purged on every cache access, and at most
+  256 entries are kept (oldest evicted first). A cache miss fetches
+  synchronously (timeouts: 10 s to obtain the ADC token, 15 s per request,
+  30 s overall). Requests are HTTPS only, redirects are not followed, and a
+  response body over 1 MiB is rejected while it is read.
+- **Errors** name the alias and the canonical reference, with a fixed hint
+  per failure (no ADC or no token within 10 s, token rejected, permission
+  denied, not found, version disabled, transient/retry). They never include
+  the secret, the response body or the server's message. A value that starts
+  with `gsm://` but does not parse is never echoed back (it may be a mistyped
+  secret): the error names the alias and the accepted syntax only, both at
+  resolve time and in `noetl credential set`.
+- **Known limitation:** the cache is filled after a fetch completes, so
+  parallel steps that miss on the same reference at the same time each fetch
+  it once (a duplicate read, not a wrong value).
+- **Live test:** with ADC and a secret whose value you know,
+  `NOETL_TEST_GSM_REF=gsm://<project>/<secret> NOETL_TEST_GSM_EXPECT='<value>'
+  cargo test -p noetl-executor --test gsm_live -- --ignored` resolves it, checks
+  the cache, and checks the error for a missing secret.
 
 #### Checking playbooks: `noetl dsl validate`
 
