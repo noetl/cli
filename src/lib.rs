@@ -4279,10 +4279,176 @@ fn prompt_input(prompt: &str) -> Result<String> {
 }
 
 fn mask_token(token: &str) -> String {
-    if token.len() <= 12 {
-        return "[redacted]".to_string();
+    let chars: Vec<char> = token.chars().collect();
+    let masked = if chars.len() <= 12 {
+        "[redacted]".to_string()
+    } else {
+        let head: String = chars[..6].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{}...{}", head, tail)
+    };
+    // The masked form must never equal the token itself (e.g. a 13-char token whose
+    // middle is "...", or a short token that is literally "[redacted]").
+    if masked == token {
+        if token == "[hidden]" {
+            "[redacted]".to_string()
+        } else {
+            "[hidden]".to_string()
+        }
+    } else {
+        masked
     }
-    format!("{}...{}", &token[..6], &token[token.len() - 4..])
+}
+
+/// True for JSON keys whose values are credentials and must never be printed.
+/// Keys are normalized (lowercased, `_`/`-`/space dropped) so `sessionToken`,
+/// `session-token`, `x-session-token`, `clientSecret`, ... all match.
+fn is_secret_key(key: &str) -> bool {
+    let k: String = key
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-' | ' '))
+        .flat_map(char::to_lowercase)
+        .collect();
+    [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "apikey",
+        "cookie",
+        "authorization",
+    ]
+    .iter()
+    .any(|s| k.ends_with(s))
+}
+
+/// Replace every occurrence of a known secret value in `text` with `"[redacted]"`.
+fn redact_known_values(text: &str, known_secrets: &[&str]) -> String {
+    // Longest first, so a shorter secret that is contained in a longer one cannot
+    // split the longer one and leave part of it visible.
+    let mut secrets: Vec<&str> = known_secrets
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let mut out = text.to_string();
+    for secret in secrets {
+        out = out.replace(secret, "[redacted]");
+    }
+    out
+}
+
+/// Return a copy of `value` with every secret-named key (at any depth) replaced by `"[redacted]"`,
+/// and every occurrence of a known secret value inside any string (keys' values or array items,
+/// at any depth) replaced by `"[redacted]"`.
+fn redact_secrets(value: &serde_json::Value, known_secrets: &[&str]) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(k, v)| {
+                    let v = if is_secret_key(k) {
+                        serde_json::Value::String("[redacted]".to_string())
+                    } else {
+                        redact_secrets(v, known_secrets)
+                    };
+                    // Keys can be dynamic (e.g. keyed by a token); scrub known values there too.
+                    (redact_known_values(k, known_secrets), v)
+                })
+                .collect(),
+        ),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(|v| redact_secrets(v, known_secrets)).collect())
+        }
+        serde_json::Value::String(s) => serde_json::Value::String(redact_known_values(s, known_secrets)),
+        other => other.clone(),
+    }
+}
+
+/// Max chars of a failed gateway response body included in an error message.
+const MAX_ERROR_BODY_CHARS: usize = 500;
+
+/// Redact a non-success gateway response body before it goes into an error message:
+/// JSON bodies get full key + value redaction, other bodies get known values scrubbed.
+/// Long bodies are truncated.
+fn redact_error_body(body: &str, known_secrets: &[&str]) -> String {
+    let redacted = match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(v) => serde_json::to_string(&redact_secrets(&v, known_secrets))
+            .unwrap_or_else(|_| redact_known_values(body, known_secrets)),
+        Err(_) => redact_known_values(body, known_secrets),
+    };
+    if redacted.chars().count() > MAX_ERROR_BODY_CHARS {
+        let head: String = redacted.chars().take(MAX_ERROR_BODY_CHARS).collect();
+        format!("{}... [truncated]", head)
+    } else {
+        redacted
+    }
+}
+
+/// `noetl auth login --json` output. Never contains the raw session token.
+fn login_json_output(
+    gateway_base: &str,
+    saved_context: Option<&str>,
+    session_token: &str,
+    login_result: &serde_json::Value,
+    extra_secrets: &[&str],
+) -> serde_json::Value {
+    let mut known: Vec<&str> = vec![session_token];
+    known.extend_from_slice(extra_secrets);
+    serde_json::json!({
+        "gateway_url": redact_known_values(gateway_base, &known),
+        "saved_context": saved_context.map(|c| redact_known_values(c, &known)),
+        "session_token_masked": mask_token(session_token),
+        "login": redact_secrets(login_result, &known),
+    })
+}
+
+/// Human-readable `noetl auth login` output lines. Never contains the raw session token.
+fn login_human_lines(
+    gateway_base: &str,
+    saved_context: Option<&str>,
+    no_save: bool,
+    session_token: &str,
+    login_result: &serde_json::Value,
+    extra_secrets: &[&str],
+) -> Vec<String> {
+    let mut known: Vec<&str> = vec![session_token];
+    known.extend_from_slice(extra_secrets);
+    let user_email = login_result
+        .get("user")
+        .and_then(|u| u.get("email"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let mut lines = vec![
+        "Gateway login successful.".to_string(),
+        format!("  Gateway: {}", redact_known_values(gateway_base, &known)),
+        format!("  User:    {}", redact_known_values(user_email, &known)),
+        format!("  Token:   {}", mask_token(session_token)),
+    ];
+    match saved_context {
+        Some(context_name) => {
+            let context_name = &redact_known_values(context_name, &known);
+            lines.push(format!("  Saved:   context '{}'", context_name));
+            lines.push(String::new());
+            lines.push(format!(
+                "The session token is cached in context '{}'; later CLI calls using that context pick it up automatically.",
+                context_name
+            ));
+        }
+        None => {
+            if no_save {
+                lines.push("  Saved:   disabled (--no-save)".to_string());
+            } else {
+                lines.push("  Saved:   no".to_string());
+            }
+            lines.push(String::new());
+            lines.push(
+                "The session token was not saved and is shown only masked. To use it, rerun 'noetl auth login' without --no-save and with an existing context (--context <name> or 'noetl context use <name>')."
+                    .to_string(),
+            );
+        }
+    }
+    lines
 }
 
 fn open_browser(url: &str) -> Result<()> {
@@ -5129,6 +5295,22 @@ async fn handle_auth_command(config: &mut Config, base_url: &str, command: AuthC
                 .await
                 .context("Failed to call gateway auth login endpoint")?;
 
+            // Credentials known for this login; scrubbed from anything we print.
+            let env_client_secret = std::env::var("NOETL_AUTH0_CLIENT_SECRET").ok();
+            let ctx_client_secret = target_context_name
+                .as_ref()
+                .and_then(|name| config.contexts.get(name))
+                .and_then(|ctx| ctx.gateway_auth0_client_secret.clone());
+            let login_secrets: Vec<&str> = [
+                Some(token.as_str()),
+                auth0_client_secret.as_deref(),
+                env_client_secret.as_deref(),
+                ctx_client_secret.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+
             if !response.status().is_success() {
                 let status = response.status();
                 let text = response.text().await.unwrap_or_default();
@@ -5136,7 +5318,7 @@ async fn handle_auth_command(config: &mut Config, base_url: &str, command: AuthC
                     "Auth login failed at {}: {} - {}. Ensure this server URL points to Gateway (not NoETL API) and token/domain are valid.",
                     login_url,
                     status,
-                    text
+                    redact_error_body(&text, &login_secrets)
                 );
             }
 
@@ -5162,10 +5344,11 @@ async fn handle_auth_command(config: &mut Config, base_url: &str, command: AuthC
                         config.save()?;
                         saved_context = Some(context_name);
                     } else {
-                        eprintln!(
-                            "Warning: context '{}' not found, token not saved to config.",
-                            context_name
-                        );
+                        eprintln!("Warning: context '{}' not found, token not saved to config.", {
+                            let mut known: Vec<&str> = vec![session_token.as_str()];
+                            known.extend_from_slice(&login_secrets);
+                            redact_known_values(context_name.as_str(), &known)
+                        });
                     }
                 } else {
                     eprintln!("Warning: no current context selected, token not saved to config.");
@@ -5173,32 +5356,25 @@ async fn handle_auth_command(config: &mut Config, base_url: &str, command: AuthC
             }
 
             if json {
-                let output = serde_json::json!({
-                    "gateway_url": gateway_base,
-                    "saved_context": saved_context,
-                    "session_token": session_token,
-                    "login": login_result,
-                });
+                let output = login_json_output(
+                    gateway_base,
+                    saved_context.as_deref(),
+                    &session_token,
+                    &login_result,
+                    &login_secrets,
+                );
                 println!("{}", serde_json::to_string(&output)?);
             } else {
-                let user_email = login_result
-                    .get("user")
-                    .and_then(|u| u.get("email"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                println!("Gateway login successful.");
-                println!("  Gateway: {}", gateway_base);
-                println!("  User:    {}", user_email);
-                println!("  Token:   {}", mask_token(&session_token));
-                if let Some(context_name) = saved_context {
-                    println!("  Saved:   context '{}'", context_name);
-                } else if no_save {
-                    println!("  Saved:   disabled (--no-save)");
-                } else {
-                    println!("  Saved:   no");
+                for line in login_human_lines(
+                    gateway_base,
+                    saved_context.as_deref(),
+                    no_save,
+                    &session_token,
+                    &login_result,
+                    &login_secrets,
+                ) {
+                    println!("{}", line);
                 }
-                println!("\nUse this session for CLI calls:");
-                println!("  export NOETL_SESSION_TOKEN='{}'", session_token);
             }
         }
         AuthCommand::Logout { context } => {
@@ -9206,6 +9382,267 @@ fn get_state_db_path() -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    // ---- auth login output must never leak the session token (audit F7) ----
+
+    const LOGIN_RAW_TOKEN: &str = "sess_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+    fn login_fixture() -> serde_json::Value {
+        serde_json::json!({
+            "session_token": LOGIN_RAW_TOKEN,
+            "expires_at": "2026-12-09T00:00:00Z",
+            "user": {"email": "alice@example.com", "user_id": 7},
+            "auth": {
+                "access_token": "nested-access-token-value-123",
+                "id_token": "nested-id-token-value-456",
+                "refresh_token": "nested-refresh-token-value-789",
+                "client_secret": "nested-client-secret-value",
+                "password": "hunter2-hunter2",
+                "token": "bare-token-value-0000",
+                "token_type": "Bearer"
+            },
+            "sessions": [{"session_token": LOGIN_RAW_TOKEN, "id": "s1"}]
+        })
+    }
+
+    #[test]
+    fn auth_login_json_output_never_contains_raw_token() {
+        let login = login_fixture();
+        for saved in [Some("local"), None] {
+            let out = crate::login_json_output("http://gw", saved, LOGIN_RAW_TOKEN, &login, &[]);
+            let s = serde_json::to_string(&out).unwrap();
+            assert!(!s.contains(LOGIN_RAW_TOKEN), "raw token leaked: {s}");
+            for secret in [
+                "nested-access-token-value-123",
+                "nested-id-token-value-456",
+                "nested-refresh-token-value-789",
+                "nested-client-secret-value",
+                "hunter2-hunter2",
+                "bare-token-value-0000",
+            ] {
+                assert!(!s.contains(secret), "nested secret leaked: {secret} in {s}");
+            }
+            assert!(out.get("session_token").is_none());
+            assert_eq!(out["session_token_masked"], "sess_A...6789");
+            assert_eq!(out["gateway_url"], "http://gw");
+            assert_eq!(out["saved_context"], serde_json::json!(saved));
+            assert_eq!(out["login"]["session_token"], "[redacted]");
+            assert_eq!(out["login"]["auth"]["access_token"], "[redacted]");
+            assert_eq!(out["login"]["sessions"][0]["session_token"], "[redacted]");
+            // Non-secret fields survive.
+            assert_eq!(out["login"]["user"]["email"], "alice@example.com");
+            assert_eq!(out["login"]["user"]["user_id"], 7);
+            assert_eq!(out["login"]["expires_at"], "2026-12-09T00:00:00Z");
+            assert_eq!(out["login"]["auth"]["token_type"], "Bearer");
+            assert_eq!(out["login"]["sessions"][0]["id"], "s1");
+        }
+    }
+
+    #[test]
+    fn auth_login_human_output_never_contains_raw_token() {
+        let login = login_fixture();
+        let cases = [(Some("local"), false), (None, true), (None, false)];
+        for (saved, no_save) in cases {
+            let lines = crate::login_human_lines("http://gw", saved, no_save, LOGIN_RAW_TOKEN, &login, &[]);
+            for line in &lines {
+                assert!(!line.contains(LOGIN_RAW_TOKEN), "raw token leaked: {line}");
+                assert!(!line.contains("export NOETL_SESSION_TOKEN"), "export hint: {line}");
+            }
+            let all = lines.join("\n");
+            assert!(all.contains("sess_A...6789"));
+            assert!(all.contains("alice@example.com"));
+            match saved {
+                Some(name) => assert!(all.contains(&format!("cached in context '{name}'"))),
+                None => {
+                    assert!(all.contains("not saved"));
+                    if no_save {
+                        assert!(all.contains("--no-save"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn auth_login_secret_key_spellings() {
+        for key in [
+            "token",
+            "session_token",
+            "sessionToken",
+            "session-token",
+            "x-session-token",
+            "X-Session-Token",
+            "clientSecret",
+            "client-secret",
+            "apiKey",
+            "api_key",
+            "x-api-key",
+            "Set-Cookie",
+            "cookie",
+            "Authorization",
+            "passwd",
+            "userPassword",
+        ] {
+            assert!(crate::is_secret_key(key), "{key} should be secret");
+        }
+        for key in [
+            "token_type",
+            "tokenType",
+            "token-type",
+            "expires_at",
+            "email",
+            "user_id",
+            "id",
+        ] {
+            assert!(!crate::is_secret_key(key), "{key} should not be secret");
+        }
+    }
+
+    #[test]
+    fn auth_login_redacts_token_embedded_in_values() {
+        let auth0 = "auth0-id-token-value-abcdef";
+        let login = serde_json::json!({
+            "sessionToken": "camel-session-token-value",
+            "x-session-token": "header-session-token-value",
+            "clientSecret": "camel-client-secret-value",
+            "token_type": "Bearer",
+            "redirect": format!("https://app.example.com/cb?session={LOGIN_RAW_TOKEN}&x=1"),
+            "message": format!("Logged in with {LOGIN_RAW_TOKEN}"),
+            "links": [format!("https://gw/s/{LOGIN_RAW_TOKEN}"), "https://gw/plain"],
+            "nested": {"list": [[format!("echo {auth0}")]]},
+            "short": "Bearer"
+        });
+        let out = crate::login_json_output("http://gw", None, LOGIN_RAW_TOKEN, &login, &[auth0, "", "tiny"]);
+        let s = serde_json::to_string(&out).unwrap();
+        for secret in [
+            LOGIN_RAW_TOKEN,
+            auth0,
+            "camel-session-token-value",
+            "header-session-token-value",
+            "camel-client-secret-value",
+        ] {
+            assert!(!s.contains(secret), "{secret} leaked: {s}");
+        }
+        let l = &out["login"];
+        assert_eq!(l["token_type"], "Bearer");
+        assert_eq!(l["short"], "Bearer");
+        assert_eq!(l["redirect"], "https://app.example.com/cb?session=[redacted]&x=1");
+        assert_eq!(l["message"], "Logged in with [redacted]");
+        assert_eq!(l["links"][0], "https://gw/s/[redacted]");
+        assert_eq!(l["links"][1], "https://gw/plain");
+        assert_eq!(l["nested"]["list"][0][0], "echo [redacted]");
+    }
+
+    #[test]
+    fn auth_login_error_body_is_redacted() {
+        let auth0 = "auth0-id-token-value-abcdef";
+        let client_secret = "super-client-secret-xyz";
+        let known = [auth0, client_secret];
+
+        // Plain-text body: known values scrubbed, rest kept.
+        let text = format!("invalid token {auth0} for client secret {client_secret}");
+        let out = crate::redact_error_body(&text, &known);
+        assert!(!out.contains(auth0) && !out.contains(client_secret), "{out}");
+        assert_eq!(out, "invalid token [redacted] for client secret [redacted]");
+
+        // JSON body: key-based + value-based redaction.
+        let body = serde_json::json!({
+            "error": "unauthorized",
+            "detail": format!("bad token {auth0}"),
+            "echo": {"auth0_token": "some-other-echoed-token", "clientSecret": client_secret},
+            "token_type": "Bearer"
+        })
+        .to_string();
+        let out = crate::redact_error_body(&body, &known);
+        for secret in [auth0, client_secret, "some-other-echoed-token"] {
+            assert!(!out.contains(secret), "{secret} leaked: {out}");
+        }
+        assert!(out.contains("unauthorized"));
+        assert!(out.contains("Bearer"));
+
+        // Very long bodies are truncated.
+        let long = "x".repeat(2000);
+        let out = crate::redact_error_body(&long, &known);
+        assert!(out.ends_with("... [truncated]"));
+        assert!(out.chars().count() < 600);
+    }
+
+    #[test]
+    fn auth_login_mask_token_is_char_safe() {
+        assert_eq!(crate::mask_token(""), "[redacted]");
+        assert_eq!(crate::mask_token("short"), "[redacted]");
+        assert_eq!(crate::mask_token("abcdefghijkl"), "[redacted]");
+        assert_eq!(crate::mask_token("abcdefghijklm"), "abcdef...jklm");
+        assert_eq!(crate::mask_token(LOGIN_RAW_TOKEN), "sess_A...6789");
+        // Non-ASCII: must not panic on multi-byte boundaries.
+        assert_eq!(crate::mask_token("ééééééééééé"), "[redacted]");
+        assert_eq!(
+            crate::mask_token("日本語トークン日本語トークン"),
+            "日本語トーク...トークン"
+        );
+        assert_eq!(crate::mask_token("a€€€€€€€€€€€€b"), "a€€€€€...€€€b");
+    }
+
+    #[test]
+    fn auth_login_redacts_contained_secrets_longest_first() {
+        // The shorter secret is a prefix of the longer one and is listed first.
+        let short = "abcdefgh";
+        let long = "abcdefgh-LONG-TAIL-XYZ";
+        let out = crate::redact_known_values(&format!("a={short} b={long}"), &[short, long]);
+        assert_eq!(out, "a=[redacted] b=[redacted]");
+        assert!(!out.contains("LONG-TAIL"));
+    }
+
+    #[test]
+    fn auth_login_human_output_redacts_token_in_gateway_supplied_fields() {
+        let login = serde_json::json!({
+            "user": {"email": format!("alice+{LOGIN_RAW_TOKEN}@example.com")}
+        });
+        let gateway = format!("https://gw.example.com/?t={LOGIN_RAW_TOKEN}");
+        let lines = crate::login_human_lines(&gateway, None, true, LOGIN_RAW_TOKEN, &login, &[]);
+        let all = lines.join("\n");
+        assert!(!all.contains(LOGIN_RAW_TOKEN), "raw token leaked: {all}");
+        assert!(all.contains("alice+[redacted]@example.com"));
+        assert!(all.contains("https://gw.example.com/?t=[redacted]"));
+    }
+
+    #[test]
+    fn auth_login_mask_token_never_returns_the_token_itself() {
+        // 13 chars whose middle is literally "...": the mask would reproduce the token.
+        assert_eq!(crate::mask_token("abcdef...jklm"), "[hidden]");
+        assert_eq!(crate::mask_token("abcdefghijklm"), "abcdef...jklm");
+    }
+
+    #[test]
+    fn auth_login_mask_token_placeholder_is_not_the_token() {
+        assert_eq!(crate::mask_token("[redacted]"), "[hidden]");
+        assert_eq!(crate::mask_token("[hidden]"), "[redacted]");
+        assert_ne!(crate::mask_token("[redacted]"), "[redacted]");
+    }
+
+    #[test]
+    fn auth_login_short_known_secrets_are_scrubbed_from_text() {
+        let out = crate::redact_known_values("id=abc next", &["abc"]);
+        assert_eq!(out, "id=[redacted] next");
+        // Empty known values are ignored (no insertion between characters).
+        assert_eq!(crate::redact_known_values("plain", &[""]), "plain");
+    }
+
+    #[test]
+    fn auth_login_redacts_token_used_as_object_key_and_top_level_fields() {
+        let login = serde_json::json!({
+            "sessions": { LOGIN_RAW_TOKEN: {"id": "s1"} }
+        });
+        let gateway = format!("https://gw.example.com/?t={LOGIN_RAW_TOKEN}");
+        let ctx = format!("ctx-{LOGIN_RAW_TOKEN}");
+        let out = crate::login_json_output(&gateway, Some(&ctx), LOGIN_RAW_TOKEN, &login, &[]);
+        let s = serde_json::to_string(&out).unwrap();
+        assert!(!s.contains(LOGIN_RAW_TOKEN), "raw token leaked: {s}");
+        assert_eq!(out["login"]["sessions"]["[redacted]"]["id"], "s1");
+        let lines = crate::login_human_lines("http://gw", Some(&ctx), false, LOGIN_RAW_TOKEN, &login, &[]);
+        let all = lines.join("\n");
+        assert!(!all.contains(LOGIN_RAW_TOKEN), "raw token leaked: {all}");
+    }
+
     // ---- catalog bulk load (noetl/ai-meta#311 step 2 / catalog programme) ----
 
     /// ⭐ Credentials must be REFUSED by the bulk loader, not loaded.
