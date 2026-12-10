@@ -50,8 +50,8 @@ fn shared_tool_key_lists_match_the_executor_tool_model() {
         checked += 1;
     }
     assert_eq!(
-        checked, 9,
-        "shell, http, playbook, duckdb, postgres, rhai, agent, mcp, noop"
+        checked, 10,
+        "shell, http, playbook, duckdb, postgres, rhai, agent, mcp, noop, subscription"
     );
 }
 

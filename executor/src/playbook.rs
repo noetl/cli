@@ -44,8 +44,19 @@ impl RuntimeCapabilities {
             runtime: "local".to_string(),
             version: "noetl-runtime/1".to_string(),
             tools: [
-                "shell", "http", "playbook", "duckdb", "postgres", "auth", "sink", "rhai", "provider", "agent", "mcp",
+                "shell",
+                "http",
+                "playbook",
+                "duckdb",
+                "postgres",
+                "auth",
+                "sink",
+                "rhai",
+                "provider",
+                "agent",
+                "mcp",
                 "noop",
+                "subscription",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -752,9 +763,12 @@ pub enum Tool {
     /// `tools_bridge::postgres_connection_string`) and hands the tool one
     /// `connection_string`; `auth` / `credential` never reach the tool.
     ///
-    /// Result: the tool's `data` — `{columns, rows, row_count}` for a
-    /// statement starting with `SELECT` / `WITH`, else `{affected_rows}` —
-    /// exactly as the worker exposes it at step level (`{{ step.rows }}`).
+    /// Result: the tool's `data`, exactly as the worker exposes it at step
+    /// level (`{{ step.rows }}`): `{columns, rows, row_count}` for a statement
+    /// that returns rows (`SELECT`, `WITH … SELECT`, and since noetl-tools
+    /// 6.2.2 also `INSERT` / `UPDATE` / `DELETE … RETURNING`, which add
+    /// `affected_rows`), else `{affected_rows}`. The server's row
+    /// description decides, not the statement text.
     Postgres {
         /// `command:` (the server's `ToolSpec` field, the canonical form): the
         /// SQL to run.  Several `;`-separated statements run in order when
@@ -1014,6 +1028,77 @@ pub enum Tool {
         on_provider_error: Option<String>,
         #[serde(default)]
         protocol_version: Option<String>,
+    },
+    /// `kind: subscription`: one bounded operation against a message source
+    /// (NATS JetStream, Pub/Sub, Kafka, or a `timer`) through the noetl-tools
+    /// `SubscriptionTool`, the code the worker runs. Not a listener: a
+    /// `poll` returns within its `timeout_ms` (at most 5 s) with
+    /// `{count, messages, acked, ack_ids, ...}`. The long-lived listener is
+    /// the `kind: Subscription` resource (`noetl subscribe`).
+    Subscription {
+        /// `nats` | `pubsub` | `kafka` | `timer`.
+        source: String,
+        /// `poll` (default): a bounded fetch; `ack` / `nack` / `term`: dispose the
+        /// `ack_ids` of an earlier `ack: defer` poll.
+        #[serde(default)]
+        operation: Option<String>,
+        /// Credential alias, resolved from the local credential store (env var,
+        /// then the 0600 file): NATS `{url, user?, password?, token?}`, a
+        /// Pub/Sub `{token}`.
+        #[serde(default)]
+        auth: Option<String>,
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        batch: Option<serde_yaml::Value>,
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        timeout_ms: Option<serde_yaml::Value>,
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        ack: Option<serde_yaml::Value>,
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        ack_ids: Option<serde_yaml::Value>,
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        nack_delay_ms: Option<serde_yaml::Value>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        user: Option<String>,
+        /// A credential alias in the local store (as on the worker, looked up
+        /// first), else used as written. `Debug` redacts it.
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
+        password: Option<SecretString>,
+        /// Like `password`.
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
+        token: Option<SecretString>,
+        #[serde(default)]
+        stream: Option<String>,
+        #[serde(default)]
+        consumer: Option<String>,
+        #[serde(default)]
+        subscription: Option<String>,
+        #[serde(default)]
+        endpoint: Option<String>,
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        brokers: Option<serde_yaml::Value>,
+        #[serde(default)]
+        topic: Option<String>,
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        every: Option<serde_yaml::Value>,
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        immediate: Option<serde_yaml::Value>,
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        payload: Option<serde_yaml::Value>,
     },
     /// `kind: noop`, with the worker's semantics (noetl-tools `NoopTool`):
     /// the step's result is the rendered `result`, else

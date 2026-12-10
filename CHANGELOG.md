@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.15.0](https://github.com/noetl/cli/compare/v9.14.0...v9.15.0) (2026-12-10)
+
+### Features
+
+* **local:** run kind: subscription (bounded poll) in the local runtime ([#161](https://github.com/noetl/cli/issues/161)) ([c170cd4](https://github.com/noetl/cli/commit/c170cd4a09499c7aaca99c315d857f296186c283))
+
 ## [9.14.0](https://github.com/noetl/cli/compare/v9.13.0...v9.14.0) (2026-12-10)
 
 ### Features
