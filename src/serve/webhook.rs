@@ -1,6 +1,7 @@
 //! Webhook routes: `POST /hooks/<path>` runs the playbook that declares
-//! `metadata.expose.webhook`, synchronously, and answers with its result.
-//! Served only with `noetl serve --webhooks`.
+//! `metadata.expose.webhook` and answers with its result (`mode: sync`, the
+//! default) or with `202` and a task id to poll (`mode: async`). Served only
+//! with `noetl serve --webhooks`.
 //!
 //! ```yaml
 //! metadata:
@@ -16,6 +17,9 @@
 //!       timeout: 25                   # whole seconds, 1..=120 (default 30)
 //!       max_body_bytes: 65536         # default 256 KiB, at most 1 MiB
 //!       expose_errors: false          # true: a failed run's (scrubbed) error goes back to the caller
+//!       mode: sync                    # sync (default) | async
+//!       persist: none                 # none (default) | result | input_and_result
+//!       retention_secs: 86400         # how long a finished task is kept, 60..=2592000 (default 24 h)
 //! ```
 //!
 //! `auth.kind: hmac` checks a signature of the raw request bytes instead:
@@ -114,8 +118,38 @@
 //!    `504 {"error":"timed_out","request_id"}` (the run itself cannot be
 //!    cancelled and finishes in the background).
 //!
-//! Nothing is stored: a webhook run never enters the task store. The request
-//! body is not logged; log lines carry the route, status, latency and
+//! # Async routes, persistence and retention
+//!
+//! `mode: async` answers `202 {"task_id", "status": "submitted",
+//! "status_url": "/hooks/tasks/<id>"}` once the task is recorded (step 8
+//! becomes this); the run goes on in the background, holding its slot.
+//! `GET /hooks/tasks/<id>` answers `{task_id, route, status, result? |
+//! error?, timed_out?, expires_at?}` and is guarded by the global
+//! `--token-file` bearer (providers cannot send it, so this is for your own
+//! systems); without a token it is answered on a loopback listener only
+//! (`403` otherwise). It never shows agent tasks, nor
+//! `/api/agents/tasks/<id>` webhook tasks. `timeout` applies to sync routes
+//! only; the route `tasks/...` is reserved for polling.
+//!
+//! What a task keeps, in the memory store or in `--task-db`, is the route's
+//! `persist` policy:
+//!
+//! | `persist` | kept | after a restart, a task that was running |
+//! |---|---|---|
+//! | `none` (default) | status only: no body, no result, a failure is `playbook_failed` | failed by name ("the request body was not retained") |
+//! | `result` | also the scrubbed result; the scrubbed error only with `expose_errors: true` | failed by name |
+//! | `input_and_result` | also the (defanged, validated) body | rerun, async routes only (at least once, up to 3 starts) |
+//!
+//! A sync route records a task only when `persist` is not `none`: the
+//! request id is then the task id, and a `504` carries `task_id` and
+//! `status_url`, so the caller can poll for the run that outlived its
+//! timeout (`"timed_out": true` in the task). A sync route with the default
+//! `persist: none` stores nothing, as before. A finished task is deleted
+//! `retention_secs` after it finished (checked every minute, on every
+//! finish, and on every read). The sender's retry (with an idempotent
+//! playbook) covers a task that a restart failed.
+//!
+//! The request body is not logged; log lines carry the route, status, latency and
 //! request id. A failed run's error is logged only at `debug` level
 //! (`RUST_LOG=noetl=debug`), because a tool's error text (a Postgres type
 //! error, shell stderr) can quote request values; `--verbose` prints rendered
@@ -142,7 +176,11 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Map, Value};
 
-use super::{error, outcome_to_state, run_blocking, schema, text, to_json, AppState, RunTicket, TaskState};
+use super::store::{Persist, TaskInput, TaskKind, DEFAULT_RETENTION_SECS};
+use super::{
+    error, outcome_to_state, run_blocking, schema, text, to_json, AppState, InflightGuard, RunTicket, Task,
+    TaskState,
+};
 use super::{DEFAULT_SYNC_TIMEOUT_SECS, MAX_BODY_BYTES, MAX_SYNC_TIMEOUT_SECS};
 use crate::playbook_runner::{defang_value, PlaybookRunner};
 
@@ -151,6 +189,16 @@ pub const DEFAULT_WEBHOOK_BODY_BYTES: usize = 256 * 1024;
 /// A route credential shorter than this is refused (same floor as `--token-file`).
 const MIN_SECRET_LEN: usize = 16;
 const MAX_ROUTE_LEN: usize = 200;
+/// `retention_secs` bounds.
+const MIN_RETENTION_SECS: u64 = 60;
+const MAX_RETENTION_SECS: u64 = 30 * 86_400;
+
+/// `expose.webhook.mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookMode {
+    Sync,
+    Async,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WebhookAuth {
@@ -209,9 +257,17 @@ pub struct WebhookExpose {
     pub timeout: u64,
     pub max_body_bytes: usize,
     pub expose_errors: bool,
+    pub mode: HookMode,
+    pub persist: Persist,
+    pub retention_secs: u64,
 }
 
 impl WebhookExpose {
+    /// Whether a request to this route becomes a recorded task.
+    pub fn records_tasks(&self) -> bool {
+        self.mode == HookMode::Async || self.persist != Persist::None
+    }
+
     pub fn auth_kind(&self) -> &'static str {
         match self.auth {
             WebhookAuth::Bearer { .. } => "bearer",
@@ -329,6 +385,8 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
             "timeout",
             "max_body_bytes",
             "expose_errors",
+            "persist",
+            "retention_secs",
         ],
         "expose.webhook",
     )?;
@@ -344,11 +402,36 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
             "webhook route `{route}` must be `/`-separated segments of [A-Za-z0-9_.-] (no `.` or `..`), at most {MAX_ROUTE_LEN} characters"
         ));
     }
-    match text(w.get("mode")).as_deref() {
-        None | Some("sync") => {}
-        Some("async") => return Err("`expose.webhook.mode: async` is not supported yet (sync only)".into()),
-        Some(other) => return Err(format!("`expose.webhook.mode` must be sync, got `{other}`")),
+    if route == "tasks" || route.starts_with("tasks/") {
+        return Err(format!(
+            "webhook route `{route}`: `tasks` is reserved (GET /hooks/tasks/<id> polls webhook tasks)"
+        ));
     }
+    let mode = match text(w.get("mode")).as_deref() {
+        None | Some("sync") => HookMode::Sync,
+        Some("async") => HookMode::Async,
+        Some(other) => return Err(format!("`expose.webhook.mode` must be sync or async, got `{other}`")),
+    };
+    if mode == HookMode::Async && w.get("timeout").is_some() {
+        return Err("`expose.webhook.timeout` applies to mode: sync only (an async task runs to its end)".into());
+    }
+    let persist = match w.get("persist") {
+        None => Persist::None,
+        Some(v) => v.as_str().and_then(Persist::parse).ok_or(
+            "`expose.webhook.persist` must be none, result or input_and_result",
+        )?,
+    };
+    let retention_secs = match w.get("retention_secs") {
+        None => DEFAULT_RETENTION_SECS,
+        Some(v) => match v.as_u64() {
+            Some(n) if (MIN_RETENTION_SECS..=MAX_RETENTION_SECS).contains(&n) => n,
+            _ => {
+                return Err(format!(
+                    "`expose.webhook.retention_secs` must be whole seconds, {MIN_RETENTION_SECS}..={MAX_RETENTION_SECS}"
+                ))
+            }
+        },
+    };
     let auth = w.get("auth").ok_or(
         "`expose.webhook.auth` is required: `{kind: bearer, credential: <alias>}`, `{kind: hmac, credential: <alias>, ...}` (or `{kind: none, allow_unauthenticated: true}` for local testing)",
     )?;
@@ -451,6 +534,9 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
         timeout,
         max_body_bytes,
         expose_errors,
+        mode,
+        persist,
+        retention_secs,
     })
 }
 
@@ -829,6 +915,8 @@ fn bad_signature() -> Response {
 pub struct Exposure {
     pub loopback: bool,
     pub allow_unauthenticated: bool,
+    /// A global `--token-file` bearer is set (task polling off loopback).
+    pub has_token: bool,
 }
 
 impl Exposure {
@@ -836,6 +924,7 @@ impl Exposure {
         Exposure {
             loopback: cfg.listen.ip().is_loopback(),
             allow_unauthenticated: cfg.allow_unauthenticated_webhooks,
+            has_token: cfg.token.is_some(),
         }
     }
 
@@ -959,6 +1048,9 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
     let Ok(permit) = state.slots.clone().try_acquire_owned() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "all run slots are busy; retry later");
     };
+    if hook.records_tasks() {
+        return start_task(state, route, p.file.clone(), hook, workload, permit).await;
+    }
     let request_id = super::new_id();
     let run = run_webhook(
         p.file.clone(),
@@ -976,8 +1068,15 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
             )
                 .into_response()
         }
-        Ok(TaskState::Completed(v)) => Json(v).into_response(),
-        Ok(TaskState::Failed(e)) => {
+        Ok(done) => respond(route, &request_id, hook, done),
+    }
+}
+
+/// The sync answer for a finished run.
+fn respond(route: &str, request_id: &str, hook: &WebhookExpose, done: TaskState) -> Response {
+    match done {
+        TaskState::Completed(v) => Json(v).into_response(),
+        TaskState::Failed(e) => {
             // The error can quote request values (a tool's error text): debug only.
             tracing::warn!(route = ?route, request_id = %request_id, "webhook run failed");
             tracing::debug!(route = ?route, request_id = %request_id, error = %e, "webhook run failed");
@@ -987,7 +1086,232 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
             }
             (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
         }
-        Ok(TaskState::Working) => error(StatusCode::INTERNAL_SERVER_ERROR, "unexpected run state"),
+        TaskState::Working => error(StatusCode::INTERNAL_SERVER_ERROR, "unexpected run state"),
+    }
+}
+
+/// What a recorded webhook run needs besides its workload.
+struct HookRun {
+    route: String,
+    file: std::path::PathBuf,
+    result_step: Option<String>,
+    persist: Persist,
+    retention_secs: u64,
+    expose_errors: bool,
+}
+
+impl HookRun {
+    fn of(route: &str, file: std::path::PathBuf, hook: &WebhookExpose) -> Self {
+        HookRun {
+            route: route.to_string(),
+            file,
+            result_step: hook.result_step.clone(),
+            persist: hook.persist,
+            retention_secs: hook.retention_secs,
+            expose_errors: hook.expose_errors,
+        }
+    }
+}
+
+/// What the store keeps of a finished run, under the route's policy: with
+/// `none` no result and no error text; the error text only with
+/// `expose_errors` (it can quote request values).
+fn kept(done: &TaskState, persist: Persist, expose_errors: bool) -> TaskState {
+    match done {
+        TaskState::Completed(_) if persist == Persist::None => TaskState::Completed(Value::Null),
+        TaskState::Completed(v) => TaskState::Completed(v.clone()),
+        TaskState::Failed(e) if persist != Persist::None && expose_errors => TaskState::Failed(e.clone()),
+        TaskState::Failed(_) => TaskState::Failed("playbook_failed".into()),
+        TaskState::Working => TaskState::Working,
+    }
+}
+
+/// Record a task for an async route (answer `202`), or for a sync route
+/// that persists (answer with the result, or `504` naming the task).
+async fn start_task(
+    state: &AppState,
+    route: &str,
+    file: std::path::PathBuf,
+    hook: &WebhookExpose,
+    workload: Map<String, Value>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Response {
+    let id = super::new_id();
+    let input = TaskInput {
+        agent: route.to_string(),
+        args: workload,
+        result_step: hook.result_step.clone(),
+        callback: None,
+        kind: TaskKind::Hook(hook.persist),
+    };
+    if let Err(e) = state.tasks.insert(&id, &input) {
+        tracing::error!(route = ?route, error = %e, "task store insert failed");
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "could not record the task");
+    }
+    let guard = state.inflight.enter();
+    let done = spawn_task(state, id.clone(), HookRun::of(route, file, hook), input.args, permit, guard);
+    let status_url = format!("/hooks/tasks/{id}");
+    if hook.mode == HookMode::Async {
+        return (
+            StatusCode::ACCEPTED,
+            Json(json!({"task_id": id, "status": "submitted", "status_url": status_url})),
+        )
+            .into_response();
+    }
+    match tokio::time::timeout(Duration::from_secs(hook.timeout), done).await {
+        Err(_) => {
+            if let Err(e) = state.tasks.mark_timed_out(&id) {
+                tracing::error!(task_id = %id, error = %e, "task store update failed");
+            }
+            tracing::warn!(route = ?route, request_id = %id, timeout_secs = hook.timeout, "webhook run timed out");
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(json!({"error": "timed_out", "request_id": id, "task_id": id, "status_url": status_url})),
+            )
+                .into_response()
+        }
+        Ok(Ok(finished)) => respond(route, &id, hook, finished),
+        Ok(Err(_)) => error(StatusCode::INTERNAL_SERVER_ERROR, "the run ended without a result"),
+    }
+}
+
+/// Run a recorded webhook task in the background and store what its
+/// policy keeps; the receiver gets the full outcome (for a sync answer).
+/// `guard` keeps shutdown waiting until the row is updated.
+fn spawn_task(
+    state: &AppState,
+    id: String,
+    run: HookRun,
+    workload: Map<String, Value>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    guard: InflightGuard,
+) -> tokio::sync::oneshot::Receiver<TaskState> {
+    use tracing::Instrument;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let st = state.clone();
+    let span = tracing::info_span!("serve.hook_task", route = ?run.route, task_id = %id);
+    tokio::spawn(
+        async move {
+            let _guard = guard;
+            let done = run_webhook(
+                run.file,
+                workload,
+                st.cfg.verbose,
+                run.result_step,
+                RunTicket::slot_only(permit),
+            )
+            .await;
+            if let TaskState::Failed(e) = &done {
+                tracing::debug!(task_id = %id, error = %e, "webhook task failed");
+            }
+            let expires_at = super::store::now().saturating_add(run.retention_secs.saturating_mul(1000) as i64);
+            let keep = kept(&done, run.persist, run.expose_errors);
+            if let Err(e) = st.tasks.finish_until(&id, &run.route, keep, Some(expires_at)) {
+                tracing::error!(task_id = %id, error = %e, "task store update failed");
+            }
+            let status = match &done {
+                TaskState::Completed(_) => "completed",
+                TaskState::Failed(_) => "failed",
+                TaskState::Working => "working",
+            };
+            tracing::info!(task_id = %id, status, "webhook task finished");
+            let _ = tx.send(done);
+        }
+        .instrument(span),
+    );
+    rx
+}
+
+/// A webhook task a restart found running with its body kept: rerun it on
+/// the route as it is now (async, `input_and_result`, still served), queued
+/// for a slot; otherwise fail it by name.
+pub(super) fn resume_task(state: &AppState, id: String, input: TaskInput, attempt: i64) {
+    let cat = state.catalog();
+    let served = cat
+        .webhook(&input.agent)
+        .filter(|(_, h)| Exposure::of(&state.cfg).allows(h))
+        .filter(|(_, h)| h.mode == HookMode::Async && h.persist == Persist::InputAndResult);
+    let Some((p, hook)) = served else {
+        let why = format!(
+            "webhook route {} is no longer served as mode: async with persist: input_and_result; not rerun after restart",
+            input.agent
+        );
+        let expires_at = super::store::now() + DEFAULT_RETENTION_SECS as i64 * 1000;
+        let _ = state
+            .tasks
+            .finish_until(&id, &input.agent, TaskState::Failed(why), Some(expires_at));
+        return;
+    };
+    tracing::info!(task_id = %id, route = ?input.agent, attempt, "resuming a webhook task interrupted by a restart");
+    let run = HookRun::of(&input.agent, p.file.clone(), hook);
+    let st = state.clone();
+    tokio::spawn(async move {
+        // Queued for a slot, not refused; not started once shutdown began
+        // (it stays `working` and the next start reruns it).
+        let mut draining = st.draining.subscribe();
+        let permit = tokio::select! {
+            p = st.slots.clone().acquire_owned() => p,
+            _ = draining.wait_for(|d| *d) => return,
+        };
+        let Ok(permit) = permit else {
+            return;
+        };
+        let guard = st.inflight.enter();
+        if st.is_draining() {
+            return;
+        }
+        let _ = spawn_task(&st, id, run, input.args, permit, guard);
+    });
+}
+
+/// A webhook task as `GET /hooks/tasks/<id>` shows it.
+pub(super) fn task_view(id: &str, t: &Task) -> Value {
+    let mut v = json!({"task_id": id, "route": t.agent});
+    match &t.state {
+        TaskState::Working => v["status"] = json!("working"),
+        TaskState::Completed(r) => {
+            v["status"] = json!("completed");
+            if !matches!(t.kind, TaskKind::Hook(Persist::None)) {
+                v["result"] = r.clone();
+            }
+        }
+        TaskState::Failed(e) => {
+            v["status"] = json!("failed");
+            v["error"] = json!(e);
+        }
+    }
+    if t.timed_out {
+        v["timed_out"] = json!(true);
+    }
+    if let Some(e) = t.expires_at {
+        v["expires_at"] = json!(e / 1000);
+    }
+    v
+}
+
+/// `GET /hooks/tasks/<id>`: the global bearer (or, without `--token-file`,
+/// a loopback listener).
+pub(super) async fn get_task(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    if state.cfg.token.is_none() && !state.cfg.listen.ip().is_loopback() {
+        return error(
+            StatusCode::FORBIDDEN,
+            "polling webhook tasks off loopback needs --token-file",
+        );
+    }
+    if !super::authorized(&state, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "missing or wrong bearer token");
+    }
+    match state.tasks.get(&id) {
+        Ok(Some(t)) if t.is_hook() => Json(task_view(&id, &t)).into_response(),
+        Ok(_) => error(StatusCode::NOT_FOUND, "no such task"),
+        Err(e) => {
+            tracing::error!(error = %e, "task store read failed");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "could not read the task")
+        }
     }
 }
 

@@ -436,6 +436,7 @@ fn echo_input(question: &str, callback: Option<(String, String)>) -> store::Task
         args,
         result_step: None,
         callback,
+        kind: store::TaskKind::Agent,
     }
 }
 
@@ -902,6 +903,7 @@ fn debug_output_redacts_tokens_and_inputs() {
         args,
         result_step: None,
         callback: Some(("https://cb.example.test/x".into(), "cb-token-dbg-secret".into())),
+        kind: store::TaskKind::Agent,
     };
     let shown = format!("{input:?}");
     for secret in ["task-arg-dbg-secret", "cb-token-dbg-secret"] {
@@ -938,6 +940,9 @@ async fn a_panic_inside_a_run_is_scrubbed_before_it_is_stored() {
         &super::Task {
             agent: "agent".into(),
             state,
+            kind: store::TaskKind::Agent,
+            timed_out: false,
+            expires_at: None,
         },
     );
     assert_eq!(view["status"], "failed");
@@ -1710,6 +1715,7 @@ workflow:
     let ex = |loopback, allow_unauthenticated| webhook::Exposure {
         loopback,
         allow_unauthenticated,
+        has_token: false,
     };
     assert!(ex(true, true).allows(w));
     assert!(!ex(true, false).allows(w), "the flag is needed even on loopback");
@@ -1744,6 +1750,7 @@ async fn strict_refuses_a_route_whose_credential_does_not_resolve() {
     let ex = webhook::Exposure {
         loopback: true,
         allow_unauthenticated: false,
+        has_token: false,
     };
     assert!(
         check_webhooks(&cat, &ex, false).await.is_ok(),
@@ -1864,12 +1871,24 @@ fn webhook_declarations_are_checked_when_loaded() {
             "type` must be object",
         ),
         (
-            "{auth: {kind: bearer, credential: a}, input_schema: {}, mode: async}",
-            "not supported yet",
+            "{auth: {kind: bearer, credential: a}, input_schema: {}, mode: later}",
+            "must be sync or async",
+        ),
+        (
+            "{auth: {kind: bearer, credential: a}, input_schema: {}, mode: async, timeout: 5}",
+            "applies to mode: sync only",
+        ),
+        (
+            "{auth: {kind: bearer, credential: a}, input_schema: {}, retention_secs: 5}",
+            "`expose.webhook.retention_secs` must be whole seconds, 60..=2592000",
+        ),
+        (
+            "{path: tasks/x, auth: {kind: bearer, credential: a}, input_schema: {}}",
+            "`tasks` is reserved",
         ),
         (
             "{auth: {kind: bearer, credential: a}, input_schema: {}, persist: all}",
-            "`expose.webhook.persist` is not supported",
+            "`expose.webhook.persist` must be none, result or input_and_result",
         ),
         (
             "{auth: {kind: bearer, credential: a, secret: x}, input_schema: {}}",
@@ -2275,6 +2294,7 @@ async fn an_hmac_secret_can_live_in_secret_manager_and_strict_checks_both() {
     let ex = webhook::Exposure {
         loopback: true,
         allow_unauthenticated: false,
+        has_token: false,
     };
     assert!(check_webhooks(&cat, &ex, false).await.is_ok());
     let err = check_webhooks(&cat, &ex, true).await.unwrap_err().to_string();
@@ -2481,4 +2501,378 @@ workflow:
         out.contains("problem: broken"),
         "the local preflight refuses it:\n{out}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Async webhooks, persistence policy, retention (PR 7)
+// ---------------------------------------------------------------------------
+
+const ASYNC_SECRET_BODY: &str = "async-body-value-7f3a91";
+
+/// A hook playbook that echoes `workload.item` (so a stored result would
+/// carry the body value) and can fail on demand.
+fn async_hook(name: &str, route: &str, extra: &str) -> String {
+    format!(
+        r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: {name}
+  expose:
+    webhook:
+      path: {route}
+      auth: {{ kind: bearer, credential: hook_test_secret }}
+      input_schema:
+        type: object
+        properties:
+          item: {{ type: string }}
+          fail: {{ type: boolean }}
+          nap: {{ type: integer }}
+{extra}
+workload: {{ fail: false, nap: 0 }}
+workflow:
+  - step: start
+    tool:
+      kind: shell
+      cmds:
+        - "sleep {{{{ workload.nap }}}}; if [ '{{{{ workload.fail }}}}' = 'True' ] || [ '{{{{ workload.fail }}}}' = 'true' ]; then echo failed-with-{{{{ workload.item }}}} >&2; exit 3; fi; echo '{{\"got\": \"{{{{ workload.item }}}}\"}}'"
+"#
+    )
+}
+
+fn async_dir() -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    for (file, name, route, extra) in [
+        ("a_none.yaml", "a_none", "a/none", "      mode: async"),
+        ("a_result.yaml", "a_result", "a/result", "      mode: async\n      persist: result"),
+        (
+            "a_result_errors.yaml",
+            "a_result_errors",
+            "a/result-errors",
+            "      mode: async\n      persist: result\n      expose_errors: true",
+        ),
+        (
+            "a_input.yaml",
+            "a_input",
+            "a/input",
+            "      mode: async\n      persist: input_and_result\n      retention_secs: 120",
+        ),
+        (
+            "s_result.yaml",
+            "s_result",
+            "s/result",
+            "      persist: result\n      timeout: 1",
+        ),
+        ("s_plain.yaml", "s_plain", "s/plain", "      timeout: 5"),
+    ] {
+        std::fs::write(d.path().join(file), async_hook(name, route, extra)).unwrap();
+    }
+    d
+}
+
+async fn get_hook_task(base: &str, id: &str, token: Option<&str>) -> (StatusCode, Value) {
+    let mut req = reqwest::Client::new().get(format!("{base}/hooks/tasks/{id}"));
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    let r = req.send().await.unwrap();
+    let status = r.status();
+    (status, r.json().await.unwrap_or(Value::Null))
+}
+
+async fn poll_hook_task(base: &str, id: &str, token: Option<&str>) -> Value {
+    let mut view = Value::Null;
+    for _ in 0..100 {
+        let (status, v) = get_hook_task(base, id, token).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        view = v;
+        if view["status"] != "working" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    view
+}
+
+fn body(item: &str, fail: bool) -> String {
+    json!({"item": item, "fail": fail}).to_string()
+}
+
+#[test]
+fn async_and_persist_are_parsed() {
+    let d = async_dir();
+    let cat = scan(d.path());
+    assert!(cat.problems.is_empty(), "{:?}", cat.problems.iter().map(|p| &p.reason).collect::<Vec<_>>());
+    let (_, w) = cat.webhook("a/input").unwrap();
+    assert_eq!(w.mode, webhook::HookMode::Async);
+    assert_eq!(w.persist, store::Persist::InputAndResult);
+    assert_eq!(w.retention_secs, 120);
+    let (_, w) = cat.webhook("s/plain").unwrap();
+    assert_eq!(w.mode, webhook::HookMode::Sync);
+    assert_eq!(w.persist, store::Persist::None);
+    assert_eq!(w.retention_secs, store::DEFAULT_RETENTION_SECS);
+    assert!(!w.records_tasks());
+    assert!(cat.webhook("s/result").unwrap().1.records_tasks());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_async_webhook_answers_202_and_its_task_is_polled_with_the_global_bearer() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
+    let d = async_dir();
+    let token = "global-poll-token-1234567";
+    let base = start_state(AppState::new(ServeConfig {
+        token: Some(token.into()),
+        ..hook_cfg(d.path())
+    }))
+    .await;
+    let (status, reply) = post_hook(&base, "a/result", Some(HOOK_SECRET), "application/json", &body("w-1", false)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    assert_eq!(reply["status"], "submitted");
+    let id = reply["task_id"].as_str().unwrap().to_string();
+    assert_eq!(reply["status_url"], format!("/hooks/tasks/{id}"));
+    // The route secret is not the poll credential; neither is nothing.
+    assert_eq!(get_hook_task(&base, &id, None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(get_hook_task(&base, &id, Some(HOOK_SECRET)).await.0, StatusCode::UNAUTHORIZED);
+    let view = poll_hook_task(&base, &id, Some(token)).await;
+    assert_eq!(view["status"], "completed", "{view}");
+    assert_eq!(view["route"], "a/result");
+    assert_eq!(view["result"], json!({"got": "w-1"}));
+    assert!(view["expires_at"].as_i64().unwrap() > 0, "{view}");
+    // Agent and webhook tasks do not see each other.
+    let r = reqwest::Client::new()
+        .get(format!("{base}/api/agents/tasks/{id}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get_hook_task(&base, "123", Some(token)).await.0, StatusCode::NOT_FOUND);
+    // POST to the reserved prefix is not a route.
+    let (status, _) = post_hook(&base, "tasks/x", Some(HOOK_SECRET), "application/json", "{}").await;
+    assert!(status == StatusCode::METHOD_NOT_ALLOWED || status == StatusCode::NOT_FOUND, "{status}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_token_task_polling_is_loopback_only() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
+    let d = async_dir();
+    // A loopback listener without a token: polling is open.
+    let base = start_state(AppState::new(hook_cfg(d.path()))).await;
+    let (status, reply) = post_hook(&base, "a/result", Some(HOOK_SECRET), "application/json", &body("w-2", false)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let view = poll_hook_task(&base, reply["task_id"].as_str().unwrap(), None).await;
+    assert_eq!(view["status"], "completed", "{view}");
+    // Configured as a non-loopback listener without a token: 403.
+    let base = start_state(AppState::new(ServeConfig {
+        listen: "0.0.0.0:0".parse().unwrap(),
+        mcp: false,
+        agents: false,
+        ..hook_cfg(d.path())
+    }))
+    .await;
+    assert_eq!(get_hook_task(&base, "1", None).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persist_policies_decide_what_reaches_the_task_db() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
+    let d = async_dir();
+    let db_dir = tempfile::tempdir().unwrap();
+    let db = db_dir.path().join("tasks.db");
+    let base = start_state(AppState::new(ServeConfig {
+        task_db: Some(db.clone()),
+        ..hook_cfg(d.path())
+    }))
+    .await;
+    let submit = |route: &'static str, item: String, fail: bool| {
+        let base = base.clone();
+        async move {
+            let (status, reply) =
+                post_hook(&base, route, Some(HOOK_SECRET), "application/json", &body(&item, fail)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{route}: {reply}");
+            poll_hook_task(&base, reply["task_id"].as_str().unwrap(), None).await
+        }
+    };
+    // none: status only, on success and on failure.
+    let none_ok = format!("{ASYNC_SECRET_BODY}-none-ok");
+    let view = submit("a/none", none_ok.clone(), false).await;
+    assert_eq!(view["status"], "completed", "{view}");
+    assert!(view.get("result").is_none(), "{view}");
+    let none_fail = format!("{ASYNC_SECRET_BODY}-none-fail");
+    let view = submit("a/none", none_fail.clone(), true).await;
+    assert_eq!(view["status"], "failed", "{view}");
+    assert_eq!(view["error"], "playbook_failed");
+    // result: the result, but no error text without expose_errors.
+    let result_ok = format!("{ASYNC_SECRET_BODY}-result-ok");
+    let view = submit("a/result", result_ok.clone(), false).await;
+    assert_eq!(view["result"], json!({"got": result_ok}));
+    let result_fail = format!("{ASYNC_SECRET_BODY}-result-fail");
+    let view = submit("a/result", result_fail.clone(), true).await;
+    assert_eq!(view["error"], "playbook_failed", "{view}");
+    // result + expose_errors: the scrubbed error text.
+    let view = submit("a/result-errors", "loud".into(), true).await;
+    assert!(view["error"].as_str().unwrap().contains("failed-with-loud"), "{view}");
+    // input_and_result: the body too.
+    let input_ok = format!("{ASYNC_SECRET_BODY}-input-ok");
+    let view = submit("a/input", input_ok.clone(), false).await;
+    assert_eq!(view["status"], "completed", "{view}");
+
+    let bytes = db_bytes(&db);
+    for (needle, present) in [
+        (none_ok.as_str(), false),
+        (none_fail.as_str(), false),
+        (result_fail.as_str(), false),
+        (result_ok.as_str(), true),
+        (input_ok.as_str(), true),
+    ] {
+        assert_eq!(contains(&bytes, needle), present, "{needle} in the task db: {present}?");
+    }
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let args: Vec<(String, String)> = conn
+        .prepare("SELECT persist, args FROM serve_task WHERE kind = 'hook' ORDER BY created_at")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for (persist, args) in &args {
+        if persist == "input_and_result" {
+            assert!(args.contains(&input_ok), "{args}");
+        } else {
+            assert_eq!(args, "{}", "{persist}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persisting_sync_route_names_its_task_on_timeout() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
+    let d = async_dir();
+    let base = start_state(AppState::new(hook_cfg(d.path()))).await;
+    // Fast: the result, as any sync route.
+    let (status, reply) = post_hook(&base, "s/result", Some(HOOK_SECRET), "application/json", &body("quick", false)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply, json!({"got": "quick"}));
+    // Slow: 504 with the task, which finishes later and says it timed out.
+    let slow = json!({"item": "slow", "nap": 2}).to_string();
+    let (status, reply) = post_hook(&base, "s/result", Some(HOOK_SECRET), "application/json", &slow).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{reply}");
+    assert_eq!(reply["error"], "timed_out");
+    let id = reply["task_id"].as_str().unwrap().to_string();
+    assert_eq!(reply["request_id"], id);
+    let view = poll_hook_task(&base, &id, None).await;
+    assert_eq!(view["status"], "completed", "{view}");
+    assert_eq!(view["timed_out"], true, "{view}");
+    assert_eq!(view["result"], json!({"got": "slow"}));
+    // A plain sync route still records nothing (no task id in its 504 either).
+    let (status, reply) = post_hook(&base, "s/plain", Some(HOOK_SECRET), "application/json", &body("p", false)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+fn hook_input(route: &str, persist: store::Persist, item: &str) -> store::TaskInput {
+    let mut args = Map::new();
+    args.insert("item".into(), json!(item));
+    store::TaskInput {
+        agent: route.into(),
+        args,
+        result_step: None,
+        callback: None,
+        kind: store::TaskKind::Hook(persist),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_reruns_only_hook_tasks_that_kept_their_body() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
+    let d = async_dir();
+    let db_dir = tempfile::tempdir().unwrap();
+    let db = db_dir.path().join("tasks.db");
+    {
+        // A previous process recorded three running hook tasks, then died.
+        let store = store::TaskStore::open_sqlite(&db).unwrap();
+        store.insert("1", &hook_input("a/input", store::Persist::InputAndResult, "again")).unwrap();
+        store.insert("2", &hook_input("a/result", store::Persist::Result, "lost")).unwrap();
+        store.insert("3", &hook_input("a/none", store::Persist::None, "lost")).unwrap();
+        store.insert("4", &hook_input("s/result", store::Persist::InputAndResult, "sync")).unwrap();
+    }
+    let state = AppState::new(ServeConfig {
+        task_db: Some(db.clone()),
+        ..hook_cfg(d.path())
+    });
+    let (reruns, _) = state.resume().unwrap();
+    assert_eq!(reruns, 2, "the two rows that kept their body are considered");
+    let base = start_state(state.clone()).await;
+    let view = poll_hook_task(&base, "1", None).await;
+    assert_eq!(view["status"], "completed", "{view}");
+    assert_eq!(view["result"], json!({"got": "again"}));
+    for id in ["2", "3"] {
+        let view = poll_hook_task(&base, id, None).await;
+        assert_eq!(view["status"], "failed", "{view}");
+        assert!(view["error"].as_str().unwrap().contains("not retained"), "{view}");
+    }
+    // A sync route's task is not rerun (its caller is gone).
+    let view = poll_hook_task(&base, "4", None).await;
+    assert_eq!(view["status"], "failed", "{view}");
+    assert!(view["error"].as_str().unwrap().contains("no longer served as mode: async"), "{view}");
+}
+
+#[test]
+fn finished_hook_tasks_expire_and_are_swept() {
+    let db_dir = tempfile::tempdir().unwrap();
+    let db = db_dir.path().join("tasks.db");
+    for store in [store::TaskStore::memory(), store::TaskStore::open_sqlite(&db).unwrap()] {
+        let now = store::now();
+        store.insert("old", &hook_input("a/result", store::Persist::Result, "x")).unwrap();
+        store.insert("new", &hook_input("a/result", store::Persist::Result, "y")).unwrap();
+        store.insert("busy", &hook_input("a/result", store::Persist::Result, "z")).unwrap();
+        store
+            .finish_until("old", "a/result", TaskState::Completed(json!(1)), Some(now - 1))
+            .unwrap();
+        store
+            .finish_until("new", "a/result", TaskState::Completed(json!(2)), Some(now + 60_000))
+            .unwrap();
+        // Expired but not yet swept: already gone for a reader.
+        assert!(store.get("old").unwrap().is_none());
+        assert!(store.get("new").unwrap().is_some());
+        // A sweep an hour later removes the finished rows, never a working one.
+        assert_eq!(store.sweep(now + 3_600_000).unwrap(), 1, "only `new` is left to sweep");
+        assert!(store.get("new").unwrap().is_none());
+        assert!(store.get("busy").unwrap().is_some());
+    }
+}
+
+#[test]
+fn a_9x_task_db_is_migrated_and_a_newer_one_refused() {
+    let db_dir = tempfile::tempdir().unwrap();
+    let db = db_dir.path().join("old.db");
+    {
+        // The 9.x schema, with one finished agent task.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE serve_task (
+                id TEXT PRIMARY KEY, agent TEXT NOT NULL, args TEXT NOT NULL, result_step TEXT,
+                callback_url TEXT, callback_token TEXT,
+                state TEXT NOT NULL CHECK (state IN ('working','completed','failed')),
+                result TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 1,
+                callback_done INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE INDEX serve_task_state ON serve_task(state, updated_at);
+             INSERT INTO serve_task (id, agent, args, state, result, created_at, updated_at)
+               VALUES ('7', 'demo/echo', '{}', 'completed', '{\"answer\": 42}', 1, 1);",
+        )
+        .unwrap();
+    }
+    let store = store::TaskStore::open_sqlite(&db).unwrap();
+    let t = store.get("7").unwrap().expect("the old row survives");
+    assert_eq!(task_view("7", &t), json!({"task_id": "7", "agent": "demo/echo", "status": "completed", "result": {"answer": 42}}));
+    store.insert("8", &hook_input("a/none", store::Persist::None, "x")).unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    assert_eq!(v, store::SCHEMA_VERSION);
+    // Opening again is a no-op.
+    drop(store::TaskStore::open_sqlite(&db).unwrap());
+    conn.pragma_update(None, "user_version", store::SCHEMA_VERSION + 1).unwrap();
+    drop(conn);
+    let err = store::TaskStore::open_sqlite(&db).err().expect("a newer schema is refused").to_string();
+    assert!(err.contains("newer than this noetl understands"), "{err}");
 }

@@ -12,7 +12,8 @@
 //! | `GET /api/agents/cards/{*path}` | one card |
 //! | `POST /api/agents/send` | `{agent, input, callback_url?}` → `202 {task_id, status, callback_token?}` |
 //! | `GET /api/agents/tasks/{task_id}` | `{task_id, agent, status, result \| error}` |
-//! | `POST /hooks/{*path}` | with `--webhooks`: a playbook with `metadata.expose.webhook`, run synchronously with the JSON body as its typed workload (see [`webhook`]) |
+//! | `POST /hooks/{*path}` | with `--webhooks`: a playbook with `metadata.expose.webhook`, run with the JSON body as its typed workload, synchronously or (`mode: async`) as a task (see [`webhook`]) |
+//! | `GET /hooks/tasks/{task_id}` | with `--webhooks`: a webhook task's `{task_id, route, status, result? \| error?, timed_out?}` (global bearer) |
 //! | `GET /healthz` | liveness |
 //! | `GET /readyz` | readiness: `200 {"status":"ready"}`, or `503` while draining, when the playbook directory is gone, or (`--strict`) when an exposed playbook cannot be served |
 //!
@@ -227,7 +228,7 @@ pub mod check;
 pub mod schema;
 pub mod store;
 pub mod webhook;
-use store::{Recovered, TaskInput, TaskStore};
+use store::{Recovered, TaskInput, TaskKind, TaskStore};
 use webhook::WebhookExpose;
 
 // ---------------------------------------------------------------------------
@@ -614,8 +615,20 @@ pub(crate) enum TaskState {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Task {
+    /// The agent path, or the webhook route of a hook task.
     agent: String,
     state: TaskState,
+    kind: TaskKind,
+    /// A sync webhook run that outlived its timeout.
+    timed_out: bool,
+    /// Unix ms after which the finished task is gone (hook tasks).
+    expires_at: Option<i64>,
+}
+
+impl Task {
+    fn is_hook(&self) -> bool {
+        matches!(self.kind, TaskKind::Hook(_))
+    }
 }
 
 #[derive(Default)]
@@ -640,6 +653,17 @@ impl Tasks {
         }
         self.order.push_back(id.clone());
         self.by_id.insert(id, task);
+    }
+
+    /// Drop finished tasks whose retention ended by `now_ms`.
+    fn sweep(&mut self, now_ms: i64) -> usize {
+        let before = self.by_id.len();
+        self.by_id.retain(|_, t| {
+            matches!(t.state, TaskState::Working) || t.expires_at.is_none_or(|e| e > now_ms)
+        });
+        let by_id = &self.by_id;
+        self.order.retain(|id| by_id.contains_key(id));
+        before - self.by_id.len()
     }
 }
 
@@ -674,6 +698,9 @@ pub struct AppState {
 
 /// A catalog scan and when it was taken.
 type TimedCatalog = (std::time::Instant, Arc<Catalog>);
+
+/// How often expired webhook tasks are deleted.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
 /// How long a `/readyz` strict verdict is reused.
 const READY_SCAN_TTL: Duration = Duration::from_secs(5);
@@ -762,6 +789,10 @@ impl AppState {
         let (mut reruns, mut redeliveries) = (0, 0);
         for r in self.tasks.recover()? {
             match r {
+                Recovered::Rerun { id, input, attempt } if input.kind != TaskKind::Agent => {
+                    reruns += 1;
+                    webhook::resume_task(self, id, input, attempt);
+                }
                 Recovered::Rerun { id, input, attempt } => {
                     reruns += 1;
                     let cat = self.catalog();
@@ -1018,6 +1049,9 @@ async fn run_scoped(
 }
 
 pub(crate) fn task_view(id: &str, t: &Task) -> Value {
+    if t.is_hook() {
+        return webhook::task_view(id, t);
+    }
     let mut v = json!({"task_id": id, "agent": t.agent});
     match &t.state {
         TaskState::Working => v["status"] = json!("working"),
@@ -1060,6 +1094,7 @@ fn start_task(
         args,
         result_step,
         callback: on_done,
+        kind: TaskKind::Agent,
     };
     if let Err(e) = state.tasks.insert(&id, &input) {
         tracing::error!(error = %e, "task store insert failed");
@@ -1102,6 +1137,9 @@ fn spawn_run(
                 &Task {
                     agent: input.agent.clone(),
                     state: new_state,
+                    kind: TaskKind::Agent,
+                    timed_out: false,
+                    expires_at: None,
                 },
             );
             tracing::info!(task_id = %task_id, status = %view["status"], "task finished");
@@ -1200,7 +1238,9 @@ pub fn router(state: AppState) -> Router {
             .route("/api/agents/tasks/:id", get(get_task));
     }
     if state.cfg.webhooks {
-        r = r.route("/hooks/*path", post(webhook::hook));
+        r = r
+            .route("/hooks/tasks/:id", get(webhook::get_task))
+            .route("/hooks/*path", post(webhook::hook));
     }
     r.layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
@@ -1533,8 +1573,9 @@ async fn get_task(State(state): State<AppState>, headers: HeaderMap, AxPath(id):
         return error(StatusCode::UNAUTHORIZED, "missing or wrong bearer token");
     }
     match state.tasks.get(&id) {
-        Ok(Some(t)) => Json(task_view(&id, &t)).into_response(),
-        Ok(None) => error(StatusCode::NOT_FOUND, "no such task"),
+        // A webhook task is polled on its own route.
+        Ok(Some(t)) if !t.is_hook() => Json(task_view(&id, &t)).into_response(),
+        Ok(_) => error(StatusCode::NOT_FOUND, "no such task"),
         Err(e) => {
             tracing::error!(error = %e, "task store read failed");
             error(StatusCode::INTERNAL_SERVER_ERROR, "could not read the task")
@@ -1622,7 +1663,28 @@ pub async fn serve(cfg: ServeConfig, shutdown: impl std::future::Future<Output =
             db.display()
         );
     }
-    run_until_drained(listener, state, shutdown).await
+    // Retention: finished webhook tasks are deleted once their
+    // `retention_secs` ran out (also checked on every finish and read).
+    let sweeper = {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(SWEEP_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let st = st.clone();
+                let swept = tokio::task::spawn_blocking(move || st.tasks.sweep(store::now())).await;
+                match swept {
+                    Ok(Ok(n)) if n > 0 => tracing::debug!(rows = n, "expired webhook tasks deleted"),
+                    Ok(Err(e)) => tracing::warn!(error = %e, "task retention sweep failed"),
+                    _ => {}
+                }
+            }
+        })
+    };
+    let served = run_until_drained(listener, state, shutdown).await;
+    sweeper.abort();
+    served
 }
 
 /// Print each webhook route, resolve its credential once (which also warms
@@ -1646,6 +1708,12 @@ async fn check_webhooks(cat: &Catalog, exposure: &webhook::Exposure, strict: boo
             continue;
         }
         eprintln!("            /hooks/{} → {} (auth: {})", w.route, p.path, w.auth_kind());
+        if w.records_tasks() && !exposure.loopback && !exposure.has_token {
+            eprintln!(
+                "   note: /hooks/{} records tasks, but GET /hooks/tasks/<id> answers 403 off loopback without --token-file",
+                w.route
+            );
+        }
         for (i, credential) in w.auth.credentials().into_iter().enumerate() {
             let alias = credential.to_string();
             let resolved = tokio::task::spawn_blocking(move || webhook::resolve_secret(&alias).map(|_| ()))
