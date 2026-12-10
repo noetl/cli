@@ -475,13 +475,16 @@ layer.
   a `gsm://` reference itself is not a secret and is skipped;
 - for a credential that is a JSON document (postgres fields, `{"type": ..,
   "data": {..}}`, `google_oauth`, ...), every scalar leaf whose **own** key
-  names a secret: `password`, `passwd`, `pass`, `pwd`, `secret`, `token`,
-  `api_key` / `apikey`, `key` as a whole word (`private_key`, `access_key`,
-  `secret_key`; not `monkey`), `credential(s)` when that is the whole key,
-  `authorization`, `bearer`, `session`, `cookie`, `dsn`, `connection_string`,
-  `refresh_token`, `client_secret`, ... (keys are normalized: case,
-  `_` / `-` / `.` and camelCase). Not keys ending in public metadata
-  (`token_uri`, `token_type`, `private_key_id`, `key_file`, ...). Plurals
+  names a secret: `password`, `passwd`, `pass`, `pwd`, `passphrase`,
+  `passcode`, `pin`, `otp`, `secret`, `token`, `jwt`, `api_key` / `apikey`,
+  `key` as a whole word (`private_key`, `access_key`, `secret_key`; not
+  `monkey`), `credential(s)` as the whole key or its last word
+  (`client_credentials`), `authorization`, `bearer`, `session`, `cookie`,
+  `signature`, `assertion`, `dsn`, `connection_string`, `refresh_token`,
+  `client_secret`, ... (keys are normalized: case, `_` / `-` / `.` and
+  camelCase). Not keys ending in public metadata (`token_uri`, `token_type`,
+  `token_endpoint`, `token_ttl`, `session_timeout`, `private_key_id`,
+  `key_file`, ...), nor `ssl_key` / `sslkey` (libpq's key file path). Plurals
   count (`tokens`, `passwords`, `secrets`, `api_keys`, `keys`): every string of
   an array under such a key is registered. An OBJECT under a key
   (`credentials`, `secrets`, `private`, `data`) is a wrapper and does **not**
@@ -505,7 +508,9 @@ layer.
 
 **Derived forms** registered with each value (when they differ from it): the
 untrimmed value, the JSON-escaped form, the percent-encoded form with upper-
-and lower-case hex (and the `+`-for-space variant), and the base64 in the
+and lower-case hex (and the `+`-for-space variant; for a value with `*` or
+`~`, also the `application/x-www-form-urlencoded` form, which keeps `*` and
+encodes `~`), and the base64 in the
 standard and URL-safe alphabets, padded and unpadded. A value over 512 bytes
 (typically a whole credential document, whose sensitive leaves are registered
 on their own) keeps only its plain and JSON-escaped forms.
@@ -516,7 +521,12 @@ once, so two secrets that overlap leave a single `[REDACTED]` and no fragment,
 and a marker is never rescanned. JSON is scrubbed structurally (strings,
 numbers or bools whose text is a secret, object keys — kept unique as
 `[REDACTED]`, `[REDACTED]_2`, ...), never as serialized text, so the output
-stays valid JSON.
+stays valid JSON. JSON **text** (a shell step's stdout, a stored result) is
+also scrubbed as raw text first, because parsing loses information (a
+duplicate key keeps only its last value, an integer beyond 64 bits is
+rewritten as a float): when the raw text holds a secret the parsed document
+no longer shows, the text-scrubbed raw text is used (possibly invalid JSON,
+never a leak).
 
 **Where it applies:** the `RunOutcome` (playbook name and path, step result
 values, final result, error and its whole cause chain; step **names** are
@@ -526,7 +536,9 @@ characters), the top-level `Error:` line, panic messages, every `tracing` log
 line the CLI's log subscriber writes, `sink:` targets (`file`, `duckdb`,
 `gcs`: the written payload is scrubbed, and a rendered path / db / table /
 bucket that holds a secret fails the step with "sink target contains a secret
-value; refusing to write" instead of writing to a `[REDACTED]`-named place;
+value; refusing to write" instead of writing to a `[REDACTED]`-named place,
+and while the scrubber is over capacity every sink fails with "secret
+scrubber capacity exceeded; refusing to write";
 the step data later steps see is unchanged), `--facts-out` and `--event-buffer`
 records, `noetl serve` results and errors before they enter the task state,
 the `--task-db` SQLite file, MCP / agent HTTP responses and callback bodies,
@@ -536,9 +548,13 @@ lines), source build / poll errors, and `noetl auth login` output.
 The `noetl subscribe` JSONL event trail: the error of a failed dispatch is
 scrubbed inside the message's scope, before the runtime builds any event from
 it, so the trail never receives it raw. The trail's file sink also scrubs
-every line itself (defence in depth), but only with what is registered when it
-writes: a message's own values are gone once its dispatch finished, and the
-`--credential` file's values stay registered for the whole command.
+the payload of every event itself (defence in depth: `context` and `meta`,
+which carry results, errors and messages; never the identifying fields
+`execution_id`, `event_type`, `step`, `status`, timestamps and ids, so every
+line still parses as an event and step names are never rewritten), but only
+with what is registered when it writes: a message's own values are gone once
+its dispatch finished, and the `--credential` file's values stay registered
+for the whole command.
 
 **Scope and lifetime:** a run opens a scope; long-lived processes open one per
 task (`noetl serve`) or per dispatched message (`noetl subscribe`). A value

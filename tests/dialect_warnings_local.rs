@@ -1363,11 +1363,13 @@ fn mixed_template_guards_follow_the_server_and_are_findings() {
 fn strict_builder_refuses_in_process_even_when_quiet() {
     let dir = scratch("strict-builder");
     let pb = every_construct(&dir);
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let err = PlaybookRunner::new(pb)
         .with_quiet(true)
         .with_strict(true)
         .run()
         .expect_err("strict mode refuses the playbook");
+    drop(scrub_lock);
     let msg = format!("{err:#}");
     assert!(msg.contains("error[dialect]:"), "{msg}");
     assert!(msg.contains("step 'start': next.arcs[0].args is ignored"), "{msg}");
@@ -1433,6 +1435,7 @@ fn a_clean_playbook_prints_no_dialect_warnings() {
 // --------------------------------------------------------------------------
 
 fn run_ok(path: PathBuf) -> noetl::RunOutcome {
+    let _scrub = noetl_executor::secret_scrubber::test_lock();
     PlaybookRunner::new(path).with_quiet(true).run().expect("playbook runs")
 }
 
@@ -1745,10 +1748,12 @@ async fn malformed_next_is_a_load_time_error_naming_the_step() {
         let pb = dir.join("playbook.yaml");
         std::fs::write(&pb, yaml).unwrap();
 
+        let scrub_lock = noetl_executor::secret_scrubber::test_lock();
         let err = PlaybookRunner::new(pb)
             .with_quiet(true)
             .run()
             .expect_err("malformed next must not load");
+        drop(scrub_lock);
         let msg = format!("{err:#}");
         assert!(msg.contains("step 'start'"), "{case}: {msg}");
         assert!(
@@ -1789,10 +1794,12 @@ async fn unknown_next_target_is_refused_before_any_step_runs() {
         let pb = dir.join("playbook.yaml");
         std::fs::write(&pb, yaml).unwrap();
 
+        let scrub_lock = noetl_executor::secret_scrubber::test_lock();
         let err = PlaybookRunner::new(pb)
             .with_quiet(true)
             .run()
             .expect_err("unknown next target must not load");
+        drop(scrub_lock);
         let msg = format!("{err:#}");
         assert!(
             msg.contains(&format!("Step 'middle' references unknown step 'typo' {where_}")),

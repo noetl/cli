@@ -37,6 +37,7 @@ fn fixture(name: &str, parent: &str) -> (PathBuf, PathBuf) {
 }
 
 fn run(path: PathBuf) -> anyhow::Result<noetl::RunOutcome> {
+    let _scrub = noetl_executor::secret_scrubber::test_lock();
     PlaybookRunner::new(path).with_quiet(true).run()
 }
 

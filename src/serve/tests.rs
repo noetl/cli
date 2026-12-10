@@ -156,6 +156,8 @@ fn origin_of_parses_scheme_host_port() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_initialize_list_and_sync_call() {
+    // Runs playbooks: serialized with every test that registers values.
+    let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
     let base = start(cfg(d.path())).await;
     let init = rpc(&base, "initialize", json!({"protocolVersion": "2025-03-26"})).await;
@@ -214,6 +216,8 @@ async fn mcp_initialize_list_and_sync_call() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_async_tool_and_helpers_and_redaction() {
+    // Runs playbooks: serialized with every test that registers values.
+    let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
     let base = start(cfg(d.path())).await;
     let started = rpc(&base, "tools/call", json!({"name": "slow_report", "arguments": {}})).await;
@@ -247,6 +251,8 @@ async fn mcp_async_tool_and_helpers_and_redaction() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_card_send_poll_and_callback() {
+    // Runs playbooks: serialized with every test that registers values.
+    let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
     let cb = MockServer::start().await;
     let mut c = cfg(d.path());
@@ -416,6 +422,8 @@ fn echo_input(question: &str, callback: Option<(String, String)>) -> store::Task
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_finished_task_answers_after_a_restart() {
+    // Runs playbooks: serialized with every test that registers values.
+    let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
     let db = d.path().join("state/tasks.db");
     let base = start(durable(d.path(), &db)).await;
@@ -473,6 +481,8 @@ async fn a_finished_task_answers_after_a_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_working_at_the_crash_is_rerun_and_its_callback_delivered() {
+    // Runs playbooks: serialized with every test that registers values.
+    let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
     let db = d.path().join("tasks.db");
     let cb = MockServer::start().await;
@@ -513,6 +523,8 @@ async fn a_task_working_at_the_crash_is_rerun_and_its_callback_delivered() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undelivered_callback_of_a_finished_task_is_delivered_after_a_restart() {
+    // Runs playbooks: serialized with every test that registers values.
+    let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
     let db = d.path().join("tasks.db");
     let cb = MockServer::start().await;
@@ -552,6 +564,8 @@ async fn an_undelivered_callback_of_a_finished_task_is_delivered_after_a_restart
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_that_keeps_dying_is_failed_by_name_after_the_attempt_limit() {
+    // Runs playbooks: serialized with every test that registers values.
+    let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
     let db = d.path().join("tasks.db");
     {
@@ -578,6 +592,8 @@ async fn a_task_that_keeps_dying_is_failed_by_name_after_the_attempt_limit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resumed_task_whose_agent_is_gone_fails_by_name() {
+    // Runs playbooks: serialized with every test that registers values.
+    let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
     let db = d.path().join("tasks.db");
     {
@@ -875,4 +891,30 @@ fn debug_output_redacts_tokens_and_inputs() {
     };
     let shown = format!("{recovered:?}");
     assert!(!shown.contains("dbg-secret"), "{shown}");
+}
+
+/// A panic inside a serve run whose message quotes a registered secret: the
+/// task error is scrubbed inside the run's scope, before it is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_inside_a_run_is_scrubbed_before_it_is_stored() {
+    const TOKEN: &str = "serve-panic-token-0b9e44";
+    let _scrub = crate::test_env::EnvScope::set(&[]);
+    let state = {
+        let _run = noetl_executor::secret_scrubber::begin_run();
+        noetl_executor::secret_scrubber::register(TOKEN);
+        let outcome = super::run_blocking(|| panic!("worker died holding {TOKEN}")).await;
+        let err = outcome.as_ref().unwrap_err().clone();
+        assert!(err.contains("panicked"), "{err}");
+        assert!(!err.contains(TOKEN), "{err}");
+        super::outcome_to_state(outcome, None)
+    };
+    let view = super::task_view(
+        "t-1",
+        &super::Task {
+            agent: "agent".into(),
+            state,
+        },
+    );
+    assert_eq!(view["status"], "failed");
+    assert!(!view.to_string().contains(TOKEN), "{view}");
 }

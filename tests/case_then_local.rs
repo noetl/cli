@@ -85,23 +85,28 @@ fn playbook_with_then(dir: &Path, name: &str, then_yaml: &str) -> PathBuf {
 }
 
 fn run_ok(path: PathBuf) -> noetl::RunOutcome {
+    let _scrub = noetl_executor::secret_scrubber::test_lock();
     PlaybookRunner::new(path).with_quiet(true).run().expect("playbook runs")
 }
 
 fn run_err(path: PathBuf) -> String {
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let err = PlaybookRunner::new(path)
         .with_quiet(true)
         .run()
         .expect_err("playbook must not load");
+    drop(scrub_lock);
     format!("{err:#}")
 }
 
 fn run_strict_err(path: PathBuf) -> String {
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let err = PlaybookRunner::new(path)
         .with_quiet(true)
         .with_strict(true)
         .run()
         .expect_err("strict mode must refuse the playbook");
+    drop(scrub_lock);
     format!("{err:#}")
 }
 

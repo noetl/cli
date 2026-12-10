@@ -639,7 +639,7 @@ async fn run_playbook(file: PathBuf, args: Map<String, Value>, verbose: bool) ->
             (format!("workload.{k}"), defang_template_markers(&s))
         })
         .collect();
-    tokio::task::spawn_blocking(move || {
+    run_blocking(move || {
         PlaybookRunner::new(file)
             .with_variables(vars)
             .with_verbose(verbose)
@@ -647,10 +647,16 @@ async fn run_playbook(file: PathBuf, args: Map<String, Value>, verbose: bool) ->
             .run()
     })
     .await
-    // Called inside the run's scrubbing scope ([`run_scoped`]): a panic's text
-    // can quote a secret, so it is scrubbed here, before it is stored or logged.
-    .map_err(|e| noetl_executor::secret_scrubber::scrub_string(format!("run panicked: {e}")))?
-    .map_err(|e| noetl_executor::secret_scrubber::scrub_error_text(&e))
+}
+
+/// Run `run` off the async runtime.  Called inside the run's scrubbing scope
+/// ([`run_scoped`]): a panic's text (and an error's chain) can quote a
+/// secret, so both are scrubbed here, before they are stored or logged.
+async fn run_blocking(run: impl FnOnce() -> anyhow::Result<RunOutcome> + Send + 'static) -> Result<RunOutcome, String> {
+    tokio::task::spawn_blocking(run)
+        .await
+        .map_err(|e| noetl_executor::secret_scrubber::scrub_string(format!("run panicked: {e}")))?
+        .map_err(|e| noetl_executor::secret_scrubber::scrub_error_text(&e))
 }
 
 /// The task state for a finished run: the selected result, key-redacted

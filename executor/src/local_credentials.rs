@@ -149,8 +149,10 @@ fn register_credential_value_with(value: &str, register: &dyn Fn(&str)) {
     register(value);
     let trimmed = value.trim();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        if let Ok(doc) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(trimmed) {
             register_json_leaves(&doc, false, register);
+            // Best effort: wipe the parsed copies of the leaves.
+            zeroize_json(&mut doc);
         }
     } else {
         register_embedded_passwords(trimmed, register);
@@ -176,6 +178,18 @@ fn register_json_leaves(v: &serde_json::Value, sensitive: bool, register: &dyn F
     }
 }
 
+/// Overwrite every string (keys excluded: a map key cannot be borrowed
+/// mutably) of a parsed credential document before it drops.
+fn zeroize_json(v: &mut serde_json::Value) {
+    use zeroize::Zeroize as _;
+    match v {
+        serde_json::Value::String(s) => s.zeroize(),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(zeroize_json),
+        serde_json::Value::Object(m) => m.values_mut().for_each(zeroize_json),
+        _ => {}
+    }
+}
+
 /// The password of a postgres DSN (and the DSN itself), or of any URL with
 /// `user:password@` userinfo, when `s` is one.
 fn register_embedded_passwords(s: &str, register: &dyn Fn(&str)) {
@@ -187,14 +201,14 @@ fn register_embedded_passwords(s: &str, register: &dyn Fn(&str)) {
         register(s);
         register(&password);
         let decoded = percent_decode(&password);
-        if decoded != password {
+        if *decoded != *password {
             register(&decoded);
         }
     }
 }
 
 /// The password in `scheme://user:password@host...`, any scheme.
-pub(crate) fn url_userinfo_password(s: &str) -> Option<String> {
+pub(crate) fn url_userinfo_password(s: &str) -> Option<zeroize::Zeroizing<String>> {
     let s = s.trim();
     let (scheme, rest) = s.split_once("://")?;
     if scheme.is_empty()
@@ -207,12 +221,14 @@ pub(crate) fn url_userinfo_password(s: &str) -> Option<String> {
     let authority = rest.split(['/', '?', '#']).next()?;
     let (userinfo, _host) = authority.rsplit_once('@')?;
     let (_user, password) = userinfo.split_once(':')?;
-    (!password.is_empty()).then(|| password.to_string())
+    (!password.is_empty()).then(|| zeroize::Zeroizing::new(password.to_string()))
 }
 
-fn percent_decode(s: &str) -> String {
+/// `%XX`-decode `s` (invalid UTF-8 replaced).  The buffer is sized up front
+/// (decoding never grows it) and zeroized when dropped.
+fn percent_decode(s: &str) -> zeroize::Zeroizing<String> {
     let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(bytes.len()));
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
@@ -226,7 +242,7 @@ fn percent_decode(s: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    zeroize::Zeroizing::new(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// The words of a key: split on non-alphanumerics and lower-to-upper case
@@ -258,52 +274,86 @@ fn key_words(key: &str) -> Vec<String> {
 /// Whether a credential JSON key names a secret, by its own words
 /// (normalized: lower-case, split on `_`, `-`, `.`, spaces and camelCase):
 ///
-/// - a word `password`, `passwd`, `pass`, `pwd`, `secret`, `token`, `apikey`,
-///   `authorization`, `bearer`, `session`, `cookie` or `dsn`, or `key` as a
-///   whole word (`key`, `private_key`, `access_key`, `secret_key`, `key_data`;
-///   not `monkey`), or `api` + `key`, `connection` + `string`;
-/// - the whole key `credential` / `credentials` (not a key that merely
-///   contains the word);
+/// - a word `password`, `passwd`, `pass`, `pwd`, `passphrase`, `passcode`,
+///   `pin`, `otp`, `secret`, `token`, `jwt`, `apikey`, `authorization`,
+///   `bearer`, `session`, `cookie`, `signature`, `assertion` or `dsn`, or
+///   `key` as a whole word (`key`, `private_key`, `access_key`, `secret_key`,
+///   `key_data`; not `monkey`), or `api` + `key`, `connection` + `string`;
+/// - `credential` / `credentials` as the whole key or its LAST word
+///   (`client_credentials`; not `credential_name`, `my_credentials_list`);
 /// - plurals of those words (a trailing `s`: `tokens`, `passwords`,
 ///   `secrets`, `api_keys`, `keys`): a leaf under such a key holding a string
 ///   or an array of strings is registered item by item, while an OBJECT under
 ///   it is a wrapper whose own keys decide;
 /// - but never when the LAST word marks public metadata (`token_uri`,
-///   `token_type`, `private_key_id`, `key_file`, `session_name`, ...).
+///   `token_type`, `private_key_id`, `key_file`, `session_name`,
+///   `token_endpoint`, `token_ttl`, `session_timeout`, ...), nor for `ssl` /
+///   `tls` + `key` (`ssl_key`, libpq's `sslkey`: the path of a key file).
 pub fn is_sensitive_key(key: &str) -> bool {
     let words = key_words(key);
     let Some(last) = words.last() else {
         return false;
     };
-    const PUBLIC_LAST: [&str; 16] = [
-        "uri", "url", "uris", "urls", "type", "id", "ids", "path", "file", "name", "expiry", "expires", "in", "at",
-        "scope", "scopes",
+    const PUBLIC_LAST: &[&str] = &[
+        "uri",
+        "url",
+        "uris",
+        "urls",
+        "type",
+        "id",
+        "ids",
+        "path",
+        "paths",
+        "file",
+        "files",
+        "name",
+        "expiry",
+        "expires",
+        "in",
+        "at",
+        "scope",
+        "scopes",
+        "endpoint",
+        "endpoints",
+        "ttl",
+        "timeout",
+        "duration",
     ];
     if PUBLIC_LAST.contains(&last.as_str()) || words.len() == 1 && matches!(last.as_str(), "type" | "kind") {
         return false;
     }
-    if words.len() == 1 && matches!(last.as_str(), "credential" | "credentials") {
+    if matches!(last.as_str(), "credential" | "credentials") {
         return true;
     }
-    const WORDS: [&str; 15] = [
+    // A word or its plural (`tokens`, `api_keys`).
+    let has = |w: &str| words.iter().any(|x| x == w || x.strip_suffix('s') == Some(w));
+    // libpq `sslkey` / `ssl_key`, `tls_key`: the path of a key file.
+    if (has("ssl") || has("tls")) && last == "key" {
+        return false;
+    }
+    const WORDS: &[&str] = &[
         "password",
         "passwd",
         "pass",
         "pwd",
+        "passphrase",
+        "passcode",
+        "pin",
+        "otp",
         "secret",
         "token",
+        "jwt",
         "apikey",
         "authorization",
         "bearer",
         "session",
         "cookie",
+        "signature",
+        "assertion",
         "dsn",
         "key",
-        "passphrase",
         "connectionstring",
     ];
-    // A word or its plural (`tokens`, `api_keys`).
-    let has = |w: &str| words.iter().any(|x| x == w || x.strip_suffix('s') == Some(w));
     WORDS.iter().any(|w| has(w)) || (has("connection") && has("string")) || (has("conn") && has("str"))
 }
 
@@ -845,6 +895,20 @@ mod tests {
             "keys",
             "refresh_tokens",
             "connection_strings",
+            "jwt",
+            "id_jwt",
+            "pin",
+            "card_pin",
+            "passcode",
+            "otp",
+            "otp_seed",
+            "signature",
+            "request_signature",
+            "assertion",
+            "client_assertion",
+            "client_credential",
+            "client_credentials",
+            "clientCredentials",
         ] {
             assert!(is_sensitive_key(k), "{k}");
         }
@@ -870,6 +934,20 @@ mod tests {
             "private",
             "secrets_manager_url",
             "data",
+            "token_endpoint",
+            "tokenEndpoint",
+            "token_ttl",
+            "session_timeout",
+            "token_duration",
+            "ssl_key",
+            "sslkey",
+            "ssl_key_file",
+            "tls_key",
+            "key_path",
+            "spin",
+            "signature_method_type",
+            "client_assertion_type",
+            "credentials_path",
         ] {
             assert!(!is_sensitive_key(k), "{k}");
         }
@@ -930,6 +1008,51 @@ mod tests {
     }
 
     #[test]
+    fn new_sensitive_words_and_public_suffixes_drive_registration() {
+        use crate::secret_scrubber::{begin_run, scrub_str, test_lock};
+        let _s = test_lock();
+        let _g = begin_run();
+        let doc = serde_json::json!({
+            "client_credentials": "compound-client-cred",
+            "jwt": "eyJ.jwt-leaf-value.sig",
+            "pin": 98765432,
+            "passcode": "passcode-leaf-1",
+            "otp": "otp-leaf-12345",
+            "signature": "sig-leaf-abcdef",
+            "client_assertion": "assertion-leaf-xyz",
+            "token_endpoint": "https://idp.example.test/oauth/token",
+            "token_ttl": 3600000,
+            "session_timeout": "timeout-public-9",
+            "ssl_key": "/etc/ssl/private/client-key.pem",
+            "sslkey": "/etc/ssl/private/libpq-key.pem",
+            "ssl_key_file": "/etc/ssl/private/file-key.pem",
+        })
+        .to_string();
+        register_credential_value(&doc);
+        for secret in [
+            "compound-client-cred",
+            "eyJ.jwt-leaf-value.sig",
+            "98765432",
+            "passcode-leaf-1",
+            "otp-leaf-12345",
+            "sig-leaf-abcdef",
+            "assertion-leaf-xyz",
+        ] {
+            assert_eq!(scrub_str(&format!("<{secret}>")), "<[REDACTED]>", "{secret}");
+        }
+        for public in [
+            "https://idp.example.test/oauth/token",
+            "3600000",
+            "timeout-public-9",
+            "/etc/ssl/private/client-key.pem",
+            "/etc/ssl/private/libpq-key.pem",
+            "/etc/ssl/private/file-key.pem",
+        ] {
+            assert_eq!(scrub_str(public), public, "{public} was registered");
+        }
+    }
+
+    #[test]
     fn url_userinfo_passwords_of_any_scheme_are_registered() {
         use crate::secret_scrubber::{begin_run, scrub_str, test_lock};
         let _s = test_lock();
@@ -942,8 +1065,10 @@ mod tests {
             "svc-user at api.example.test"
         );
         assert_eq!(
-            url_userinfo_password("amqp://u:amqp-secret@h:5672/"),
-            Some("amqp-secret".into())
+            url_userinfo_password("amqp://u:amqp-secret@h:5672/")
+                .as_deref()
+                .map(String::as_str),
+            Some("amqp-secret")
         );
         assert_eq!(url_userinfo_password("https://user@h/x"), None);
         assert_eq!(url_userinfo_password("https://h/x?u=a:b@c"), None);

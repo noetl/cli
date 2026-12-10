@@ -143,17 +143,33 @@ impl FileEventSink {
     }
 }
 
+/// `event` with its payload-bearing fields (`context`, `meta`: results,
+/// errors, messages) scrubbed structurally.  The identifying fields
+/// (`execution_id`, `event_type`, `step`, `status`, timestamps, ids) are left
+/// untouched, so the trail always deserializes as an [`ExecutorEvent`] and a
+/// step name is never rewritten even when it happens to contain a registered
+/// value.
+fn scrub_event_payload(mut event: ExecutorEvent) -> ExecutorEvent {
+    use noetl_executor::secret_scrubber::{is_scrubbing, scrub_json};
+    if is_scrubbing() {
+        event.context = scrub_json(&event.context);
+        event.meta = event.meta.as_ref().map(scrub_json);
+    }
+    event
+}
+
 #[async_trait]
 impl EventSink for FileEventSink {
     async fn emit(&self, event: ExecutorEvent) -> Result<()> {
-        // A runtime-persisted trail: every registered secret value is
-        // replaced, structurally (scrubbing the serialized line as text could
-        // produce invalid JSON).  Defence in depth: the dispatch error is
-        // already scrubbed inside the run's scope; this applies whatever is
-        // registered when the event is written (nothing once every guard has
-        // dropped, except a `--credential` file's pinned values).
-        let value = serde_json::to_value(&event).context("serialize event")?;
-        let line = noetl_executor::secret_scrubber::scrub_json_to_string(&value);
+        // A runtime-persisted trail: every registered secret value in the
+        // payload is replaced, structurally (scrubbing the serialized line as
+        // text could produce invalid JSON, and would rewrite identifiers).
+        // Defence in depth: the dispatch error is already scrubbed inside the
+        // run's scope; this applies whatever is registered when the event is
+        // written (nothing once every guard has dropped, except a
+        // `--credential` file's pinned values).
+        let event = scrub_event_payload(event);
+        let line = serde_json::to_string(&event).context("serialize event")?;
         {
             let mut f = self
                 .file
@@ -165,11 +181,11 @@ impl EventSink for FileEventSink {
                 .context("write event line")?;
         }
         if self.echo {
-            let echo = format!(
+            // Identifiers only (never scrubbed, see `scrub_event_payload`).
+            eprintln!(
                 "  event {:<38} exec={} status={}",
                 event.event_type, event.execution_id, event.status
             );
-            eprintln!("{}", noetl_executor::secret_scrubber::scrub_str(&echo));
         }
         Ok(())
     }
@@ -185,14 +201,10 @@ pub struct StdoutEventSink;
 #[async_trait]
 impl EventSink for StdoutEventSink {
     async fn emit(&self, event: ExecutorEvent) -> Result<()> {
-        let line = format!(
-            "event {:<38} exec={} step={} status={} ",
-            event.event_type, event.execution_id, event.step, event.status,
-        );
+        let event = scrub_event_payload(event);
         eprintln!(
-            "{}{}",
-            noetl_executor::secret_scrubber::scrub_str(&line),
-            noetl_executor::secret_scrubber::scrub_json_to_string(&event.context)
+            "event {:<38} exec={} step={} status={} {}",
+            event.event_type, event.execution_id, event.step, event.status, event.context,
         );
         Ok(())
     }

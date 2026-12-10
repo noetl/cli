@@ -606,21 +606,30 @@ fn write_facts_out(out: &std::path::Path, data_str: &str) -> Result<()> {
     Ok(())
 }
 
-/// Register every `NOETL_CREDENTIAL_*` environment value with the run's
-/// scrubber at run start: shell steps inherit the environment and could echo
-/// a credential the playbook never resolves.  A `gsm://` reference is not a
-/// secret (its payload is registered when it is resolved), so it is skipped.
 /// A rendered sink destination (file path, duckdb db / table, GCS bucket /
 /// path), refused when it holds a registered secret value: writing to a
 /// `[REDACTED]`-named location instead would silently put the data somewhere
-/// nobody asked for.
+/// nobody asked for.  While the scrubber is poisoned (capacity exceeded) no
+/// target can be checked, so every one is refused with a distinct error.
 fn sink_target(rendered: String) -> Result<String> {
-    if noetl_executor::secret_scrubber::scrub_str(&rendered) != rendered.as_str() {
+    use noetl_executor::secret_scrubber as scrubber;
+    if scrubber::is_poisoned() {
+        anyhow::bail!("secret scrubber capacity exceeded; refusing to write");
+    }
+    if scrubber::scrub_str(&rendered) != rendered.as_str() {
+        // Poisoned between the check and the scrub: not a secret match.
+        if scrubber::is_poisoned() {
+            anyhow::bail!("secret scrubber capacity exceeded; refusing to write");
+        }
         anyhow::bail!("sink target contains a secret value; refusing to write");
     }
     Ok(rendered)
 }
 
+/// Register every `NOETL_CREDENTIAL_*` environment value with the run's
+/// scrubber at run start: shell steps inherit the environment and could echo
+/// a credential the playbook never resolves.  A `gsm://` reference is not a
+/// secret (its payload is registered when it is resolved), so it is skipped.
 fn register_credential_env() {
     for (name, value) in std::env::vars_os() {
         let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
@@ -4909,7 +4918,33 @@ workflow:
     }
 
     #[test]
+    fn sink_target_names_a_secret_and_a_poisoned_scrubber_apart() {
+        use noetl_executor::secret_scrubber as scrubber;
+        let _scrub = scrubber::test_lock();
+        let run = scrubber::begin_run();
+        scrubber::register("sink-target-secret-77");
+        assert_eq!(sink_target("out/plain.json".into()).unwrap(), "out/plain.json");
+        let err = sink_target("out/sink-target-secret-77.json".into()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "sink target contains a secret value; refusing to write"
+        );
+        scrubber::register(&"x".repeat(scrubber::MAX_VALUE_LEN + 1));
+        for target in ["out/plain.json", "out/sink-target-secret-77.json"] {
+            let err = sink_target(target.into()).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "secret scrubber capacity exceeded; refusing to write",
+                "{target}"
+            );
+        }
+        drop(run);
+        assert!(sink_target("out/plain.json".into()).is_ok());
+    }
+
+    #[test]
     fn a_local_run_that_calls_another_instance_fails_with_the_reason() {
+        let _scrub = noetl_executor::secret_scrubber::test_lock();
         let dir = std::env::temp_dir().join(format!("noetl-remote-ref-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let pb = dir.join("caller.yaml");

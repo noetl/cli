@@ -38,11 +38,13 @@ workflow:
 }
 
 fn run(file: &Path, vars: HashMap<String, String>) -> BTreeMap<String, String> {
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let outcome = PlaybookRunner::new(file.to_path_buf())
         .with_variables(vars)
         .with_quiet(true)
         .run()
         .expect("playbook runs");
+    drop(scrub_lock);
     assert_eq!(outcome.status, "ok", "{:?}", outcome.error);
     outcome.step_results
 }

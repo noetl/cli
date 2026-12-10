@@ -25,7 +25,9 @@ workflow:
         ),
     )
     .unwrap();
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let outcome = PlaybookRunner::new(file).with_quiet(true).run().expect("playbook runs");
+    drop(scrub_lock);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(outcome.status, "ok", "{:?}", outcome.error);
     outcome.step_results

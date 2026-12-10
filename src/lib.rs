@@ -4792,6 +4792,16 @@ async fn wait_for_pkce_callback(listener: &TcpListener, expected_path: &str, exp
     }
 }
 
+/// Register every token an identity-provider token response carries, as soon
+/// as it is received (the login's scrubbing scope is open).
+fn register_token_response(token_json: &serde_json::Value) {
+    for key in ["id_token", "access_token", "refresh_token"] {
+        if let Some(t) = token_json.get(key).and_then(|v| v.as_str()) {
+            noetl_executor::secret_scrubber::register(t);
+        }
+    }
+}
+
 async fn auth0_pkce_authorize(
     domain: &str,
     client_id: &str,
@@ -4875,6 +4885,10 @@ async fn auth0_pkce_authorize(
 
     let code =
         wait_for_pkce_callback_with_hint(&listener, redirect.path(), &state, redirect_uri, client_id, domain).await?;
+    // Registered before the exchange: a failing token endpoint may echo the
+    // request (code, verifier, client secret) in the body quoted below.
+    noetl_executor::secret_scrubber::register(&code);
+    noetl_executor::secret_scrubber::register(&verifier);
 
     let http_client = Client::new();
     let mut form: Vec<(String, String)> = vec![
@@ -4907,6 +4921,7 @@ async fn auth0_pkce_authorize(
         .json()
         .await
         .context("Failed to parse Auth0 PKCE token response")?;
+    register_token_response(&token_json);
 
     if let Some(id_token) = token_json.get("id_token").and_then(|v| v.as_str()) {
         return Ok(id_token.to_string());
@@ -4961,6 +4976,7 @@ async fn auth0_device_authorize(
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Auth0 device response missing device_code"))?
         .to_string();
+    noetl_executor::secret_scrubber::register(&device_code);
 
     let verification_uri_complete = device_json
         .get("verification_uri_complete")
@@ -5018,6 +5034,7 @@ async fn auth0_device_authorize(
         if response.status().is_success() {
             let token_json: serde_json::Value =
                 response.json().await.context("Failed to parse Auth0 token response")?;
+            register_token_response(&token_json);
             if let Some(id_token) = token_json.get("id_token").and_then(|v| v.as_str()) {
                 return Ok(id_token.to_string());
             }
@@ -5078,8 +5095,29 @@ async fn handle_auth_command(config: &mut Config, base_url: &str, command: AuthC
             // `_scrub` (and so every value registered below) is alive: the
             // top-level `Error:` line prints after the scope has closed.
             let login: Result<()> = async {
+                // Client secrets, registered as soon as they are resolved
+                // (flag, environment, the selected context): every error
+                // below may quote one.
+                let selected_ctx_secret = context
+                    .as_deref()
+                    .or(config.current_context.as_deref())
+                    .and_then(|n| config.contexts.get(n))
+                    .and_then(|c| c.gateway_auth0_client_secret.as_deref());
+                for secret in [
+                    auth0_client_secret.as_deref(),
+                    std::env::var("NOETL_AUTH0_CLIENT_SECRET").ok().as_deref(),
+                    selected_ctx_secret,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    noetl_executor::secret_scrubber::register(secret);
+                }
                 let mut token =
                     auth0_token.or_else(|| auth0_callback_url.as_deref().and_then(extract_token_from_callback_url));
+                if let Some(t) = token.as_deref() {
+                    noetl_executor::secret_scrubber::register(t);
+                }
 
                 if token.is_none() && use_pkce_flow {
                     if pkce_port == 0 {
@@ -5201,6 +5239,7 @@ async fn handle_auth_command(config: &mut Config, base_url: &str, command: AuthC
                                     eprint!("Password for {}: ", auth0_input.trim());
                                 }
                                 let pwd = rpassword::read_password().context("Failed to read password")?;
+                                noetl_executor::secret_scrubber::register(&pwd);
                                 if pwd.is_empty() {
                                     anyhow::bail!("Password cannot be empty.");
                                 }
@@ -5244,6 +5283,7 @@ async fn handle_auth_command(config: &mut Config, base_url: &str, command: AuthC
                                 }
                                 let auth0_resp: serde_json::Value =
                                     resp.json().await.context("Failed to parse Auth0 token response")?;
+                                register_token_response(&auth0_resp);
                                 let id_token = auth0_resp.get("id_token")
                                     .and_then(|v| v.as_str())
                                     .ok_or_else(|| anyhow::anyhow!(
@@ -5292,6 +5332,8 @@ async fn handle_auth_command(config: &mut Config, base_url: &str, command: AuthC
                         "Missing Auth0 token. Use --auth0-token, --auth0-callback-url, --browser, --browser-pkce, or --auth0 <email|token|callback-url>."
                     )
                 })?;
+                // Whatever path produced it (pasted, parsed from a callback URL).
+                noetl_executor::secret_scrubber::register(&token);
 
                 let target_context_name = context.or_else(|| config.current_context.clone());
                 let context_auth0_domain = target_context_name

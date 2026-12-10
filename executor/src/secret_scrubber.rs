@@ -36,7 +36,9 @@
 //! keeps the untrimmed form when it differs, plus these derived forms when they
 //! differ from the value: the JSON-escaped form (a `serde_json` string without
 //! its quotes), the percent-encoded form with upper- and lower-case hex digits
-//! (and the `+`-for-space form variant), and the base64 of the value in the
+//! (and the `+`-for-space form variant; for a value holding `*` or `~`, also
+//! the `application/x-www-form-urlencoded` form, which keeps `*` and encodes
+//! `~`), and the base64 of the value in the
 //! standard and URL-safe alphabets, padded and unpadded.  A value longer than
 //! [`ENCODED_FORMS_MAX_LEN`] (512 bytes) — typically a whole credential
 //! document, whose sensitive leaves are registered on their own — keeps only
@@ -82,13 +84,28 @@
 //! [`scrub_json_to_string`] / [`scrub_json_text`]: scrubbing serialized JSON
 //! as text could produce invalid JSON (`{"echo":[REDACTED]}`).
 //!
+//! [`scrub_json_text`] never trusts the parse alone: parsing loses
+//! information (a duplicate key keeps only its last value, an integer beyond
+//! `u64` becomes a float that prints differently), so the RAW text is
+//! scrubbed as text first.  The structural result is returned only when it
+//! changed something and its serialization holds no registered form;
+//! otherwise the text-scrubbed string is (possibly invalid JSON, never a
+//! leak).
+//!
 //! # Hygiene
 //!
 //! Values are stored only inside [`zeroize::Zeroizing`] buffers (wiped when
 //! their last owner drops), are never logged, never persisted, and the
-//! registry / guard `Debug` output is redacted.  The matching automaton holds
-//! its own copy of the forms, which is not zeroized; it is dropped when the
-//! registry changes and the last in-flight scrub using it finishes.
+//! registry / guard `Debug` output is redacted.  Derived forms are built in
+//! buffers sized up front (so growth does not leave stale copies behind) and
+//! held in `Zeroizing` until stored.
+//!
+//! Best effort only — residual copies that are NOT wiped: the matching
+//! automaton's own copy of the forms (dropped when the registry changes and
+//! the last in-flight scrub using it finishes); the caller's copies of a value
+//! (a resolved credential string, an HTTP response body, a parsed JSON
+//! document's object keys); and allocator / OS copies (freed heap pages,
+//! swap).  Zeroizing reduces the window, it does not make memory secret.
 //!
 //! # Not covered
 //!
@@ -416,6 +433,12 @@ pub fn is_scrubbing() -> bool {
     SCRUBBING.load(Ordering::SeqCst)
 }
 
+/// Whether the scrubber is poisoned (a registration exceeded its capacity):
+/// every scrub returns [`CAPACITY_EXCEEDED`] until the owning guards drop.
+pub fn is_poisoned() -> bool {
+    is_scrubbing() && registry().poisoned()
+}
+
 /// A redacted view of the registry for diagnostics: active guards, poisoned
 /// state and the number of stored forms, never the values.
 pub fn debug_summary() -> String {
@@ -452,15 +475,24 @@ fn forms_of(value: &str) -> Option<Vec<Zeroizing<String>>> {
     if trimmed.len() != value.len() && value.len() <= MAX_VALUE_LEN {
         forms.push(Zeroizing::new(value.to_string()));
     }
-    if let Ok(json) = serde_json::to_string(trimmed).map(Zeroizing::new) {
-        forms.push(Zeroizing::new(json[1..json.len() - 1].to_string()));
+    // Escaping grows a char to at most 6 bytes (`\u00XX`): sized up front.
+    let mut json = Zeroizing::new(Vec::with_capacity(trimmed.len() * 6 + 2));
+    if serde_json::to_writer(&mut *json, trimmed).is_ok() {
+        if let Ok(escaped) = std::str::from_utf8(&json[1..json.len() - 1]) {
+            forms.push(Zeroizing::new(escaped.to_string()));
+        }
     }
     if trimmed.len() > ENCODED_FORMS_MAX_LEN {
         return Some(forms);
     }
-    forms.push(Zeroizing::new(percent_encode(trimmed, false, true)));
-    forms.push(Zeroizing::new(percent_encode(trimmed, false, false)));
-    forms.push(Zeroizing::new(percent_encode(trimmed, true, true)));
+    forms.push(percent_encode(trimmed, Pct::Rfc3986, true));
+    forms.push(percent_encode(trimmed, Pct::Rfc3986, false));
+    forms.push(percent_encode(trimmed, Pct::Plus, true));
+    // `serde_urlencoded` (and HTML forms) keep `*` and encode `~`: only then
+    // does this differ from the `+` variant above.
+    if trimmed.contains(['*', '~']) {
+        forms.push(percent_encode(trimmed, Pct::Form, true));
+    }
     for engine in [&STANDARD, &URL_SAFE, &STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
         forms.push(Zeroizing::new(engine.encode(trimmed.as_bytes())));
     }
@@ -524,7 +556,10 @@ fn register_for(owners: Option<&[GuardId]>, value: &str) {
 fn register_basic_auth_for(owners: Option<&[GuardId]>, user: &str, password: &str) {
     register_for(owners, password);
     if qualifies(password.trim()) {
-        let pair = Zeroizing::new(format!("{user}:{password}"));
+        let mut pair = Zeroizing::new(String::with_capacity(user.len() + 1 + password.len()));
+        pair.push_str(user);
+        pair.push(':');
+        pair.push_str(password);
         let forms = if pair.len() > MAX_VALUE_LEN {
             None
         } else {
@@ -536,22 +571,41 @@ fn register_basic_auth_for(owners: Option<&[GuardId]>, user: &str, password: &st
     }
 }
 
-/// RFC 3986 percent-encoding (unreserved characters kept), or the
-/// `application/x-www-form-urlencoded` variant (`+` for a space), with upper-
-/// or lower-case hex digits.
-fn percent_encode(s: &str, form: bool, upper: bool) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(s.len());
+/// Percent-encoding variants.
+#[derive(Clone, Copy)]
+enum Pct {
+    /// RFC 3986: unreserved characters (`A-Za-z0-9-._~`) kept.
+    Rfc3986,
+    /// RFC 3986 with `+` for a space.
+    Plus,
+    /// `application/x-www-form-urlencoded` as `serde_urlencoded` writes it:
+    /// `A-Za-z0-9*-._` kept, `+` for a space (so `~` is encoded).
+    Form,
+}
+
+/// `s` percent-encoded per `mode`, with upper- or lower-case hex digits.  The
+/// buffer is sized for the worst case (every byte `%XX`) so it never
+/// reallocates and leaves a stale partial copy behind.
+fn percent_encode(s: &str, mode: Pct, upper: bool) -> Zeroizing<String> {
+    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    const LOWER: &[u8; 16] = b"0123456789abcdef";
+    let hex = if upper { UPPER } else { LOWER };
+    let mut out = Zeroizing::new(String::with_capacity(s.len() * 3));
     for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(b as char),
-            b' ' if form => out.push('+'),
-            _ if upper => {
-                let _ = write!(out, "%{b:02X}");
-            }
-            _ => {
-                let _ = write!(out, "%{b:02x}");
-            }
+        let keep = match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' => true,
+            b'~' => !matches!(mode, Pct::Form),
+            b'*' => matches!(mode, Pct::Form),
+            _ => false,
+        };
+        if keep {
+            out.push(b as char);
+        } else if b == b' ' && !matches!(mode, Pct::Rfc3986) {
+            out.push('+');
+        } else {
+            out.push('%');
+            out.push(hex[usize::from(b >> 4)] as char);
+            out.push(hex[usize::from(b & 0xF)] as char);
         }
     }
     out
@@ -702,9 +756,31 @@ pub fn scrub_json_to_string(value: &serde_json::Value) -> String {
     scrub_json(value).to_string()
 }
 
-/// Scrub text that may hold a JSON document: an object or array is parsed,
-/// scrubbed structurally and re-serialized (only when something changed, so
-/// clean text keeps its formatting); anything else is scrubbed as text.
+/// Whether scrubbing `value` structurally would change anything (no clone).
+fn json_has_match(snap: &Snapshot, value: &serde_json::Value) -> bool {
+    use serde_json::Value as J;
+    let hit = |s: &str| matches!(scrub_with(snap, s), Cow::Owned(_));
+    match value {
+        J::String(s) => hit(s),
+        J::Number(_) | J::Bool(_) => hit(&value.to_string()),
+        J::Null => false,
+        J::Array(items) => items.iter().any(|v| json_has_match(snap, v)),
+        J::Object(map) => map.iter().any(|(k, v)| hit(k) || json_has_match(snap, v)),
+    }
+}
+
+/// Scrub text that may hold a JSON document (see the module docs, "JSON").
+///
+/// 1. The RAW text is scrubbed as text.  Nothing found and no `\` escape
+///    (which could decode into a registered form): the text is returned
+///    borrowed, without parsing.
+/// 2. Text that is not a JSON object / array, or does not parse, or whose
+///    parsed document holds no registered form: the text-scrubbed raw text
+///    (borrowed when step 1 found nothing).  This covers what a parse loses
+///    — a duplicate key's earlier value, an integer beyond `u64`.
+/// 3. Otherwise the document is scrubbed structurally and re-serialized;
+///    should that text still hold a registered form, it is scrubbed as text
+///    too.
 pub fn scrub_json_text(text: &str) -> Cow<'_, str> {
     let Some(snap) = current() else {
         return Cow::Borrowed(text);
@@ -712,18 +788,25 @@ pub fn scrub_json_text(text: &str) -> Cow<'_, str> {
     if snap.poisoned {
         return Cow::Borrowed(CAPACITY_EXCEEDED);
     }
-    let t = text.trim_start();
-    if t.starts_with('{') || t.starts_with('[') {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
-            let scrubbed = scrub_json_with(&snap, &v);
-            return if scrubbed == v {
-                Cow::Borrowed(text)
-            } else {
-                Cow::Owned(scrubbed.to_string())
-            };
-        }
+    let plain = scrub_with(&snap, text);
+    if matches!(plain, Cow::Borrowed(_)) && !text.contains('\\') {
+        return plain;
     }
-    scrub_with(&snap, text)
+    let t = text.trim_start();
+    if !(t.starts_with('{') || t.starts_with('[')) {
+        return plain;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return plain;
+    };
+    if !json_has_match(&snap, &v) {
+        return plain;
+    }
+    let out = scrub_json_with(&snap, &v).to_string();
+    match scrub_with(&snap, &out) {
+        Cow::Borrowed(_) => Cow::Owned(out),
+        Cow::Owned(rescrubbed) => Cow::Owned(rescrubbed),
+    }
 }
 
 /// The whole `{:#}` chain of `err`, scrubbed.
@@ -1093,6 +1176,93 @@ mod tests {
         );
         assert_eq!(scrub_json_text("pin 123456"), "pin [REDACTED]");
         assert!(matches!(scrub_json_text("{\"clean\": 1}"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn json_text_scrubs_what_the_parse_loses() {
+        let _l = test_lock();
+        let _g = begin_run();
+        register(TOKEN);
+        // Duplicate keys: the parse keeps only the last value.
+        let dup = format!("{{\"token\":\"{TOKEN}\",\"token\":\"x\"}}");
+        let out = scrub_json_text(&dup);
+        assert!(!out.contains(TOKEN), "{out}");
+        assert_eq!(out, "{\"token\":\"[REDACTED]\",\"token\":\"x\"}");
+        // Duplicate keys plus a structural hit elsewhere: still nothing left.
+        let mixed = format!("{{\"token\":\"{TOKEN}\",\"token\":\"x\",\"echo\":\"{TOKEN}\"}}");
+        let out = scrub_json_text(&mixed);
+        assert!(!out.contains(TOKEN), "{out}");
+        // An integer beyond u64 (prints differently once parsed).
+        const BIG: &str = "123456789012345678901234";
+        register(BIG);
+        for doc in [
+            format!("{{\"n\": {BIG}}}"),
+            format!("[{BIG}, 1]"),
+            format!("{{\"n\": {BIG}, \"s\": \"{BIG}\"}}"),
+            format!("{{\"s\": \"id {BIG}\"}}"),
+        ] {
+            let out = scrub_json_text(&doc);
+            assert!(!out.contains(BIG), "{doc} -> {out}");
+            assert!(out.contains(REDACTED) || !out.contains("1234567890"), "{doc} -> {out}");
+        }
+        // As plain text.
+        assert_eq!(scrub_json_text(&format!("n={BIG}")), "n=[REDACTED]");
+        // Invalid JSON is scrubbed as text.
+        let bad = format!("{{\"a\": {TOKEN}, oops");
+        assert_eq!(scrub_json_text(&bad), "{\"a\": [REDACTED], oops");
+        // A JSON escape that decodes into the secret (not in the raw text).
+        let escaped = format!("{{\"e\":\"{}\\u002d{}\"}}", &TOKEN[..3], &TOKEN[4..]);
+        assert!(!escaped.contains(TOKEN));
+        let out = scrub_json_text(&escaped);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            json!({"e": REDACTED})
+        );
+        // Unchanged text stays borrowed (and keeps its formatting), with or
+        // without a JSON escape.
+        for clean in ["{ \"clean\" : 1 }", "[1, 2]", "{\"q\": \"a\\nb\"}", "plain words"] {
+            assert!(
+                matches!(scrub_json_text(clean), Cow::Borrowed(b) if b == clean),
+                "{clean}"
+            );
+        }
+    }
+
+    #[test]
+    fn form_urlencoded_variant_is_registered_for_star_and_tilde() {
+        let _l = test_lock();
+        let _g = begin_run();
+        register("star*tilde~ secret");
+        // serde_urlencoded: `*` kept, `~` encoded, space as `+`.
+        assert_eq!(scrub_str("q=star*tilde%7E+secret&x"), "q=[REDACTED]&x");
+        // The RFC 3986 forms are still there.
+        assert_eq!(scrub_str("q=star%2Atilde~%20secret"), "q=[REDACTED]");
+        assert_eq!(scrub_str("q=star%2Atilde~+secret"), "q=[REDACTED]");
+        // Without `*` / `~` the variant equals the `+` one: not added (a
+        // same-length value, so the base64 forms behave alike).
+        assert_eq!(
+            forms_of("star*tilde~ secret").unwrap().len(),
+            forms_of("starXtildeY secret").unwrap().len() + 1
+        );
+        assert_eq!(
+            &*percent_encode("a*b~c d/", Pct::Form, true),
+            "a*b%7Ec+d%2F",
+            "serde_urlencoded's set"
+        );
+        assert_eq!(&*percent_encode("a*b~c d/", Pct::Rfc3986, false), "a%2ab~c%20d%2f");
+    }
+
+    #[test]
+    fn is_poisoned_reports_the_capacity_state() {
+        let _l = test_lock();
+        assert!(!is_poisoned());
+        let g = begin_run();
+        register(TOKEN);
+        assert!(!is_poisoned());
+        register(&"z".repeat(MAX_VALUE_LEN + 1));
+        assert!(is_poisoned());
+        drop(g);
+        assert!(!is_poisoned());
     }
 
     #[test]
