@@ -3209,7 +3209,7 @@ fn delivery_keys_expire_survive_a_restart_and_pending_ones_are_forgotten() {
             other => panic!("{other:?}"),
         }
         store
-            .complete_delivery("r", "k", "1", 200, Some(&json!({"a": 1})))
+            .complete_delivery("r", "k", "1", 200, Some(&json!({"a": 1})), None)
             .unwrap();
         match store.claim_delivery("r", "k", "b", "3", 60, now + 1).unwrap() {
             store::Claim::Existing(d) => assert_eq!(d.outcome, Some((200, Some(json!({"a": 1}))))),
@@ -3237,7 +3237,7 @@ fn delivery_keys_expire_survive_a_restart_and_pending_ones_are_forgotten() {
     let store = store::TaskStore::open_sqlite(&db).unwrap();
     store.claim_delivery("r", "done", "b", "1", 600, now).unwrap();
     store
-        .complete_delivery("r", "done", "1", 202, Some(&json!({"task_id": "1"})))
+        .complete_delivery("r", "done", "1", 202, Some(&json!({"task_id": "1"})), None)
         .unwrap();
     store.claim_delivery("r", "pending", "b", "2", 600, now).unwrap();
     drop(store);

@@ -986,10 +986,13 @@ metadata:
   same `202` for async routes; for sync routes the result only when
   `persist` keeps results), `409 in_progress` (`Retry-After: 1`) while the
   first still runs, `409 duplicate` with `on_conflict: reject`, and `422` when
-  the body differs. A failed sync run releases its key. A repeat needs a free
-  run slot (`503` otherwise); a replayed result is kept for `min(ttl_secs,
-  retention_secs)`, and `ttl_secs` must be at least a sync route's `timeout`. Only digests of the
-  key and body are stored (in memory, or in `--task-db` across restarts), and
+  the body differs. A failed sync run releases its key; the run settles its
+  key itself, also after a `504` or a sender hang-up. `ttl_secs` must be at
+  least a sync route's `timeout` (a run that outlives its `504` past
+  `ttl_secs` can be started again by a retry). On routes that record tasks
+  a finished key is kept for `min(ttl_secs, retention_secs)`. A malformed key
+  gets `400`; a repeat needs a free run slot (`503` otherwise). Only digests
+  of the key and body are stored (in memory, or in `--task-db` across restarts), and
   per instance: keep playbooks idempotent too.
 - **In a container**: `noetl serve --webhooks --no-mcp --no-agents --strict
   --no-rescan --playbooks /app/playbooks` with `PORT` set listens on

@@ -83,6 +83,9 @@ impl Deliveries {
             if e.expires_at > now_ms {
                 return Claim::Existing(e.clone());
             }
+            // Claimed again after it expired: it is the newest key now.
+            self.order.retain(|k| k != &key);
+            self.order.push_back(key.clone());
         } else {
             while self.by_key.len() >= MAX_MEMORY_DELIVERIES {
                 let Some(old) = self.order.pop_front() else { break };
@@ -542,7 +545,8 @@ impl TaskStore {
         }
     }
 
-    /// The delivery claimed by `task_id` finished: remember its answer.
+    /// The delivery claimed by `task_id` finished: remember its answer,
+    /// until `until_ms` at the latest when given.
     pub fn complete_delivery(
         &self,
         route: &str,
@@ -550,6 +554,7 @@ impl TaskStore {
         task_id: &str,
         status: u16,
         response: Option<&Value>,
+        until_ms: Option<i64>,
     ) -> Result<()> {
         match self {
             TaskStore::Memory(m) => {
@@ -561,13 +566,24 @@ impl TaskStore {
                     .filter(|d| d.task_id == task_id)
                 {
                     d.outcome = Some((status, response.cloned()));
+                    if let Some(u) = until_ms {
+                        d.expires_at = d.expires_at.min(u);
+                    }
                 }
             }
             TaskStore::Sqlite(c) => {
                 c.lock().unwrap().execute(
-                    "UPDATE webhook_delivery SET state = 'done', status = ?4, response = ?5
+                    "UPDATE webhook_delivery SET state = 'done', status = ?4, response = ?5,
+                     expires_at = MIN(expires_at, COALESCE(?6, expires_at))
                      WHERE route = ?1 AND key_sha256 = ?2 AND task_id = ?3",
-                    params![route, key_sha256, task_id, status, response.map(Value::to_string)],
+                    params![
+                        route,
+                        key_sha256,
+                        task_id,
+                        status,
+                        response.map(Value::to_string),
+                        until_ms
+                    ],
                 )?;
             }
         }
