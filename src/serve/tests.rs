@@ -2099,8 +2099,14 @@ async fn hmac_routes_verify_the_raw_body_timestamp_and_rotation() {
             StatusCode::OK,
         ),
         (
-            "previous secret",
-            vec![sig(sign(HOOK_PREV, Some(&now), body)), ts(&now)],
+            "SHA256= prefix",
+            vec![sig(format!("SHA256={good}")), ts(&now)],
+            body,
+            StatusCode::OK,
+        ),
+        (
+            "t= wins over the header",
+            vec![sig(format!("t={now},v1={good}")), ts(&stale)],
             body,
             StatusCode::OK,
         ),
@@ -2175,6 +2181,21 @@ async fn hmac_routes_verify_the_raw_body_timestamp_and_rotation() {
         );
     }
 
+    // The previous secret: looked up without waiting (the first try starts
+    // its resolution; `serve` warms it at startup, this test server does not).
+    let prev = [sig(sign(HOOK_PREV, Some(&now), body)), ts(&now)];
+    let mut status = StatusCode::UNAUTHORIZED;
+    for _ in 0..40 {
+        status = post_signed(&base, "signed", &prev, body).await.0;
+        if status == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(status, StatusCode::OK, "the previous secret is accepted");
+    let stripe_prev = [sig(format!("t={now},v1={}", sign(HOOK_PREV, Some(&now), body)))];
+    assert_eq!(post_signed(&base, "signed", &stripe_prev, body).await.0, StatusCode::OK);
+
     // A raw-body signature without a timestamp, when the route opts out.
     let plain = sign(HOOK_SECRET, None, body);
     let (status, reply) = post_signed(
@@ -2193,6 +2214,27 @@ async fn hmac_routes_verify_the_raw_body_timestamp_and_rotation() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Opting out of requiring a timestamp still enforces one that is sent.
+    let old = [(
+        "x-hub-signature-256",
+        format!("t={stale},v1={}", sign(HOOK_SECRET, Some(&stale), body)),
+    )];
+    assert_eq!(
+        post_signed(&base, "plain", &old, body).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let r = reqwest::Client::new()
+        .post(format!("{base}/hooks/plain"))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        r.headers().get("www-authenticate").is_none(),
+        "no Bearer challenge on an HMAC route"
+    );
 }
 
 #[tokio::test]

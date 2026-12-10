@@ -919,9 +919,13 @@ metadata:
   With a timestamp the signed bytes are `<timestamp>.<raw body>` and a
   timestamp outside `tolerance_secs` is refused. A sender that cannot sign a
   timestamp needs `require_timestamp: false` (raw-body signature, no replay
-  window). Every failure is the same `401`. To rotate, put the new secret in
-  `credential` and the old one in `previous_credential`, switch the sender,
-  then remove `previous_credential`. Sign a test request:
+  window). Every failure is the same `401`. The window bounds replays but
+  does not stop them (a captured request is accepted again while its
+  timestamp is fresh; there is no nonce store), so make the playbook
+  idempotent where a repeat matters. To rotate, put the new secret in
+  `credential` and the old one in `previous_credential` (resolved at startup
+  and tried only when the current secret does not match), switch the
+  sender, then remove `previous_credential`. Sign a test request:
 
   ```bash
   body='{"event": "order.paid", "order_id": "AB-12"}'; ts=$(date +%s)
