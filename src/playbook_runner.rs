@@ -2857,8 +2857,9 @@ impl PlaybookRunner {
     /// template-rendered: they are model output, which can carry text from
     /// untrusted sources (an email body, a web page), and rendering it would
     /// let that text evaluate expressions against this runner's variables.
-    /// They are also passed through [`defang_template_markers`], because the
-    /// sub-playbook's own renderer would otherwise re-expand them.
+    /// They are also passed through [`defang_template_markers`], a second
+    /// layer in case any renderer reads the text again (the executor's own is
+    /// single-pass).
     ///
     /// Failures become `is_error` tool results for the model to react to,
     /// rather than failing the step — the step fails only through the model

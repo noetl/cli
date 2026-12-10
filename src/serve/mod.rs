@@ -23,7 +23,8 @@
 //! by hand and is the argument allowlist: an argument not under `properties`
 //! is refused unless `additionalProperties: true`, so a caller cannot set a
 //! `workload` key the author did not expose. Arguments become `workload.*`
-//! variables verbatim, never template-rendered, with `{{` defanged — the same
+//! variables verbatim, never template-rendered, with `{{`, `{%` and `{#` defanged
+//! (`{ {`, `{ %`, `{ #`) — the same
 //! treatment model output gets in an agent's sub-playbook call.
 //!
 //! The playbook directory is rescanned on every listing and call, so editing a

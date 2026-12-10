@@ -248,9 +248,11 @@ impl Dispatcher for ServerDispatcher {
 // ---------------------------------------------------------------------------
 
 /// Build the per-message execution payload (raw: the dispatchers defang it),
-/// identical in shape to the worker
-/// runtime's `build_payload` so a playbook reads the same envelope whether it
-/// ran in-cluster or locally.  The full normalized message rides under
+/// the same shape as the worker runtime's `build_payload` so a playbook reads
+/// the same envelope whether it ran in-cluster or locally.  The content
+/// differs in one way: the local and `--dispatch server` paths send message
+/// text defanged (`{{` -> `{ {`), while the in-cluster worker sends it as is.
+/// The full normalized message rides under
 /// `message`; the `payload_from` selection is merged to the top level (object
 /// body) or placed under `body` (scalar); idempotency key + content type from
 /// directives ride alongside.
