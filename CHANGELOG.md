@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.8.0](https://github.com/noetl/cli/compare/v9.7.0...v9.8.0) (2026-12-10)
+
+### Features
+
+* **serve:** webhook routes (sync, per-route bearer auth) ([#153](https://github.com/noetl/cli/issues/153)) ([d0e68bb](https://github.com/noetl/cli/commit/d0e68bbc29a817b742eb8e3ffe754a8ab0952aad))
+
 ## [9.7.0](https://github.com/noetl/cli/compare/v9.6.2...v9.7.0) (2026-12-10)
 
 ### Features
