@@ -169,7 +169,6 @@ fn origin_of_parses_scheme_host_port() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_initialize_list_and_sync_call() {
-    let _scrub = scrub_lock();
     // Runs playbooks: serialized with every test that registers values.
     let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
@@ -230,7 +229,6 @@ async fn mcp_initialize_list_and_sync_call() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_async_tool_and_helpers_and_redaction() {
-    let _scrub = scrub_lock();
     // Runs playbooks: serialized with every test that registers values.
     let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
@@ -266,7 +264,6 @@ async fn mcp_async_tool_and_helpers_and_redaction() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_card_send_poll_and_callback() {
-    let _scrub = scrub_lock();
     // Runs playbooks: serialized with every test that registers values.
     let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
@@ -440,7 +437,6 @@ fn echo_input(question: &str, callback: Option<(String, String)>) -> store::Task
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_finished_task_answers_after_a_restart() {
-    let _scrub = scrub_lock();
     // Runs playbooks: serialized with every test that registers values.
     let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
@@ -500,7 +496,6 @@ async fn a_finished_task_answers_after_a_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_working_at_the_crash_is_rerun_and_its_callback_delivered() {
-    let _scrub = scrub_lock();
     // Runs playbooks: serialized with every test that registers values.
     let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
@@ -543,7 +538,6 @@ async fn a_task_working_at_the_crash_is_rerun_and_its_callback_delivered() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undelivered_callback_of_a_finished_task_is_delivered_after_a_restart() {
-    let _scrub = scrub_lock();
     // Runs playbooks: serialized with every test that registers values.
     let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
@@ -585,7 +579,6 @@ async fn an_undelivered_callback_of_a_finished_task_is_delivered_after_a_restart
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_that_keeps_dying_is_failed_by_name_after_the_attempt_limit() {
-    let _scrub = scrub_lock();
     // Runs playbooks: serialized with every test that registers values.
     let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
@@ -614,7 +607,6 @@ async fn a_task_that_keeps_dying_is_failed_by_name_after_the_attempt_limit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resumed_task_whose_agent_is_gone_fails_by_name() {
-    let _scrub = scrub_lock();
     // Runs playbooks: serialized with every test that registers values.
     let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
@@ -744,7 +736,6 @@ async fn poll_http(base: &str, id: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_echoed_token_never_reaches_the_task_db_or_a_response() {
-    let _scrub = scrub_lock();
     const TOKEN: &str = "serve-echo-token-3b7d21";
     // A `gsm://` reference (served from the seeded cache): the run-start
     // environment registration skips references, so only the registration
@@ -820,7 +811,6 @@ async fn an_echoed_token_never_reaches_the_task_db_or_a_response() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_gsm_value_in_a_failed_task_is_scrubbed() {
-    let _scrub = scrub_lock();
     const VALUE: &str = "serve-gsm-payload-91aa07";
     let _env =
         crate::test_env::EnvScope::set(&[("NOETL_CREDENTIAL_SERVE_SCRUB_GSM", "gsm://serve-scrub-proj/fail_token")]);
@@ -927,7 +917,6 @@ fn debug_output_redacts_tokens_and_inputs() {
 /// task error is scrubbed inside the run's scope, before it is stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_panic_inside_a_run_is_scrubbed_before_it_is_stored() {
-    let _scrub = scrub_lock();
     const TOKEN: &str = "serve-panic-token-0b9e44";
     let _scrub = crate::test_env::EnvScope::set(&[]);
     let state = {
