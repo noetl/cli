@@ -173,6 +173,9 @@ pub struct ServeConfig {
     /// Serve `auth.kind: none` webhook routes (loopback listeners only;
     /// `--allow-unauthenticated-webhooks`).
     pub allow_unauthenticated_webhooks: bool,
+    /// Proxies in front of the listener (`--trust-proxy`): webhook
+    /// per-caller limits key on the address they recorded.
+    pub trust_proxy: usize,
 }
 
 /// Where `noetl serve` listens: `--listen` if given, else `0.0.0.0:<port>`
@@ -220,11 +223,13 @@ impl std::fmt::Debug for ServeConfig {
             .field("rescan", &self.rescan)
             .field("webhooks", &self.webhooks)
             .field("allow_unauthenticated_webhooks", &self.allow_unauthenticated_webhooks)
+            .field("trust_proxy", &self.trust_proxy)
             .finish()
     }
 }
 
 pub mod check;
+pub mod limits;
 pub mod schema;
 pub mod store;
 pub mod webhook;
@@ -695,6 +700,8 @@ pub struct AppState {
     hook_scanned: Arc<tokio::sync::watch::Sender<u64>>,
     /// Route credential digests (see [`webhook::SecretCache`]).
     hook_secrets: Arc<webhook::SecretCache>,
+    /// Webhook rate and concurrency limit state (`rate_limit`).
+    limits: Arc<limits::Limits>,
 }
 
 /// A catalog scan and when it was taken.
@@ -766,6 +773,7 @@ impl AppState {
             hook_scanning: Arc::default(),
             hook_scanned: Arc::new(tokio::sync::watch::channel(0).0),
             hook_secrets: Arc::default(),
+            limits: Arc::default(),
             cfg: Arc::new(cfg),
             tasks: Arc::new(tasks),
             slots,
@@ -958,6 +966,7 @@ fn new_token() -> String {
 /// runs) keeps the shutdown drain, and its cap, aware of them.
 pub(crate) struct RunTicket {
     _slot: tokio::sync::OwnedSemaphorePermit,
+    _route_slot: Option<tokio::sync::OwnedSemaphorePermit>,
     _inflight: Option<InflightGuard>,
 }
 
@@ -966,14 +975,22 @@ impl RunTicket {
     fn for_request(state: &AppState, slot: tokio::sync::OwnedSemaphorePermit) -> Self {
         RunTicket {
             _slot: slot,
+            _route_slot: None,
             _inflight: Some(state.inflight.enter()),
         }
+    }
+
+    /// Also hold a webhook route's `max_concurrent` slot until the run ends.
+    fn with_route_slot(mut self, slot: Option<tokio::sync::OwnedSemaphorePermit>) -> Self {
+        self._route_slot = slot;
+        self
     }
 
     /// A detached task's run (the task already counts as in flight).
     fn slot_only(slot: tokio::sync::OwnedSemaphorePermit) -> Self {
         RunTicket {
             _slot: slot,
+            _route_slot: None,
             _inflight: None,
         }
     }
@@ -1756,7 +1773,8 @@ async fn run_until_drained(
     let inflight = state.inflight.clone();
     let draining = state.draining.clone();
     let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = axum::serve(listener, router(state)).with_graceful_shutdown(async move {
+    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         shutdown.await;
         draining.send_replace(true);
         tracing::info!(

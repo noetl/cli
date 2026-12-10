@@ -81,6 +81,7 @@ What the flags mean in the container:
 | `--webhooks --no-mcp --no-agents` | Only `/hooks/*`, `/healthz` and `/readyz` are served, so no `--token-file` is needed. |
 | `--strict` | The service refuses to start if a playbook cannot be served or a route credential does not resolve, so a bad revision never takes traffic. |
 | `--no-rescan` | The playbooks are scanned once at startup. They are baked in and never change. |
+| `--trust-proxy 1` (when a route sets `rate_limit.per_caller_per_minute`) | Cloud Run's front end appends the client address to `X-Forwarded-For`; per-caller limits then count clients, not the front end. Leave it out where no proxy adds that header. |
 
 To try it locally:
 
