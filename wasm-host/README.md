@@ -8,7 +8,7 @@ It provides:
 
 - `WasmPluginHost`: compiles modules, caches them by `(path, version, digest)`,
   evicts other versions (hot reload), and offers `invoke`,
-  `invoke_bytes[_with][_entry]` and `ensure_loaded[_by_ref]`.
+  `invoke_bytes`, `invoke_bytes_with`, `invoke_bytes_with_entry` and `ensure_loaded[_by_ref]`.
 - `PluginLimits`: fuel, a wall-clock deadline and a linear-memory cap, set by
   `NOETL_WASM_FUEL`, `NOETL_WASM_TIMEOUT_MS` and `NOETL_WASM_MAX_MEMORY_MB`.
 - Capabilities: a module may import only `noetl.emit`, `noetl.event_publish`,
@@ -19,13 +19,20 @@ It provides:
   `limit_trip`) and for scrubbing error text in logs. By default they do
   nothing.
 
+- An opt-in on-disk cache of compiled modules (0.2.0):
+  `enable_disk_cache(dir)`, with `disk_cache::default_dir()` reading
+  `NOETL_WASM_CACHE_DIR` (`off` disables it), then `$XDG_CACHE_HOME/noetl/wasm`,
+  then `~/.cache/noetl/wasm`. Only 0600 files owned by this user, in a
+  0700 directory owned by this user, are loaded. The checks are made on
+  open descriptors (see `src/disk_cache.rs`).
+
 These stay in the worker: `HttpPluginSource`, `WasmDispatcher`,
 `apply_intents` and the TTL resolver, because they depend on the control
 plane.
 
 ## Worker migration (not done here)
 
-1. Depend on `noetl-wasm-host = "0.1"`, using a path or git source until it
+1. Depend on `noetl-wasm-host = "0.2"`, using a path or git source until it
    is published. Drop the direct `wasmtime` dependency, so that
    `wasm-plugin = ["dep:noetl-wasm-host"]`.
 2. Replace the host half of `src/plugin.rs` with
@@ -43,7 +50,7 @@ plane.
    - `limit_trip(limit)` to `metrics::record_plugin_limit_trip`;
    - `scrub(msg)` to `scrub::scrub_urls_in_text`, the `&str` scrubber.
 
-   The host reports `"compile"` and `"fetch"` load timings (the fetch timing
+   The host reports `"compile"`, `"deserialize"` (a disk-cache hit) and `"fetch"` load timings (the fetch timing
    is taken around `PluginSource::resolve`) and every guardrail trip.
 4. Delete the worker's copies of the tests that moved here.
    - In `src/plugin.rs`, delete every host-only unit test. That includes
@@ -82,6 +89,6 @@ plane.
 Nothing published depends on this crate yet. When `noetl` starts depending
 on it (plan item 2.2):
 
-- the dependency needs `version = "0.1.0"` next to `path`;
+- the dependency needs `version = "0.2.0"` next to `path`;
 - `release.yml` needs a `cargo publish -p noetl-wasm-host` step, with the
   usual already-published check, before the root crate is published.

@@ -5,7 +5,9 @@ name = "noetl-wasm-host"
 # the capability `Linker`, `invoke`/`invoke_bytes` and `PluginSource`.
 # Worker-only pieces stay in the worker: the HTTP source, the dispatcher, and
 # intent flushing to the control plane.
-version = "0.1.0"
+# 0.2.0: the opt-in on-disk compiled-module cache (`disk_cache`,
+# `WasmPluginHost::enable_disk_cache`).
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
@@ -27,6 +29,11 @@ async-trait = "0.1"
 thiserror = "1.0"
 anyhow = "1.0"
 tracing = "0.1"
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tempfile = "3"
