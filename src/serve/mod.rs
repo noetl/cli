@@ -827,17 +827,18 @@ impl AppState {
     /// The catalog webhook requests are matched against: the snapshot, else a
     /// scan reused for [`webhook::CATALOG_TTL`]. A rescan runs in a detached
     /// blocking task, one at a time, and requests keep the stale scan while
-    /// it runs; only before the first scan do they wait for it.
-    async fn hook_catalog(&self) -> Arc<Catalog> {
+    /// it runs; only before the first scan do they wait for it (`None`: it
+    /// did not finish in time).
+    async fn hook_catalog(&self) -> Option<Arc<Catalog>> {
         use std::sync::atomic::Ordering;
         if let Some(c) = &self.snapshot {
-            return c.clone();
+            return Some(c.clone());
         }
         let mut done = self.hook_scanned.subscribe();
         let cached = self.hook_catalog.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((at, cat)) = &cached {
             if at.elapsed() < webhook::CATALOG_TTL {
-                return cat.clone();
+                return Some(cat.clone());
             }
         }
         if self
@@ -860,11 +861,11 @@ impl AppState {
             });
         }
         if let Some((_, cat)) = cached {
-            return cat;
+            return Some(cat);
         }
         let _ = tokio::time::timeout(Duration::from_secs(30), done.changed()).await;
         let cached = self.hook_catalog.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        cached.map(|(_, c)| c).unwrap_or_default()
+        cached.map(|(_, c)| c)
     }
 
     /// `None` when ready, else why not (a short, fixed reason: `/readyz` is

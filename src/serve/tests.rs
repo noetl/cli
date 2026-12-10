@@ -1920,3 +1920,24 @@ async fn concurrent_route_credential_lookups_agree_and_failures_are_remembered()
     std::env::set_var("NOETL_CREDENTIAL_HOOK_TEST_OTHER", HOOK_SECRET);
     assert!(cache.digest("hook_test_other", "r").await.is_none());
 }
+
+#[tokio::test]
+async fn a_route_digest_past_its_grace_is_not_served() {
+    let _env = crate::test_env::EnvScope::set(&[
+        ("NOETL_CREDENTIAL_HOOK_TEST_GONE", ""),
+        ("NOETL_CREDENTIALS_DIR", "/nonexistent-noetl-creds"),
+    ]);
+    let cache = std::sync::Arc::new(webhook::SecretCache::default());
+    let now = std::time::Instant::now();
+    let old = [7u8; 32];
+    // Stale but within the grace: still answers (a refresh starts behind it).
+    if let Some(at) = now.checked_sub(std::time::Duration::from_secs(90)) {
+        cache.seed("hook_test_gone", at, Some(old));
+        assert_eq!(cache.digest("hook_test_gone", "r").await, Some(old));
+    }
+    // Past the grace: the old digest is not used; the failed refresh wins.
+    if let Some(at) = now.checked_sub(std::time::Duration::from_secs(121)) {
+        cache.seed("hook_test_gone", at, Some(old));
+        assert_eq!(cache.digest("hook_test_gone", "r").await, None);
+    }
+}

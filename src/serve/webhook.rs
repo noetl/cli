@@ -356,6 +356,20 @@ impl SecretCache {
         map.get(alias).and_then(|e| e.resolved).and_then(|(_, d)| d)
     }
 
+    /// Store a resolution as if it happened at `at` (tests).
+    #[cfg(test)]
+    pub(super) fn seed(&self, alias: &str, at: Instant, digest: Option<[u8; 32]>) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(
+            alias.to_string(),
+            SecretEntry {
+                resolved: Some((at, digest)),
+                refreshing: false,
+                done: tokio::sync::watch::channel(0).0,
+            },
+        );
+    }
+
     /// Start a detached resolution of `alias` unless one is running.
     fn refresh(self: &Arc<Self>, entry: &mut SecretEntry, alias: &str, route: &str) {
         if entry.refreshing {
@@ -466,7 +480,9 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
             "shutting down; retry on another instance",
         );
     }
-    let cat = state.hook_catalog().await;
+    let Some(cat) = state.hook_catalog().await else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "webhooks are loading; retry later");
+    };
     let exposure = Exposure::of(&state.cfg);
     let Some((p, hook)) = cat.webhook(route).filter(|(_, h)| exposure.allows(h)) else {
         return error(StatusCode::NOT_FOUND, "no such webhook");
