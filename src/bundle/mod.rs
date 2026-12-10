@@ -515,6 +515,109 @@ impl Mounted {
     }
 }
 
+/// Bundles mounted for the life of the process (`noetl serve --bundle`,
+/// `--plugins-dir`, `noetl subscribe --bundle`, `dispatch.playbook:
+/// x.noetl#...`). A [`crate::PlaybookRunner`] created for a path under a
+/// registered bundle's virtual root reads from that bundle, so code that only
+/// knows a playbook path (the serve catalog, webhook and agent runs, the
+/// subscription dispatcher) runs bundled playbooks unchanged. A mounted
+/// bundle is held in memory: replacing the file on disk takes a restart.
+///
+/// Each entry records whether it is *served*: only bundles loaded at startup
+/// (`--bundle`, `--plugins-dir`) expose routes; one a subscription names in
+/// `dispatch.playbook` is runnable but never appears in the serve catalog.
+static REGISTRY: std::sync::RwLock<Vec<Entry>> = std::sync::RwLock::new(Vec::new());
+
+struct Entry {
+    mounted: Arc<Mounted>,
+    served: bool,
+    /// The file's canonical path: the same file reached another way (a
+    /// symlink, `..`) is one bundle. Byte-identical copies are not.
+    canonical: PathBuf,
+}
+
+fn read_registry() -> std::sync::RwLockReadGuard<'static, Vec<Entry>> {
+    REGISTRY.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The served bundles (loaded at startup), in registration order.
+pub fn registered() -> Vec<Arc<Mounted>> {
+    read_registry()
+        .iter()
+        .filter(|e| e.served)
+        .map(|e| e.mounted.clone())
+        .collect()
+}
+
+/// The registered bundle whose virtual root holds `path`.
+pub fn mounted_for(path: &Path) -> Option<Arc<Mounted>> {
+    let reg = read_registry();
+    if reg.is_empty() {
+        return None;
+    }
+    let full = lexical(&std::path::absolute(path).ok()?);
+    reg.iter()
+        .find(|e| full.starts_with(&e.mounted.root))
+        .map(|e| e.mounted.clone())
+}
+
+/// Open (verify) and register a bundle file, or return the one already
+/// registered for that file (by path, or by canonical path: a symlink to a
+/// registered bundle reuses it rather than reading it again), so a re-mount
+/// never swaps code. `served`: its exposed playbooks join the serve catalog
+/// (only ever widened; a bundle a subscription names is mounted not-served).
+pub fn mount(file: &Path, served: bool) -> Result<Arc<Mounted>> {
+    let root = lexical(&std::path::absolute(file).with_context(|| format!("resolving {}", file.display()))?);
+    let canonical = std::fs::canonicalize(file).with_context(|| format!("reading bundle {}", file.display()))?;
+    let find = |reg: &mut Vec<Entry>| {
+        reg.iter_mut()
+            .find(|e| e.mounted.root == root || e.canonical == canonical)
+            .map(|e| {
+                e.served |= served;
+                e.mounted.clone()
+            })
+    };
+    if let Some(m) = find(&mut REGISTRY.write().unwrap_or_else(|e| e.into_inner())) {
+        return Ok(m);
+    }
+    let mounted = Mounted::open(file)?;
+    let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    // Another thread may have mounted it while this one was reading.
+    if let Some(m) = find(&mut reg) {
+        return Ok(m);
+    }
+    reg.push(Entry {
+        mounted: mounted.clone(),
+        served,
+        canonical,
+    });
+    Ok(mounted)
+}
+
+/// Mount every `--bundle` file and every `*.noetl` directly in `plugins_dir`
+/// (sorted by name; not recursive). Any invalid bundle fails the whole call,
+/// so a service never starts with part of its code missing.
+pub fn mount_all(files: &[PathBuf], plugins_dir: Option<&Path>) -> Result<Vec<Arc<Mounted>>> {
+    let mut all: Vec<PathBuf> = files.to_vec();
+    if let Some(dir) = plugins_dir {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+            .with_context(|| format!("reading --plugins-dir {}", dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("noetl") && p.is_file())
+            .collect();
+        found.sort();
+        all.extend(found);
+    }
+    let mut out: Vec<Arc<Mounted>> = Vec::new();
+    for f in &all {
+        let m = mount(f, true)?;
+        if !out.iter().any(|o| Arc::ptr_eq(o, &m)) {
+            out.push(m);
+        }
+    }
+    Ok(out)
+}
+
 /// `p` with `.` and `..` removed lexically.
 fn lexical(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();

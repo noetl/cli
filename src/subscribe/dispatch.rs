@@ -113,8 +113,21 @@ impl Dispatcher for LocalDispatcher {
         source: &str,
     ) -> Result<DispatchResult> {
         let execution_id = self.ids.next();
-        let path = self.resolve_path(playbook);
-        if !path.exists() {
+        // `app.noetl#member`: a bundle member, run from memory.
+        let bundled = match crate::bundle::split_reference(playbook) {
+            Some((file, selector)) => {
+                // Runnable, not served: see `bundle::register`. Opening reads
+                // and hashes the whole file, so off the async workers.
+                let file = self.resolve_path(&file.to_string_lossy());
+                let m = tokio::task::spawn_blocking(move || crate::bundle::mount(&file, false))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("mounting bundle: {e}"))??;
+                Some(m.path_of(&m.select(selector.as_deref())?))
+            }
+            None => None,
+        };
+        let path = bundled.clone().unwrap_or_else(|| self.resolve_path(playbook));
+        if bundled.is_none() && !path.exists() {
             anyhow::bail!(
                 "dispatch.playbook '{}' not found (resolved to {}); local dispatch needs a file path",
                 playbook,

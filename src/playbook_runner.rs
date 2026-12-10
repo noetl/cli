@@ -769,6 +769,7 @@ pub struct PlaybookRunner {
 
 impl PlaybookRunner {
     pub fn new(playbook_path: PathBuf) -> Self {
+        let bundle = crate::bundle::mounted_for(&playbook_path);
         Self {
             playbook_path,
             workload_overrides: serde_json::Map::new(),
@@ -781,7 +782,8 @@ impl PlaybookRunner {
             emit_json: false,
             facts_out: None,
             joins: Mutex::new(JoinState::default()),
-            bundle: None,
+            // A path under a registered bundle (serve / subscribe) reads from it.
+            bundle,
         }
     }
 
