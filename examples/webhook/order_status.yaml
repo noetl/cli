@@ -1,0 +1,51 @@
+# A webhook route, served by `noetl serve --webhooks`:
+#
+#   export NOETL_CREDENTIAL_ORDER_STATUS_HOOK="$(openssl rand -hex 24)"
+#   noetl serve --webhooks --playbooks examples/webhook
+#   curl -sS http://127.0.0.1:8765/hooks/orders/status \
+#     -H "Authorization: Bearer $NOETL_CREDENTIAL_ORDER_STATUS_HOOK" \
+#     -H 'Content-Type: application/json' \
+#     -d '{"order": {"id": "AB-1042", "qty": 2}, "channel": "web"}'
+#
+# The body is checked against input_schema at every depth (422 names what
+# failed), becomes typed workload values (`workload.order.qty` is a number),
+# with any `{{` in it defanged, and the answer is the `respond` step's result.
+# On Cloud Run the credential can be a Secret Manager reference instead:
+#   NOETL_CREDENTIAL_ORDER_STATUS_HOOK=gsm://<project>/<secret>
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: order_status
+  path: examples/webhook/order_status
+  expose:
+    webhook:
+      path: orders/status
+      auth:
+        kind: bearer
+        credential: order_status_hook
+      result_step: respond
+      timeout: 20
+      max_body_bytes: 16384
+      input_schema:
+        type: object
+        required: [order]
+        properties:
+          order:
+            type: object
+            required: [id, qty]
+            properties:
+              id: { type: string, pattern: "^[A-Z]{2}-[0-9]{1,10}$" }
+              qty: { type: integer, minimum: 1, maximum: 1000 }
+          channel: { enum: [web, phone, partner] }
+workload:
+  channel: web
+workflow:
+  - step: start
+    next: [ { step: respond } ]
+  - step: respond
+    tool:
+      kind: shell
+      cmds:
+        - >-
+          echo '{"order_id": "{{ workload.order.id }}", "qty": {{ workload.order.qty }},
+          "channel": "{{ workload.channel }}", "status": "received"}'

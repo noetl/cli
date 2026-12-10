@@ -1,0 +1,42 @@
+# A webhook that reads a row from Postgres and returns it, the shape of a
+# small healthcare API endpoint ("look up a record by id"):
+#
+#   export NOETL_CREDENTIAL_RECORD_LOOKUP_HOOK="$(openssl rand -hex 24)"
+#   export NOETL_CREDENTIAL_RECORDS_DB='{"host":"127.0.0.1","port":5432,"user":"app","password":"...","database":"records"}'
+#   noetl serve --webhooks --playbooks examples/webhook
+#   curl -sS http://127.0.0.1:8765/hooks/records/lookup \
+#     -H "Authorization: Bearer $NOETL_CREDENTIAL_RECORD_LOOKUP_HOOK" \
+#     -H 'Content-Type: application/json' -d '{"record_id": 42}'
+#
+# Table: CREATE TABLE record_status (id bigint primary key, status text, updated_at timestamptz);
+# The id is bound as a query parameter (params render as text, hence the
+# casts), never spliced into the SQL text.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: record_lookup
+  path: examples/webhook/record_lookup
+  expose:
+    webhook:
+      path: records/lookup
+      auth: { kind: bearer, credential: record_lookup_hook }
+      result_step: lookup
+      timeout: 15
+      max_body_bytes: 4096
+      input_schema:
+        type: object
+        required: [record_id]
+        properties:
+          record_id: { type: integer, minimum: 1 }
+workflow:
+  - step: start
+    next: [ { step: lookup } ]
+  - step: lookup
+    tool:
+      kind: postgres
+      auth: records_db
+      query: |
+        SELECT id, status, updated_at::text AS updated_at
+        FROM record_status
+        WHERE id = $1::text::bigint
+      params: ["{{ workload.record_id }}"]

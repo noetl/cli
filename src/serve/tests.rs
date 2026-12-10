@@ -99,6 +99,7 @@ fn cfg(d: &Path) -> ServeConfig {
         shutdown_grace: Duration::from_secs(DEFAULT_SHUTDOWN_GRACE_SECS),
         strict: false,
         rescan: true,
+        webhooks: false,
     }
 }
 
@@ -1338,4 +1339,500 @@ async fn no_rescan_serves_the_startup_snapshot() {
     let rescanned = names(&rpc(&live, "tools/list", json!({})).await);
     assert!(!snapped.contains(&"later_tool".to_string()), "{snapped:?}");
     assert!(rescanned.contains(&"later_tool".to_string()), "{rescanned:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Webhooks (--webhooks): POST /hooks/<path>
+// ---------------------------------------------------------------------------
+
+const HOOK_SECRET_ENV: &str = "NOETL_CREDENTIAL_HOOK_TEST_SECRET";
+const HOOK_SECRET: &str = "hook-test-secret-0123456789";
+
+const HOOK: &str = r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: order_status
+  path: hooks/order_status
+  expose:
+    webhook:
+      path: orders/status
+      auth: { kind: bearer, credential: hook_test_secret }
+      result_step: respond
+      max_body_bytes: 400
+      input_schema:
+        type: object
+        required: [order]
+        properties:
+          order:
+            type: object
+            required: [id, qty]
+            properties:
+              id: { type: string, pattern: "^[A-Z]{2}-[0-9]+$" }
+              qty: { type: integer, minimum: 1 }
+          note: { type: string, maxLength: 80 }
+workload:
+  secret: hook-workload-secret-must-not-leak
+  note: none
+workflow:
+  - step: start
+    next: [ { step: respond } ]
+  - step: respond
+    tool:
+      kind: shell
+      cmds:
+        - >-
+          echo '{"id": "{{ workload.order.id }}", "qty": {{ workload.order.qty }}, "note": "{{ workload.note }}"}'
+"#;
+
+fn hook_playbook(name: &str, route: &str, extra: &str, cmd: &str) -> String {
+    format!(
+        r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: {name}
+  expose:
+    webhook:
+      path: {route}
+      auth: {{ kind: bearer, credential: hook_test_secret }}
+      input_schema: {{ type: object, properties: {{}} }}
+{extra}
+workflow:
+  - step: start
+    tool: {{ kind: shell, cmds: [ "{cmd}" ] }}
+"#
+    )
+}
+
+fn hook_dir() -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("order.yaml"), HOOK).unwrap();
+    std::fs::write(
+        d.path().join("fails.yaml"),
+        hook_playbook("fails", "fails", "", "exit 3"),
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("fails_loud.yaml"),
+        hook_playbook(
+            "fails_loud",
+            "fails-loud",
+            "      expose_errors: true",
+            "echo boom >&2; exit 3",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("slow.yaml"),
+        hook_playbook("slowhook", "slow", "      timeout: 1", "sleep 3"),
+    )
+    .unwrap();
+    d
+}
+
+fn hook_cfg(d: &Path) -> ServeConfig {
+    ServeConfig {
+        webhooks: true,
+        ..cfg(d)
+    }
+}
+
+async fn post_hook(base: &str, route: &str, token: Option<&str>, ct: &str, body: &str) -> (StatusCode, Value) {
+    let mut req = reqwest::Client::new()
+        .post(format!("{base}/hooks/{route}"))
+        .header("content-type", ct)
+        .body(body.to_string());
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    let r = req.send().await.unwrap();
+    let status = r.status();
+    let text = r.text().await.unwrap();
+    (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+const ORDER: &str = r#"{"order": {"id": "AB-12", "qty": 3}, "note": "{{ workload.secret }}"}"#;
+
+#[tokio::test]
+async fn hooks_are_not_served_without_the_flag() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
+    let d = hook_dir();
+    let base = start_state(AppState::new(cfg(d.path()))).await;
+    let (status, _) = post_hook(&base, "orders/status", Some(HOOK_SECRET), "application/json", ORDER).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_webhook_runs_with_a_typed_defanged_body_and_answers_with_the_result_step() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
+    let d = hook_dir();
+    let base = start_state(AppState::new(hook_cfg(d.path()))).await;
+    let (status, body) = post_hook(&base, "orders/status", Some(HOOK_SECRET), "application/json", ORDER).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // `workload.order.qty` resolves (the body is typed, not a JSON string) and
+    // stays a number; the template marker in `note` arrives defanged.
+    assert_eq!(body["id"], "AB-12", "{body}");
+    assert_eq!(body["qty"], 3, "{body}");
+    assert_eq!(body["note"], "{ { workload.secret }}", "{body}");
+    assert!(!body.to_string().contains("hook-workload-secret"), "{body}");
+    // `+json` media types and a charset parameter are accepted.
+    let (status, _) = post_hook(
+        &base,
+        "/orders/status/",
+        Some(HOOK_SECRET),
+        "application/vnd.orders+json; charset=utf-8",
+        ORDER,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn webhook_requests_are_refused_in_order_with_their_own_status() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
+    let d = hook_dir();
+    let mut c = hook_cfg(d.path());
+    // The global bearer does not apply to /hooks/*.
+    c.token = Some("global-bearer-not-for-hooks-0123".into());
+    let base = start_state(AppState::new(c)).await;
+    let json = "application/json";
+    let cases: Vec<(&str, Option<&str>, &str, String, StatusCode)> = vec![
+        ("nope", Some(HOOK_SECRET), json, ORDER.into(), StatusCode::NOT_FOUND),
+        ("orders/status", None, json, ORDER.into(), StatusCode::UNAUTHORIZED),
+        (
+            "orders/status",
+            Some("wrong-secret-0123456789abc"),
+            json,
+            ORDER.into(),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "orders/status",
+            Some("global-bearer-not-for-hooks-0123"),
+            json,
+            ORDER.into(),
+            StatusCode::UNAUTHORIZED,
+        ),
+        // Auth comes first: a wrong token never learns about the body rules.
+        (
+            "orders/status",
+            None,
+            "text/plain",
+            "x".repeat(1000),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "orders/status",
+            Some(HOOK_SECRET),
+            "text/plain",
+            ORDER.into(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        (
+            "orders/status",
+            Some(HOOK_SECRET),
+            json,
+            format!(r#"{{"note": "{}"}}"#, "x".repeat(500)),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        (
+            "orders/status",
+            Some(HOOK_SECRET),
+            json,
+            "{not json".into(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "orders/status",
+            Some(HOOK_SECRET),
+            json,
+            "[1, 2]".into(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ];
+    for (route, token, ct, body, want) in cases {
+        let (status, reply) = post_hook(&base, route, token, ct, &body).await;
+        assert_eq!(status, want, "{route} {token:?} {ct}: {reply}");
+    }
+    let (status, reply) = post_hook(&base, "orders/status", None, json, ORDER).await;
+    assert_eq!(
+        (status, reply),
+        (StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
+    );
+    let get = reqwest::get(format!("{base}/hooks/orders/status")).await.unwrap();
+    assert_eq!(get.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn a_body_against_the_schema_gets_422_naming_locations_not_values() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
+    let d = hook_dir();
+    let base = start_state(AppState::new(hook_cfg(d.path()))).await;
+    let body = r#"{"order": {"id": "private-id-value", "qty": "3", "extra": 1}, "workload_override": "x"}"#;
+    let (status, reply) = post_hook(&base, "orders/status", Some(HOOK_SECRET), "application/json", body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    let details = reply["details"].to_string();
+    for want in [
+        "$.order.id: does not match",
+        "$.order.qty: must be integer",
+        "$.order.extra: is not an allowed property",
+        "$.workload_override: is not an allowed property",
+    ] {
+        assert!(details.contains(want), "missing {want}: {details}");
+    }
+    assert!(!details.contains("private-id-value"), "{details}");
+}
+
+#[tokio::test]
+async fn a_webhook_whose_credential_does_not_resolve_answers_503() {
+    let _env = crate::test_env::EnvScope::set(&[
+        (HOOK_SECRET_ENV, ""),
+        ("NOETL_CREDENTIALS_DIR", "/nonexistent-noetl-creds"),
+    ]);
+    let d = hook_dir();
+    let base = start_state(AppState::new(hook_cfg(d.path()))).await;
+    let (status, reply) = post_hook(&base, "orders/status", Some(HOOK_SECRET), "application/json", ORDER).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+}
+
+#[tokio::test]
+async fn a_short_route_credential_is_refused() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, "short")]);
+    let d = hook_dir();
+    let base = start_state(AppState::new(hook_cfg(d.path()))).await;
+    let (status, _) = post_hook(&base, "orders/status", Some("short"), "application/json", ORDER).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn a_route_credential_can_live_in_secret_manager() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, "gsm://hook-proj/hook_secret")]);
+    noetl_executor::gsm_credentials::seed_cache_for_tests("gsm://hook-proj/hook_secret", HOOK_SECRET).unwrap();
+    let d = hook_dir();
+    let base = start_state(AppState::new(hook_cfg(d.path()))).await;
+    let (status, reply) = post_hook(&base, "orders/status", Some(HOOK_SECRET), "application/json", ORDER).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, _) = post_hook(
+        &base,
+        "orders/status",
+        Some("gsm://hook-proj/hook_secret"),
+        "application/json",
+        ORDER,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "the reference text is not the secret");
+}
+
+#[tokio::test]
+async fn a_failed_run_hides_its_detail_unless_the_route_exposes_errors() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
+    let d = hook_dir();
+    let base = start_state(AppState::new(hook_cfg(d.path()))).await;
+    let (status, reply) = post_hook(&base, "fails", Some(HOOK_SECRET), "application/json", "{}").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(reply["error"], "playbook_failed");
+    assert!(
+        reply["request_id"].is_string() && reply.get("detail").is_none(),
+        "{reply}"
+    );
+    let (status, reply) = post_hook(&base, "fails-loud", Some(HOOK_SECRET), "application/json", "{}").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(reply["detail"].is_string(), "{reply}");
+}
+
+#[tokio::test]
+async fn a_timed_out_webhook_answers_504_and_keeps_its_slot_until_the_run_ends() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
+    let d = hook_dir();
+    let state = AppState::new(ServeConfig {
+        max_concurrent: 1,
+        ..hook_cfg(d.path())
+    });
+    let base = start_state(state.clone()).await;
+    let (status, reply) = post_hook(&base, "slow", Some(HOOK_SECRET), "application/json", "{}").await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{reply}");
+    assert_eq!(reply["error"], "timed_out");
+    // The abandoned run still holds the only slot.
+    let (status, _) = post_hook(&base, "orders/status", Some(HOOK_SECRET), "application/json", ORDER).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    for _ in 0..100 {
+        if state.slots.available_permits() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (status, reply) = post_hook(&base, "orders/status", Some(HOOK_SECRET), "application/json", ORDER).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+#[tokio::test]
+async fn unauthenticated_routes_are_loopback_only() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("open.yaml"),
+        r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: open
+  expose:
+    webhook:
+      auth: { kind: none, allow_unauthenticated: true }
+      input_schema: { type: object, properties: {} }
+workflow:
+  - step: start
+    tool: { kind: shell, cmds: [ "echo '{\"ok\": true}'" ] }
+"#,
+    )
+    .unwrap();
+    let cat = scan(d.path());
+    let (_, w) = cat.webhook("open").expect("route defaults to metadata name/path");
+    assert!(webhook::allowed_on(w, true));
+    assert!(!webhook::allowed_on(w, false));
+    assert_eq!(check_webhooks(&cat, false, false).await.unwrap(), 1);
+    let err = check_webhooks(&cat, false, true).await.unwrap_err().to_string();
+    assert!(err.contains("loopback"), "{err}");
+    let _env = crate::test_env::EnvScope::set(&[]);
+    let base = start_state(AppState::new(hook_cfg(d.path()))).await;
+    let (status, reply) = post_hook(&base, "open", None, "application/json", "{}").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+#[tokio::test]
+async fn strict_refuses_a_route_whose_credential_does_not_resolve() {
+    let _env = crate::test_env::EnvScope::set(&[
+        (HOOK_SECRET_ENV, ""),
+        ("NOETL_CREDENTIALS_DIR", "/nonexistent-noetl-creds"),
+    ]);
+    let d = hook_dir();
+    let cat = scan(d.path());
+    assert!(
+        check_webhooks(&cat, true, false).await.is_ok(),
+        "only a warning without --strict"
+    );
+    let err = check_webhooks(&cat, true, true).await.unwrap_err().to_string();
+    assert!(
+        err.contains("/hooks/orders/status") && err.contains("hook_test_secret"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn a_webhooks_only_server_needs_no_global_token_off_loopback() {
+    let d = tempfile::tempdir().unwrap();
+    let only_hooks = ServeConfig {
+        listen: "0.0.0.0:0".parse().unwrap(),
+        mcp: false,
+        agents: false,
+        ..hook_cfg(d.path())
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve(only_hooks, async move {
+        let _ = stopped.await;
+    }));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !server.is_finished(),
+        "webhooks-only on 0.0.0.0 starts without --token-file"
+    );
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+
+    let with_mcp = ServeConfig {
+        listen: "0.0.0.0:0".parse().unwrap(),
+        ..hook_cfg(d.path())
+    };
+    let err = serve(with_mcp, std::future::pending()).await.unwrap_err().to_string();
+    assert!(err.contains("--token-file"), "{err}");
+    let nothing = ServeConfig {
+        mcp: false,
+        agents: false,
+        webhooks: false,
+        ..cfg(d.path())
+    };
+    assert!(serve(nothing, std::future::pending()).await.is_err());
+}
+
+#[test]
+fn webhook_declarations_are_checked_when_loaded() {
+    let parse = |w: &str| {
+        let doc: serde_yaml::Value = serde_yaml::from_str(&format!(
+            "kind: Playbook\nmetadata:\n  name: x\n  expose:\n    webhook: {w}\n"
+        ))
+        .unwrap();
+        parse_exposed("x/y", Path::new("x.yaml"), &doc)
+    };
+    let ok = parse("{auth: {kind: bearer, credential: a_b}, input_schema: {type: object}}")
+        .unwrap()
+        .unwrap();
+    let w = ok.webhook.unwrap();
+    assert_eq!(w.route, "x/y", "the route defaults to metadata.path");
+    assert_eq!(w.max_body_bytes, webhook::DEFAULT_WEBHOOK_BODY_BYTES);
+    assert!(ok.mcp.is_none() && ok.agent.is_none());
+    for (w, want) in [
+        ("{input_schema: {type: object}}", "auth` is required"),
+        (
+            "{auth: {kind: hmac, credential: a}, input_schema: {}}",
+            "must be bearer or none",
+        ),
+        (
+            "{auth: {kind: bearer}, input_schema: {}}",
+            "credential` (a credential alias) is required",
+        ),
+        (
+            "{auth: {kind: bearer, credential: ../x}, input_schema: {}}",
+            "invalid credential alias",
+        ),
+        ("{auth: {kind: none}, input_schema: {}}", "allow_unauthenticated: true"),
+        (
+            "{auth: {kind: bearer, credential: a}}",
+            "input_schema` (a mapping) is required",
+        ),
+        (
+            "{auth: {kind: bearer, credential: a}, input_schema: {oneOf: []}}",
+            "`oneOf` at `$` is not supported",
+        ),
+        (
+            "{auth: {kind: bearer, credential: a}, input_schema: {type: array}}",
+            "type` must be object",
+        ),
+        (
+            "{auth: {kind: bearer, credential: a}, input_schema: {}, mode: async}",
+            "not supported yet",
+        ),
+        (
+            "{auth: {kind: bearer, credential: a}, input_schema: {}, persist: all}",
+            "`expose.webhook.persist` is not supported",
+        ),
+        (
+            "{auth: {kind: bearer, credential: a, secret: x}, input_schema: {}}",
+            "`expose.webhook.auth.secret` is not supported",
+        ),
+        (
+            "{auth: {kind: bearer, credential: a}, input_schema: {}, path: ../etc}",
+            "webhook route `../etc`",
+        ),
+        (
+            "{auth: {kind: bearer, credential: a}, input_schema: {}, path: 'a b'}",
+            "webhook route `a b`",
+        ),
+        (
+            "{auth: {kind: bearer, credential: a}, input_schema: {}, max_body_bytes: 2000000}",
+            "max_body_bytes` must be",
+        ),
+    ] {
+        let err = parse(w).unwrap_err();
+        assert!(err.contains(want), "{w}: {err}");
+    }
+}
+
+#[test]
+fn a_duplicate_webhook_route_is_not_served() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("a.yaml"), hook_playbook("a", "same", "", "true")).unwrap();
+    std::fs::write(d.path().join("b.yaml"), hook_playbook("b", "same", "", "true")).unwrap();
+    let cat = scan(d.path());
+    assert_eq!(cat.playbooks.len(), 1);
+    assert!(cat.problems[0].reason.contains("/hooks/same"), "{:?}", cat.problems);
 }
