@@ -36,7 +36,8 @@ COPY --from=builder /app/target/release/noetl ./noetl
 #
 #   podman build --target serve --build-arg PLAYBOOKS=path/to/playbooks -t noetl-serve .
 #
-# PLAYBOOKS is a directory in the build context (default: the examples).
+# PLAYBOOKS is a directory in the build context holding only playbooks
+# (everything in it is copied; the default is the demo routes, so pass yours).
 # `serve --check --offline` runs at build time, so a playbook that cannot be
 # served, or that the local runtime would refuse, fails the build.
 FROM runtime-base AS serve

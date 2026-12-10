@@ -368,7 +368,7 @@ enum Commands {
         /// Do not serve: check what would be served with these flags (flag
         /// rules, exposed playbooks, the local-runtime preflight of each,
         /// routes and auth, route credentials), print a report and exit
-        /// non-zero on any problem
+        /// non-zero on any problem (every problem counts, as under --strict)
         #[arg(long)]
         check: bool,
 

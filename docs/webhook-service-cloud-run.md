@@ -65,7 +65,10 @@ podman build --target serve --build-arg PLAYBOOKS=path/to/playbooks -t noetl-ser
 ```
 
 `PLAYBOOKS` is a directory inside the build context. It defaults to
-`examples/webhook`. The plain `docker build .` target is still the CLI image,
+`examples/webhook`, the demo routes, so always pass your own directory. Point
+it at a directory that holds only playbooks: everything in it is copied into
+the image (`PLAYBOOKS=.` would copy the whole build context, including any
+local `.env` file). The plain `docker build .` target is still the CLI image,
 unchanged.
 
 What the flags mean in the container:
@@ -80,8 +83,9 @@ What the flags mean in the container:
 To try it locally:
 
 ```bash
+# one -e per route credential the playbooks declare (--strict checks them all)
 podman run --rm -p 127.0.0.1:8080:8080 --read-only \
-  -e NOETL_CREDENTIAL_ORDER_STATUS_HOOK=... (one per route credential) \
+  -e NOETL_CREDENTIAL_ORDER_STATUS_HOOK="$(openssl rand -hex 24)" \
   noetl-serve:1
 curl -s localhost:8080/readyz
 ```
@@ -103,9 +107,10 @@ Every secret is a credential alias. `auth: orders_db` or
 
 - **the secret itself**, from a Cloud Run secret mounted as an environment
   variable (`--set-secrets NOETL_CREDENTIAL_ORDERS_DB=orders-db:latest`);
-- **a reference**, `gsm://<project>/<secret>[/<version>]`, that `noetl`
-  fetches from Secret Manager with the service account's credentials (ADC, the
-  metadata server on Cloud Run).
+- **a reference** that `noetl` fetches from Secret Manager with the service
+  account's credentials (ADC, the metadata server on Cloud Run):
+  `gsm://<project>/<secret>` (the `latest` version), or
+  `gsm://projects/<project>/secrets/<secret>/versions/<version>` to pin one.
 
 For both, the service account needs `roles/secretmanager.secretAccessor` on
 the secrets.
@@ -119,8 +124,12 @@ What each kind of secret looks like:
 
 How secrets are handled at runtime:
 
-- **Refresh.** Route secrets are re-read in the background every 60 s, and
-  `gsm://` values are cached for `NOETL_GSM_CACHE_TTL_SECS` (default 300 s).
+- **Refresh.** Route secrets given as `gsm://` references (or in a
+  credentials file) are re-read in the background every 60 s, and `gsm://`
+  values are cached for `NOETL_GSM_CACHE_TTL_SECS` (default 300 s), so a new
+  `latest` version is picked up without a restart. A secret mounted as an
+  environment variable (`--set-secrets`) is fixed for the life of the
+  instance: rotating it takes a new revision.
 - **Rotating an HMAC secret.** Add the new secret version. Set
   `previous_credential` to an alias that holds the old one. Switch the
   sender. Then remove `previous_credential` in the next revision.

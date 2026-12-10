@@ -14,6 +14,9 @@
 //! - unless `--offline`, whether every route credential resolves (the value
 //!   is never printed). `--offline` skips that, for builds without access to
 //!   Secret Manager or the deploy-time environment.
+//!
+//! Every problem is fatal, as under `serve --strict` (which the `serve` image
+//! runs with); plain `serve` would only warn about some of them.
 
 use anyhow::Result;
 
@@ -52,7 +55,12 @@ pub async fn report(cfg: &ServeConfig, offline: bool, out: &mut dyn std::io::Wri
     for p in &cat.problems {
         problems.push(format!("not served: {} — {}", p.source, p.reason));
     }
-    for p in &cat.playbooks {
+    // Only what these flags would serve: an MCP-only playbook does not fail
+    // a webhooks-only image.
+    let serves = |p: &&super::Exposed| {
+        (cfg.mcp && p.mcp.is_some()) || (cfg.agents && p.agent.is_some()) || (cfg.webhooks && p.webhook.is_some())
+    };
+    for p in cat.playbooks.iter().filter(serves) {
         let content = match std::fs::read_to_string(&p.file) {
             Ok(c) => c,
             Err(e) => {
@@ -120,13 +128,7 @@ pub async fn report(cfg: &ServeConfig, offline: bool, out: &mut dyn std::io::Wri
             writeln!(out, "  credentials: not checked (--offline)")?;
         }
     }
-    let served = cat
-        .playbooks
-        .iter()
-        .filter(|p| {
-            (cfg.mcp && p.mcp.is_some()) || (cfg.agents && p.agent.is_some()) || (cfg.webhooks && p.webhook.is_some())
-        })
-        .count();
+    let served = cat.playbooks.iter().filter(serves).count();
     if served == 0 && problems.is_empty() {
         problems.push("no playbook would be served with these flags".into());
     }
