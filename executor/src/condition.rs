@@ -11,6 +11,30 @@
 use anyhow::Result;
 use rhai::{Dynamic, Engine, Map, Scope};
 use std::collections::HashMap;
+use std::sync::LazyLock;
+
+/// The engine for [`evaluate_rhai_condition`], built once per process with
+/// its comparison helpers (`eq`, `ne`, `contains`).  Every evaluation gets a
+/// fresh [`Scope`], and nothing registers anything on the engine after it is
+/// built, so script variables and functions never carry over.  Two parts of
+/// an engine do live for the process: its string interner (a bounded cache
+/// of parsed identifiers and literals, shared behind a lock) and its module
+/// resolver, which is the default file resolver with its cache turned off,
+/// so an `import` reads the file each time, as with an engine per call.
+/// Building an `Engine` (its standard packages) on every condition was a
+/// measurable share of a condition's cost.
+static RHAI_CONDITION_ENGINE: LazyLock<Engine> = LazyLock::new(|| {
+    let mut engine = Engine::new();
+    let mut files = rhai::module_resolvers::FileModuleResolver::new();
+    files.enable_cache(false);
+    engine.set_module_resolver(files);
+    engine.register_fn("eq", |a: &str, b: &str| -> bool { a == b });
+    engine.register_fn("ne", |a: &str, b: &str| -> bool { a != b });
+    engine.register_fn("contains", |haystack: &str, needle: &str| -> bool {
+        haystack.contains(needle)
+    });
+    engine
+});
 
 /// Evaluate a simple template-style condition.  Supports:
 ///
@@ -670,7 +694,7 @@ fn unwrap_parens(expr: &str) -> Option<&str> {
 /// Three helper functions are registered: `eq(a, b)`, `ne(a, b)`,
 /// `contains(haystack, needle)`.
 pub fn evaluate_rhai_condition(code: &str, variables: &HashMap<String, String>) -> Result<bool> {
-    let mut engine = Engine::new();
+    let engine: &Engine = &RHAI_CONDITION_ENGINE;
     let mut scope = Scope::new();
 
     // workload.* -> scope.workload map.
@@ -715,13 +739,6 @@ pub fn evaluate_rhai_condition(code: &str, variables: &HashMap<String, String>) 
             }
         }
     }
-
-    // Comparison helpers.
-    engine.register_fn("eq", |a: &str, b: &str| -> bool { a == b });
-    engine.register_fn("ne", |a: &str, b: &str| -> bool { a != b });
-    engine.register_fn("contains", |haystack: &str, needle: &str| -> bool {
-        haystack.contains(needle)
-    });
 
     let result = engine
         .eval_with_scope::<Dynamic>(&mut scope, code)
@@ -1617,6 +1634,24 @@ mod tests {
         let v = vars(&[("workload.action", "DEPLOY")]);
         assert!(evaluate_rhai_condition("eq(workload.action, \"DEPLOY\")", &v).unwrap());
         assert!(evaluate_rhai_condition("contains(workload.action, \"DEP\")", &v).unwrap());
+    }
+
+    /// The shared engine carries nothing from one condition to the next: a
+    /// variable or function a script defines is gone on the next call, and
+    /// the helpers stay registered.
+    #[test]
+    fn shared_rhai_engine_keeps_no_state_between_conditions() {
+        let v = vars(&[("workload.n", "1")]);
+        assert!(evaluate_rhai_condition("let leaked = 1; fn f() { true } f()", &v).unwrap());
+        assert!(
+            evaluate_rhai_condition("leaked == 1", &v).is_err(),
+            "a script variable must not persist"
+        );
+        assert!(
+            evaluate_rhai_condition("f()", &v).is_err(),
+            "a script function must not persist"
+        );
+        assert!(evaluate_rhai_condition("ne(workload.n, \"2\")", &v).unwrap());
     }
 
     // ---- R-1.2 PR-2b — structured condition tests --------------------
