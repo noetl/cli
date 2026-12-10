@@ -1104,3 +1104,84 @@ async fn shutdown_is_capped_when_a_task_outlives_the_grace() {
         signalled.elapsed()
     );
 }
+
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Captured {
+        self.clone()
+    }
+}
+
+fn capture_logs(sink: &Captured) -> tracing::subscriber::DefaultGuard {
+    tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .finish(),
+    )
+}
+
+/// The callback URL is chosen by the client; its path and query may hold a
+/// signature, so a failed delivery must not log it.
+#[tokio::test]
+async fn a_failed_callback_never_logs_the_url() {
+    let sink = Captured::default();
+    let _logs = capture_logs(&sink);
+    let delivered = deliver_callback_with(
+        &reqwest::Client::new(),
+        "http://127.0.0.1:1/hook/PATHMARKER?sig=QUERYMARKER",
+        "tok",
+        &json!({"ok": true}),
+        || false,
+        Duration::from_millis(1),
+    )
+    .await;
+    assert!(!delivered);
+    let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(log.matches("callback failed").count(), 4, "{log}");
+    assert!(!log.contains("QUERYMARKER") && !log.contains("PATHMARKER"), "{log}");
+}
+
+/// Once the server drains, a failing callback is not retried (the sleeps
+/// would outlast the grace); without a stop it makes all four attempts.
+#[tokio::test]
+async fn callback_retries_stop_when_draining() {
+    let sink = Captured::default();
+    let _logs = capture_logs(&sink);
+    let delivered = deliver_callback_with(
+        &reqwest::Client::new(),
+        "http://127.0.0.1:1/hook",
+        "tok",
+        &json!({"ok": true}),
+        || true,
+        Duration::from_secs(30),
+    )
+    .await;
+    assert!(!delivered);
+    let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(log.matches("callback failed").count(), 1, "{log}");
+}
+
+#[tokio::test]
+async fn new_tasks_are_refused_while_draining() {
+    let d = dir();
+    let state = AppState::new(cfg(d.path()));
+    state.draining.send_replace(true);
+    let refused = start_task(&state, "demo/echo".into(), PathBuf::new(), Map::new(), None, None)
+        .expect_err("a draining server starts nothing");
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(state.inflight.count.load(std::sync::atomic::Ordering::SeqCst), 0);
+}

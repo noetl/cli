@@ -304,7 +304,8 @@ enum Commands {
 
         /// Also serve the playbooks under --serve-playbooks as an MCP server
         /// (POST /mcp) and as agents (/api/agents/*) on this address, for as
-        /// long as the daemon runs (same surface as `noetl serve`)
+        /// long as the daemon runs (same surface as `noetl serve`; on shutdown
+        /// it drains for up to 8 s)
         #[arg(long, value_name = "ADDR")]
         serve: Option<std::net::SocketAddr>,
 

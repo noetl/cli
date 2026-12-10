@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-fn playbook(seconds: u32) -> String {
+fn playbook(seconds: u32, marker: &std::path::Path) -> String {
+    let marker = marker.display();
     format!(
         r#"
 apiVersion: noetl.io/v2
@@ -28,7 +29,7 @@ workflow:
   - step: start
     next: [ {{ step: work }} ]
   - step: work
-    tool: {{ kind: shell, cmds: [ "sleep {seconds}", "echo finished" ] }}
+    tool: {{ kind: shell, cmds: [ "touch '{marker}'", "sleep {seconds}", "echo finished" ] }}
 "#
     )
 }
@@ -37,12 +38,14 @@ struct Serve {
     child: Child,
     base: String,
     stderr: std::thread::JoinHandle<String>,
+    marker: std::path::PathBuf,
     _dir: tempfile::TempDir,
 }
 
 async fn start(sleep_secs: u32, grace_secs: u32) -> Serve {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("nap.yaml"), playbook(sleep_secs)).unwrap();
+    let marker = dir.path().join("started");
+    std::fs::write(dir.path().join("nap.yaml"), playbook(sleep_secs, &marker)).unwrap();
     let port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
@@ -76,6 +79,7 @@ async fn start(sleep_secs: u32, grace_secs: u32) -> Serve {
         child,
         base,
         stderr,
+        marker,
         _dir: dir,
     }
 }
@@ -88,7 +92,16 @@ fn sigterm(child: &Child) {
     .expect("send SIGTERM");
 }
 
-fn wait_exit(child: &mut Child, within: Duration) -> std::process::ExitStatus {
+/// Wait until the playbook's first command ran, i.e. the request is in flight.
+async fn wait_running(s: &Serve) {
+    let started = Instant::now();
+    while !s.marker.exists() {
+        assert!(started.elapsed() < Duration::from_secs(30), "the run never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_exit(child: &mut Child, within: Duration) -> std::process::ExitStatus {
     let started = Instant::now();
     loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -98,7 +111,7 @@ fn wait_exit(child: &mut Child, within: Duration) -> std::process::ExitStatus {
             let _ = child.kill();
             panic!("noetl serve still running {within:?} after SIGTERM");
         }
-        std::thread::sleep(Duration::from_millis(50));
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -121,7 +134,7 @@ async fn sigterm_lets_an_in_flight_request_finish_then_exits() {
     let mut s = start(2, 20).await;
     let base = s.base.clone();
     let request = tokio::spawn(async move { call(&base).await });
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    wait_running(&s).await;
     let signalled = Instant::now();
     sigterm(&s.child);
 
@@ -131,7 +144,7 @@ async fn sigterm_lets_an_in_flight_request_finish_then_exits() {
         .as_str()
         .unwrap()
         .contains("finished"));
-    let status = wait_exit(&mut s.child, Duration::from_secs(10));
+    let status = wait_exit(&mut s.child, Duration::from_secs(10)).await;
     assert!(status.success(), "{status:?}");
     assert!(signalled.elapsed() < Duration::from_secs(10));
     let log = s.stderr.join().unwrap();
@@ -148,10 +161,10 @@ async fn sigterm_exits_at_the_cap_when_a_request_outlives_the_grace() {
     let mut s = start(15, 1).await;
     let base = s.base.clone();
     let request = tokio::spawn(async move { call(&base).await });
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    wait_running(&s).await;
     let signalled = Instant::now();
     sigterm(&s.child);
-    let status = wait_exit(&mut s.child, Duration::from_secs(8));
+    let status = wait_exit(&mut s.child, Duration::from_secs(8)).await;
     assert!(status.success(), "{status:?}");
     assert!(
         signalled.elapsed() < Duration::from_secs(6),

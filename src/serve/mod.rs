@@ -680,7 +680,7 @@ impl AppState {
                     let guard = st.inflight.enter();
                     tokio::spawn(async move {
                         let _guard = guard;
-                        if deliver_callback(&st.http, &url, &token, &view).await {
+                        if deliver_callback(&st.http, &url, &token, &view, || st.is_draining()).await {
                             let _ = st.tasks.callback_delivered(&id);
                         }
                     });
@@ -793,6 +793,12 @@ fn start_task(
     result_step: Option<String>,
     on_done: Option<(String, String)>,
 ) -> Result<String, Response> {
+    if state.is_draining() {
+        return Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shutting down; retry on another instance",
+        ));
+    }
     let permit = state
         .slots
         .clone()
@@ -844,7 +850,7 @@ fn spawn_run(
             );
             tracing::info!(task_id = %task_id, status = %view["status"], "task finished");
             if let Some((url, token)) = &input.callback {
-                if deliver_callback(&st.http, url, token, &view).await {
+                if deliver_callback(&st.http, url, token, &view, || st.is_draining()).await {
                     let _ = st.tasks.callback_delivered(&task_id);
                 }
             }
@@ -854,14 +860,40 @@ fn spawn_run(
 }
 
 /// Deliver a finished task's view; `true` once the receiver acknowledged it.
-async fn deliver_callback(http: &reqwest::Client, url: &str, token: &str, view: &Value) -> bool {
-    for attempt in 0..4u32 {
+/// Retries with a 1, 2, 4 s backoff; stops retrying once `stop()` says the
+/// server is draining (with `--task-db` the callback is redelivered on the
+/// next start).
+async fn deliver_callback(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    view: &Value,
+    stop: impl Fn() -> bool,
+) -> bool {
+    deliver_callback_with(http, url, token, view, stop, Duration::from_secs(1)).await
+}
+
+async fn deliver_callback_with(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    view: &Value,
+    stop: impl Fn() -> bool,
+    backoff: Duration,
+) -> bool {
+    const ATTEMPTS: u32 = 4;
+    for attempt in 0..ATTEMPTS {
         match http.post(url).bearer_auth(token).json(view).send().await {
             Ok(r) if r.status().is_success() => return true,
             Ok(r) => tracing::warn!(status = %r.status(), attempt, "callback refused"),
-            Err(e) => tracing::warn!(error = %e, attempt, "callback failed"),
+            // `without_url`: the error's Display appends the full URL, whose
+            // path and query are chosen by the client and may hold a signature.
+            Err(e) => tracing::warn!(error = %e.without_url(), attempt, "callback failed"),
         }
-        tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+        if attempt + 1 == ATTEMPTS || stop() {
+            break;
+        }
+        tokio::time::sleep(backoff * (1 << attempt)).await;
     }
     false
 }
