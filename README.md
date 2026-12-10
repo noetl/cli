@@ -991,8 +991,9 @@ metadata:
   least a sync route's `timeout` (a run that outlives its `504` past
   `ttl_secs` can be started again by a retry). On routes that record tasks
   a finished key is kept for `min(ttl_secs, retention_secs)`. A malformed key
-  gets `400`; a repeat needs a free run slot (`503` otherwise). Only digests
-  of the key and body are stored (in memory, or in `--task-db` across restarts), and
+  gets `400`; a repeat needs a free run slot (`503` otherwise). Keep
+  `ttl_secs` well above `timeout`. Of the key and body only digests are
+  stored (plus the scrubbed answer when `persist` keeps results) (in memory, or in `--task-db` across restarts), and
   per instance: keep playbooks idempotent too.
 - **In a container**: `noetl serve --webhooks --no-mcp --no-agents --strict
   --no-rescan --playbooks /app/playbooks` with `PORT` set listens on

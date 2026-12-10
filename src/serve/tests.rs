@@ -3292,6 +3292,10 @@ fn idempotency_blocks_are_checked_when_loaded() {
         ),
         ("idempotency: {header: x, store: db}", "is not supported"),
         (
+            "idempotency: {header: Authorization}",
+            "a credential is not an event id",
+        ),
+        (
             "timeout: 100, idempotency: {header: x, ttl_secs: 60}",
             "must be at least the route's timeout",
         ),

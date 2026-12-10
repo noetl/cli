@@ -150,8 +150,10 @@
 //! finished key is kept for `min(ttl_secs, retention_secs)`, so a replay
 //! never names a task that is gone. A malformed key is refused before a run
 //! slot is taken; a repeat needs a free slot like any request (`503`
-//! otherwise) before it is answered. Only
-//! digests of the key and the body are stored, in the memory store (at most
+//! otherwise) before it is answered. Keep `ttl_secs` well above the
+//! timeout: with them equal, a retry right after the `504` can start a
+//! second run. Of the key and the body only digests are stored (the answer
+//! too when `persist` keeps results, scrubbed like the task row), in the memory store (at most
 //! 10 000 keys, oldest dropped first, pending or not) or in `--task-db` (table
 //! `webhook_delivery`, which survives a restart; a key whose run was still
 //! going when the process stopped is forgotten, so the retry runs). Keys are
@@ -326,6 +328,11 @@ fn parse_idempotency(v: &serde_yaml::Value) -> Result<Idempotency, String> {
         .map(|h| h.trim().to_ascii_lowercase())
         .filter(|h| axum::http::HeaderName::from_bytes(h.as_bytes()).is_ok())
         .ok_or("`expose.webhook.idempotency.header` (an HTTP header name) is required")?;
+    if ["authorization", "proxy-authorization", "cookie"].contains(&header.as_str()) {
+        return Err(format!(
+            "`expose.webhook.idempotency.header` cannot be `{header}`: a credential is not an event id"
+        ));
+    }
     let ttl_secs = match v.get("ttl_secs") {
         None => DEFAULT_RETENTION_SECS,
         Some(t) => match t.as_u64() {
@@ -1204,7 +1211,10 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
                 .into_response()
         }
         Ok(done) => {
-            let done = done.unwrap_or_else(|e| TaskState::Failed(format!("run task failed: {e}")));
+            let done = done.unwrap_or_else(|e| {
+                tracing::error!(route = ?route, request_id = %request_id, error = %e, "webhook run task failed");
+                TaskState::Failed("the run ended without a result".into())
+            });
             respond(route, &request_id, hook, done)
         }
     }

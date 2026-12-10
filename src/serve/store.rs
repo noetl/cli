@@ -49,8 +49,8 @@ pub const SCHEMA_VERSION: i64 = 3;
 /// Idempotency keys remembered without `--task-db` (oldest dropped first).
 pub const MAX_MEMORY_DELIVERIES: usize = 10_000;
 
-/// A webhook delivery remembered under its idempotency key. Only digests
-/// of the key and the raw body are kept; `outcome` is the HTTP status and,
+/// A webhook delivery remembered under its idempotency key. Of the key
+/// and the raw body only digests are kept; `outcome` is the HTTP status and,
 /// when the route's `persist` allows it, the response body.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Delivery {
