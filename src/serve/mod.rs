@@ -788,14 +788,16 @@ impl AppState {
         if let Some(c) = &self.snapshot {
             return c.problems.is_empty();
         }
-        let mut last = self.strict_verdict.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, clean)) = *last {
+        let cached = *self.strict_verdict.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, clean)) = cached {
             if at.elapsed() < READY_SCAN_TTL {
                 return clean;
             }
         }
+        // Scan without the lock held: concurrent callers may scan twice, but
+        // none waits on another's scan.
         let clean = self.catalog().problems.is_empty();
-        *last = Some((std::time::Instant::now(), clean));
+        *self.strict_verdict.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), clean));
         clean
     }
 }

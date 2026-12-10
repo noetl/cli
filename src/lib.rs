@@ -3187,11 +3187,16 @@ async fn dispatch(cli: Cli) -> Result<()> {
             // The handlers are installed here, before startup (scan, bind, task-db
             // resume), so a SIGTERM that early still drains instead of killing.
             let served = serve::serve(cfg, signals::shutdown_signal()).await;
-            if from_port_env {
-                served.context("the listen address came from the PORT environment variable")?;
-            } else {
-                served?;
-            }
+            // Name PORT only where the address matters (bind, the token rule),
+            // not on every startup failure.
+            served.map_err(|e| {
+                let msg = format!("{e:#}");
+                if from_port_env && (msg.starts_with("bind ") || msg.contains("refusing to listen")) {
+                    e.context("the listen address came from the PORT environment variable")
+                } else {
+                    e
+                }
+            })?;
         }
         Some(Commands::RunLegacy {
             reference,
