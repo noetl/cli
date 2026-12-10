@@ -325,13 +325,30 @@ enum Commands {
     /// (POST /mcp) and as agents with callbacks (/api/agents/*), run on the
     /// local runtime
     Serve {
-        /// Directory scanned (recursively, on every request) for exposed playbooks
+        /// Directory scanned (recursively, on every request unless --no-rescan) for exposed playbooks
         #[arg(long, value_name = "DIR", default_value = ".")]
         playbooks: PathBuf,
 
-        /// Listen address (loopback by default; any other address needs --token-file)
-        #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:8765")]
-        listen: std::net::SocketAddr,
+        /// Listen address [default: 127.0.0.1:8765, or 0.0.0.0:PORT with
+        /// --port]. Any non-loopback address needs --token-file
+        #[arg(long, value_name = "ADDR")]
+        listen: Option<std::net::SocketAddr>,
+
+        /// Listen on all interfaces, 0.0.0.0:PORT, as container platforms
+        /// (Cloud Run) expect; read from the PORT environment variable when
+        /// not given. --listen wins when both are set
+        #[arg(long, env = "PORT", value_name = "PORT")]
+        port: Option<u16>,
+
+        /// Refuse to start when a playbook declares expose but cannot be
+        /// served, and report not ready (/readyz 503) if one breaks later
+        #[arg(long)]
+        strict: bool,
+
+        /// Scan the playbook directory once at startup instead of on every
+        /// request (for an image whose playbooks do not change)
+        #[arg(long)]
+        no_rescan: bool,
 
         /// Bearer token file required on every route but /healthz
         #[arg(long, value_name = "FILE")]
@@ -3098,6 +3115,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     verbose,
                     task_db: None,
                     shutdown_grace: std::time::Duration::from_secs(serve::DEFAULT_SHUTDOWN_GRACE_SECS),
+                    strict: false,
+                    rescan: true,
                 }),
             };
             // Default the server URL (for --dispatch server) to the resolved
@@ -3127,6 +3146,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Some(Commands::Serve {
             playbooks,
             listen,
+            port,
+            strict,
+            no_rescan,
             token_file,
             callback_origins,
             no_mcp,
@@ -3141,7 +3163,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             scrub_log::init_stderr();
             let cfg = serve::ServeConfig {
                 playbooks,
-                listen,
+                listen: serve::resolve_listen(listen, port),
                 mcp: !no_mcp,
                 agents: !no_agents,
                 token: token_file.as_deref().map(serve::read_token_file).transpose()?,
@@ -3150,6 +3172,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 verbose,
                 task_db,
                 shutdown_grace: std::time::Duration::from_secs(shutdown_grace),
+                strict,
+                rescan: !no_rescan,
             };
             // The handlers are installed here, before startup (scan, bind, task-db
             // resume), so a SIGTERM that early still drains instead of killing.

@@ -121,7 +121,7 @@ noetl-tools = "6.2.1"
 noetl-events = { path = "events", version = "0.1.0" }
 async-trait = "0.1"
 
-clap = { version = "4.5", features = ["derive", "string"] }
+clap = { version = "4.5", features = ["derive", "string", "env"] }
 reqwest = { version = "0.12", default-features = false, features = [
   "json",
   "rustls-tls",
