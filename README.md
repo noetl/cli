@@ -923,8 +923,9 @@ metadata:
   does not stop them (a captured request is accepted again while its
   timestamp is fresh; there is no nonce store), so make the playbook
   idempotent where a repeat matters. To rotate, put the new secret in
-  `credential` and the old one in `previous_credential` (resolved at startup
-  and tried only when the current secret does not match), switch the
+  `credential` and the old one in `previous_credential` (resolved at startup,
+  tried only when the current secret does not match, and re-resolved in the
+  background when used after a minute), switch the
   sender, then remove `previous_credential`. Sign a test request:
 
   ```bash

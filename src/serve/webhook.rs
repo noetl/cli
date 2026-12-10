@@ -39,9 +39,11 @@
 //! body, which only `require_timestamp: false` allows (no replay window: use
 //! it only for senders that cannot sign a timestamp). The HMAC-SHA256 is
 //! compared in constant time, under the current secret and, when that does
-//! not match, the previous one (only if it is already resolved: a request
-//! never waits for it; it is resolved at startup and refreshed in the
-//! background). Verification runs on the raw bytes before
+//! not match, the previous one (a request never waits for it: it is
+//! resolved at startup, then refreshed in the background when a request
+//! needs it and its last resolution is over a minute old; the last value
+//! that resolved is used meanwhile, so a sender retrying hours later still
+//! gets in, and a failed refresh stops accepting it). Verification runs on the raw bytes before
 //! anything is parsed. Every failure is the same `401`; the debug log names a
 //! reason code (`no_signature`, `bad_signature`, `no_timestamp`,
 //! `bad_timestamp`, `stale_timestamp`, `future_timestamp`, `mismatch`), never
@@ -583,8 +585,10 @@ impl SecretCache {
         );
     }
 
-    /// The usable key of `alias` if one is cached, without waiting; else
-    /// `None`, and a refresh starts in the background. For the previous
+    /// The last key of `alias` that resolved, whatever its age, without
+    /// waiting (a refresh starts in the background when it is older than
+    /// [`SECRET_TTL`]); `None` when it never resolved or its last refresh
+    /// failed. For the previous
     /// secret of a rotation, so a bad signature cannot make a request wait.
     pub(super) fn key_cached(self: &Arc<Self>, alias: &str, route: &str) -> Option<Arc<RouteKey>> {
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
@@ -595,7 +599,11 @@ impl SecretCache {
             done: tokio::sync::watch::channel(0).0,
         });
         match &entry.resolved {
-            Some((at, Some(d))) if at.elapsed() < SECRET_TTL + SECRET_GRACE => {
+            // Any age: the previous secret is old by design, and a sender
+            // retrying hours later must still get in. A refresh starts, and
+            // its result (a new value, or a failure that stops accepting it)
+            // applies from the next request.
+            Some((at, Some(d))) => {
                 let d = d.clone();
                 if at.elapsed() >= SECRET_TTL {
                     self.refresh(entry, alias, route);
@@ -652,10 +660,9 @@ impl SecretCache {
 /// heals it) and the secret is left unregistered, with a warning.
 fn scrub_guard(secret: &str, route: &str) -> Option<noetl_executor::secret_scrubber::RunGuard> {
     use noetl_executor::secret_scrubber as scrubber;
-    let poisoned_before = scrubber::is_poisoned();
     let guard = scrubber::begin_pinned();
     noetl_executor::local_credentials::register_credential_value_for(&guard, secret);
-    if !poisoned_before && scrubber::is_poisoned() {
+    if guard.is_poisoned() {
         drop(guard);
         tracing::warn!(route = ?route, "webhook credential not registered with the secret scrubber (it is full)");
         return None;

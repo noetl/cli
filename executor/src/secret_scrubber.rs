@@ -376,6 +376,13 @@ impl RunGuard {
     pub fn register_basic_auth(&self, user: &str, password: &str) {
         register_basic_auth_for(Some(&[self.id]), user, password);
     }
+
+    /// Whether a registration this guard owns did not fit (it poisons every
+    /// scrub until the guard drops). Unlike [`is_poisoned`], another guard's
+    /// overflow does not count.
+    pub fn is_poisoned(&self) -> bool {
+        registry().guards.iter().any(|g| g.id == self.id && g.poisoned)
+    }
 }
 
 impl Drop for RunGuard {
@@ -1098,6 +1105,10 @@ mod tests {
         }
         assert!(entries() <= MAX_ENTRIES);
         assert_eq!(scrub_str("cap-secret-00000000"), CAPACITY_EXCEEDED);
+        assert!(g.is_poisoned());
+        let bystander = begin_pinned();
+        assert!(!bystander.is_poisoned(), "another guard's overflow is not this one's");
+        drop(bystander);
         drop(g);
         assert_eq!(entries(), 0);
         assert_eq!(scrub_str("cap-secret-00000000"), "cap-secret-00000000");
