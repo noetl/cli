@@ -870,9 +870,10 @@ noetl serve --playbooks /app/playbooks --token-file /secrets/serve-token --stric
 ### Webhooks with `noetl serve --webhooks`
 
 A playbook that declares `metadata.expose.webhook` becomes `POST
-/hooks/<path>` when `noetl serve` runs with `--webhooks` (off by default). The
-run is synchronous: the response is the playbook's result
-(`result_step`, else its final result). Examples: `examples/webhook/`.
+/hooks/<path>` when `noetl serve` runs with `--webhooks` (off by default). By
+default the run is synchronous: the response is the playbook's result
+(`result_step`, else its final result); `mode: async` answers `202` with a
+task to poll instead. Examples: `examples/webhook/`.
 
 ```yaml
 metadata:
@@ -953,8 +954,27 @@ metadata:
   `503` no free slot, shutting down, the route catalog still loading at startup, or a credential that does not resolve,
   `504` timeout, `500 {"error": "playbook_failed", "request_id"}` (the scrubbed
   detail only with `expose_errors: true`; the log has it under the same id).
-- **Nothing is stored**: webhook runs never enter the task store, and request
-  bodies are never logged.
+- **Async routes** (`mode: async`) answer `202 {"task_id", "status":
+  "submitted", "status_url": "/hooks/tasks/<id>"}` and run in the background
+  (holding a run slot). `GET /hooks/tasks/<id>` returns `{task_id, route,
+  status, result? | error?, timed_out?, expires_at?}`; it is guarded by the
+  global `--token-file` bearer (without one, it answers on a loopback listener
+  only). `timeout` is for sync routes.
+- **What is stored** follows `persist` (default `none`), in memory or in
+  `--task-db`:
+  - `none`: a task's status only (no body, no result; a failure is
+    `playbook_failed`). A sync route with `persist: none` stores nothing.
+  - `result`: also the scrubbed result (and the scrubbed error with
+    `expose_errors: true`).
+  - `input_and_result`: also the validated body, so a restart reruns an async
+    task that was running (at least once, up to 3 starts). Otherwise a task a
+    restart interrupted is failed by name.
+
+  A sync route with `persist` other than `none` records its run too: a `504`
+  then carries `task_id` and `status_url`, and the task says `"timed_out":
+  true`. A finished task is deleted `retention_secs` after it finished
+  (default 86400, 60..=2592000). Request bodies are never logged. An older
+  `--task-db` file is migrated in place (`PRAGMA user_version` 2).
 - **In a container**: `noetl serve --webhooks --no-mcp --no-agents --strict
   --no-rescan --playbooks /app/playbooks` with `PORT` set listens on
   `0.0.0.0:$PORT` and needs no `--token-file` (only the webhook routes are
