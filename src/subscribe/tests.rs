@@ -434,7 +434,8 @@ workflow:
             "nested": { "k": "{{{{ workload.secret }}" },
         }),
     );
-    m.headers.insert("x-note".into(), serde_json::json!("{{ workload.secret }}"));
+    m.headers
+        .insert("x-note".into(), serde_json::json!("{{ workload.secret }}"));
     let result = dispatcher
         .dispatch(
             "echo.yaml",
