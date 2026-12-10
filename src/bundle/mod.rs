@@ -21,6 +21,7 @@
 //! does not cover.
 
 pub mod compile;
+pub mod plugin;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -532,7 +533,8 @@ struct Entry {
     mounted: Arc<Mounted>,
     served: bool,
     /// The file's canonical path: the same file reached another way (a
-    /// symlink, `..`) is one bundle. Byte-identical copies are not.
+    /// symlink, `..`) is one bundle, and the first path registered owns its
+    /// data directory. Byte-identical copies are separate bundles.
     canonical: PathBuf,
 }
 
@@ -568,6 +570,15 @@ pub fn mounted_for(path: &Path) -> Option<Arc<Mounted>> {
 /// (only ever widened; a bundle a subscription names is mounted not-served).
 pub fn mount(file: &Path, served: bool) -> Result<Arc<Mounted>> {
     let root = lexical(&std::path::absolute(file).with_context(|| format!("resolving {}", file.display()))?);
+    // Already mounted at this path: no filesystem access, so a bundle whose
+    // file was removed after startup keeps running from memory.
+    {
+        let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = reg.iter_mut().find(|e| e.mounted.root == root) {
+            e.served |= served;
+            return Ok(e.mounted.clone());
+        }
+    }
     let canonical = std::fs::canonicalize(file).with_context(|| format!("reading bundle {}", file.display()))?;
     let find = |reg: &mut Vec<Entry>| {
         reg.iter_mut()

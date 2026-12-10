@@ -2226,8 +2226,7 @@ impl PlaybookRunner {
                 // `noetl_executor::tools_bridge::sub_playbook_workload`;
                 // the child merges them over its defaults.
                 let rendered_path = self.render_template(path, context)?;
-                refuse_remote_reference(&rendered_path)?;
-                let playbook_path = self.resolve_playbook_path(&rendered_path)?;
+                let (playbook_path, child_bundle) = self.resolve_child(&rendered_path)?;
 
                 if self.chatty() {
                     scrubbed_eprintln!("   Executing sub-playbook: {}", playbook_path.display());
@@ -2250,7 +2249,7 @@ impl PlaybookRunner {
                     .with_verbose(self.verbose)
                     .with_quiet(self.quiet)
                     .with_strict(self.strict)
-                    .with_bundle(self.bundle.clone());
+                    .with_bundle(child_bundle);
                 let sub_outcome = sub_runner.run_unscrubbed()?;
 
                 if !*return_result {
@@ -3094,9 +3093,9 @@ impl PlaybookRunner {
         let Some(relative) = spec.binding.get("playbook").and_then(|p| p.as_str()) else {
             return error(format!("tool `{}` has no `playbook:` binding", call.name));
         };
-        let playbook_path = match self.resolve_playbook_path(relative) {
+        let (playbook_path, child_bundle) = match self.resolve_child(relative) {
             Ok(p) => p,
-            Err(e) => return error(format!("tool `{}`: {}", call.name, e)),
+            Err(e) => return error(format!("tool `{}`: {:#}", call.name, e)),
         };
 
         // The model's input is the tool playbook's workload overrides (as
@@ -3122,7 +3121,7 @@ impl PlaybookRunner {
             .with_verbose(self.verbose)
             .with_quiet(self.quiet)
             .with_strict(self.strict)
-            .with_bundle(self.bundle.clone());
+            .with_bundle(child_bundle);
         match sub_runner.run_unscrubbed() {
             Ok(outcome) if outcome.status == "ok" => noetl_tools::tools::AgentToolOutput {
                 tool_use_id: call.id.clone(),
@@ -3322,6 +3321,28 @@ impl PlaybookRunner {
             Some(b) => b.real_dir(dir),
             None => dir.to_path_buf(),
         })
+    }
+
+    /// A child playbook reference (`kind: playbook path:`, an agent tool's
+    /// `playbook:`): `plugin://name@range#sel` runs from that plugin's bundle
+    /// (see [`crate::bundle::plugin`]); anything else is a path next to this
+    /// playbook, in this runner's bundle when it has one.
+    fn resolve_child(&self, reference: &str) -> Result<(PathBuf, Option<Arc<crate::bundle::Mounted>>)> {
+        if let Some(resolved) = crate::bundle::plugin::resolve_reference(reference) {
+            let (mounted, path) = resolved?;
+            if self.chatty() {
+                scrubbed_eprintln!(
+                    "   Plugin: {} -> {}@{} ({})",
+                    reference,
+                    mounted.bundle.manifest.name,
+                    mounted.bundle.manifest.version,
+                    mounted.root.display()
+                );
+            }
+            return Ok((path, Some(mounted)));
+        }
+        refuse_remote_reference(reference)?;
+        Ok((self.resolve_playbook_path(reference)?, self.bundle.clone()))
     }
 
     /// Get a value from JSON using a path like "status", "body.name", "items[0].id"
