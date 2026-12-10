@@ -148,7 +148,7 @@ async fn keys_server(body: Value) -> MockServer {
 
 fn bearer(token: &str) -> axum::http::HeaderMap {
     let mut h = axum::http::HeaderMap::new();
-    h.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+    h.insert(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
     h
 }
 
@@ -387,7 +387,7 @@ fn an_envelope_is_decoded_into_typed_fields() {
     let bare = json!({"message": {"message_id": "7", "publish_time": "2026-12-10T09:13:55Z"}, "subscription": "projects/p/subscriptions/s"});
     let bare = pubsub::from_envelope(bare.to_string().as_bytes()).unwrap();
     assert_eq!(bare.data, Value::Null);
-    let mut bad = |e: Value, want: &str| {
+    let bad = |e: Value, want: &str| {
         let err = pubsub::from_envelope(e.to_string().as_bytes()).unwrap_err();
         assert!(err.contains(want), "{e}: {err}");
     };
