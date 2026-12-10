@@ -10,7 +10,8 @@
 # with the audience below (`--push-auth-token-audience`). Replace both with
 # your own, or drop `audience` and start the server with
 # `--public-url https://<your service URL>` (the audience is then
-# `<public url>/hooks/orders/events`).
+# `<public url>/hooks/orders/events`; pass it to the image build's
+# `serve --check` too).
 #
 # Table:
 #   CREATE TABLE order_state (order_id text PRIMARY KEY, status text NOT NULL,

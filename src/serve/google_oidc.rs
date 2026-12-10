@@ -518,7 +518,11 @@ struct Jwks {
 pub fn parse_jwks(body: &[u8]) -> Result<HashMap<String, Arc<DecodingKey>>, String> {
     let doc: Jwks = serde_json::from_slice(body).map_err(|e| format!("the JWKS is not valid: {e}"))?;
     let mut keys = HashMap::new();
-    for k in doc.keys.iter().take(MAX_KEYS) {
+    // Skipped entries do not count toward MAX_KEYS (the body is capped).
+    for k in &doc.keys {
+        if keys.len() >= MAX_KEYS {
+            break;
+        }
         let s = |f: &str| k.get(f).and_then(|v| v.as_str());
         if s("kty") != Some("RSA")
             || !matches!(s("alg"), None | Some("RS256"))

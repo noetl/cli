@@ -40,7 +40,8 @@
 //! The data is decoded as JSON when it parses, else kept as a string (UTF-8;
 //! other bytes get `400`), then checked against `input_schema` (`422` with
 //! the failing locations, as for any route). The schema may have any root
-//! type; an object root is closed as usual. The playbook gets **typed**,
+//! type and need not be closed (the data sits under `message.data`, so it
+//! cannot reach other workload keys). The playbook gets **typed**,
 //! defanged (`{{` → `{ {`) workload values, never template-rendered:
 //!
 //! | key | value |

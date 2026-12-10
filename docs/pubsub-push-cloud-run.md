@@ -58,7 +58,10 @@ unexpired `exp` and `iat` (60 s skew), `aud` equal to the route's audience,
 `audience` when set. Otherwise it is `--public-url` followed by
 `/hooks/<route>`. It is never read from the request's `Host` header. Use the
 same value for `--push-auth-token-audience` below. If you leave that flag
-out, Pub/Sub uses the push endpoint URL, which is exactly the default above.
+out, Pub/Sub uses the push endpoint URL, which matches the default only when
+the endpoint uses the same URL as `--public-url`. A Cloud Run service has two
+`run.app` URLs (and maybe a custom domain); a mismatch answers `401` with
+reason `bad_aud` on every push.
 
 **Acks.** Pub/Sub treats `102`, `200`, `201`, `202` and `204` as an ack.
 Anything else is a nack, and the message is redelivered with backoff.
@@ -116,7 +119,7 @@ gcloud run deploy orders-webhooks \
   --region REGION \
   --service-account orders-webhooks@PROJECT.iam.gserviceaccount.com \
   --set-env-vars NOETL_CREDENTIAL_ORDERS_DB=gsm://PROJECT/orders-db \
-  --concurrency 4 --timeout 60 \
+  --concurrency 4 --timeout 90 \
   --no-allow-unauthenticated
 ```
 
@@ -151,6 +154,11 @@ To default the audience instead of writing it in the playbook, append
 gcloud run services update orders-webhooks --region REGION \
   --args=--public-url=https://orders-webhooks-abc123-uc.a.run.app
 ```
+
+The image build runs `noetl serve --check --offline` without
+`--public-url`, and that check refuses a `google_oidc` route with neither.
+Add the same `--public-url` to the check line in the Dockerfile, or keep
+`audience` in the playbook.
 
 ## 4. The push subscription
 
@@ -233,8 +241,10 @@ fixing the cause, republish them to `orders`.
   With no usable keys at all, requests get `503`, which Pub/Sub retries.
 - **Captured tokens.** A token is not bound to the request. Whoever holds
   one can send any number of new messages, with new ids and any data, to
-  every route that accepts its audience, until it expires (an hour).
-  Idempotency only stops a repeat of the same message. So never log
+  every route that accepts its audience, until it expires (an hour). It
+  can also claim a message id Pub/Sub has not delivered yet (ids are roughly
+  sequential) with other data, and the real message then gets `422` until
+  it is dead-lettered. Idempotency only stops a repeat of the same message. So never log
   `Authorization` headers (`noetl serve` does not), give each route its own
   audience (the default `<public url>/hooks/<route>` does), and keep Cloud
   Run IAM in front where you can.
