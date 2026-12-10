@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.15.2](https://github.com/noetl/cli/compare/v9.15.1...v9.15.2) (2026-12-10)
+
+### Performance Improvements
+
+* **http:** reuse one HTTP client per runtime across steps ([#163](https://github.com/noetl/cli/issues/163)) ([641f5bd](https://github.com/noetl/cli/commit/641f5bd2c60b81a0cb26de422077a72590c97cf8))
+
 ## [9.15.1](https://github.com/noetl/cli/compare/v9.15.0...v9.15.1) (2026-12-10)
 
 ### Performance Improvements
