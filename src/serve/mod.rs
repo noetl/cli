@@ -1605,6 +1605,17 @@ async fn get_task(State(state): State<AppState>, headers: HeaderMap, AxPath(id):
 
 /// Bind and serve until `shutdown` resolves.
 pub async fn serve(cfg: ServeConfig, shutdown: impl std::future::Future<Output = ()> + Send + 'static) -> Result<()> {
+    serve_ready(cfg, shutdown, None).await
+}
+
+/// [`serve`], telling `ready` once it is bound, its startup checks passed
+/// and durable tasks resumed (just before it takes requests). `ready` is
+/// dropped unsent when startup fails.
+pub async fn serve_ready(
+    cfg: ServeConfig,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    ready: Option<tokio::sync::oneshot::Sender<()>>,
+) -> Result<()> {
     // A panic message can quote a run's secret: print it scrubbed.
     noetl_executor::secret_scrubber::install_panic_hook();
     // Postgres pools outlive each run while the server is up (bounded by
@@ -1613,14 +1624,14 @@ pub async fn serve(cfg: ServeConfig, shutdown: impl std::future::Future<Output =
     let _pg_pools = noetl_executor::postgres_pools::begin_run();
     let _pg_sweeper = noetl_executor::postgres_pools::spawn_idle_sweeper();
     if !cfg.mcp && !cfg.agents && !cfg.webhooks {
-        anyhow::bail!("nothing to serve: both --no-mcp and --no-agents were given (and no --webhooks)");
+        anyhow::bail!("nothing to serve: both --no-mcp and --no-agents were given (and no --webhooks; under noetl subscribe: --serve-no-mcp, --serve-no-agents, --serve-webhooks)");
     }
     if !cfg.playbooks.is_dir() {
         anyhow::bail!("playbook directory {} does not exist", cfg.playbooks.display());
     }
     if !cfg.listen.ip().is_loopback() && cfg.token.is_none() && (cfg.mcp || cfg.agents) {
         anyhow::bail!(
-            "refusing to listen on {} without --token-file: /mcp and /api/agents on a non-loopback listener must require a bearer token (webhook routes carry their own auth: --no-mcp --no-agents --webhooks serves only those)",
+            "refusing to listen on {} without --token-file (noetl subscribe: --serve-token-file): /mcp and /api/agents on a non-loopback listener must require a bearer token (webhook routes carry their own auth: --no-mcp --no-agents --webhooks serves only those)",
             cfg.listen
         );
     }
@@ -1702,6 +1713,9 @@ pub async fn serve(cfg: ServeConfig, shutdown: impl std::future::Future<Output =
             }
         })
     };
+    if let Some(r) = ready {
+        let _ = r.send(());
+    }
     let served = run_until_drained(listener, state, shutdown).await;
     sweeper.abort();
     served
