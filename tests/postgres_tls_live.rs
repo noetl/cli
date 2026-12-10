@@ -282,7 +282,10 @@ async fn verify_ca_with_the_ca_connects_under_any_name() {
     // verify-ca checks the chain only, so the name the certificate does not
     // cover is fine.
     let alias = "pg_tls_vca";
-    let cred = Credential::new(alias, &e.url(&e.wrong_host, &format!("sslmode=verify-ca&{}", e.ca_param())));
+    let cred = Credential::new(
+        alias,
+        &e.url(&e.wrong_host, &format!("sslmode=verify-ca&{}", e.ca_param())),
+    );
     assert_ssl(&run_ssl_probe(&cred, alias).expect("verify-ca with the right CA"));
 }
 
@@ -295,10 +298,7 @@ async fn verify_full_with_another_ca_fails_readably() {
         return;
     };
     let alias = "pg_tls_other_ca";
-    let dsn = e.url(
-        &e.host,
-        &format!("sslmode=verify-full&sslrootcert={}", enc(&other_ca)),
-    );
+    let dsn = e.url(&e.host, &format!("sslmode=verify-full&sslrootcert={}", enc(&other_ca)));
     let cred = Credential::new(alias, &dsn);
     let err = format!("{:#}", run_ssl_probe(&cred, alias).unwrap_err());
     assert!(err.to_lowercase().contains("certificate"), "{err}");
