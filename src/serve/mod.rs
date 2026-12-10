@@ -1704,6 +1704,12 @@ pub async fn serve_ready(
             .filter_map(|p| p.webhook.as_ref())
             .any(|w| matches!(w.auth, webhook::WebhookAuth::GoogleOidc(_)) && exposure.allows(w));
         if oidc {
+            if cfg.google_jwks_url.is_some() {
+                eprintln!(
+                    "   warning: --google-jwks-url: google_oidc tokens are checked against {}, not Google's keys (testing only)",
+                    state.google_keys.url()
+                );
+            }
             // Not fatal (also under --strict): a request refetches the keys.
             match state.google_keys.warm().await {
                 Ok(n) => eprintln!("   google : {n} signing key(s) from {}", state.google_keys.url()),
@@ -1782,6 +1788,12 @@ async fn check_webhooks(
             w.auth_kind(),
             if w.is_pubsub() { ", format: pubsub_push" } else { "" }
         );
+        if matches!(&w.format, webhook::BodyFormat::PubsubPush(p) if p.wrapper == pubsub::Wrapper::None) {
+            eprintln!(
+                "   note: /hooks/{} takes unwrapped pushes: without --push-no-wrapper-write-metadata there is no message id, so no idempotency key",
+                w.route
+            );
+        }
         if let webhook::WebhookAuth::GoogleOidc(g) = &w.auth {
             let audience = google_oidc::audience(g, public_url, &w.route);
             eprintln!(

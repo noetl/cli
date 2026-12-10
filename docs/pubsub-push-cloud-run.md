@@ -135,6 +135,15 @@ so the route stays protected if the service is ever opened up, and the
 `run.invoker`. Cloud Run accepts the token when its audience is the service
 URL or a URL under it, so `.../hooks/orders/events` works.
 
+Check the setup with one test publish (below) before relying on it. A
+service account's token in `Authorization` reaches the container intact.
+Cloud Run replaces the signature with `SIGNATURE_REMOVED_BY_GOOGLE` for a
+user account's token and for a token sent in `X-Serverless-Authorization`.
+The route refuses such a token: every push then gets `401`, and the debug
+log says `reason="signature_removed"`. If you see that, check in one place
+only. Either deploy with `--allow-unauthenticated` and let the route check
+the token, or remove `google_oidc` from the route and rely on Cloud Run IAM.
+
 To default the audience instead of writing it in the playbook, append
 `--public-url` to the image's entrypoint and drop `audience`:
 
@@ -164,7 +173,9 @@ gcloud pubsub subscriptions create orders-push \
 - `--ack-deadline` is how long Pub/Sub waits for the answer. Keep it above
   the route's `timeout`, and Cloud Run's `--timeout` above both. A run that
   outlives the deadline is redelivered while it still runs. It gets `409`
-  until the first run finishes, then `200` (the idempotency key).
+  until the first run finishes, then `200` (the idempotency key). Each `409`
+  counts toward `--max-delivery-attempts`, so a long run can get its message
+  dead-lettered even though it succeeds.
 - `--push-no-wrapper` (and `--push-no-wrapper-write-metadata`) send the raw
   data instead of the envelope. For those, set `pubsub: {wrapper: none}` on
   the route. The message id, publish time, subscription and ordering key
@@ -220,8 +231,15 @@ fixing the cause, republish them to `orders`.
   an unknown `kid` refetches it, at most every 30 s. If Google cannot be
   reached, the keys already held keep working for 6 h past their expiry.
   With no usable keys at all, requests get `503`, which Pub/Sub retries.
-- **Replays.** A captured token is valid until it expires (an hour). The
-  idempotency key and an idempotent playbook make a replayed message
-  harmless.
+- **Captured tokens.** A token is not bound to the request. Whoever holds
+  one can send any number of new messages, with new ids and any data, to
+  every route that accepts its audience, until it expires (an hour).
+  Idempotency only stops a repeat of the same message. So never log
+  `Authorization` headers (`noetl serve` does not), give each route its own
+  audience (the default `<public url>/hooks/<route>` does), and keep Cloud
+  Run IAM in front where you can.
+- **Crashes.** A message whose run was going when an instance stopped is
+  redelivered and runs again: a key still pending is not kept across a
+  restart (also with `--task-db`).
 - **Ordering.** With an ordering key, Pub/Sub pushes one message per key at
   a time and waits for the ack. A route that answers slowly slows that key.

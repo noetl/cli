@@ -129,6 +129,26 @@ fn a_google_token_is_checked_claim_by_claim() {
     let mut c = claims(aud);
     c.as_object_mut().unwrap().remove("aud");
     assert_eq!(check(&c), Err("bad_aud"));
+    // Arrays are refused even when they hold the right value.
+    assert!(check(&with("aud", json!([aud, "https://other.example"]))).is_err());
+    assert!(check(&with("aud", json!([aud]))).is_err());
+    assert!(check(&with("iss", json!(["https://accounts.google.com"]))).is_err());
+    // Only `true` and "true" count as verified.
+    for v in [json!("True"), json!(1), json!("yes"), Value::Null] {
+        assert_eq!(
+            check(&with("email_verified", v.clone())),
+            Err("email_unverified"),
+            "{v}"
+        );
+    }
+    // A token whose signature a front end removed.
+    let token = a.sign(&claims(aud));
+    let (head, _) = token.rsplit_once('.').unwrap();
+    let stripped = format!("{head}.SIGNATURE_REMOVED_BY_GOOGLE");
+    assert_eq!(
+        google_oidc::verify(&stripped, &key, &auth, aud, now()),
+        Err("signature_removed")
+    );
     // Signed by another key under the same kid.
     let forged = {
         let mut h = Header::new(Algorithm::RS256);
@@ -187,6 +207,10 @@ async fn the_header_is_checked_before_any_key_is_fetched() {
     )
     .unwrap();
     assert_eq!(refused(bearer(&hs)).await, Refused::Unauthorized("bad_alg"));
+    // `alg: none` (unsigned) is not even a known algorithm.
+    let b64 = |v: Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
+    let none = format!("{}.{}.", b64(json!({"alg": "none", "kid": "key-a"})), b64(claims(aud)));
+    assert_eq!(refused(bearer(&none)).await, Refused::Unauthorized("malformed"));
     let no_kid = jsonwebtoken::encode(&Header::new(Algorithm::RS256), &claims(aud), &a.enc).unwrap();
     assert_eq!(refused(bearer(&no_kid)).await, Refused::Unauthorized("no_kid"));
     let long = "a".repeat(9000);
@@ -229,6 +253,50 @@ async fn a_kid_miss_refetches_the_keys_at_most_every_min_refetch() {
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
 
+#[tokio::test]
+async fn a_stale_key_answers_while_another_request_refetches() {
+    let (a, _) = keys();
+    let server = MockServer::start().await;
+    // max-age=0 clamps to 60 s; the test makes the set stale by hand instead.
+    Mock::given(method("GET"))
+        .and(path("/certs"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(jwks(&[a]))
+                .set_delay(Duration::from_millis(1500)),
+        )
+        .mount(&server)
+        .await;
+    let gk = std::sync::Arc::new(
+        GoogleKeys::new(Some(&format!("{}/certs", server.uri()))).with_min_refetch(Duration::from_millis(0)),
+    );
+    assert_eq!(gk.warm().await, Ok(1));
+    gk.expire_for_test();
+    // One request refetches (and waits); another gets the stale key at once.
+    let slow = tokio::spawn({
+        let gk = gk.clone();
+        async move { gk.key("key-a").await.is_ok() }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let t = std::time::Instant::now();
+    assert!(gk.key("key-a").await.is_ok());
+    assert!(t.elapsed() < Duration::from_millis(500), "waited {:?}", t.elapsed());
+    assert!(slow.await.unwrap());
+}
+
+#[tokio::test]
+async fn an_oversized_jwks_is_refused() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/certs"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(70 * 1024)))
+        .mount(&server)
+        .await;
+    let gk = GoogleKeys::new(Some(&format!("{}/certs", server.uri())));
+    assert!(gk.warm().await.is_err());
+    assert_eq!(gk.key("key-a").await.unwrap_err(), KeyError::Unavailable);
+}
+
 #[test]
 fn a_jwks_keeps_only_rs256_signing_keys() {
     let (a, _) = keys();
@@ -247,6 +315,22 @@ fn a_jwks_keeps_only_rs256_signing_keys() {
     kids.sort();
     assert_eq!(kids, ["key-a", "no-alg"]);
     assert!(google_oidc::parse_jwks(br#"{"keys": []}"#).is_err());
+    // At most 32 keys are read.
+    let many: Vec<Value> = (0..40)
+        .map(|i| {
+            let mut k = a.jwk.clone();
+            k["kid"] = json!(format!("k{i}"));
+            k
+        })
+        .collect();
+    let got = google_oidc::parse_jwks(json!({"keys": many}).to_string().as_bytes()).unwrap();
+    assert_eq!(got.len(), 32);
+    assert!(got.contains_key("k31") && !got.contains_key("k32"));
+    assert_eq!(
+        google_oidc::max_age("public, max-age=19800, must-revalidate"),
+        Some(Duration::from_secs(19800))
+    );
+    assert_eq!(google_oidc::max_age("no-cache"), None);
     assert!(google_oidc::parse_jwks(b"nope").is_err());
 }
 

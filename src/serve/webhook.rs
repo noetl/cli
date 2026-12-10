@@ -1368,7 +1368,7 @@ async fn handle(
             }
         }
         WebhookAuth::GoogleOidc(g) => {
-            let Some(audience) = google_oidc::audience(g, state.cfg.public_url.as_deref(), route) else {
+            let Some(audience) = google_oidc::audience(g, state.cfg.public_url.as_deref(), &hook.route) else {
                 // `Exposure::allows` refused such a route above.
                 return error(StatusCode::NOT_FOUND, "no such webhook");
             };

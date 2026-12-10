@@ -38,13 +38,21 @@
 //! fails, the keys already held are used for up to 6 h past their expiry.
 //! No usable key set at all: `503`. Every token failure is the same `401`;
 //! the debug log names a reason code (`no_token`, `malformed`, `bad_alg`,
-//! `no_kid`, `unknown_kid`, `bad_signature`, `expired`, `not_yet_valid`,
-//! `bad_iss`, `bad_aud`, `future_iat`, `email_unverified`,
-//! `email_not_allowed`), never the token or its claims.
+//! `no_kid`, `unknown_kid`, `signature_removed`, `bad_signature`, `expired`,
+//! `not_yet_valid`, `bad_iss`, `bad_aud`, `future_iat`, `email_unverified`,
+//! `email_not_allowed`), never the token or its claims. `iss` and `aud`
+//! must be single strings (an array is refused, even one that holds the
+//! right value). `signature_removed`: a front end (Cloud Run's, for a user
+//! account's token or `X-Serverless-Authorization`) replaced the signature
+//! with `SIGNATURE_REMOVED_BY_GOOGLE`; such a token is never accepted.
 //!
-//! A captured token is accepted again until it expires (Google's ID tokens
-//! live an hour): keep the playbook idempotent, or use a route idempotency
-//! key (Pub/Sub routes default to the message id).
+//! **A token is not bound to the request.** Whoever holds one (from a log
+//! line, a proxy, a debugging session) can send any request, any body and
+//! any message id, to every route that accepts its audience until it expires
+//! (Google's ID tokens live an hour). Idempotency keys only stop a repeat of
+//! the same message. So never log `Authorization` headers, give each route
+//! (or each service) its own audience, and keep a front-end check (Cloud
+//! Run IAM) where you can.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -235,6 +243,12 @@ fn unix_now() -> u64 {
 #[derive(Deserialize)]
 struct Claims {
     iat: u64,
+    /// Strings only: `jsonwebtoken` accepts an array holding the audience
+    /// (or issuer); Google signs single values, so an array is refused.
+    #[allow(dead_code)]
+    iss: String,
+    #[allow(dead_code)]
+    aud: String,
     #[serde(default)]
     email: Option<String>,
     #[serde(default)]
@@ -252,6 +266,9 @@ pub fn verify(
     now: u64,
 ) -> Result<String, &'static str> {
     use jsonwebtoken::errors::ErrorKind;
+    if token.rsplit('.').next() == Some("SIGNATURE_REMOVED_BY_GOOGLE") {
+        return Err("signature_removed");
+    }
     let mut v = Validation::new(Algorithm::RS256);
     v.leeway = LEEWAY_SECS;
     v.validate_exp = true;
@@ -268,7 +285,6 @@ pub fn verify(
         ErrorKind::InvalidAlgorithm => "bad_alg",
         ErrorKind::MissingRequiredClaim(c) if c == "iss" => "bad_iss",
         ErrorKind::MissingRequiredClaim(c) if c == "aud" => "bad_aud",
-        ErrorKind::MissingRequiredClaim(_) => "malformed",
         _ => "malformed",
     })?;
     let c = data.claims;
@@ -345,15 +361,26 @@ impl GoogleKeys {
     pub fn new(url: Option<&str>) -> Self {
         GoogleKeys {
             url: url.unwrap_or(GOOGLE_JWKS_URL).to_string(),
+            // A default client would have no timeout and follow redirects:
+            // fail loudly instead (it only fails without a TLS backend).
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(FETCH_TIMEOUT)
                 .build()
-                .unwrap_or_default(),
+                .expect("build the Google JWKS HTTP client"),
             state: std::sync::Mutex::default(),
             fetching: tokio::sync::Mutex::new(()),
             min_refetch: MIN_REFETCH,
         }
+    }
+
+    /// Mark the held key set stale but still usable (tests).
+    #[cfg(test)]
+    pub fn expire_for_test(&self) {
+        let mut s = self.lock();
+        let now = Instant::now();
+        s.fresh_until = Some(now);
+        s.last_fetch = None;
     }
 
     /// With another refetch interval (tests).
@@ -372,17 +399,25 @@ impl GoogleKeys {
     }
 
     /// The key for `kid`: from a fresh key set, else after a (single-flight)
-    /// refetch.
+    /// refetch. A key that is stale but still usable is returned at once
+    /// while another request refetches, so valid traffic does not queue
+    /// behind a slow fetch; only `kid` misses (and the request doing the
+    /// fetch) wait for it.
     pub async fn key(&self, kid: &str) -> Result<Arc<DecodingKey>, KeyError> {
-        {
+        let stale = {
             let s = self.lock();
-            if s.fresh(Instant::now()) {
-                if let Some(k) = s.keys.get(kid) {
-                    return Ok(k.clone());
-                }
+            let now = Instant::now();
+            match s.keys.get(kid) {
+                Some(k) if s.fresh(now) => return Ok(k.clone()),
+                Some(k) if s.usable(now) => Some(k.clone()),
+                _ => None,
             }
-        }
-        let _flight = self.fetching.lock().await;
+        };
+        let _flight = match (stale, self.fetching.try_lock()) {
+            (_, Ok(g)) => g,
+            (Some(k), Err(_)) => return Ok(k),
+            (None, Err(_)) => self.fetching.lock().await,
+        };
         // Another request may have fetched while this one waited.
         let refetch = {
             let s = self.lock();
@@ -458,7 +493,7 @@ impl GoogleKeys {
 }
 
 /// `max-age=<secs>` from a `Cache-Control` value.
-fn max_age(cc: &str) -> Option<Duration> {
+pub fn max_age(cc: &str) -> Option<Duration> {
     cc.split(',').find_map(|d| {
         let (k, v) = d.trim().split_once('=')?;
         k.trim()

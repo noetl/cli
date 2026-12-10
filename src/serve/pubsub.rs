@@ -64,6 +64,11 @@
 //! (also retried by Pub/Sub, so set a dead-letter topic). A route must be
 //! `mode: sync`: a `202` would ack the message before the run.
 //!
+//! A redelivery that gets `409` (its first run still going) counts as a
+//! delivery attempt toward a dead-letter topic's `max_delivery_attempts`:
+//! keep the route's `timeout` below the subscription's ack deadline, so a
+//! run rarely outlives it.
+//!
 //! **Idempotency.** Pub/Sub delivers at least once. The route's idempotency
 //! key is the message id (scoped by subscription) by default: a redelivery
 //! of a message whose run finished gets `200` again (an ack) without a run;
@@ -333,13 +338,14 @@ pub fn from_envelope(body: &[u8]) -> Result<Delivery, String> {
     })
 }
 
+/// A header's value as UTF-8 text (an attribute or ordering key may hold
+/// any Unicode), trimmed; `None` when absent or empty.
 fn header_str<'h>(headers: &'h HeaderMap, name: &str) -> Result<Option<&'h str>, String> {
     match headers.get(name) {
         None => Ok(None),
-        Some(v) => v
-            .to_str()
+        Some(v) => std::str::from_utf8(v.as_bytes())
             .map(|s| Some(s.trim()).filter(|s| !s.is_empty()))
-            .map_err(|_| format!("the `{name}` header is not visible ASCII")),
+            .map_err(|_| format!("the `{name}` header is not UTF-8")),
     }
 }
 
