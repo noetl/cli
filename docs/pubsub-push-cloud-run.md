@@ -238,7 +238,8 @@ fixing the cause, republish them to `orders`.
   fetched at startup and kept for its `Cache-Control: max-age`. A token with
   an unknown `kid` refetches it, at most every 30 s. If Google cannot be
   reached, the keys already held keep working for 6 h past their expiry.
-  With no usable keys at all, requests get `503`, which Pub/Sub retries.
+  With no usable keys at all, requests get `503`, which Pub/Sub retries
+  (anyone can see that status, so it shows whether the keys are healthy).
 - **Captured tokens.** A token is not bound to the request. Whoever holds
   one can send any number of new messages, with new ids and any data, to
   every route that accepts its audience, until it expires (an hour). It

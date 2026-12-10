@@ -291,6 +291,31 @@ async fn a_stale_key_answers_while_another_request_refetches() {
 }
 
 #[tokio::test]
+async fn a_caller_hanging_up_mid_fetch_still_counts_toward_the_refetch_limit() {
+    let (a, _) = keys();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/certs"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(jwks(&[a]))
+                .set_delay(Duration::from_millis(1000)),
+        )
+        .mount(&server)
+        .await;
+    let gk = GoogleKeys::new(Some(&format!("{}/certs", server.uri())));
+    // The request is dropped while its fetch is in flight.
+    assert!(tokio::time::timeout(Duration::from_millis(200), gk.key("made-up"))
+        .await
+        .is_err());
+    // The next miss does not fetch again (30 s limit).
+    let t = std::time::Instant::now();
+    assert_eq!(gk.key("made-up").await.unwrap_err(), KeyError::Unavailable);
+    assert!(t.elapsed() < Duration::from_millis(500), "waited {:?}", t.elapsed());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn an_oversized_jwks_is_refused() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

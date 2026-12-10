@@ -459,6 +459,9 @@ impl GoogleKeys {
 
     /// Fetch and store the key set (the caller holds `fetching`).
     async fn refresh(&self) {
+        // Recorded before the fetch: a request dropped mid-fetch (a caller
+        // hanging up) still counts toward `min_refetch`.
+        self.lock().last_fetch = Some(Instant::now());
         let fetched = self.fetch().await;
         let now = Instant::now();
         let mut s = self.lock();
