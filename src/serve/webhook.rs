@@ -292,7 +292,10 @@ const SECRET_RETRY: Duration = Duration::from_secs(5);
 /// mutex makes resolution single-flight: concurrent requests at expiry wait
 /// for one fetch instead of each starting their own.
 #[derive(Default)]
-pub struct SecretCache(tokio::sync::Mutex<std::collections::HashMap<String, (Instant, Option<[u8; 32]>)>>);
+pub struct SecretCache(tokio::sync::Mutex<std::collections::HashMap<String, CachedDigest>>);
+
+/// When a credential was resolved, and its digest (`None`: it failed).
+type CachedDigest = (Instant, Option<[u8; 32]>);
 
 impl SecretCache {
     pub(super) async fn digest(&self, alias: &str, route: &str) -> Option<[u8; 32]> {

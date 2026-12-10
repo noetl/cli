@@ -662,10 +662,13 @@ pub struct AppState {
     strict_verdict: Arc<std::sync::Mutex<Option<(std::time::Instant, bool)>>>,
     /// Webhook route lookups under rescanning: the last scan and when it was
     /// taken, so unauthenticated requests cannot force a scan each.
-    hook_catalog: Arc<std::sync::Mutex<Option<(std::time::Instant, Arc<Catalog>)>>>,
+    hook_catalog: Arc<std::sync::Mutex<Option<TimedCatalog>>>,
     /// Route credential digests (see [`webhook::SecretCache`]).
     hook_secrets: Arc<webhook::SecretCache>,
 }
+
+/// A catalog scan and when it was taken.
+type TimedCatalog = (std::time::Instant, Arc<Catalog>);
 
 /// How long a `/readyz` strict verdict is reused.
 const READY_SCAN_TTL: Duration = Duration::from_secs(5);
