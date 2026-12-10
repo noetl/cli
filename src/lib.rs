@@ -10482,7 +10482,9 @@ mod tests {
         assert_eq!(serve_task_db.as_deref(), Some(std::path::Path::new("t.db")));
         assert_eq!((serve_max_concurrent, serve_trust_proxy), (2, 1));
         for flag in ["--serve-webhooks", "--serve-strict", "--serve-no-agents"] {
-            let err = crate::Cli::try_parse_from(["noetl", "subscribe", "s.yaml", flag]).unwrap_err();
+            let err = crate::Cli::try_parse_from(["noetl", "subscribe", "s.yaml", flag])
+                .err()
+                .expect("needs --serve");
             assert!(err.to_string().contains("--serve"), "{flag}: {err}");
         }
         // The subscribe help is the subscribe text, and instance keeps its own.
