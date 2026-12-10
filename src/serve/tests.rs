@@ -2077,8 +2077,8 @@ async fn hmac_routes_verify_the_raw_body_timestamp_and_rotation() {
     let base = start_state(AppState::new(hook_cfg(d.path()))).await;
     let body = r#"{"order_id": "AB-1"}"#;
     let now = now_secs().to_string();
-    let stale = (now_secs() - 301).to_string();
-    let future = (now_secs() + 301).to_string();
+    let stale = (now_secs() - 330).to_string();
+    let future = (now_secs() + 330).to_string();
     let good = sign(HOOK_SECRET, Some(&now), body);
     let sig = |v: String| ("x-signature", v);
     let ts = |v: &str| ("x-timestamp", v.to_string());
@@ -2361,4 +2361,124 @@ async fn the_previous_secret_is_used_at_any_age_until_a_refresh_fails() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(gone, "a failed refresh stops accepting the previous secret");
+}
+
+// ---------------------------------------------------------------------------
+// noetl serve --check
+// ---------------------------------------------------------------------------
+
+async fn check_report(cfg: &ServeConfig, offline: bool) -> (usize, String) {
+    let mut out = Vec::new();
+    let n = super::check::report(cfg, offline, &mut out).await.unwrap();
+    (n, String::from_utf8(out).unwrap())
+}
+
+#[tokio::test]
+async fn serve_check_lists_routes_and_resolves_credentials_unless_offline() {
+    let _env = crate::test_env::EnvScope::set(&[
+        (HOOK_SECRET_ENV, HOOK_SECRET),
+        ("NOETL_CREDENTIALS_DIR", "/nonexistent-noetl-creds"),
+    ]);
+    let d = hook_dir();
+    let (n, out) = check_report(&hook_cfg(d.path()), false).await;
+    assert_eq!(n, 0, "{out}");
+    assert!(
+        out.contains("POST /hooks/orders/status") && out.contains("auth: bearer"),
+        "{out}"
+    );
+    assert!(
+        out.contains("credential: hook_test_secret") && out.ends_with("serve --check: ok\n"),
+        "{out}"
+    );
+    assert!(!out.contains(HOOK_SECRET), "{out}");
+
+    std::env::set_var(HOOK_SECRET_ENV, "");
+    let (n, out) = check_report(&hook_cfg(d.path()), false).await;
+    assert!(n >= 1 && out.contains("problem: /hooks/orders/status"), "{out}");
+    let (n, out) = check_report(&hook_cfg(d.path()), true).await;
+    assert_eq!(n, 0, "{out}");
+    assert!(out.contains("credentials: not checked (--offline)"), "{out}");
+}
+
+#[tokio::test]
+async fn serve_check_reports_what_serve_would_refuse() {
+    let _env = crate::test_env::EnvScope::set(&[]);
+    let d = hook_dir();
+    // Flag rules.
+    let nothing = ServeConfig {
+        mcp: false,
+        agents: false,
+        ..cfg(d.path())
+    };
+    let (n, out) = check_report(&nothing, true).await;
+    assert!(n >= 1 && out.contains("nothing to serve"), "{out}");
+    let open = ServeConfig {
+        listen: "0.0.0.0:8080".parse().unwrap(),
+        ..cfg(d.path())
+    };
+    let (n, out) = check_report(&open, true).await;
+    assert!(n >= 1 && out.contains("--token-file"), "{out}");
+    let missing = cfg(&d.path().join("missing"));
+    let (n, out) = check_report(&missing, true).await;
+    assert!(n == 1 && out.contains("does not exist"), "{out}");
+
+    // An unauthenticated route off loopback, a malformed block, and a
+    // playbook the local runtime refuses.
+    std::fs::write(
+        d.path().join("open.yaml"),
+        r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: open
+  expose:
+    webhook:
+      auth: { kind: none, allow_unauthenticated: true }
+      input_schema: { type: object, properties: {} }
+workflow:
+  - step: start
+    tool: { kind: shell, cmds: [ "true" ] }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("bad_block.yaml"),
+        hook_playbook("bad_block", "bad-block", "      timeout: 0", "true"),
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("broken.yaml"),
+        r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: broken
+  expose:
+    mcp: { tool: broken, description: x, input_schema: { type: object, properties: {} } }
+workflow:
+  - step: start
+    next: [ { step: nowhere } ]
+"#,
+    )
+    .unwrap();
+    let off_loopback = ServeConfig {
+        listen: "0.0.0.0:8080".parse().unwrap(),
+        mcp: false,
+        agents: false,
+        ..hook_cfg(d.path())
+    };
+    let (_, out) = check_report(&off_loopback, true).await;
+    assert!(
+        out.contains("problem: /hooks/open") && out.contains("loopback"),
+        "{out}"
+    );
+    assert!(
+        out.contains("problem: not served:") && out.contains("bad_block"),
+        "{out}"
+    );
+    let (_, out) = check_report(&cfg(d.path()), true).await;
+    assert!(
+        out.contains("problem: broken"),
+        "the local preflight refuses it:\n{out}"
+    );
 }

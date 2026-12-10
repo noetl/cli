@@ -365,6 +365,19 @@ enum Commands {
         #[arg(long)]
         allow_unauthenticated_webhooks: bool,
 
+        /// Do not serve: check what would be served with these flags (flag
+        /// rules, exposed playbooks, the local-runtime preflight of each,
+        /// routes and auth, route credentials), print a report and exit
+        /// non-zero on any problem (every problem counts, as under --strict)
+        #[arg(long)]
+        check: bool,
+
+        /// With --check: do not resolve route credentials (for an image
+        /// build without access to the deploy-time environment or Secret
+        /// Manager)
+        #[arg(long, requires = "check")]
+        offline: bool,
+
         /// Bearer token file required on /mcp and /api/agents (not on /healthz,
         /// /readyz or webhook routes, which have their own auth)
         #[arg(long, value_name = "FILE")]
@@ -3169,6 +3182,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
             no_rescan,
             webhooks,
             allow_unauthenticated_webhooks,
+            check,
+            offline,
             token_file,
             callback_origins,
             no_mcp,
@@ -3202,19 +3217,23 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 webhooks,
                 allow_unauthenticated_webhooks,
             };
-            // The handlers are installed here, before startup (scan, bind, task-db
-            // resume), so a SIGTERM that early still drains instead of killing.
-            let served = serve::serve(cfg, signals::shutdown_signal()).await;
-            // Name PORT only where the address matters (bind, the token rule),
-            // not on every startup failure.
-            served.map_err(|e| {
-                let msg = format!("{e:#}");
-                if from_port_env && (msg.starts_with("bind ") || msg.contains("refusing to listen")) {
-                    e.context("the listen address came from the PORT environment variable")
-                } else {
-                    e
-                }
-            })?;
+            if check {
+                serve::check::run(&cfg, offline).await?;
+            } else {
+                // The handlers are installed here, before startup (scan, bind, task-db
+                // resume), so a SIGTERM that early still drains instead of killing.
+                let served = serve::serve(cfg, signals::shutdown_signal()).await;
+                // Name PORT only where the address matters (bind, the token rule),
+                // not on every startup failure.
+                served.map_err(|e| {
+                    let msg = format!("{e:#}");
+                    if from_port_env && (msg.starts_with("bind ") || msg.contains("refusing to listen")) {
+                        e.context("the listen address came from the PORT environment variable")
+                    } else {
+                        e
+                    }
+                })?;
+            }
         }
         Some(Commands::RunLegacy {
             reference,

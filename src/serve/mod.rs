@@ -223,6 +223,7 @@ impl std::fmt::Debug for ServeConfig {
     }
 }
 
+pub mod check;
 pub mod schema;
 pub mod store;
 pub mod webhook;

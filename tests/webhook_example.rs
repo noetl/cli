@@ -31,13 +31,17 @@ fn the_examples_load_as_webhook_routes() {
         .filter_map(|p| p.webhook.as_ref().map(|w| w.route.clone()))
         .collect();
     routes.sort();
-    assert_eq!(routes, ["orders/events", "orders/status", "records/lookup"]);
+    assert_eq!(
+        routes,
+        ["orders/events", "orders/record", "orders/status", "records/lookup"]
+    );
 }
 
 #[test]
 fn the_examples_validate() {
     for name in [
         "order_events_hmac.yaml",
+        "order_event_postgres.yaml",
         "order_status.yaml",
         "record_lookup_postgres.yaml",
     ] {
@@ -53,6 +57,58 @@ fn the_examples_validate() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn serve_check_passes_on_the_examples_offline() {
+    let out = Command::new(env!("CARGO_BIN_EXE_noetl"))
+        .args([
+            "serve",
+            "--check",
+            "--offline",
+            "--webhooks",
+            "--no-mcp",
+            "--no-agents",
+            "--playbooks",
+        ])
+        .arg(examples())
+        .env_remove("PORT")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("POST /hooks/orders/events") && stdout.contains("serve --check: ok"),
+        "{stdout}"
+    );
+    // Online, without the credentials: a problem per route, exit code 1.
+    let out = Command::new(env!("CARGO_BIN_EXE_noetl"))
+        .args([
+            "serve",
+            "--check",
+            "--webhooks",
+            "--no-mcp",
+            "--no-agents",
+            "--playbooks",
+        ])
+        .arg(examples())
+        .env_remove("PORT")
+        .env_remove("NOETL_CREDENTIAL_ORDER_STATUS_HOOK")
+        .env("NOETL_CREDENTIALS_DIR", "/nonexistent-noetl-creds")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("problem: /hooks/orders/status"));
+    // --offline needs --check.
+    let out = Command::new(env!("CARGO_BIN_EXE_noetl"))
+        .args(["serve", "--offline"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
