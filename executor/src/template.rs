@@ -137,8 +137,7 @@ const RESULT_PATTERN: &str =
 
 /// The token regex for [`render_template`] and friends: filter or plain
 /// tokens.  Compiled once per process; building it on every render was the
-/// largest CPU cost of a local run (about 40 µs a call, more than half of a
-/// run without I/O).
+/// largest CPU cost of a local run without I/O.
 static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!("{FILTER_PATTERN}|{PLAIN_PATTERN}")).expect("template token pattern compiles")
 });
@@ -392,6 +391,7 @@ pub fn rhai_to_json_string(value: &Dynamic) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     /// The cached regexes are the same patterns the renderer used to build
     /// per call: both compile, and only the result-aware one sees
     /// `{{ result.* }}`.
