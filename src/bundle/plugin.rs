@@ -285,7 +285,10 @@ pub fn resolve(r: &PluginRef) -> Result<Arc<Mounted>> {
     // been replaced on disk.
     let m = mount(&best.file, false)?;
     let running = Version::parse(&m.bundle.manifest.version).ok();
-    if m.bundle.manifest.name != r.name || !running.as_ref().is_some_and(|v| r.req.matches(v)) {
+    let chosen = running
+        .as_ref()
+        .is_some_and(|v| v.cmp_precedence(&best.version).is_eq());
+    if m.bundle.manifest.name != r.name || !chosen || !running.as_ref().is_some_and(|v| r.req.matches(v)) {
         bail!(
             "{} was chosen as {}@{} but the loaded bundle is {}@{} (was the file replaced after it was loaded? \
              restart to pick up the new file)",
@@ -367,12 +370,15 @@ async fn fetch(source: &str) -> Result<Vec<u8>> {
         }
         return Ok(out.stdout);
     }
-    let path = Path::new(source);
-    let meta = std::fs::metadata(path).with_context(|| format!("reading {source}"))?;
-    if meta.len() > MAX_BUNDLE_BYTES {
+    // Read through a cap: a pipe or device reports no length.
+    let f = std::fs::File::open(source).with_context(|| format!("reading {source}"))?;
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(f, MAX_BUNDLE_BYTES + 1), &mut out)
+        .with_context(|| format!("reading {source}"))?;
+    if out.len() as u64 > MAX_BUNDLE_BYTES {
         bail!("{source} is larger than a bundle may be ({MAX_BUNDLE_BYTES} bytes)");
     }
-    std::fs::read(path).with_context(|| format!("reading {source}"))
+    Ok(out)
 }
 
 /// `noetl plugin install`: verify the bundle, then file it in the plugin
@@ -384,7 +390,14 @@ pub async fn install(source: &str, force: bool, quiet: bool) -> Result<PathBuf> 
     check_name(&name).with_context(|| format!("{source}: cannot install"))?;
     let version = Version::parse(&b.manifest.version)
         .with_context(|| format!("{source}: bundle version `{}` is not semver", b.manifest.version))?;
-    let dir = home()?.join(&name).join(version.to_string());
+    let ndir = home()?.join(&name);
+    if std::fs::symlink_metadata(&ndir).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!(
+            "{} is a symlink; plugins are installed only into plain directories",
+            ndir.display()
+        );
+    }
+    let dir = ndir.join(version.to_string());
     let dest = dir.join(format!("{name}-{version}.noetl"));
     if dest.exists() {
         let same = std::fs::read(&dest).map(|d| d == bytes).unwrap_or(false);
@@ -417,8 +430,12 @@ pub async fn install(source: &str, force: bool, quiet: bool) -> Result<PathBuf> 
                 // No hard links on this filesystem (FAT, some network mounts).
                 Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
                     let mut d = std::fs::OpenOptions::new().write(true).create_new(true).open(&dest)?;
-                    std::io::Write::write_all(&mut d, &bytes)?;
-                    d.sync_all()?;
+                    let copied = std::io::Write::write_all(&mut d, &bytes).and_then(|()| d.sync_all());
+                    if let Err(e) = copied {
+                        // Never leave a partial bundle filed under its version.
+                        let _ = std::fs::remove_file(&dest);
+                        return Err(e);
+                    }
                     std::fs::remove_file(&tmp)
                 }
                 Err(e) => Err(e),
@@ -589,6 +606,7 @@ mod tests {
             "plugin://../x",
             "plugin://x@nope",
             "plugin://x#",
+            "plugin://x@",
         ] {
             assert!(parse(bad).unwrap().is_err(), "{bad}");
         }
