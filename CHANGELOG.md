@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.6.2](https://github.com/noetl/cli/compare/v9.6.1...v9.6.2) (2026-12-10)
+
+### Bug Fixes
+
+* **serve:** handle SIGTERM, scrub tracing output and cap the shutdown drain ([#151](https://github.com/noetl/cli/issues/151)) ([8923a6d](https://github.com/noetl/cli/commit/8923a6dcf9f2efc91d5e20efaa2f23e5a0727b35))
+
 ## [9.6.1](https://github.com/noetl/cli/compare/v9.6.0...v9.6.1) (2026-12-10)
 
 ### Bug Fixes
