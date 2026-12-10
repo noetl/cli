@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.16.0](https://github.com/noetl/cli/compare/v9.15.4...v9.16.0) (2026-12-10)
+
+### Features
+
+* **run:** --profile shows where a local run spends its time ([#166](https://github.com/noetl/cli/issues/166)) ([5369af5](https://github.com/noetl/cli/commit/5369af51205a3843a0230218ebccf9fbf675469a))
+
 ## [9.15.4](https://github.com/noetl/cli/compare/v9.15.3...v9.15.4) (2026-12-10)
 
 ### Performance Improvements
