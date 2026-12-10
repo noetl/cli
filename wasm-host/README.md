@@ -1,0 +1,71 @@
+# noetl-wasm-host
+
+This crate is the wasmtime host for NoETL plug-in modules. It was moved out of
+noetl-worker (`src/plugin.rs`, worker da6f0d0) so that the CLI's local runtime
+and the worker share one host and one wasmtime pin (27).
+
+It provides:
+
+- `WasmPluginHost`: compiles modules, caches them by `(path, version, digest)`,
+  evicts other versions (hot reload), and offers `invoke`,
+  `invoke_bytes[_with][_entry]` and `ensure_loaded[_by_ref]`.
+- `PluginLimits`: fuel, a wall-clock deadline and a linear-memory cap, set by
+  `NOETL_WASM_FUEL`, `NOETL_WASM_TIMEOUT_MS` and `NOETL_WASM_MAX_MEMORY_MB`.
+- Capabilities: a module may import only `noetl.emit`, `noetl.event_publish`,
+  `noetl.result_put` and `noetl.object_put`. `NullCapabilities` denies all
+  of them, and `BufferingCapabilities` records them as `CapIntent`s.
+- `PluginSource` and `MapPluginSource`.
+- `HostObserver` and `set_observer`: hooks for metrics (`plugin_load`,
+  `limit_trip`) and for scrubbing error text in logs. By default they do
+  nothing.
+
+These stay in the worker: `HttpPluginSource`, `WasmDispatcher`,
+`apply_intents` and the TTL resolver, because they depend on the control
+plane.
+
+## Worker migration (not done here)
+
+1. Depend on `noetl-wasm-host = "0.1"`, using a path or git source until it
+   is published. Drop the direct `wasmtime` dependency, so that
+   `wasm-plugin = ["dep:noetl-wasm-host"]`.
+2. Replace the host half of `src/plugin.rs` with
+   `pub use noetl_wasm_host::*;`. Keep `HttpPluginSource`, `WasmDispatcher`,
+   `apply_intents`, `flush_unlocked` and `resolve_ttl`.
+   - The dispatcher reads the host's private `cache` field, so change
+     those calls:
+     - `is_warm`: `self.host.cache.keys().any(..)` becomes
+       `self.host.is_loaded_any(path, version)`.
+     - `resolve_key`: `self.host.cache.contains_key(key)` becomes
+       `self.host.is_loaded(key)`.
+3. At boot, install an observer with `noetl_wasm_host::set_observer(...)`.
+   It should map:
+   - `plugin_load(phase, secs)` to `metrics::record_plugin_load`;
+   - `limit_trip(limit)` to `metrics::record_plugin_limit_trip`;
+   - `scrub(msg)` to `scrub::scrub_urls_in_text`, the `&str` scrubber.
+
+   The host reports `"compile"` and `"fetch"` load timings (the fetch timing
+   is taken around `PluginSource::resolve`) and every guardrail trip.
+4. Delete the worker's copies of the tests that moved here:
+   - the host unit tests in `plugin.rs`, including hot reload, capabilities
+     and the reference materializer;
+   - every case in `tests/wasm_guardrails.rs` except
+     `the_dispatch_path_surfaces_the_trip_as_an_error`.
+
+   Keep the worker-side tests:
+   - `the_dispatch_path_surfaces_the_trip_as_an_error`;
+   - `http_source_*`, `dispatcher_*` and `warm_*`;
+   - `run_by_ref_reports_a_missing_module`;
+   - `resolve_key_reuses_within_ttl_and_re_resolves_after`;
+   - `result_payload_passthrough_json_or_wraps_binary`;
+   - `apply_intents_flushes_to_the_control_plane`;
+   - `invoke_bytes_echo_preserves_an_arrow_ipc_buffer`, which needs
+     noetl-tools.
+
+## Publishing
+
+Nothing published depends on this crate yet. When `noetl` starts depending
+on it (plan item 2.2):
+
+- the dependency needs `version = "0.1.0"` next to `path`;
+- `release.yml` needs a `cargo publish -p noetl-wasm-host` step, with the
+  usual already-published check, before the root crate is published.
