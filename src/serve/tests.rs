@@ -1006,6 +1006,15 @@ async fn start_draining(tool: &str, mode: &str, seconds: u32, grace: Duration) -
     )
 }
 
+/// Wait until a playbook holds a run slot (the request reached the server).
+async fn wait_until_running(state: &AppState) {
+    let started = std::time::Instant::now();
+    while state.slots.available_permits() == state.cfg.max_concurrent {
+        assert!(started.elapsed() < Duration::from_secs(10), "no run started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A request in flight when the signal arrives is answered; `serve` returns
 /// once it is, well before the cap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1014,7 +1023,7 @@ async fn shutdown_lets_an_in_flight_request_finish() {
     let (s, _d) = start_draining("nap", "sync", 1, Duration::from_secs(20)).await;
     let base = s.base.clone();
     let call = tokio::spawn(async move { rpc(&base, "tools/call", json!({"name": "nap", "arguments": {}})).await });
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    wait_until_running(&s.state).await;
     let signalled = std::time::Instant::now();
     s.stop.send(()).unwrap();
 
@@ -1047,7 +1056,7 @@ async fn shutdown_is_capped_when_a_request_outlives_the_grace() {
             .send()
             .await
     });
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    wait_until_running(&s.state).await;
     let signalled = std::time::Instant::now();
     s.stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(2), s.server)
@@ -1074,7 +1083,7 @@ async fn shutdown_waits_for_a_running_task() {
         .as_str()
         .unwrap()
         .to_string();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_until_running(&s.state).await;
     s.stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), s.server)
         .await
@@ -1092,7 +1101,7 @@ async fn shutdown_is_capped_when_a_task_outlives_the_grace() {
     let (s, _d) = start_draining("bgstuck", "async", 3, Duration::from_millis(500)).await;
     let started = rpc(&s.base, "tools/call", json!({"name": "bgstuck", "arguments": {}})).await;
     assert!(started["result"]["structuredContent"]["execution_id"].is_string());
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_until_running(&s.state).await;
     let signalled = std::time::Instant::now();
     s.stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(2), s.server)
