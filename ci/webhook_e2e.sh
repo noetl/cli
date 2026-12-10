@@ -101,6 +101,7 @@ echo "$out" | grep -q 'AB-1042' && echo "$out" | grep -q 'paid' && ok "answers w
 step "3 an update, read back"
 out=$(signed '{"order_id": "AB-1042", "status": "shipped"}')
 [ "$(status_of "$out")" = 200 ] && ok "200" || bad "update: $out"
+echo "$out" | grep -q 'shipped' && ok "answers with the updated row" || bad "update answer: $out"
 [ "$(psql "SELECT status FROM order_state WHERE order_id = 'AB-1042'")" = shipped ] && ok "Postgres has the update" || bad "update not written"
 [ "$(psql "SELECT count(*) FROM order_state")" = 1 ] && ok "one row (upsert)" || bad "duplicate rows"
 

@@ -14,7 +14,10 @@
 #   CREATE TABLE order_state (order_id text PRIMARY KEY, status text NOT NULL,
 #                             updated_at timestamptz NOT NULL DEFAULT now());
 # Values are bound as query parameters, never spliced into the SQL text. The
-# upsert makes a replayed delivery harmless (same row, same answer).
+# upsert makes an immediate retry harmless (same row, same answer); it does not
+# order events, so a stale replay (`paid` after `shipped`) wins. Add an event
+# sequence column and a guarded update if deliveries can arrive out of order.
+# Needs noetl-tools >= 6.2.2 (noetl >= 9.10.1) for INSERT ... RETURNING rows.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
