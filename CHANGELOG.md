@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.9.0](https://github.com/noetl/cli/compare/v9.8.0...v9.9.0) (2026-12-10)
+
+### Features
+
+* **serve:** HMAC webhook auth with replay window and secret rotation ([#154](https://github.com/noetl/cli/issues/154)) ([836c826](https://github.com/noetl/cli/commit/836c82644104646ff19f7b0dec5dc91e5a437167))
+
 ## [9.8.0](https://github.com/noetl/cli/compare/v9.7.0...v9.8.0) (2026-12-10)
 
 ### Features
