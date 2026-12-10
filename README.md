@@ -1013,6 +1013,18 @@ metadata:
   `0.0.0.0:$PORT` and needs no `--token-file` (only the webhook routes are
   served; without one, `GET /hooks/tasks/<id>` answers `403` there). `--strict` refuses to start when a playbook cannot be served or a
   route credential does not resolve; `/readyz` reports readiness.
+- **With a subscription**: `noetl subscribe orders.yaml --serve
+  127.0.0.1:8765 --serve-webhooks --serve-task-db ./tasks.db` runs the
+  subscription and serves the playbooks (`--serve-playbooks`, default the
+  spec's directory) in one daemon. The `noetl serve` options are there
+  with a `serve-` prefix: `--serve-webhooks`, `--serve-strict`,
+  `--serve-task-db`, `--serve-max-concurrent` (served runs only;
+  subscription dispatches are not counted), `--serve-trust-proxy`,
+  `--serve-no-mcp`, `--serve-no-agents`, `--serve-token-file`. One
+  shutdown signal stops both. A server that stops on its own (it cannot
+  bind, `--serve-strict` refuses a playbook) stops the subscription too and
+  the command exits non-zero; messages may already have been dispatched by
+  then.
 
 ### Running the NoETL Server and Worker
 

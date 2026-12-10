@@ -878,3 +878,53 @@ async fn the_subscribe_credential_is_registered_for_the_command_lifetime() {
     drop(rt);
     assert_eq!(noetl_executor::secret_scrubber::scrub_str(PASSWORD), PASSWORD);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_cannot_start_stops_the_subscription_and_fails_the_command() {
+    let d = tempfile::tempdir().unwrap();
+    let spec = d.path().join("tick.yaml");
+    std::fs::write(
+        &spec,
+        "apiVersion: noetl.io/v2\nkind: Subscription\nmetadata: { name: tick }\nspec:\n  source: timer\n  every: 60s\n  immediate: false\n  dispatch: { playbook: ./p.yaml }\n",
+    )
+    .unwrap();
+    let serve = crate::serve::ServeConfig {
+        playbooks: d.path().join("missing"),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        mcp: true,
+        agents: true,
+        token: None,
+        callback_origins: vec![],
+        max_concurrent: 4,
+        verbose: false,
+        task_db: None,
+        shutdown_grace: std::time::Duration::from_secs(1),
+        strict: true,
+        rescan: true,
+        webhooks: true,
+        allow_unauthenticated_webhooks: false,
+        trust_proxy: 0,
+    };
+    let args = super::SubscribeArgs {
+        reference: spec.display().to_string(),
+        dispatch: "local".into(),
+        server_url: None,
+        events: Some(d.path().join("events.jsonl")),
+        spool_dir: None,
+        playbook_dir: None,
+        credential: None,
+        max_messages: 0,
+        once: false,
+        verbose: false,
+        serve: Some(serve),
+    };
+    let err = tokio::time::timeout(std::time::Duration::from_secs(20), super::run(args))
+        .await
+        .expect("the daemon must stop when its server does")
+        .expect_err("and the command must fail");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("serve stopped with an error") && msg.contains("does not exist"),
+        "{msg}"
+    );
+}

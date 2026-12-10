@@ -235,6 +235,16 @@ enum Commands {
     /// Deprecated alias for `run` (still works; will be removed in a future major).
     #[command(hide = true)]
     Exec(RunArgs),
+    /// NoETL instance identity, registration, discovery and task handoff
+    ///
+    /// Give this NoETL an ML-DSA-87 identity, register it with a control plane
+    /// (outbound, heartbeating), find peers by capability, hand them playbook runs, and
+    /// take runs from them by pulling an inbox. Needs a server with
+    /// NOETL_INSTANCE_REGISTRY=true.
+    Instance {
+        #[command(subcommand)]
+        command: instance::InstanceCommand,
+    },
     /// Run a kind:Subscription listener standalone in local mode (no k8s, no server)
     ///
     /// Holds the subscription's source (NATS / Pub/Sub / Kafka) open
@@ -250,17 +260,8 @@ enum Commands {
     ///     noetl subscribe orders.yaml --events ./trail.jsonl --once
     ///     noetl subscribe iot.yaml --max-messages 6 --spool-dir /tmp/spool
     ///     noetl subscribe orders.yaml --dispatch server --server-url http://localhost:8082
+    ///     noetl subscribe orders.yaml --serve 127.0.0.1:8765 --serve-webhooks --serve-task-db ./tasks.db
     #[command(verbatim_doc_comment)]
-    /// NoETL instance identity, registration, discovery and task handoff
-    ///
-    /// Give this NoETL an ML-DSA-87 identity, register it with a control plane
-    /// (outbound, heartbeating), find peers by capability, hand them playbook runs, and
-    /// take runs from them by pulling an inbox. Needs a server with
-    /// NOETL_INSTANCE_REGISTRY=true.
-    Instance {
-        #[command(subcommand)]
-        command: instance::InstanceCommand,
-    },
     Subscribe {
         /// Path to a kind:Subscription YAML spec
         #[arg(value_name = "SPEC")]
@@ -302,10 +303,13 @@ enum Commands {
         #[arg(short, long)]
         verbose: bool,
 
-        /// Also serve the playbooks under --serve-playbooks as an MCP server
-        /// (POST /mcp) and as agents (/api/agents/*) on this address, for as
-        /// long as the daemon runs (same surface as `noetl serve`; on shutdown
-        /// it drains for up to 8 s)
+        /// Also serve the playbooks under --serve-playbooks on this address,
+        /// for as long as the daemon runs: as an MCP server (POST /mcp) and as
+        /// agents (/api/agents/*), and with --serve-webhooks their webhook
+        /// routes (same surface as `noetl serve`). One shutdown signal stops
+        /// both; the server drains for up to 8 s. If the server stops with an
+        /// error (it cannot bind, or --serve-strict refuses a playbook), the
+        /// subscription is stopped too and the command fails
         #[arg(long, value_name = "ADDR")]
         serve: Option<std::net::SocketAddr>,
 
@@ -320,6 +324,40 @@ enum Commands {
         /// Allowed agent callback origin, scheme://host[:port] (repeatable)
         #[arg(long = "callback-origin", value_name = "ORIGIN")]
         callback_origins: Vec<String>,
+
+        /// Served playbooks run at once (`noetl serve --max-concurrent`); more
+        /// are refused with 503. Subscription dispatches are not counted
+        #[arg(long, value_name = "N", default_value_t = 4, requires = "serve")]
+        serve_max_concurrent: usize,
+
+        /// Keep served agent and webhook tasks in this SQLite file
+        /// (`noetl serve --task-db`)
+        #[arg(long, value_name = "FILE", requires = "serve")]
+        serve_task_db: Option<PathBuf>,
+
+        /// Also serve POST /hooks/<path> for playbooks with expose.webhook
+        /// (`noetl serve --webhooks`)
+        #[arg(long, requires = "serve")]
+        serve_webhooks: bool,
+
+        /// Refuse to start the server, and so the daemon, when a served
+        /// playbook declares expose but cannot be served or a webhook route
+        /// credential does not resolve (`noetl serve --strict`)
+        #[arg(long, requires = "serve")]
+        serve_strict: bool,
+
+        /// Proxies in front of the server that append to X-Forwarded-For
+        /// (`noetl serve --trust-proxy`) [0..=10]
+        #[arg(long, value_name = "N", default_value_t = 0, requires = "serve", value_parser = clap::value_parser!(u64).range(0..=serve::limits::MAX_TRUSTED_PROXIES))]
+        serve_trust_proxy: u64,
+
+        /// Do not serve /mcp (`noetl serve --no-mcp`)
+        #[arg(long, requires = "serve")]
+        serve_no_mcp: bool,
+
+        /// Do not serve /api/agents/* (`noetl serve --no-agents`)
+        #[arg(long, requires = "serve")]
+        serve_no_agents: bool,
     },
     /// Serve playbooks that opt in with metadata.expose as an MCP server
     /// (POST /mcp), as agents with callbacks (/api/agents/*) and, with
@@ -3126,6 +3164,13 @@ async fn dispatch(cli: Cli) -> Result<()> {
             serve_playbooks,
             serve_token_file,
             callback_origins,
+            serve_max_concurrent,
+            serve_task_db,
+            serve_webhooks,
+            serve_strict,
+            serve_trust_proxy,
+            serve_no_mcp,
+            serve_no_agents,
         }) => {
             let serve = match serve {
                 None => None,
@@ -3144,19 +3189,19 @@ async fn dispatch(cli: Cli) -> Result<()> {
                         })
                         .unwrap_or_else(|| PathBuf::from(".")),
                     listen,
-                    mcp: true,
-                    agents: true,
+                    mcp: !serve_no_mcp,
+                    agents: !serve_no_agents,
                     token: serve_token_file.as_deref().map(serve::read_token_file).transpose()?,
                     callback_origins,
-                    max_concurrent: 4,
+                    max_concurrent: serve_max_concurrent,
                     verbose,
-                    task_db: None,
+                    task_db: serve_task_db,
                     shutdown_grace: std::time::Duration::from_secs(serve::DEFAULT_SHUTDOWN_GRACE_SECS),
-                    strict: false,
+                    strict: serve_strict,
                     rescan: true,
-                    webhooks: false,
+                    webhooks: serve_webhooks,
                     allow_unauthenticated_webhooks: false,
-                    trust_proxy: 0,
+                    trust_proxy: serve_trust_proxy as usize,
                 }),
             };
             // Default the server URL (for --dispatch server) to the resolved
@@ -10399,6 +10444,64 @@ mod tests {
     fn assert_dir_empty(dir: &std::path::Path) {
         let entries: Vec<_> = std::fs::read_dir(dir).unwrap().collect();
         assert!(entries.is_empty(), "nothing may be written under {dir:?}: {entries:?}");
+    }
+
+    #[test]
+    fn subscribe_serve_flags_reach_the_server_and_need_serve() {
+        use clap::Parser;
+        let cli = parse_cli(&[
+            "noetl",
+            "subscribe",
+            "s.yaml",
+            "--serve",
+            "127.0.0.1:8765",
+            "--serve-webhooks",
+            "--serve-strict",
+            "--serve-task-db",
+            "t.db",
+            "--serve-max-concurrent",
+            "2",
+            "--serve-trust-proxy",
+            "1",
+            "--serve-no-mcp",
+        ]);
+        let Some(crate::Commands::Subscribe {
+            serve_webhooks,
+            serve_strict,
+            serve_task_db,
+            serve_max_concurrent,
+            serve_trust_proxy,
+            serve_no_mcp,
+            serve_no_agents,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected the subscribe command");
+        };
+        assert!(serve_webhooks && serve_strict && serve_no_mcp && !serve_no_agents);
+        assert_eq!(serve_task_db.as_deref(), Some(std::path::Path::new("t.db")));
+        assert_eq!((serve_max_concurrent, serve_trust_proxy), (2, 1));
+        for flag in ["--serve-webhooks", "--serve-strict", "--serve-no-agents"] {
+            let err = crate::Cli::try_parse_from(["noetl", "subscribe", "s.yaml", flag]).unwrap_err();
+            assert!(err.to_string().contains("--serve"), "{flag}: {err}");
+        }
+        // The subscribe help is the subscribe text, and instance keeps its own.
+        let mut cmd = <crate::Cli as clap::CommandFactory>::command();
+        let sub = cmd
+            .find_subcommand_mut("subscribe")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(sub.contains("kind:Subscription listener"), "{sub}");
+        let inst = cmd
+            .find_subcommand_mut("instance")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(
+            inst.contains("ML-DSA-87") && !inst.contains("kind:Subscription"),
+            "{inst}"
+        );
     }
 
     #[test]

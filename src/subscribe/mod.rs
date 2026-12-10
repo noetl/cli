@@ -177,33 +177,48 @@ pub async fn run(args: SubscribeArgs) -> Result<()> {
     // agent listener runs for the daemon's lifetime and stops with it.
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let stop_tx = Arc::new(stop_tx);
+    // A server that stops on its own (it cannot bind, `--serve-strict`
+    // refuses a playbook, an error) stops the subscription too.
+    let server_done = Arc::new(tokio::sync::Notify::new());
     let server = match args.serve.clone() {
         None => None,
         Some(cfg) => {
             let mut rx = stop_rx.clone();
-            Some(tokio::spawn(crate::serve::serve(cfg, async move {
-                let _ = rx.changed().await;
-            })))
+            let done = server_done.clone();
+            Some(tokio::spawn(async move {
+                let r = crate::serve::serve(cfg, async move {
+                    let _ = rx.changed().await;
+                })
+                .await;
+                done.notify_one();
+                r
+            }))
         }
     };
     let rt = LocalRuntime::new(parsed, sink, dispatcher, ids, credential, stop);
     let summary = rt
         .run({
             let stop_tx = stop_tx.clone();
+            let served = server.is_some();
             async move {
-                signalled.await;
+                tokio::select! {
+                    _ = signalled => {}
+                    _ = server_done.notified(), if served => {
+                        eprintln!("the server stopped: stopping the subscription");
+                    }
+                }
                 let _ = stop_tx.send(true);
             }
         })
         .await;
     let _ = stop_tx.send(true);
-    if let Some(h) = server {
-        match h.await {
-            Ok(Err(e)) => eprintln!("serve stopped with an error: {e:#}"),
-            Err(e) => eprintln!("serve task failed: {e}"),
-            Ok(Ok(())) => {}
-        }
-    }
+    let served = match server {
+        None => Ok(()),
+        Some(h) => match h.await {
+            Ok(r) => r.context("serve stopped with an error"),
+            Err(e) => Err(anyhow::anyhow!("serve task failed: {e}")),
+        },
+    };
     let summary = summary?;
 
     eprintln!(
@@ -216,7 +231,7 @@ pub async fn run(args: SubscribeArgs) -> Result<()> {
         summary.pending_spooled,
     );
     eprintln!("  event-sourced trail: {}", events_path.display());
-    Ok(())
+    served
 }
 
 fn slug(s: &str) -> String {
