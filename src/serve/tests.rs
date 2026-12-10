@@ -1493,6 +1493,16 @@ async fn a_webhook_runs_with_a_typed_defanged_body_and_answers_with_the_result_s
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    // The scheme is case-insensitive.
+    let r = reqwest::Client::new()
+        .post(format!("{base}/hooks/orders/status"))
+        .header("authorization", format!("bearer  {HOOK_SECRET}"))
+        .header("content-type", "application/json")
+        .body(ORDER)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -1660,6 +1670,8 @@ async fn a_timed_out_webhook_answers_504_and_keeps_its_slot_until_the_run_ends()
     let (status, reply) = post_hook(&base, "slow", Some(HOOK_SECRET), "application/json", "{}").await;
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{reply}");
     assert_eq!(reply["error"], "timed_out");
+    // The abandoned run still counts for the shutdown drain.
+    assert_eq!(state.inflight.running(), 1);
     // The abandoned run still holds the only slot.
     let (status, _) = post_hook(&base, "orders/status", Some(HOOK_SECRET), "application/json", ORDER).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -1695,13 +1707,28 @@ workflow:
     .unwrap();
     let cat = scan(d.path());
     let (_, w) = cat.webhook("open").expect("route defaults to metadata name/path");
-    assert!(webhook::allowed_on(w, true));
-    assert!(!webhook::allowed_on(w, false));
-    assert_eq!(check_webhooks(&cat, false, false).await.unwrap(), 1);
-    let err = check_webhooks(&cat, false, true).await.unwrap_err().to_string();
-    assert!(err.contains("loopback"), "{err}");
+    let ex = |loopback, allow_unauthenticated| webhook::Exposure {
+        loopback,
+        allow_unauthenticated,
+    };
+    assert!(ex(true, true).allows(w));
+    assert!(!ex(true, false).allows(w), "the flag is needed even on loopback");
+    assert!(!ex(false, true).allows(w), "never off loopback");
+    assert_eq!(check_webhooks(&cat, &ex(false, true), false).await.unwrap(), 1);
+    let err = check_webhooks(&cat, &ex(true, false), true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--allow-unauthenticated-webhooks"), "{err}");
     let _env = crate::test_env::EnvScope::set(&[]);
     let base = start_state(AppState::new(hook_cfg(d.path()))).await;
+    let (status, _) = post_hook(&base, "open", None, "application/json", "{}").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "refused without the flag");
+    let base = start_state(AppState::new(ServeConfig {
+        allow_unauthenticated_webhooks: true,
+        ..hook_cfg(d.path())
+    }))
+    .await;
     let (status, reply) = post_hook(&base, "open", None, "application/json", "{}").await;
     assert_eq!(status, StatusCode::OK, "{reply}");
 }
@@ -1714,11 +1741,15 @@ async fn strict_refuses_a_route_whose_credential_does_not_resolve() {
     ]);
     let d = hook_dir();
     let cat = scan(d.path());
+    let ex = webhook::Exposure {
+        loopback: true,
+        allow_unauthenticated: false,
+    };
     assert!(
-        check_webhooks(&cat, true, false).await.is_ok(),
+        check_webhooks(&cat, &ex, false).await.is_ok(),
         "only a warning without --strict"
     );
-    let err = check_webhooks(&cat, true, true).await.unwrap_err().to_string();
+    let err = check_webhooks(&cat, &ex, true).await.unwrap_err().to_string();
     assert!(
         err.contains("/hooks/orders/status") && err.contains("hook_test_secret"),
         "{err}"
@@ -1827,6 +1858,26 @@ fn webhook_declarations_are_checked_when_loaded() {
         (
             "{auth: {kind: bearer, credential: a}, input_schema: {}, max_body_bytes: 2000000}",
             "max_body_bytes` must be",
+        ),
+        (
+            "{auth: {kind: bearer, credential: a}, input_schema: {}, timeout: 0}",
+            "timeout` must be whole seconds",
+        ),
+        (
+            "{auth: {kind: bearer, credential: a}, input_schema: {}, timeout: '30'}",
+            "timeout` must be whole seconds",
+        ),
+        (
+            "{auth: {kind: bearer, credential: a}, input_schema: {}, path: 7}",
+            "path` must be a string",
+        ),
+        (
+            "{auth: {kind: bearer, credential: a}, input_schema: {additionalProperties: true}}",
+            "closed at the top level",
+        ),
+        (
+            "{auth: {kind: bearer, credential: a}, input_schema: {additionalProperties: {type: string}}}",
+            "closed at the top level",
         ),
     ] {
         let err = parse(w).unwrap_err();
