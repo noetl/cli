@@ -114,17 +114,34 @@ impl Dispatcher for LocalDispatcher {
     ) -> Result<DispatchResult> {
         let execution_id = self.ids.next();
         // `app.noetl#member`: a bundle member, run from memory.
-        let bundled = match crate::bundle::split_reference(playbook) {
-            Some((file, selector)) => {
-                // Runnable, not served: see `bundle::register`. Opening reads
-                // and hashes the whole file, so off the async workers.
-                let file = self.resolve_path(&file.to_string_lossy());
-                let m = tokio::task::spawn_blocking(move || crate::bundle::mount(&file, false))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("mounting bundle: {e}"))??;
-                Some(m.path_of(&m.select(selector.as_deref())?))
+        let plugin = match crate::bundle::plugin::parse(playbook) {
+            Some(r) => {
+                let r = r?;
+                // Resolving may read and verify bundles: off the async workers.
+                let path = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+                    let m = crate::bundle::plugin::resolve(&r)?;
+                    Ok(m.path_of(&m.select(r.selector.as_deref())?))
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("resolving plugin: {e}"))??;
+                Some(path)
             }
             None => None,
+        };
+        let bundled = match plugin {
+            Some(p) => Some(p),
+            None => match crate::bundle::split_reference(playbook) {
+                Some((file, selector)) => {
+                    // Runnable, not served: see `bundle::mount`. Opening reads
+                    // and hashes the whole file, so off the async workers.
+                    let file = self.resolve_path(&file.to_string_lossy());
+                    let m = tokio::task::spawn_blocking(move || crate::bundle::mount(&file, false))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("mounting bundle: {e}"))??;
+                    Some(m.path_of(&m.select(selector.as_deref())?))
+                }
+                None => None,
+            },
         };
         let path = bundled.clone().unwrap_or_else(|| self.resolve_path(playbook));
         if bundled.is_none() && !path.exists() {

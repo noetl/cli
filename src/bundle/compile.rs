@@ -182,6 +182,13 @@ pub fn compile(opts: &CompileOptions) -> Result<Compiled> {
                         path.display()
                     )
                 })?;
+                // A plugin is resolved where the bundle runs, not carried in it.
+                if rel.starts_with(super::plugin::SCHEME) {
+                    super::plugin::parse(rel)
+                        .expect("plugin scheme")
+                        .with_context(|| format!("{}: step `{label}`", path.display()))?;
+                    continue;
+                }
                 crate::playbook_runner::refuse_remote_reference(rel)
                     .with_context(|| format!("{}: step `{label}`", path.display()))?;
                 if is_templated(rel) {
