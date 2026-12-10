@@ -45,8 +45,10 @@
 # BIGINT).
 #
 # Result shapes (same as the worker's, at step level):
-#   SELECT / WITH -> {"columns": [...], "rows": [{...}], "row_count": N}
-#   anything else -> {"affected_rows": N}
+#   rows (SELECT, WITH, ... RETURNING, VALUES, SHOW)
+#                 -> {"columns": [...], "rows": [{...}], "row_count": N}
+#                    (... RETURNING / VALUES / SHOW also carry "affected_rows")
+#   no rows       -> {"affected_rows": N}
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:

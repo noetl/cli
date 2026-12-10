@@ -139,8 +139,8 @@ workflow:
     tool: {{ kind: noop }}
     next: [ {{ step: setup }} ]
   # Multi-statement command (no params): leading statements via batch_execute,
-  # the last one returns rows.  (noetl-tools picks rows vs affected_rows from
-  # the last statement's first word, so a comment must not start it.)
+  # the last one returns rows (noetl-tools asks the server whether the last
+  # statement returns rows).
   - step: setup
     tool:
       kind: postgres
@@ -157,6 +157,15 @@ workflow:
       auth: {ALIAS}
       command: "INSERT INTO {{{{ tbl }}}} (doc, note) VALUES ($1::text::jsonb, $2), ($1::text::jsonb, $2)"
       params: ["{{{{ payload }}}}", "{{{{ note }}}}"]
+    next: [ {{ step: returning }} ]
+  # UPDATE ... RETURNING returns its rows (noetl-tools >= 6.2.2), plus
+  # affected_rows; it changes nothing, so the counts below stay 2.
+  - step: returning
+    tool:
+      kind: postgres
+      auth: {ALIAS}
+      query: "UPDATE {{{{ tbl }}}} SET note = note WHERE id = (SELECT min(id) FROM {{{{ tbl }}}}) RETURNING note = $1 AS same"
+      params: ["{{{{ note }}}}"]
     next: [ {{ step: read }} ]
   - step: read
     tool:
@@ -189,6 +198,10 @@ workflow:
         serde_json::json!({"columns": ["state"], "rows": [{"state": "ready"}], "row_count": 1})
     );
     assert_eq!(json(&outcome, "insert"), serde_json::json!({"affected_rows": 2}));
+    assert_eq!(
+        json(&outcome, "returning"),
+        serde_json::json!({"columns": ["same"], "rows": [{"same": true}], "row_count": 1, "affected_rows": 1})
+    );
 
     let read = json(&outcome, "read");
     assert_eq!(read["columns"], serde_json::json!(["id", "doc", "note", "same"]));
