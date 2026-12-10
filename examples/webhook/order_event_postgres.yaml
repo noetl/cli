@@ -1,0 +1,52 @@
+# A signed webhook that writes to Postgres and answers with the stored row:
+# the read/write shape of a small service behind a webhook. The e2e test
+# (ci/webhook_e2e.sh) runs it in the `serve` image against a real Postgres.
+#
+#   export NOETL_CREDENTIAL_ORDER_EVENTS_DB_HOOK="$(openssl rand -hex 32)"
+#   export NOETL_CREDENTIAL_ORDERS_DB='{"host":"127.0.0.1","port":5432,"user":"app","password":"...","database":"orders"}'
+#   noetl serve --webhooks --playbooks examples/webhook
+#   body='{"order_id": "AB-1042", "status": "paid"}'; ts=$(date +%s)
+#   sig=$(printf '%s.%s' "$ts" "$body" | openssl dgst -sha256 -hmac "$NOETL_CREDENTIAL_ORDER_EVENTS_DB_HOOK" -r | cut -d' ' -f1)
+#   curl -sS http://127.0.0.1:8765/hooks/orders/record -H 'Content-Type: application/json' \
+#     -H "X-Signature: sha256=$sig" -H "X-Timestamp: $ts" -d "$body"
+#
+# Table:
+#   CREATE TABLE order_state (order_id text PRIMARY KEY, status text NOT NULL,
+#                             updated_at timestamptz NOT NULL DEFAULT now());
+# Values are bound as query parameters, never spliced into the SQL text. The
+# upsert makes a replayed delivery harmless (same row, same answer).
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: order_event_postgres
+  path: examples/webhook/order_event_postgres
+  expose:
+    webhook:
+      path: orders/record
+      auth:
+        kind: hmac
+        credential: order_events_db_hook
+        signature_header: x-signature
+        timestamp_header: x-timestamp
+      result_step: record
+      timeout: 15
+      max_body_bytes: 4096
+      input_schema:
+        type: object
+        required: [order_id, status]
+        properties:
+          order_id: { type: string, pattern: "^[A-Z]{2}-[0-9]{1,10}$" }
+          status: { enum: [received, paid, shipped, cancelled] }
+workflow:
+  - step: start
+    next: [ { step: record } ]
+  - step: record
+    tool:
+      kind: postgres
+      auth: orders_db
+      query: |
+        INSERT INTO order_state (order_id, status, updated_at)
+        VALUES ($1::text, $2::text, now())
+        ON CONFLICT (order_id) DO UPDATE SET status = EXCLUDED.status, updated_at = now()
+        RETURNING order_id, status
+      params: ["{{ workload.order_id }}", "{{ workload.status }}"]
