@@ -3011,3 +3011,288 @@ async fn a_restart_without_webhooks_does_not_rerun_webhook_tasks() {
     assert_eq!(view["status"], "failed", "{view}");
     assert!(view["error"].as_str().unwrap().contains("without --webhooks"), "{view}");
 }
+
+// ---------------------------------------------------------------------------
+// Idempotency keys (PR 8)
+// ---------------------------------------------------------------------------
+
+/// A hook that appends a line to `count` per run and answers the item.
+fn idem_hook(name: &str, route: &str, count: &Path, extra: &str) -> String {
+    format!(
+        r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: {name}
+  expose:
+    webhook:
+      path: {route}
+      auth: {{ kind: bearer, credential: hook_test_secret }}
+      input_schema:
+        type: object
+        properties:
+          item: {{ type: string }}
+          fail: {{ type: boolean }}
+          nap: {{ type: integer }}
+{extra}
+workload: {{ fail: false, nap: 0 }}
+workflow:
+  - step: start
+    tool:
+      kind: shell
+      cmds:
+        - "echo run >> {count}; sleep {{{{ workload.nap }}}}; if [ '{{{{ workload.fail }}}}' = 'True' ] || [ '{{{{ workload.fail }}}}' = 'true' ]; then exit 3; fi; echo '{{\"got\": \"{{{{ workload.item }}}}\"}}'"
+"#,
+        count = count.display()
+    )
+}
+
+struct IdemDir {
+    dir: tempfile::TempDir,
+}
+
+impl IdemDir {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let routes = [
+            (
+                "i/result",
+                "      persist: result\n      idempotency: { header: x-event-id }",
+            ),
+            ("i/none", "      idempotency: { header: X-Event-Id, ttl_secs: 60 }"),
+            (
+                "i/reject",
+                "      idempotency: { header: x-event-id, on_conflict: reject }",
+            ),
+            (
+                "i/async",
+                "      mode: async\n      idempotency: { header: x-event-id }",
+            ),
+        ];
+        for (route, extra) in routes {
+            let name = route.replace('/', "_");
+            let count = dir.path().join(format!("{name}.count"));
+            std::fs::write(
+                dir.path().join(format!("{name}.yaml")),
+                idem_hook(&name, route, &count, extra),
+            )
+            .unwrap();
+        }
+        IdemDir { dir }
+    }
+
+    fn runs(&self, route: &str) -> usize {
+        std::fs::read_to_string(self.dir.path().join(format!("{}.count", route.replace('/', "_"))))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+}
+
+async fn post_keyed(base: &str, route: &str, key: Option<&str>, body: &str) -> (StatusCode, Option<String>, Value) {
+    let mut req = reqwest::Client::new()
+        .post(format!("{base}/hooks/{route}"))
+        .bearer_auth(HOOK_SECRET)
+        .header("content-type", "application/json")
+        .body(body.to_string());
+    if let Some(k) = key {
+        req = req.header("x-event-id", k);
+    }
+    let r = req.send().await.unwrap();
+    let status = r.status();
+    let replayed = r
+        .headers()
+        .get("idempotent-replayed")
+        .map(|v| v.to_str().unwrap().to_string());
+    (status, replayed, r.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repeated_key_replays_the_first_answer_and_a_different_body_is_refused() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
+    let d = IdemDir::new();
+    let base = start_state(AppState::new(hook_cfg(d.dir.path()))).await;
+    let b = json!({"item": "one"}).to_string();
+    let (s, rep, v) = post_keyed(&base, "i/result", Some("evt-1"), &b).await;
+    assert_eq!((s, rep, v.clone()), (StatusCode::OK, None, json!({"got": "one"})));
+    let (s, rep, v2) = post_keyed(&base, "i/result", Some("evt-1"), &b).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(rep.as_deref(), Some("true"));
+    assert_eq!(v2, v, "the result is replayed (persist: result)");
+    assert_eq!(d.runs("i/result"), 1);
+    // Same key, other body.
+    let (s, _, _) = post_keyed(&base, "i/result", Some("evt-1"), &json!({"item": "two"}).to_string()).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    // Another key, and no key at all, run.
+    assert_eq!(post_keyed(&base, "i/result", Some("evt-2"), &b).await.0, StatusCode::OK);
+    assert_eq!(post_keyed(&base, "i/result", None, &b).await.0, StatusCode::OK);
+    assert_eq!(post_keyed(&base, "i/result", None, &b).await.0, StatusCode::OK);
+    assert_eq!(d.runs("i/result"), 4);
+    // A malformed key.
+    assert_eq!(
+        post_keyed(&base, "i/result", Some("has space"), &b).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    // persist: none replays without the result.
+    let (s, _, _) = post_keyed(&base, "i/none", Some("evt-1"), &b).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, rep, v) = post_keyed(&base, "i/none", Some("evt-1"), &b).await;
+    assert_eq!((s, rep.as_deref()), (StatusCode::OK, Some("true")));
+    assert_eq!(v["status"], "completed", "{v}");
+    assert!(v.get("got").is_none(), "{v}");
+    assert_eq!(d.runs("i/none"), 1);
+    // reject: 409.
+    assert_eq!(post_keyed(&base, "i/reject", Some("evt-1"), &b).await.0, StatusCode::OK);
+    let (s, _, v) = post_keyed(&base, "i/reject", Some("evt-1"), &b).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(v["error"], "duplicate");
+    // async: the same 202.
+    let (s, _, first) = post_keyed(&base, "i/async", Some("evt-1"), &b).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let (s, rep, again) = post_keyed(&base, "i/async", Some("evt-1"), &b).await;
+    assert_eq!((s, rep.as_deref()), (StatusCode::ACCEPTED, Some("true")));
+    assert_eq!(again["task_id"], first["task_id"]);
+    poll_hook_task(&base, first["task_id"].as_str().unwrap(), None).await;
+    assert_eq!(d.runs("i/async"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_is_in_progress_while_running_and_released_when_the_run_fails() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
+    let d = IdemDir::new();
+    let base = start_state(AppState::new(hook_cfg(d.dir.path()))).await;
+    let slow = json!({"item": "s", "nap": 2}).to_string();
+    let first = {
+        let (base, slow) = (base.clone(), slow.clone());
+        tokio::spawn(async move { post_keyed(&base, "i/result", Some("evt-slow"), &slow).await })
+    };
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let r = reqwest::Client::new()
+        .post(format!("{base}/hooks/i/result"))
+        .bearer_auth(HOOK_SECRET)
+        .header("content-type", "application/json")
+        .header("x-event-id", "evt-slow")
+        .body(slow.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(r.headers().get("retry-after").unwrap(), "1");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"], "in_progress");
+    assert_eq!(first.await.unwrap().0, StatusCode::OK);
+    assert_eq!(d.runs("i/result"), 1);
+    // A failed run releases its key: the retry runs.
+    let failing = json!({"item": "f", "fail": true}).to_string();
+    assert_eq!(
+        post_keyed(&base, "i/none", Some("evt-f"), &failing).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        post_keyed(&base, "i/none", Some("evt-f"), &failing).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(d.runs("i/none"), 2);
+}
+
+#[test]
+fn delivery_keys_expire_survive_a_restart_and_pending_ones_are_forgotten() {
+    let db_dir = tempfile::tempdir().unwrap();
+    let db = db_dir.path().join("tasks.db");
+    let now = store::now();
+    for store in [store::TaskStore::memory(), store::TaskStore::open_sqlite(&db).unwrap()] {
+        assert_eq!(
+            store.claim_delivery("r", "k", "b", "1", 60, now).unwrap(),
+            store::Claim::New
+        );
+        match store.claim_delivery("r", "k", "b", "2", 60, now).unwrap() {
+            store::Claim::Existing(d) => assert_eq!((d.task_id.as_str(), d.outcome), ("1", None)),
+            other => panic!("{other:?}"),
+        }
+        store
+            .complete_delivery("r", "k", "1", 200, Some(&json!({"a": 1})))
+            .unwrap();
+        match store.claim_delivery("r", "k", "b", "3", 60, now + 1).unwrap() {
+            store::Claim::Existing(d) => assert_eq!(d.outcome, Some((200, Some(json!({"a": 1}))))),
+            other => panic!("{other:?}"),
+        }
+        // Past its ttl the key is new again.
+        assert_eq!(
+            store.claim_delivery("r", "k", "b", "4", 60, now + 61_000).unwrap(),
+            store::Claim::New
+        );
+        // Another task cannot release or complete it.
+        store.release_delivery("r", "k", "1").unwrap();
+        assert!(matches!(
+            store.claim_delivery("r", "k", "b", "5", 60, now + 61_001).unwrap(),
+            store::Claim::Existing(_)
+        ));
+        store.release_delivery("r", "k", "4").unwrap();
+        assert_eq!(
+            store.claim_delivery("r", "k", "b", "6", 60, now + 61_002).unwrap(),
+            store::Claim::New
+        );
+        assert!(store.sweep(now + 10 * 60_000).unwrap() >= 1);
+    }
+    // A finished key survives a restart; a pending one is forgotten.
+    let store = store::TaskStore::open_sqlite(&db).unwrap();
+    store.claim_delivery("r", "done", "b", "1", 600, now).unwrap();
+    store
+        .complete_delivery("r", "done", "1", 202, Some(&json!({"task_id": "1"})))
+        .unwrap();
+    store.claim_delivery("r", "pending", "b", "2", 600, now).unwrap();
+    drop(store);
+    let store = store::TaskStore::open_sqlite(&db).unwrap();
+    assert!(matches!(
+        store.claim_delivery("r", "done", "b", "9", 600, now).unwrap(),
+        store::Claim::Existing(_)
+    ));
+    assert_eq!(
+        store.claim_delivery("r", "pending", "b", "9", 600, now).unwrap(),
+        store::Claim::New
+    );
+    // Only digests are stored: no raw key or body column.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let cols: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('webhook_delivery')")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        cols.contains(&"key_sha256".to_string()) && !cols.contains(&"key".to_string()),
+        "{cols:?}"
+    );
+}
+
+#[test]
+fn idempotency_blocks_are_checked_when_loaded() {
+    let parse = |w: &str| {
+        let doc: serde_yaml::Value = serde_yaml::from_str(&format!(
+            "kind: Playbook\nmetadata:\n  name: x\n  expose:\n    webhook: {w}\n"
+        ))
+        .unwrap();
+        parse_exposed("x/y", Path::new("x.yaml"), &doc)
+    };
+    let base = "auth: {kind: bearer, credential: a_b}, input_schema: {type: object}";
+    let ok = parse(&format!("{{{base}, idempotency: {{header: X-Event-Id}}}}"))
+        .unwrap()
+        .unwrap();
+    let i = ok.webhook.unwrap().idempotency.unwrap();
+    assert_eq!((i.header.as_str(), i.ttl_secs, i.replay), ("x-event-id", 86_400, true));
+    for (w, want) in [
+        ("idempotency: {}", "header` (an HTTP header name) is required"),
+        (
+            "idempotency: {header: x, ttl_secs: 1}",
+            "ttl_secs` must be whole seconds",
+        ),
+        (
+            "idempotency: {header: x, on_conflict: merge}",
+            "must be replay or reject",
+        ),
+        ("idempotency: {header: x, store: db}", "is not supported"),
+    ] {
+        let err = parse(&format!("{{{base}, {w}}}")).unwrap_err();
+        assert!(err.contains(want), "{w}: {err}");
+    }
+}

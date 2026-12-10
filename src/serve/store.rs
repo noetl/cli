@@ -22,8 +22,10 @@
 //! after it finished and is deleted by [`TaskStore::sweep`].
 //!
 //! Schema versions (`PRAGMA user_version`): 0/1 is the 9.x file (agent tasks
-//! only); [`SCHEMA_VERSION`] 2 adds `kind`, `persist`, `expires_at` and
-//! `timed_out`. An older file is migrated in place when opened; a newer one
+//! only); 2 adds `kind`, `persist`, `expires_at` and
+//! `timed_out`; [`SCHEMA_VERSION`] 3 adds the `webhook_delivery` table
+//! (idempotency keys, see [`Claim`]). An older file is migrated in place
+//! when opened; a newer one
 //! is refused. A 9.x binary does not check the version: do not point one at
 //! a migrated file (it would treat webhook rows as agent tasks).
 //! `secure_delete` is on, so expired rows are overwritten in the file (the
@@ -43,7 +45,68 @@ pub const MAX_ATTEMPTS: i64 = 3;
 /// Finished rows kept in the file; the oldest finished ones are deleted first.
 pub const MAX_DURABLE_TASKS: i64 = 10_000;
 /// The task db schema this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
+/// Idempotency keys remembered without `--task-db` (oldest dropped first).
+pub const MAX_MEMORY_DELIVERIES: usize = 10_000;
+
+/// A webhook delivery remembered under its idempotency key. Only digests
+/// of the key and the raw body are kept; `outcome` is the HTTP status and,
+/// when the route's `persist` allows it, the response body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Delivery {
+    pub body_sha256: String,
+    pub task_id: String,
+    /// `None` while the first delivery is still running.
+    pub outcome: Option<(u16, Option<Value>)>,
+    pub expires_at: i64,
+}
+
+/// The result of claiming an idempotency key.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Claim {
+    /// First delivery (or the previous claim expired or was released): run it.
+    New,
+    /// Seen before and not expired.
+    Existing(Delivery),
+}
+
+/// The memory store's idempotency keys: a bounded map, oldest first out.
+#[derive(Default)]
+pub(crate) struct Deliveries {
+    by_key: std::collections::HashMap<(String, String), Delivery>,
+    order: std::collections::VecDeque<(String, String)>,
+}
+
+impl Deliveries {
+    fn claim(&mut self, key: (String, String), d: Delivery, now_ms: i64) -> Claim {
+        if let Some(e) = self.by_key.get(&key) {
+            if e.expires_at > now_ms {
+                return Claim::Existing(e.clone());
+            }
+        } else {
+            while self.by_key.len() >= MAX_MEMORY_DELIVERIES {
+                let Some(old) = self.order.pop_front() else { break };
+                self.by_key.remove(&old);
+            }
+            self.order.push_back(key.clone());
+        }
+        self.by_key.insert(key, d);
+        Claim::New
+    }
+
+    fn sweep(&mut self, now_ms: i64) -> usize {
+        let before = self.by_key.len();
+        self.by_key.retain(|_, d| d.expires_at > now_ms);
+        let by_key = &self.by_key;
+        self.order.retain(|k| by_key.contains_key(k));
+        before - self.by_key.len()
+    }
+
+    fn remove(&mut self, key: &(String, String)) {
+        self.by_key.remove(key);
+        self.order.retain(|k| k != key);
+    }
+}
 /// How long a finished hook row is kept when nothing else says (24 h).
 pub const DEFAULT_RETENTION_SECS: u64 = 86_400;
 
@@ -177,6 +240,23 @@ ALTER TABLE serve_task ADD COLUMN timed_out INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS serve_task_expiry ON serve_task(expires_at) WHERE expires_at IS NOT NULL;
 ";
 
+/// 2 -> 3: idempotency keys of webhook deliveries.
+const MIGRATE_V3: &str = "
+CREATE TABLE IF NOT EXISTS webhook_delivery (
+    route        TEXT NOT NULL,
+    key_sha256   TEXT NOT NULL,
+    body_sha256  TEXT NOT NULL,
+    task_id      TEXT NOT NULL,
+    state        TEXT NOT NULL CHECK (state IN ('pending','done')),
+    status       INTEGER,
+    response     TEXT,
+    created_at   INTEGER NOT NULL,
+    expires_at   INTEGER NOT NULL,
+    PRIMARY KEY (route, key_sha256)
+);
+CREATE INDEX IF NOT EXISTS webhook_delivery_expiry ON webhook_delivery(expires_at);
+";
+
 /// Bring the schema to [`SCHEMA_VERSION`], in one transaction.
 fn migrate(conn: &mut Connection) -> Result<()> {
     // IMMEDIATE: the write lock first, then the version, so two processes
@@ -191,6 +271,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     tx.execute_batch(SCHEMA).context("task db schema")?;
     if version < 2 {
         tx.execute_batch(MIGRATE_V2).context("task db migration to schema 2")?;
+    }
+    if version < 3 {
+        tx.execute_batch(MIGRATE_V3).context("task db migration to schema 3")?;
     }
     if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -253,6 +336,9 @@ impl TaskStore {
         // free pages.
         conn.pragma_update(None, "secure_delete", "ON")?;
         migrate(&mut conn)?;
+        // A delivery still pending belonged to a run the previous process
+        // lost: forget it, so the sender's retry runs again.
+        conn.execute("DELETE FROM webhook_delivery WHERE state = 'pending'", [])?;
         let store = TaskStore::Sqlite(Mutex::new(conn));
         store.sweep(now())?;
         Ok(store)
@@ -376,12 +462,136 @@ impl TaskStore {
     /// Delete finished rows whose retention ended by `now_ms`; returns how many.
     pub fn sweep(&self, now_ms: i64) -> Result<usize> {
         match self {
-            TaskStore::Memory(m) => Ok(m.lock().unwrap().sweep(now_ms)),
-            TaskStore::Sqlite(c) => Ok(c.lock().unwrap().execute(
-                "DELETE FROM serve_task WHERE expires_at IS NOT NULL AND expires_at <= ?1 AND state <> 'working'",
-                params![now_ms],
-            )?),
+            TaskStore::Memory(m) => {
+                let mut tasks = m.lock().unwrap();
+                Ok(tasks.sweep(now_ms) + tasks.deliveries.sweep(now_ms))
+            }
+            TaskStore::Sqlite(c) => {
+                let conn = c.lock().unwrap();
+                let tasks = conn.execute(
+                    "DELETE FROM serve_task WHERE expires_at IS NOT NULL AND expires_at <= ?1 AND state <> 'working'",
+                    params![now_ms],
+                )?;
+                let deliveries =
+                    conn.execute("DELETE FROM webhook_delivery WHERE expires_at <= ?1", params![now_ms])?;
+                Ok(tasks + deliveries)
+            }
         }
+    }
+
+    /// Claim idempotency key `key_sha256` of `route` for a delivery that
+    /// will run as `task_id`, remembered for `ttl_secs` from `now_ms`.
+    pub fn claim_delivery(
+        &self,
+        route: &str,
+        key_sha256: &str,
+        body_sha256: &str,
+        task_id: &str,
+        ttl_secs: u64,
+        now_ms: i64,
+    ) -> Result<Claim> {
+        let expires_at = now_ms.saturating_add(ttl_secs.saturating_mul(1000) as i64);
+        match self {
+            TaskStore::Memory(m) => Ok(m.lock().unwrap().deliveries.claim(
+                (route.to_string(), key_sha256.to_string()),
+                Delivery {
+                    body_sha256: body_sha256.to_string(),
+                    task_id: task_id.to_string(),
+                    outcome: None,
+                    expires_at,
+                },
+                now_ms,
+            )),
+            TaskStore::Sqlite(c) => {
+                let conn = c.lock().unwrap();
+                conn.execute(
+                    "DELETE FROM webhook_delivery WHERE route = ?1 AND key_sha256 = ?2 AND expires_at <= ?3",
+                    params![route, key_sha256, now_ms],
+                )?;
+                let inserted = conn.execute(
+                    "INSERT INTO webhook_delivery (route, key_sha256, body_sha256, task_id, state, created_at, expires_at)
+                     VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6) ON CONFLICT (route, key_sha256) DO NOTHING",
+                    params![route, key_sha256, body_sha256, task_id, now_ms, expires_at],
+                )?;
+                if inserted == 1 {
+                    return Ok(Claim::New);
+                }
+                let d = conn.query_row(
+                    "SELECT body_sha256, task_id, state, status, response, expires_at FROM webhook_delivery
+                     WHERE route = ?1 AND key_sha256 = ?2",
+                    params![route, key_sha256],
+                    |r| {
+                        let done = r.get::<_, String>(2)? == "done";
+                        let status: Option<i64> = r.get(3)?;
+                        let response: Option<String> = r.get(4)?;
+                        Ok(Delivery {
+                            body_sha256: r.get(0)?,
+                            task_id: r.get(1)?,
+                            outcome: done.then(|| {
+                                (
+                                    status.and_then(|s| u16::try_from(s).ok()).unwrap_or(200),
+                                    response.and_then(|t| serde_json::from_str(&t).ok()),
+                                )
+                            }),
+                            expires_at: r.get(5)?,
+                        })
+                    },
+                )?;
+                Ok(Claim::Existing(d))
+            }
+        }
+    }
+
+    /// The delivery claimed by `task_id` finished: remember its answer.
+    pub fn complete_delivery(
+        &self,
+        route: &str,
+        key_sha256: &str,
+        task_id: &str,
+        status: u16,
+        response: Option<&Value>,
+    ) -> Result<()> {
+        match self {
+            TaskStore::Memory(m) => {
+                let mut tasks = m.lock().unwrap();
+                if let Some(d) = tasks
+                    .deliveries
+                    .by_key
+                    .get_mut(&(route.to_string(), key_sha256.to_string()))
+                    .filter(|d| d.task_id == task_id)
+                {
+                    d.outcome = Some((status, response.cloned()));
+                }
+            }
+            TaskStore::Sqlite(c) => {
+                c.lock().unwrap().execute(
+                    "UPDATE webhook_delivery SET state = 'done', status = ?4, response = ?5
+                     WHERE route = ?1 AND key_sha256 = ?2 AND task_id = ?3",
+                    params![route, key_sha256, task_id, status, response.map(Value::to_string)],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Forget the key claimed by `task_id` (its run failed): a retry runs again.
+    pub fn release_delivery(&self, route: &str, key_sha256: &str, task_id: &str) -> Result<()> {
+        match self {
+            TaskStore::Memory(m) => {
+                let mut tasks = m.lock().unwrap();
+                let key = (route.to_string(), key_sha256.to_string());
+                if tasks.deliveries.by_key.get(&key).is_some_and(|d| d.task_id == task_id) {
+                    tasks.deliveries.remove(&key);
+                }
+            }
+            TaskStore::Sqlite(c) => {
+                c.lock().unwrap().execute(
+                    "DELETE FROM webhook_delivery WHERE route = ?1 AND key_sha256 = ?2 AND task_id = ?3",
+                    params![route, key_sha256, task_id],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub fn callback_delivered(&self, id: &str) -> Result<()> {

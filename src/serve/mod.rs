@@ -635,6 +635,8 @@ impl Task {
 pub(crate) struct Tasks {
     by_id: HashMap<String, Task>,
     order: VecDeque<String>,
+    /// Idempotency keys of webhook deliveries (the memory store's).
+    deliveries: store::Deliveries,
 }
 
 impl Tasks {

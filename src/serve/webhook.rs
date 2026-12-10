@@ -118,6 +118,38 @@
 //!    `504 {"error":"timed_out","request_id"}` (the run itself cannot be
 //!    cancelled and finishes in the background).
 //!
+//! # Idempotency keys
+//!
+//! ```yaml
+//!       idempotency:
+//!         header: x-event-id        # required: the request header with the key
+//!         ttl_secs: 86400           # how long a key is remembered, 60..=2592000 (default 24 h)
+//!         on_conflict: replay       # replay (default) | reject
+//! ```
+//!
+//! A request without the header runs as usual. With it (1..=200 visible
+//! ASCII characters, else `400`), the key is claimed once the body passed
+//! its checks and a run slot is free; the first delivery runs, and a repeat
+//! of the same key within `ttl_secs`:
+//!
+//! - with another body (SHA-256 of the raw bytes): `422`;
+//! - `on_conflict: reject`: `409 {"error": "duplicate", "task_id"}`;
+//! - `replay`, first delivery finished: its answer again, with
+//!   `Idempotent-Replayed: true`: the same `202` for an async route; for a
+//!   sync route `200` and the result when `persist` keeps results, else
+//!   `200 {"status": "completed", "request_id"}`;
+//! - `replay`, first delivery still running (sync, also past its `504`):
+//!   `409 {"error": "in_progress", "task_id"}` with `Retry-After: 1`.
+//!
+//! A sync run that fails releases its key, so the sender's retry runs again
+//! (an async task keeps its key whatever its outcome: poll it). Only
+//! digests of the key and the body are stored, in the memory store (at most
+//! 10 000 keys, oldest dropped first) or in `--task-db` (table
+//! `webhook_delivery`, which survives a restart; a key whose run was still
+//! going when the process stopped is forgotten, so the retry runs). Keys are
+//! per instance: senders reaching several instances can still run twice, so
+//! keep the playbook idempotent too.
+//!
 //! # Async routes, persistence and retention
 //!
 //! `mode: async` answers `202 {"task_id", "status": "submitted",
@@ -179,7 +211,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Map, Value};
 
-use super::store::{Persist, TaskInput, TaskKind, DEFAULT_RETENTION_SECS};
+use super::store::{Claim, Persist, TaskInput, TaskKind, DEFAULT_RETENTION_SECS};
 use super::{
     error, outcome_to_state, run_blocking, schema, text, to_json, AppState, InflightGuard, RunTicket, Task, TaskState,
 };
@@ -262,6 +294,51 @@ pub struct WebhookExpose {
     pub mode: HookMode,
     pub persist: Persist,
     pub retention_secs: u64,
+    pub idempotency: Option<Idempotency>,
+}
+
+/// `expose.webhook.idempotency`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Idempotency {
+    /// The request header carrying the key (lowercased).
+    pub header: String,
+    pub ttl_secs: u64,
+    /// `true`: a repeat gets the first answer; `false` (`reject`): `409`.
+    pub replay: bool,
+}
+
+/// Longest idempotency key accepted.
+const MAX_IDEMPOTENCY_KEY_LEN: usize = 200;
+
+fn parse_idempotency(v: &serde_yaml::Value) -> Result<Idempotency, String> {
+    keys_of(v, &["header", "ttl_secs", "on_conflict"], "expose.webhook.idempotency")?;
+    let header = v
+        .get("header")
+        .and_then(|h| h.as_str())
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| axum::http::HeaderName::from_bytes(h.as_bytes()).is_ok())
+        .ok_or("`expose.webhook.idempotency.header` (an HTTP header name) is required")?;
+    let ttl_secs = match v.get("ttl_secs") {
+        None => DEFAULT_RETENTION_SECS,
+        Some(t) => match t.as_u64() {
+            Some(n) if (MIN_RETENTION_SECS..=MAX_RETENTION_SECS).contains(&n) => n,
+            _ => {
+                return Err(format!(
+                    "`expose.webhook.idempotency.ttl_secs` must be whole seconds, {MIN_RETENTION_SECS}..={MAX_RETENTION_SECS}"
+                ))
+            }
+        },
+    };
+    let replay = match v.get("on_conflict").map(|c| c.as_str()) {
+        None | Some(Some("replay")) => true,
+        Some(Some("reject")) => false,
+        _ => return Err("`expose.webhook.idempotency.on_conflict` must be replay or reject".into()),
+    };
+    Ok(Idempotency {
+        header,
+        ttl_secs,
+        replay,
+    })
 }
 
 impl WebhookExpose {
@@ -389,6 +466,7 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
             "expose_errors",
             "persist",
             "retention_secs",
+            "idempotency",
         ],
         "expose.webhook",
     )?;
@@ -546,6 +624,7 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
         mode,
         persist,
         retention_secs,
+        idempotency: w.get("idempotency").map(parse_idempotency).transpose()?,
     })
 }
 
@@ -1030,6 +1109,8 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
         Ok(v) => v,
         Err(_) => return error(StatusCode::BAD_REQUEST, "the body is not valid JSON"),
     };
+    // Digest of the exact bytes, for idempotency (a retry resends them).
+    let body_sha256 = hook.idempotency.as_ref().map(|_| hex_sha256(&body));
     drop(body);
     // Defang first: the schema checks what the playbook will get.
     let Value::Object(workload) = defang_value(&parsed) else {
@@ -1057,28 +1138,191 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
     let Ok(permit) = state.slots.clone().try_acquire_owned() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "all run slots are busy; retry later");
     };
-    if hook.records_tasks() {
-        return start_task(state, route, p.file.clone(), hook, workload, permit).await;
-    }
     let request_id = super::new_id();
-    let run = run_webhook(
+    // A repeated idempotency key is answered here; the slot is not used.
+    let delivery = match claim(state, route, hook, headers, body_sha256.as_deref(), &request_id) {
+        Ok(d) => d,
+        Err(answer) => return answer,
+    };
+    if hook.records_tasks() {
+        return start_task(
+            state,
+            route,
+            p.file.clone(),
+            hook,
+            workload,
+            permit,
+            request_id,
+            delivery,
+        )
+        .await;
+    }
+    let mut run = tokio::spawn(run_webhook(
         p.file.clone(),
         workload,
         state.cfg.verbose,
         hook.result_step.clone(),
         RunTicket::for_request(state, permit),
-    );
-    match tokio::time::timeout(Duration::from_secs(hook.timeout), run).await {
+    ));
+    match tokio::time::timeout(Duration::from_secs(hook.timeout), &mut run).await {
         Err(_) => {
             tracing::warn!(route = ?route, request_id = %request_id, timeout_secs = hook.timeout, "webhook run timed out");
+            if let Some(d) = delivery {
+                // The key stays pending until the run really ends.
+                let (st, persist) = (state.clone(), hook.persist);
+                tokio::spawn(async move {
+                    let done = run
+                        .await
+                        .unwrap_or_else(|e| TaskState::Failed(format!("run task failed: {e}")));
+                    d.settle(&st, persist, &done);
+                });
+            }
             (
                 StatusCode::GATEWAY_TIMEOUT,
                 Json(json!({"error": "timed_out", "request_id": request_id})),
             )
                 .into_response()
         }
-        Ok(done) => respond(route, &request_id, hook, done),
+        Ok(done) => {
+            let done = done.unwrap_or_else(|e| TaskState::Failed(format!("run task failed: {e}")));
+            if let Some(d) = &delivery {
+                d.settle(state, hook.persist, &done);
+            }
+            respond(route, &request_id, hook, done)
+        }
     }
+}
+
+fn hex_sha256(b: &[u8]) -> String {
+    digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// An idempotency key this request claimed (it runs as `task_id`).
+struct DeliveryKey {
+    route: String,
+    key_sha256: String,
+    task_id: String,
+}
+
+impl DeliveryKey {
+    /// Remember a finished sync run's answer, or release the key when the
+    /// run failed (so the sender's retry runs again). The answer body is
+    /// kept only when the route's `persist` keeps results.
+    fn settle(&self, state: &AppState, persist: Persist, done: &TaskState) {
+        let r = match done {
+            TaskState::Completed(v) => state.tasks.complete_delivery(
+                &self.route,
+                &self.key_sha256,
+                &self.task_id,
+                200,
+                (persist != Persist::None).then_some(v),
+            ),
+            _ => state
+                .tasks
+                .release_delivery(&self.route, &self.key_sha256, &self.task_id),
+        };
+        if let Err(e) = r {
+            tracing::error!(task_id = %self.task_id, error = %e, "idempotency key update failed");
+        }
+    }
+
+    fn accepted(&self, state: &AppState, answer: &Value) {
+        if let Err(e) = state
+            .tasks
+            .complete_delivery(&self.route, &self.key_sha256, &self.task_id, 202, Some(answer))
+        {
+            tracing::error!(task_id = %self.task_id, error = %e, "idempotency key update failed");
+        }
+    }
+
+    fn release(&self, state: &AppState) {
+        if let Err(e) = state
+            .tasks
+            .release_delivery(&self.route, &self.key_sha256, &self.task_id)
+        {
+            tracing::error!(task_id = %self.task_id, error = %e, "idempotency key update failed");
+        }
+    }
+}
+
+/// Claim the request's idempotency key: `Ok(None)` without one (the route
+/// has no `idempotency`, or the request no key header), `Ok(Some)` for a
+/// first delivery, `Err(answer)` for a repeat (replayed, `409`, or `422`
+/// for the same key with another body).
+fn claim(
+    state: &AppState,
+    route: &str,
+    hook: &WebhookExpose,
+    headers: &HeaderMap,
+    body_sha256: Option<&str>,
+    task_id: &str,
+) -> Result<Option<DeliveryKey>, Response> {
+    let (Some(idem), Some(body_sha256)) = (&hook.idempotency, body_sha256) else {
+        return Ok(None);
+    };
+    let Some(raw) = headers.get(idem.header.as_str()) else {
+        return Ok(None);
+    };
+    let key = raw
+        .to_str()
+        .ok()
+        .filter(|k| !k.is_empty() && k.len() <= MAX_IDEMPOTENCY_KEY_LEN && k.bytes().all(|b| b.is_ascii_graphic()))
+        .ok_or_else(|| {
+            error(
+                StatusCode::BAD_REQUEST,
+                format!("the idempotency key must be 1..={MAX_IDEMPOTENCY_KEY_LEN} visible ASCII characters"),
+            )
+        })?;
+    let key_sha256 = hex_sha256(key.as_bytes());
+    let claimed = state
+        .tasks
+        .claim_delivery(
+            route,
+            &key_sha256,
+            body_sha256,
+            task_id,
+            idem.ttl_secs,
+            super::store::now(),
+        )
+        .map_err(|e| {
+            tracing::error!(route = ?route, error = %e, "idempotency key claim failed");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "could not check the idempotency key")
+        })?;
+    let d = match claimed {
+        Claim::New => {
+            return Ok(Some(DeliveryKey {
+                route: route.to_string(),
+                key_sha256,
+                task_id: task_id.to_string(),
+            }))
+        }
+        Claim::Existing(d) => d,
+    };
+    tracing::info!(route = ?route, task_id = %d.task_id, "repeated idempotency key");
+    if d.body_sha256 != body_sha256 {
+        return Err(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "this idempotency key was used with a different body",
+        ));
+    }
+    if !idem.replay {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error": "duplicate", "task_id": d.task_id})),
+        )
+            .into_response());
+    }
+    let Some((status, body)) = d.outcome else {
+        return Err((
+            StatusCode::CONFLICT,
+            [(header::RETRY_AFTER, "1")],
+            Json(json!({"error": "in_progress", "task_id": d.task_id})),
+        )
+            .into_response());
+    };
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+    let body = body.unwrap_or_else(|| json!({"status": "completed", "request_id": d.task_id}));
+    Err((status, [("idempotent-replayed", "true")], Json(body)).into_response())
 }
 
 /// The sync answer for a finished run.
@@ -1137,6 +1381,7 @@ fn kept(done: &TaskState, persist: Persist, expose_errors: bool) -> TaskState {
 
 /// Record a task for an async route (answer `202`), or for a sync route
 /// that persists (answer with the result, or `504` naming the task).
+#[allow(clippy::too_many_arguments)]
 async fn start_task(
     state: &AppState,
     route: &str,
@@ -1144,8 +1389,9 @@ async fn start_task(
     hook: &WebhookExpose,
     workload: Map<String, Value>,
     permit: tokio::sync::OwnedSemaphorePermit,
+    id: String,
+    delivery: Option<DeliveryKey>,
 ) -> Response {
-    let id = super::new_id();
     let input = TaskInput {
         agent: route.to_string(),
         args: workload,
@@ -1155,10 +1401,13 @@ async fn start_task(
     };
     if let Err(e) = state.tasks.insert(&id, &input) {
         tracing::error!(route = ?route, error = %e, "task store insert failed");
+        if let Some(d) = &delivery {
+            d.release(state);
+        }
         return error(StatusCode::INTERNAL_SERVER_ERROR, "could not record the task");
     }
     let guard = state.inflight.enter();
-    let done = spawn_task(
+    let mut done = spawn_task(
         state,
         id.clone(),
         HookRun::of(route, file, hook),
@@ -1168,14 +1417,24 @@ async fn start_task(
     );
     let status_url = format!("/hooks/tasks/{id}");
     if hook.mode == HookMode::Async {
-        return (
-            StatusCode::ACCEPTED,
-            Json(json!({"task_id": id, "status": "submitted", "status_url": status_url})),
-        )
-            .into_response();
+        let answer = json!({"task_id": id, "status": "submitted", "status_url": status_url});
+        // A repeat gets this same 202: the task is the outcome to poll.
+        if let Some(d) = &delivery {
+            d.accepted(state, &answer);
+        }
+        return (StatusCode::ACCEPTED, Json(answer)).into_response();
     }
-    match tokio::time::timeout(Duration::from_secs(hook.timeout), done).await {
+    match tokio::time::timeout(Duration::from_secs(hook.timeout), &mut done).await {
         Err(_) => {
+            if let Some(d) = delivery {
+                let (st, persist) = (state.clone(), hook.persist);
+                tokio::spawn(async move {
+                    let finished = done
+                        .await
+                        .unwrap_or_else(|_| TaskState::Failed("the run ended without a result".into()));
+                    d.settle(&st, persist, &finished);
+                });
+            }
             if let Err(e) = state.tasks.mark_timed_out(&id) {
                 tracing::error!(task_id = %id, error = %e, "task store update failed");
             }
@@ -1186,8 +1445,18 @@ async fn start_task(
             )
                 .into_response()
         }
-        Ok(Ok(finished)) => respond(route, &id, hook, finished),
-        Ok(Err(_)) => error(StatusCode::INTERNAL_SERVER_ERROR, "the run ended without a result"),
+        Ok(Ok(finished)) => {
+            if let Some(d) = &delivery {
+                d.settle(state, hook.persist, &finished);
+            }
+            respond(route, &id, hook, finished)
+        }
+        Ok(Err(_)) => {
+            if let Some(d) = &delivery {
+                d.release(state);
+            }
+            error(StatusCode::INTERNAL_SERVER_ERROR, "the run ended without a result")
+        }
     }
 }
 
