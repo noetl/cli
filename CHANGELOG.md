@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.12.0](https://github.com/noetl/cli/compare/v9.11.0...v9.12.0) (2026-12-10)
+
+### Features
+
+* **serve:** webhook idempotency keys ([#158](https://github.com/noetl/cli/issues/158)) ([356c741](https://github.com/noetl/cli/commit/356c741b96268a3b666f48786e6ecce51c9d939d))
+
 ## [9.11.0](https://github.com/noetl/cli/compare/v9.10.1...v9.11.0) (2026-12-10)
 
 ### Features
