@@ -658,9 +658,8 @@ impl Tasks {
     /// Drop finished tasks whose retention ended by `now_ms`.
     fn sweep(&mut self, now_ms: i64) -> usize {
         let before = self.by_id.len();
-        self.by_id.retain(|_, t| {
-            matches!(t.state, TaskState::Working) || t.expires_at.is_none_or(|e| e > now_ms)
-        });
+        self.by_id
+            .retain(|_, t| matches!(t.state, TaskState::Working) || t.expires_at.is_none_or(|e| e > now_ms));
         let by_id = &self.by_id;
         self.order.retain(|id| by_id.contains_key(id));
         before - self.by_id.len()

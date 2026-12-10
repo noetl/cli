@@ -114,7 +114,11 @@ pub async fn report(cfg: &ServeConfig, offline: bool, out: &mut dyn std::io::Wri
                 if w.records_tasks() {
                     format!(
                         ", mode: {}, persist: {}, retention: {}s",
-                        if w.mode == webhook::HookMode::Async { "async" } else { "sync" },
+                        if w.mode == webhook::HookMode::Async {
+                            "async"
+                        } else {
+                            "sync"
+                        },
                         w.persist.as_str(),
                         w.retention_secs
                     )

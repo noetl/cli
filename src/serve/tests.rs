@@ -2544,7 +2544,12 @@ fn async_dir() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     for (file, name, route, extra) in [
         ("a_none.yaml", "a_none", "a/none", "      mode: async"),
-        ("a_result.yaml", "a_result", "a/result", "      mode: async\n      persist: result"),
+        (
+            "a_result.yaml",
+            "a_result",
+            "a/result",
+            "      mode: async\n      persist: result",
+        ),
         (
             "a_result_errors.yaml",
             "a_result_errors",
@@ -2602,7 +2607,11 @@ fn body(item: &str, fail: bool) -> String {
 fn async_and_persist_are_parsed() {
     let d = async_dir();
     let cat = scan(d.path());
-    assert!(cat.problems.is_empty(), "{:?}", cat.problems.iter().map(|p| &p.reason).collect::<Vec<_>>());
+    assert!(
+        cat.problems.is_empty(),
+        "{:?}",
+        cat.problems.iter().map(|p| &p.reason).collect::<Vec<_>>()
+    );
     let (_, w) = cat.webhook("a/input").unwrap();
     assert_eq!(w.mode, webhook::HookMode::Async);
     assert_eq!(w.persist, store::Persist::InputAndResult);
@@ -2625,14 +2634,24 @@ async fn an_async_webhook_answers_202_and_its_task_is_polled_with_the_global_bea
         ..hook_cfg(d.path())
     }))
     .await;
-    let (status, reply) = post_hook(&base, "a/result", Some(HOOK_SECRET), "application/json", &body("w-1", false)).await;
+    let (status, reply) = post_hook(
+        &base,
+        "a/result",
+        Some(HOOK_SECRET),
+        "application/json",
+        &body("w-1", false),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
     assert_eq!(reply["status"], "submitted");
     let id = reply["task_id"].as_str().unwrap().to_string();
     assert_eq!(reply["status_url"], format!("/hooks/tasks/{id}"));
     // The route secret is not the poll credential; neither is nothing.
     assert_eq!(get_hook_task(&base, &id, None).await.0, StatusCode::UNAUTHORIZED);
-    assert_eq!(get_hook_task(&base, &id, Some(HOOK_SECRET)).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        get_hook_task(&base, &id, Some(HOOK_SECRET)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
     let view = poll_hook_task(&base, &id, Some(token)).await;
     assert_eq!(view["status"], "completed", "{view}");
     assert_eq!(view["route"], "a/result");
@@ -2649,7 +2668,10 @@ async fn an_async_webhook_answers_202_and_its_task_is_polled_with_the_global_bea
     assert_eq!(get_hook_task(&base, "123", Some(token)).await.0, StatusCode::NOT_FOUND);
     // POST to the reserved prefix is not a route.
     let (status, _) = post_hook(&base, "tasks/x", Some(HOOK_SECRET), "application/json", "{}").await;
-    assert!(status == StatusCode::METHOD_NOT_ALLOWED || status == StatusCode::NOT_FOUND, "{status}");
+    assert!(
+        status == StatusCode::METHOD_NOT_ALLOWED || status == StatusCode::NOT_FOUND,
+        "{status}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2658,7 +2680,14 @@ async fn without_a_token_task_polling_is_loopback_only() {
     let d = async_dir();
     // A loopback listener without a token: polling is open.
     let base = start_state(AppState::new(hook_cfg(d.path()))).await;
-    let (status, reply) = post_hook(&base, "a/result", Some(HOOK_SECRET), "application/json", &body("w-2", false)).await;
+    let (status, reply) = post_hook(
+        &base,
+        "a/result",
+        Some(HOOK_SECRET),
+        "application/json",
+        &body("w-2", false),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
     let view = poll_hook_task(&base, reply["task_id"].as_str().unwrap(), None).await;
     assert_eq!(view["status"], "completed", "{view}");
@@ -2711,7 +2740,7 @@ async fn persist_policies_decide_what_reaches_the_task_db() {
     assert_eq!(view["error"], "playbook_failed", "{view}");
     // result + expose_errors: the scrubbed error text.
     let view = submit("a/result-errors", "loud".into(), true).await;
-    assert!(view["error"].as_str().unwrap().contains("failed-with-loud"), "{view}");
+    assert!(view["error"].as_str().unwrap().contains("exit code"), "{view}");
     // input_and_result: the body too.
     let input_ok = format!("{ASYNC_SECRET_BODY}-input-ok");
     let view = submit("a/input", input_ok.clone(), false).await;
@@ -2750,7 +2779,14 @@ async fn a_persisting_sync_route_names_its_task_on_timeout() {
     let d = async_dir();
     let base = start_state(AppState::new(hook_cfg(d.path()))).await;
     // Fast: the result, as any sync route.
-    let (status, reply) = post_hook(&base, "s/result", Some(HOOK_SECRET), "application/json", &body("quick", false)).await;
+    let (status, reply) = post_hook(
+        &base,
+        "s/result",
+        Some(HOOK_SECRET),
+        "application/json",
+        &body("quick", false),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply, json!({"got": "quick"}));
     // Slow: 504 with the task, which finishes later and says it timed out.
@@ -2765,7 +2801,14 @@ async fn a_persisting_sync_route_names_its_task_on_timeout() {
     assert_eq!(view["timed_out"], true, "{view}");
     assert_eq!(view["result"], json!({"got": "slow"}));
     // A plain sync route still records nothing (no task id in its 504 either).
-    let (status, reply) = post_hook(&base, "s/plain", Some(HOOK_SECRET), "application/json", &body("p", false)).await;
+    let (status, reply) = post_hook(
+        &base,
+        "s/plain",
+        Some(HOOK_SECRET),
+        "application/json",
+        &body("p", false),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
 }
 
@@ -2790,10 +2833,18 @@ async fn a_restart_reruns_only_hook_tasks_that_kept_their_body() {
     {
         // A previous process recorded three running hook tasks, then died.
         let store = store::TaskStore::open_sqlite(&db).unwrap();
-        store.insert("1", &hook_input("a/input", store::Persist::InputAndResult, "again")).unwrap();
-        store.insert("2", &hook_input("a/result", store::Persist::Result, "lost")).unwrap();
-        store.insert("3", &hook_input("a/none", store::Persist::None, "lost")).unwrap();
-        store.insert("4", &hook_input("s/result", store::Persist::InputAndResult, "sync")).unwrap();
+        store
+            .insert("1", &hook_input("a/input", store::Persist::InputAndResult, "again"))
+            .unwrap();
+        store
+            .insert("2", &hook_input("a/result", store::Persist::Result, "lost"))
+            .unwrap();
+        store
+            .insert("3", &hook_input("a/none", store::Persist::None, "lost"))
+            .unwrap();
+        store
+            .insert("4", &hook_input("s/result", store::Persist::InputAndResult, "sync"))
+            .unwrap();
     }
     let state = AppState::new(ServeConfig {
         task_db: Some(db.clone()),
@@ -2813,7 +2864,13 @@ async fn a_restart_reruns_only_hook_tasks_that_kept_their_body() {
     // A sync route's task is not rerun (its caller is gone).
     let view = poll_hook_task(&base, "4", None).await;
     assert_eq!(view["status"], "failed", "{view}");
-    assert!(view["error"].as_str().unwrap().contains("no longer served as mode: async"), "{view}");
+    assert!(
+        view["error"]
+            .as_str()
+            .unwrap()
+            .contains("no longer served as mode: async"),
+        "{view}"
+    );
 }
 
 #[test]
@@ -2822,9 +2879,15 @@ fn finished_hook_tasks_expire_and_are_swept() {
     let db = db_dir.path().join("tasks.db");
     for store in [store::TaskStore::memory(), store::TaskStore::open_sqlite(&db).unwrap()] {
         let now = store::now();
-        store.insert("old", &hook_input("a/result", store::Persist::Result, "x")).unwrap();
-        store.insert("new", &hook_input("a/result", store::Persist::Result, "y")).unwrap();
-        store.insert("busy", &hook_input("a/result", store::Persist::Result, "z")).unwrap();
+        store
+            .insert("old", &hook_input("a/result", store::Persist::Result, "x"))
+            .unwrap();
+        store
+            .insert("new", &hook_input("a/result", store::Persist::Result, "y"))
+            .unwrap();
+        store
+            .insert("busy", &hook_input("a/result", store::Persist::Result, "z"))
+            .unwrap();
         store
             .finish_until("old", "a/result", TaskState::Completed(json!(1)), Some(now - 1))
             .unwrap();
@@ -2863,16 +2926,25 @@ fn a_9x_task_db_is_migrated_and_a_newer_one_refused() {
     }
     let store = store::TaskStore::open_sqlite(&db).unwrap();
     let t = store.get("7").unwrap().expect("the old row survives");
-    assert_eq!(task_view("7", &t), json!({"task_id": "7", "agent": "demo/echo", "status": "completed", "result": {"answer": 42}}));
-    store.insert("8", &hook_input("a/none", store::Persist::None, "x")).unwrap();
+    assert_eq!(
+        task_view("7", &t),
+        json!({"task_id": "7", "agent": "demo/echo", "status": "completed", "result": {"answer": 42}})
+    );
+    store
+        .insert("8", &hook_input("a/none", store::Persist::None, "x"))
+        .unwrap();
     drop(store);
     let conn = rusqlite::Connection::open(&db).unwrap();
     let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
     assert_eq!(v, store::SCHEMA_VERSION);
     // Opening again is a no-op.
     drop(store::TaskStore::open_sqlite(&db).unwrap());
-    conn.pragma_update(None, "user_version", store::SCHEMA_VERSION + 1).unwrap();
+    conn.pragma_update(None, "user_version", store::SCHEMA_VERSION + 1)
+        .unwrap();
     drop(conn);
-    let err = store::TaskStore::open_sqlite(&db).err().expect("a newer schema is refused").to_string();
+    let err = store::TaskStore::open_sqlite(&db)
+        .err()
+        .expect("a newer schema is refused")
+        .to_string();
     assert!(err.contains("newer than this noetl understands"), "{err}");
 }

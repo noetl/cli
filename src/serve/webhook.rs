@@ -178,8 +178,7 @@ use serde_json::{json, Map, Value};
 
 use super::store::{Persist, TaskInput, TaskKind, DEFAULT_RETENTION_SECS};
 use super::{
-    error, outcome_to_state, run_blocking, schema, text, to_json, AppState, InflightGuard, RunTicket, Task,
-    TaskState,
+    error, outcome_to_state, run_blocking, schema, text, to_json, AppState, InflightGuard, RunTicket, Task, TaskState,
 };
 use super::{DEFAULT_SYNC_TIMEOUT_SECS, MAX_BODY_BYTES, MAX_SYNC_TIMEOUT_SECS};
 use crate::playbook_runner::{defang_value, PlaybookRunner};
@@ -417,9 +416,10 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
     }
     let persist = match w.get("persist") {
         None => Persist::None,
-        Some(v) => v.as_str().and_then(Persist::parse).ok_or(
-            "`expose.webhook.persist` must be none, result or input_and_result",
-        )?,
+        Some(v) => v
+            .as_str()
+            .and_then(Persist::parse)
+            .ok_or("`expose.webhook.persist` must be none, result or input_and_result")?,
     };
     let retention_secs = match w.get("retention_secs") {
         None => DEFAULT_RETENTION_SECS,
@@ -1149,7 +1149,14 @@ async fn start_task(
         return error(StatusCode::INTERNAL_SERVER_ERROR, "could not record the task");
     }
     let guard = state.inflight.enter();
-    let done = spawn_task(state, id.clone(), HookRun::of(route, file, hook), input.args, permit, guard);
+    let done = spawn_task(
+        state,
+        id.clone(),
+        HookRun::of(route, file, hook),
+        input.args,
+        permit,
+        guard,
+    );
     let status_url = format!("/hooks/tasks/{id}");
     if hook.mode == HookMode::Async {
         return (
@@ -1260,7 +1267,8 @@ pub(super) fn resume_task(state: &AppState, id: String, input: TaskInput, attemp
         if st.is_draining() {
             return;
         }
-        let _ = spawn_task(&st, id, run, input.args, permit, guard);
+        // Nobody waits for a resumed task's outcome.
+        drop(spawn_task(&st, id, run, input.args, permit, guard));
     });
 }
 
