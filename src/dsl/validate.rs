@@ -224,7 +224,7 @@ fn collect_tool_kinds(node: &Value, step: Option<String>, out: &mut Vec<(String,
     }
 }
 
-fn collect_tool_blocks<'a>(node: &'a Value, step: Option<String>, out: &mut Vec<(String, &'a Value)>) {
+pub(crate) fn collect_tool_blocks<'a>(node: &'a Value, step: Option<String>, out: &mut Vec<(String, &'a Value)>) {
     match node {
         Value::Mapping(map) => {
             let here = node

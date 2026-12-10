@@ -172,6 +172,12 @@ zeroize = "1"
 # ⚠ Not independently audited (its README says so).
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"] }
 url = "2.5"
+# `.noetl` bundles (src/bundle): a deterministic, uncompressed tar read in
+# memory. Already in the dependency tree at this version (through the duckdb
+# build); no default features, so no xattr support is pulled in.
+tar = { version = "0.4.46", default-features = false }
+# The bundle version and noetl.min gate. Already in the dependency tree.
+semver = "1.0.28"
 # R-1.4 local Feather event buffer (blueprint § H.11, `src/local_buffer.rs`).
 # Same arrow-rs 53 line noetl-tools already links (`arrow-ipc` is the Feather V2
 # / IPC file reader+writer), so this adds no second arrow major to the graph.
