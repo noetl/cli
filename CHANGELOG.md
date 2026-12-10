@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.7.0](https://github.com/noetl/cli/compare/v9.6.2...v9.7.0) (2026-12-10)
+
+### Features
+
+* **serve:** service-mode flags (--port/PORT, --strict, --no-rescan, /readyz) ([#152](https://github.com/noetl/cli/issues/152)) ([0be260e](https://github.com/noetl/cli/commit/0be260ef3ddeb9eabd65832ea4ab2e0068149719))
+
 ## [9.6.2](https://github.com/noetl/cli/compare/v9.6.1...v9.6.2) (2026-12-10)
 
 ### Bug Fixes
