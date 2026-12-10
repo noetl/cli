@@ -19,7 +19,10 @@
 #   without dragging in the rest of the executor's surface.
 #   `noetl-executor::events` re-exports every symbol verbatim so
 #   existing call sites in the cli + noetl-worker work unchanged.
-members = ["events", "executor", "arrow-cache", "arrow-flight-client"]
+# - `wasm-host` — `noetl-wasm-host`, the wasmtime plug-in host (limits,
+#   compile cache, capability Linker) shared by the local runtime and,
+#   once it migrates, noetl-worker.  wasmtime is pinned there once.
+members = ["events", "executor", "arrow-cache", "arrow-flight-client", "wasm-host"]
 
 [package]
 name = "noetl"
