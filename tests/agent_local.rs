@@ -104,10 +104,12 @@ async fn agent_step_runs_tool_playbook_and_returns_final_text() {
     std::env::set_var("NOETL_CREDENTIAL_AGENT_E2E", "e2e-key");
 
     let vars = [("endpoint".to_string(), server.uri())].into_iter().collect();
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let outcome = PlaybookRunner::new(dir.join("parent.yaml"))
         .with_variables(vars)
         .with_quiet(true)
         .run();
+    drop(scrub_lock);
     let outcome = match outcome {
         Ok(o) => o,
         Err(e) => {
@@ -174,11 +176,13 @@ workflow:
     let vars = [("bin".to_string(), bin.to_string_lossy().to_string())]
         .into_iter()
         .collect();
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let outcome = PlaybookRunner::new(dir.join("cc.yaml"))
         .with_variables(vars)
         .with_quiet(true)
         .run()
         .expect("claude-code playbook runs");
+    drop(scrub_lock);
     assert_eq!(outcome.status, "ok", "{:?}", outcome.error);
     let result: serde_json::Value = serde_json::from_str(&outcome.step_results["ask"]).unwrap();
     let text = result["text"].as_str().unwrap();

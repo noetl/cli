@@ -93,6 +93,7 @@ fn write(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
 }
 
 fn run(path: std::path::PathBuf, vars: &HashMap<String, String>) -> anyhow::Result<noetl::playbook_runner::RunOutcome> {
+    let _scrub = noetl_executor::secret_scrubber::test_lock();
     PlaybookRunner::new(path)
         .with_variables(vars.clone())
         .with_quiet(true)

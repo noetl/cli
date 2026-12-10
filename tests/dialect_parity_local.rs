@@ -35,10 +35,12 @@ fn write(dir: &Path, body: &str) -> PathBuf {
 }
 
 fn run_ok(path: PathBuf) -> noetl::RunOutcome {
+    let _scrub = noetl_executor::secret_scrubber::test_lock();
     PlaybookRunner::new(path).with_quiet(true).run().expect("playbook runs")
 }
 
 fn run_target(path: PathBuf, target: &str) -> noetl::RunOutcome {
+    let _scrub = noetl_executor::secret_scrubber::test_lock();
     PlaybookRunner::new(path)
         .with_quiet(true)
         .with_target(Some(target.to_string()))
@@ -47,6 +49,7 @@ fn run_target(path: PathBuf, target: &str) -> noetl::RunOutcome {
 }
 
 fn run_err(path: PathBuf) -> String {
+    let _scrub = noetl_executor::secret_scrubber::test_lock();
     format!(
         "{:#}",
         PlaybookRunner::new(path)
@@ -2100,11 +2103,13 @@ workflow:
     );
     for key in ["k", "workload.k"] {
         let vars = std::collections::HashMap::from([(key.to_string(), "over".to_string())]);
+        let scrub_lock = noetl_executor::secret_scrubber::test_lock();
         let o = PlaybookRunner::new(pb.clone())
             .with_quiet(true)
             .with_variables(vars)
             .run()
             .expect("playbook runs");
+        drop(scrub_lock);
         assert_eq!(o.executed_steps, vec!["start"], "--set {key}=over");
         assert_eq!(result(&o, "start"), "over/over/over/keep/keep/keep", "--set {key}=over");
     }
@@ -2152,11 +2157,13 @@ workflow:
         ),
     );
     let vars = std::collections::HashMap::from([("shared".to_string(), "parent-set".to_string())]);
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let o = PlaybookRunner::new(pb)
         .with_quiet(true)
         .with_variables(vars)
         .run()
         .expect("playbook runs");
+    drop(scrub_lock);
     assert_eq!(
         result(&o, "start"),
         "from-parent/from-parent/from-parent/jd/jd/jd/child-own/child-own/child-own"

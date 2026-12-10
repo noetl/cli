@@ -45,6 +45,9 @@
 //! - [`local_credentials`] — the CLI local runtime's credential store
 //!   (env var, then `600` file); `gsm://` values dereference through
 //!   [`gsm_credentials`] (Google Secret Manager via ADC, in-memory cache).
+//! - [`secret_scrubber`] — run-scoped registry of resolved secret values
+//!   (and their encoded forms) that the runtime replaces with `[REDACTED]`
+//!   before persisting or printing anything.
 //! - [`worker`] — worker-only abstractions: [`worker::source`]
 //!   contains the `Command` struct + `CommandSource` trait.  The CLI
 //!   does NOT consume these; they exist for the worker's NATS pull
@@ -66,6 +69,7 @@ pub mod gsm_credentials;
 pub mod local_credentials;
 pub mod playbook;
 pub mod runtime;
+pub mod secret_scrubber;
 pub mod template;
 pub mod tools_bridge;
 pub mod worker;

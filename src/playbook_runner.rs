@@ -13,6 +13,31 @@ use std::sync::{Arc, Mutex};
 use crate::dsl::{self, LocalPlaybook, LocalStepTool};
 use noetl_orchestrate_core::playbook::{NextSpec, Step};
 
+/// `eprintln!` through the run's secret value scrubber
+/// ([`noetl_executor::secret_scrubber`]): every progress / verbose line the
+/// runner prints is a display boundary, so a registered secret in a rendered
+/// URL, a response preview or an error never reaches the terminal.  Outside a
+/// run (no active scope) the line is printed unchanged, without a copy.
+macro_rules! scrubbed_eprintln {
+    ($($arg:tt)*) => {
+        ::std::eprintln!(
+            "{}",
+            noetl_executor::secret_scrubber::scrub_str(&::std::format!($($arg)*))
+        )
+    };
+}
+
+/// The first `max_chars` characters of `text` AFTER scrubbing it (scrubbing
+/// a truncated text could leave a secret's prefix behind), cut at a char
+/// boundary; `true` when something was cut.
+fn scrubbed_prefix(text: &str, max_chars: usize) -> (String, bool) {
+    let scrubbed = noetl_executor::secret_scrubber::scrub_str(text);
+    match scrubbed.char_indices().nth(max_chars) {
+        Some((at, _)) => (scrubbed[..at].to_string(), true),
+        None => (scrubbed.into_owned(), false),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Playbook model (plan issue #6, "one playbook language").
 // ---------------------------------------------------------------------------
@@ -58,7 +83,7 @@ pub(crate) fn surface_findings(
     }
     if !quiet {
         for f in findings {
-            eprintln!("{} {}: {}", WARNING_PREFIX, path.display(), f);
+            scrubbed_eprintln!("{} {}: {}", WARNING_PREFIX, path.display(), f);
         }
     }
     Ok(())
@@ -542,6 +567,94 @@ struct Transition {
     set: Vec<(String, String)>,
 }
 
+/// The ONE envelope scrubber for a [`RunOutcome`] (see [`PlaybookRunner::run`]):
+/// every externally serialized string is scrubbed — playbook name and path,
+/// step result values and the final result (structurally when they hold a
+/// JSON document, so they stay valid JSON), the error — EXCEPT step names:
+/// the keys of `step_results` and the entries of `executed_steps` are
+/// playbook-author text that callers look results up by, so a registered
+/// value such as `postgres` never renames a `postgres_version` step.
+/// `status` and the timestamps are produced by the runner.
+///
+/// While the scrubber is poisoned (capacity exceeded) nothing can be
+/// checked, so every scrubbed string field — step result values included —
+/// becomes [`CAPACITY_EXCEEDED`](noetl_executor::secret_scrubber::CAPACITY_EXCEEDED).
+pub(crate) fn scrub_outcome(mut outcome: RunOutcome) -> RunOutcome {
+    use noetl_executor::secret_scrubber::{self as scrubber, scrub_json_text, scrub_string};
+    if !scrubber::is_scrubbing() {
+        return outcome;
+    }
+    if scrubber::is_poisoned() {
+        let cap = || scrubber::CAPACITY_EXCEEDED.to_string();
+        outcome.playbook_name = cap();
+        outcome.playbook_path = cap();
+        for v in outcome.step_results.values_mut() {
+            *v = cap();
+        }
+        outcome.final_result = outcome.final_result.map(|_| cap());
+        outcome.error = outcome.error.map(|_| cap());
+        return outcome;
+    }
+    // `into_owned`, never "Borrowed means unchanged": a poisoned scrub
+    // returns a borrowed static, not the input.
+    let text = |s: String| scrub_json_text(&s).into_owned();
+    outcome.playbook_name = scrub_string(outcome.playbook_name);
+    outcome.playbook_path = scrub_string(outcome.playbook_path);
+    outcome.step_results = std::mem::take(&mut outcome.step_results)
+        .into_iter()
+        .map(|(k, v)| (k, text(v)))
+        .collect();
+    outcome.final_result = outcome.final_result.map(text);
+    outcome.error = outcome.error.map(scrub_string);
+    outcome
+}
+
+/// `--facts-out`: append the applied provider fact in a tool result (JSON
+/// text) to the JSONL file.  A runtime-persisted file, so the fact is scrubbed
+/// structurally by value first.
+fn write_facts_out(out: &std::path::Path, data_str: &str) -> Result<()> {
+    if let Ok(data) = serde_json::from_str::<serde_json::Value>(data_str) {
+        let data = noetl_executor::secret_scrubber::scrub_json(&data);
+        crate::provider_cli::append_applied_fact(out, &data)?;
+    }
+    Ok(())
+}
+
+/// A rendered sink destination (file path, duckdb db / table, GCS bucket /
+/// path), refused when it holds a registered secret value: writing to a
+/// `[REDACTED]`-named location instead would silently put the data somewhere
+/// nobody asked for.  While the scrubber is poisoned (capacity exceeded) no
+/// target can be checked, so every one is refused with a distinct error.
+fn sink_target(rendered: String) -> Result<String> {
+    use noetl_executor::secret_scrubber as scrubber;
+    if scrubber::is_poisoned() {
+        anyhow::bail!("secret scrubber capacity exceeded; refusing to write");
+    }
+    if scrubber::scrub_str(&rendered) != rendered.as_str() {
+        // Poisoned between the check and the scrub: not a secret match.
+        if scrubber::is_poisoned() {
+            anyhow::bail!("secret scrubber capacity exceeded; refusing to write");
+        }
+        anyhow::bail!("sink target contains a secret value; refusing to write");
+    }
+    Ok(rendered)
+}
+
+/// Register every `NOETL_CREDENTIAL_*` environment value with the run's
+/// scrubber at run start: shell steps inherit the environment and could echo
+/// a credential the playbook never resolves.  A `gsm://` reference is not a
+/// secret (its payload is registered when it is resolved), so it is skipped.
+fn register_credential_env() {
+    for (name, value) in std::env::vars_os() {
+        let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
+            continue;
+        };
+        if name.starts_with("NOETL_CREDENTIAL_") && !noetl_executor::gsm_credentials::is_reference(value.trim()) {
+            noetl_executor::local_credentials::register_credential_value(value);
+        }
+    }
+}
+
 pub struct PlaybookRunner {
     playbook_path: PathBuf,
     /// Workload overrides (`--set`, a sub-playbook's `input`, an agent tool
@@ -700,12 +813,53 @@ impl PlaybookRunner {
     fn print_executor_warnings(&self, warnings: &[String]) {
         if !self.quiet {
             for warning in warnings {
-                eprintln!("Warning: {}", warning);
+                scrubbed_eprintln!("Warning: {}", warning);
             }
         }
     }
 
+    /// Run the playbook.
+    ///
+    /// Opens a secret-scrubbing scope ([`noetl_executor::secret_scrubber`])
+    /// for the run: every secret resolved or minted while it runs is
+    /// registered, and before anything leaves this call the outcome (step
+    /// results, final result) and the error (its whole cause chain) have every
+    /// registered value replaced by `[REDACTED]`.  The `--json` envelope is
+    /// printed from the scrubbed outcome.  Data handed from step to step inside
+    /// the run is not scrubbed.
     pub fn run(&self) -> Result<RunOutcome> {
+        let _scrub = noetl_executor::secret_scrubber::begin_run();
+        register_credential_env();
+        let outcome = match self.run_unscrubbed() {
+            Ok(outcome) => scrub_outcome(outcome),
+            Err(e) => return Err(noetl_executor::secret_scrubber::scrub_error(e)),
+        };
+        if self.emit_json {
+            // Pretty-printed for human readability when piped through `jq`;
+            // structurally identical to compact form. stdout is reserved
+            // for this single envelope so the caller's `>` redirect captures
+            // exactly the JSON.
+            match serde_json::to_string_pretty(&outcome) {
+                Ok(json) => println!("{}", json),
+                Err(e) => {
+                    // Should never happen for our struct; fall back to
+                    // a minimal error envelope so callers always see JSON.
+                    scrubbed_eprintln!("Failed to serialise RunOutcome: {}", e);
+                    println!(
+                        r#"{{"status":"error","error":"failed to serialise RunOutcome: {}"}}"#,
+                        e
+                    );
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// The run itself, without the scrubbing scope or the `--json` envelope.
+    /// A sub-playbook (`kind: playbook`, an agent's playbook tool) runs
+    /// through this inside its parent's scope: its outcome is in-memory data
+    /// for the parent's next step, not output, so it is not scrubbed.
+    pub(crate) fn run_unscrubbed(&self) -> Result<RunOutcome> {
         // RFC3339 UTC timestamp for the outcome envelope. Manual format
         // because chrono's `to_rfc3339_opts` is overkill for one line.
         let started_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -724,14 +878,14 @@ impl PlaybookRunner {
 
         let name = playbook.core.name().to_string();
         if !self.quiet {
-            eprintln!("📋 Running playbook: {}", name);
-            eprintln!("   API Version: {}", playbook.core.api_version);
+            scrubbed_eprintln!("📋 Running playbook: {}", name);
+            scrubbed_eprintln!("   API Version: {}", playbook.core.api_version);
         }
 
         if let Some(executor) = &playbook.executor {
             if self.chatty() {
-                eprintln!("   Executor Profile: {}", executor.profile);
-                eprintln!("   Executor Version: {}", executor.version);
+                scrubbed_eprintln!("   Executor Profile: {}", executor.profile);
+                scrubbed_eprintln!("   Executor Version: {}", executor.version);
             }
         }
 
@@ -778,7 +932,7 @@ impl PlaybookRunner {
             .unwrap_or_else(|| "start".to_string());
 
         if self.target.is_some() && !self.quiet {
-            eprintln!("🎯 Target: {}", starting_step);
+            scrubbed_eprintln!("🎯 Target: {}", starting_step);
         }
 
         // Track final_step for post-quiescence execution
@@ -796,18 +950,18 @@ impl PlaybookRunner {
                 || context.executed_steps.contains(final_step_name);
             if already_ran {
                 if self.chatty() {
-                    eprintln!("\n📍 Final step '{final_step_name}' already ran; not running it again");
+                    scrubbed_eprintln!("\n📍 Final step '{final_step_name}' already ran; not running it again");
                 }
             } else {
                 if self.chatty() {
-                    eprintln!("\n📍 Running final step: {}", final_step_name);
+                    scrubbed_eprintln!("\n📍 Running final step: {}", final_step_name);
                 }
                 self.execute_step(&playbook, final_step_name, &mut context)?;
             }
         }
 
         if self.chatty() {
-            eprintln!("✅ Playbook execution completed successfully");
+            scrubbed_eprintln!("✅ Playbook execution completed successfully");
         }
 
         // Build the structured outcome from the execution context.
@@ -841,25 +995,6 @@ impl PlaybookRunner {
             final_result,
             error: None,
         };
-
-        if self.emit_json {
-            // Pretty-printed for human readability when piped through `jq`;
-            // structurally identical to compact form. stdout is reserved
-            // for this single envelope so the caller's `>` redirect captures
-            // exactly the JSON.
-            match serde_json::to_string_pretty(&outcome) {
-                Ok(json) => println!("{}", json),
-                Err(e) => {
-                    // Should never happen for our struct; fall back to
-                    // a minimal error envelope so callers always see JSON.
-                    eprintln!("Failed to serialise RunOutcome: {}", e);
-                    println!(
-                        r#"{{"status":"error","error":"failed to serialise RunOutcome: {}"}}"#,
-                        e
-                    );
-                }
-            }
-        }
 
         Ok(outcome)
     }
@@ -899,7 +1034,7 @@ impl PlaybookRunner {
                 true
             } else if st.done.contains(step) {
                 if self.verbose && !self.quiet {
-                    eprintln!("  join '{step}' already ran, skipping the arrival from '{producer}'");
+                    scrubbed_eprintln!("  join '{step}' already ran, skipping the arrival from '{producer}'");
                 }
                 false
             } else if let Some(queue) = st.queue.as_mut() {
@@ -984,9 +1119,10 @@ impl PlaybookRunner {
 
             if !is_enabled {
                 if self.chatty() {
-                    eprintln!(
+                    scrubbed_eprintln!(
                         "\n⏭️  Step '{}' skipped (when guard: {}); following its next",
-                        step_name, when_guard
+                        step_name,
+                        when_guard
                     );
                 }
                 // Server semantics (orchestrate-core `orchestrator.rs`, the
@@ -1017,9 +1153,9 @@ impl PlaybookRunner {
         // caller took the outcome as a value and wants stderr silent too.  The
         // per-step banner has to honour that like every other progress print.
         if !self.quiet {
-            eprintln!("\n🔹 Step: {}", step_name);
+            scrubbed_eprintln!("\n🔹 Step: {}", step_name);
             if let Some(desc) = &step.desc {
-                eprintln!("   Description: {}", desc);
+                scrubbed_eprintln!("   Description: {}", desc);
             }
         }
 
@@ -1085,7 +1221,7 @@ impl PlaybookRunner {
             let transitions = self.evaluate_next(step, context, true)?;
             if transitions.len() > 1 && self.chatty() {
                 let names: Vec<&str> = transitions.iter().map(|t| t.step.as_str()).collect();
-                eprintln!("   ⚡ Fan-out to {} steps: {:?}", names.len(), names);
+                scrubbed_eprintln!("   ⚡ Fan-out to {} steps: {:?}", names.len(), names);
             }
             // Every arc's `set` was rendered against this step's context
             // before the first branch runs.
@@ -1218,7 +1354,7 @@ impl PlaybookRunner {
         let items = self.loop_items(&step.step, in_expr, context)?;
         let total = items.len();
         if self.chatty() {
-            eprintln!("   🔁 Loop over {} item(s) as `{}`", total, lp.iterator);
+            scrubbed_eprintln!("   🔁 Loop over {} item(s) as `{}`", total, lp.iterator);
         }
         let mut results = Vec::with_capacity(total);
         for (index, item) in items.iter().enumerate() {
@@ -1336,7 +1472,7 @@ impl PlaybookRunner {
                 format!("'{}'", task.label)
             };
             if self.chatty() {
-                eprintln!("   ▸ task {shown}");
+                scrubbed_eprintln!("   ▸ task {shown}");
             }
             let in_task = |e: anyhow::Error| e.context(format!("step '{step_name}': pipeline task {shown}"));
             // The task's own scope: its `input:` keys, gone after the task.
@@ -1532,7 +1668,7 @@ impl PlaybookRunner {
         let mut first = |target: &str| {
             let new = seen.insert(target.to_string());
             if !new && chatty {
-                eprintln!("   ⏭️  Route to {target} already taken in this step's transitions; dropped");
+                scrubbed_eprintln!("   ⏭️  Route to {target} already taken in this step's transitions; dropped");
             }
             new
         };
@@ -1601,7 +1737,7 @@ impl PlaybookRunner {
             }
         }
         if out.is_empty() && step.next.is_some() && self.chatty() {
-            eprintln!("   ⏹️  Branch terminated (no matching transition)");
+            scrubbed_eprintln!("   ⏹️  Branch terminated (no matching transition)");
         }
         Ok(out)
     }
@@ -1619,9 +1755,9 @@ impl PlaybookRunner {
         };
         if self.chatty() {
             match (fires, when) {
-                (true, Some(c)) => eprintln!("   ✓ Route matched: {} ({})", target, c),
-                (true, None) => eprintln!("   ✓ Route: {} (default)", target),
-                (false, Some(c)) => eprintln!("   ✗ Route skipped: {} ({})", target, c),
+                (true, Some(c)) => scrubbed_eprintln!("   ✓ Route matched: {} ({})", target, c),
+                (true, None) => scrubbed_eprintln!("   ✓ Route: {} (default)", target),
+                (false, Some(c)) => scrubbed_eprintln!("   ✗ Route skipped: {} ({})", target, c),
                 (false, None) => {}
             }
         }
@@ -1640,16 +1776,13 @@ impl PlaybookRunner {
     ) -> Result<bool> {
         let mut case_matched = false;
         if self.chatty() {
-            eprintln!("   Evaluating {} case conditions...", cases.len());
+            scrubbed_eprintln!("   Evaluating {} case conditions...", cases.len());
         }
         for case in cases {
             let (condition_result, condition_display) = match &case.when {
                 WhenCondition::Rhai { rhai } => {
                     let result = self.evaluate_rhai_condition(rhai, context)?;
-                    (
-                        result,
-                        format!("rhai: {}...", rhai.chars().take(40).collect::<String>()),
-                    )
+                    (result, format!("rhai: {}...", scrubbed_prefix(rhai, 40).0))
                 }
                 WhenCondition::Simple { when } => {
                     let result = self.evaluate_guard(when, context)?;
@@ -1658,13 +1791,13 @@ impl PlaybookRunner {
             };
 
             if self.chatty() && !condition_result {
-                eprintln!("   ✗ {}", condition_display);
+                scrubbed_eprintln!("   ✗ {}", condition_display);
             }
 
             if condition_result {
                 case_matched = true;
                 if self.chatty() {
-                    eprintln!("   ✓ Condition matched: {}", condition_display);
+                    scrubbed_eprintln!("   ✓ Condition matched: {}", condition_display);
                 }
 
                 // Route the matched case.  The shape was checked when the
@@ -1691,7 +1824,7 @@ impl PlaybookRunner {
                 // before, later cases are not evaluated.
                 case_matched = true;
                 if self.chatty() {
-                    eprintln!("   ✗ Condition not matched, executing else branch");
+                    scrubbed_eprintln!("   ✗ Condition not matched, executing else branch");
                 }
                 self.execute_case_routes(playbook, else_steps, context, NextMode::Exclusive)?;
                 break;
@@ -1881,7 +2014,7 @@ impl PlaybookRunner {
                 let rendered_url = self.render_template(url, context)?;
 
                 if self.chatty() {
-                    eprintln!("   HTTP {} {}", method, rendered_url);
+                    scrubbed_eprintln!("   HTTP {} {}", method, rendered_url);
                 }
 
                 // Keys are rendered too, as by the server's command builder
@@ -1944,12 +2077,11 @@ impl PlaybookRunner {
                 })?;
                 if self.chatty() {
                     if let Some(ref r) = outcome.result {
-                        let preview = if r.len() > 200 {
-                            format!("{}... ({} bytes)", &r[..200], r.len())
-                        } else {
-                            r.clone()
+                        let preview = match scrubbed_prefix(r, 200) {
+                            (head, true) => format!("{}... ({} bytes)", head, r.len()),
+                            (head, false) => head,
                         };
-                        eprintln!("   Response: {}", preview);
+                        scrubbed_eprintln!("   Response: {}", preview);
                     }
                 }
                 Ok(outcome.result)
@@ -1979,7 +2111,7 @@ impl PlaybookRunner {
                 let playbook_path = self.resolve_playbook_path(&rendered_path)?;
 
                 if self.chatty() {
-                    eprintln!("   Executing sub-playbook: {}", playbook_path.display());
+                    scrubbed_eprintln!("   Executing sub-playbook: {}", playbook_path.display());
                 }
 
                 // The input is the child's workload overrides; the child
@@ -1999,11 +2131,11 @@ impl PlaybookRunner {
                     .with_verbose(self.verbose)
                     .with_quiet(self.quiet)
                     .with_strict(self.strict);
-                let sub_outcome = sub_runner.run()?;
+                let sub_outcome = sub_runner.run_unscrubbed()?;
 
                 if !*return_result {
                     if result_step.is_some() && !self.quiet {
-                        eprintln!("   ⚠️  `result_step` is ignored without `return_result: true`");
+                        scrubbed_eprintln!("   ⚠️  `result_step` is ignored without `return_result: true`");
                     }
                     return Ok(None);
                 }
@@ -2036,7 +2168,7 @@ impl PlaybookRunner {
                 let db_path = self.resolve_duckdb_path(&rendered_db)?;
 
                 if self.chatty() {
-                    eprintln!("   DuckDB: {}", db_path.display());
+                    scrubbed_eprintln!("   DuckDB: {}", db_path.display());
                 }
 
                 // `command:` (canonical) or `query:` (alias), exactly one:
@@ -2148,6 +2280,16 @@ impl PlaybookRunner {
                 let rendered_auth = opt(auth)?;
                 let rendered_credential = opt(credential)?;
                 let rendered_connection_string = opt_secret(connection_string);
+                let rendered_password = opt_secret(password);
+                // Registered as soon as they are rendered, BEFORE anything
+                // below can print or fail with them (the connection-source
+                // check, the chatty line, a connect error).
+                if let Some(cs) = &rendered_connection_string {
+                    noetl_executor::local_credentials::register_credential_value(cs.expose());
+                }
+                if let Some(pw) = &rendered_password {
+                    noetl_executor::secret_scrubber::register(pw.expose());
+                }
                 // Validated before anything is printed: an alias is shown
                 // only once it is known to be an alias (never a DSN pasted
                 // into `auth:`).  With `connection_string:` the aliases and
@@ -2159,7 +2301,7 @@ impl PlaybookRunner {
                     rendered_connection_string.as_ref().map(|s| s.expose()),
                 )?;
                 if self.chatty() {
-                    eprintln!("   Postgres: {}", source);
+                    scrubbed_eprintln!("   Postgres: {}", source);
                 }
                 let rendered_tool = Tool::Postgres {
                     command: Some(rendered_query),
@@ -2172,7 +2314,7 @@ impl PlaybookRunner {
                     port: rendered_port,
                     database: opt(database)?,
                     user: opt(user)?,
-                    password: opt_secret(password),
+                    password: rendered_password,
                     schema: opt(schema)?,
                     as_objects: rendered_as_objects,
                 };
@@ -2212,7 +2354,7 @@ impl PlaybookRunner {
                 // executor-crate-architecture wiki page for the
                 // architectural rationale.
                 if self.chatty() {
-                    eprintln!("   Auth: provider={}", provider);
+                    scrubbed_eprintln!("   Auth: provider={}", provider);
                 }
 
                 let rendered_project = match project {
@@ -2258,16 +2400,25 @@ impl PlaybookRunner {
                 // completed step. `step_results` is a HashMap, so
                 // `.values().last()` picked an arbitrary step's result
                 // once two or more steps had produced one.
-                let data = context.last_result().unwrap_or_default();
+                //
+                // A sink persists outside the run: it gets a SCRUBBED copy of
+                // the payload (structurally when it is a JSON document, so the
+                // written JSON / YAML / CSV stays valid).  The step data in
+                // `context` stays intact.  A rendered DESTINATION (path, db,
+                // table, bucket) holding a secret is refused instead of being
+                // written to a `[REDACTED]`-named location; only printed text
+                // is scrubbed.
+                use noetl_executor::secret_scrubber::scrub_json_text;
+                let data = scrub_json_text(&context.last_result().unwrap_or_default()).into_owned();
                 let formatted_data = noetl_executor::tools_bridge::format_sink_payload(format, &data)?;
 
                 match target {
                     SinkTarget::File { path } => {
-                        let rendered_path = self.render_template(path, context)?;
+                        let rendered_path = sink_target(self.render_template(path, context)?)?;
                         let file_path = self.resolve_sink_path(&rendered_path)?;
 
                         if self.chatty() {
-                            eprintln!("   Sink to file: {}", file_path.display());
+                            scrubbed_eprintln!("   Sink to file: {}", file_path.display());
                         }
 
                         // Create parent directories if needed
@@ -2278,24 +2429,24 @@ impl PlaybookRunner {
                         Ok(Some(format!("Written to {}", file_path.display())))
                     }
                     SinkTarget::DuckDb { db, table } => {
-                        let rendered_db = self.render_template(db, context)?;
-                        let rendered_table = self.render_template(table, context)?;
+                        let rendered_db = sink_target(self.render_template(db, context)?)?;
+                        let rendered_table = sink_target(self.render_template(table, context)?)?;
                         let db_path = self.resolve_duckdb_path(&rendered_db)?;
 
                         if self.chatty() {
-                            eprintln!("   Sink to DuckDB: {} -> {}", db_path.display(), rendered_table);
+                            scrubbed_eprintln!("   Sink to DuckDB: {} -> {}", db_path.display(), rendered_table);
                         }
 
                         self.sink_to_duckdb(&db_path, &rendered_table, &data)?;
                         Ok(Some(format!("Inserted into {}", rendered_table)))
                     }
                     SinkTarget::Gcs { bucket, path } => {
-                        let rendered_bucket = self.render_template(bucket, context)?;
-                        let rendered_path = self.render_template(path, context)?;
+                        let rendered_bucket = sink_target(self.render_template(bucket, context)?)?;
+                        let rendered_path = sink_target(self.render_template(path, context)?)?;
                         let gcs_uri = format!("gs://{}/{}", rendered_bucket, rendered_path);
 
                         if self.chatty() {
-                            eprintln!("   Sink to GCS: {}", gcs_uri);
+                            scrubbed_eprintln!("   Sink to GCS: {}", gcs_uri);
                         }
 
                         // R-3, noetl/ai-meta#31: replaced `gsutil cp` subprocess
@@ -2324,7 +2475,7 @@ impl PlaybookRunner {
                 let rendered_code = self.render_template(code, context)?;
 
                 if self.chatty() {
-                    eprintln!("   🦀 Executing Rhai script");
+                    scrubbed_eprintln!("   🦀 Executing Rhai script");
                 }
 
                 // R-1.1 PR-2c-3: dispatch through the noetl-tools
@@ -2420,7 +2571,7 @@ impl PlaybookRunner {
                 };
 
                 if self.chatty() {
-                    eprintln!("   ☁️  Executing provider action: {}", action);
+                    scrubbed_eprintln!("   ☁️  Executing provider action: {}", action);
                 }
 
                 let rendered_tool = Tool::Provider {
@@ -2462,9 +2613,7 @@ impl PlaybookRunner {
                 // `append_applied_fact` skips planned/dry-run outcomes (so a plan
                 // run writes nothing).
                 if let (Some(out), Some(data_str)) = (&self.facts_out, outcome.result.as_ref()) {
-                    if let Ok(data) = serde_json::from_str::<serde_json::Value>(data_str) {
-                        crate::provider_cli::append_applied_fact(out, &data)?;
-                    }
+                    write_facts_out(out, data_str)?;
                 }
                 Ok(outcome.result)
             }
@@ -2577,7 +2726,7 @@ impl PlaybookRunner {
                 })?;
 
                 if self.chatty() {
-                    eprintln!(
+                    scrubbed_eprintln!(
                         "   🤖 Agent: {} ({} tools)",
                         session.config().model,
                         session.config().tools.len()
@@ -2592,7 +2741,7 @@ impl PlaybookRunner {
                     match turn {
                         noetl_tools::tools::AgentTurn::Final(value) => {
                             if self.chatty() {
-                                eprintln!("   Agent finished after {} turn(s)", session.turns());
+                                scrubbed_eprintln!("   Agent finished after {} turn(s)", session.turns());
                             }
                             return Ok(Some(serde_json::to_string(&value)?));
                         }
@@ -2648,7 +2797,7 @@ impl PlaybookRunner {
                     protocol_version: opt(protocol_version)?,
                 };
                 if self.chatty() {
-                    eprintln!(
+                    scrubbed_eprintln!(
                         "   🔌 MCP {} {}",
                         match &rendered_tool {
                             Tool::Mcp { method, .. } => method.as_deref().unwrap_or("tools/call"),
@@ -2751,7 +2900,7 @@ impl PlaybookRunner {
         }
 
         if self.chatty() {
-            eprintln!("   🔧 Agent tool `{}` → {}", call.name, playbook_path.display());
+            scrubbed_eprintln!("   🔧 Agent tool `{}` → {}", call.name, playbook_path.display());
         }
 
         let sub_runner = PlaybookRunner::new(playbook_path)
@@ -2760,7 +2909,7 @@ impl PlaybookRunner {
             .with_verbose(self.verbose)
             .with_quiet(self.quiet)
             .with_strict(self.strict);
-        match sub_runner.run() {
+        match sub_runner.run_unscrubbed() {
             Ok(outcome) if outcome.status == "ok" => noetl_tools::tools::AgentToolOutput {
                 tool_use_id: call.id.clone(),
                 content: outcome
@@ -4288,6 +4437,121 @@ workflow:
     }
 
     #[test]
+    fn facts_out_bytes_never_hold_a_registered_value() {
+        const SECRET: &str = "facts-out-secret-6d2c";
+        let _l = noetl_executor::secret_scrubber::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("facts.jsonl");
+        let result = serde_json::json!({
+            "provider_fact": {
+                "outcome": "changed",
+                "urn": "urn:test:service",
+                "desired": {"api_key": SECRET, "pin": 918273645},
+            }
+        })
+        .to_string();
+        {
+            let _g = noetl_executor::secret_scrubber::begin_run();
+            noetl_executor::secret_scrubber::register(SECRET);
+            noetl_executor::secret_scrubber::register("918273645");
+            write_facts_out(&out, &result).unwrap();
+        }
+        let bytes = std::fs::read(&out).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains(SECRET) && !text.contains("918273645"), "{text}");
+        let line: serde_json::Value = serde_json::from_str(text.trim()).expect("valid JSONL");
+        assert_eq!(line["provider_fact"]["desired"]["api_key"], "[REDACTED]");
+        assert_eq!(line["provider_fact"]["desired"]["pin"], "[REDACTED]");
+        assert_eq!(line["provider_fact"]["urn"], "urn:test:service");
+    }
+
+    #[test]
+    fn scrubbed_prefix_scrubs_before_cutting_at_a_char_boundary() {
+        const TOKEN: &str = "prefix-token-ab12cd34ef";
+        let _l = noetl_executor::secret_scrubber::test_lock();
+        let _g = noetl_executor::secret_scrubber::begin_run();
+        noetl_executor::secret_scrubber::register(TOKEN);
+        // The token straddles the cut, after multi-byte characters.
+        let text = format!("{}{TOKEN}{}", "é".repeat(190), "ü".repeat(50));
+        let (head, cut) = scrubbed_prefix(&text, 200);
+        assert!(cut);
+        assert!(!head.contains("prefix-tok"), "{head}");
+        assert_eq!(head.chars().count(), 200);
+        assert!(head.ends_with("[REDACTED]"), "{head}");
+        assert_eq!(scrubbed_prefix("short", 200), ("short".to_string(), false));
+    }
+
+    #[test]
+    fn the_outcome_envelope_keeps_step_names_and_scrubs_values() {
+        let _l = noetl_executor::secret_scrubber::test_lock();
+        let _g = noetl_executor::secret_scrubber::begin_run();
+        noetl_executor::secret_scrubber::register("postgres");
+        noetl_executor::secret_scrubber::register("123456789");
+        let outcome = RunOutcome {
+            status: "ok".into(),
+            playbook_name: "postgres_report".into(),
+            playbook_path: "/pb/postgres.yaml".into(),
+            executed_steps: vec!["postgres_version".into()],
+            step_results: [
+                ("postgres_version".to_string(), "postgres 16".to_string()),
+                ("pin".to_string(), r#"{"pin": 123456789}"#.to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            final_result: Some(r#"{"pin": 123456789}"#.into()),
+            error: Some("connect as postgres failed".into()),
+            ..Default::default()
+        };
+        let out = scrub_outcome(outcome);
+        assert_eq!(out.executed_steps, vec!["postgres_version".to_string()]);
+        assert_eq!(out.step_results["postgres_version"], "[REDACTED] 16");
+        let pin: serde_json::Value = serde_json::from_str(&out.step_results["pin"]).unwrap();
+        assert_eq!(pin["pin"], "[REDACTED]");
+        let fin: serde_json::Value = serde_json::from_str(out.final_result.as_deref().unwrap()).unwrap();
+        assert_eq!(fin["pin"], "[REDACTED]");
+        assert_eq!(out.playbook_name, "[REDACTED]_report");
+        assert_eq!(out.playbook_path, "/pb/[REDACTED].yaml");
+        assert_eq!(out.error.as_deref(), Some("connect as [REDACTED] failed"));
+    }
+
+    #[test]
+    fn a_poisoned_scrubber_replaces_every_outcome_string() {
+        use noetl_executor::secret_scrubber::{self as scrubber, CAPACITY_EXCEEDED, MAX_VALUE_LEN};
+        const TOKEN: &str = "outcome-token-8f7e6d";
+        let _l = scrubber::test_lock();
+        let _g = scrubber::begin_run();
+        scrubber::register(TOKEN);
+        scrubber::register(&"x".repeat(MAX_VALUE_LEN + 1));
+        assert!(scrubber::is_poisoned());
+        let outcome = RunOutcome {
+            status: "ok".into(),
+            playbook_name: format!("pb-{TOKEN}"),
+            playbook_path: format!("/pb/{TOKEN}.yaml"),
+            executed_steps: vec!["fetch".into()],
+            step_results: [
+                ("fetch".to_string(), format!(r#"{{"echo": "{TOKEN}"}}"#)),
+                ("plain".to_string(), format!("got {TOKEN}")),
+                ("clean".to_string(), "nothing here".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            final_result: Some(format!(r#"{{"echo": "{TOKEN}"}}"#)),
+            error: Some(format!("failed with {TOKEN}")),
+            ..Default::default()
+        };
+        let out = scrub_outcome(outcome);
+        let json = serde_json::to_string(&out).unwrap();
+        assert!(!json.contains(TOKEN), "{json}");
+        assert!(out.step_results.values().all(|v| v == CAPACITY_EXCEEDED), "{json}");
+        assert_eq!(out.final_result.as_deref(), Some(CAPACITY_EXCEEDED));
+        assert_eq!(out.error.as_deref(), Some(CAPACITY_EXCEEDED));
+        assert_eq!(out.playbook_name, CAPACITY_EXCEEDED);
+        // Step names are kept: callers look results up by them.
+        assert_eq!(out.executed_steps, vec!["fetch".to_string()]);
+        assert!(out.step_results.contains_key("fetch"));
+    }
+
+    #[test]
     fn last_result_is_the_most_recent_completion() {
         let mut ctx = ExecutionContext::new();
         assert_eq!(ctx.last_result(), None);
@@ -4705,7 +4969,33 @@ workflow:
     }
 
     #[test]
+    fn sink_target_names_a_secret_and_a_poisoned_scrubber_apart() {
+        use noetl_executor::secret_scrubber as scrubber;
+        let _scrub = scrubber::test_lock();
+        let run = scrubber::begin_run();
+        scrubber::register("sink-target-secret-77");
+        assert_eq!(sink_target("out/plain.json".into()).unwrap(), "out/plain.json");
+        let err = sink_target("out/sink-target-secret-77.json".into()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "sink target contains a secret value; refusing to write"
+        );
+        scrubber::register(&"x".repeat(scrubber::MAX_VALUE_LEN + 1));
+        for target in ["out/plain.json", "out/sink-target-secret-77.json"] {
+            let err = sink_target(target.into()).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "secret scrubber capacity exceeded; refusing to write",
+                "{target}"
+            );
+        }
+        drop(run);
+        assert!(sink_target("out/plain.json".into()).is_ok());
+    }
+
+    #[test]
     fn a_local_run_that_calls_another_instance_fails_with_the_reason() {
+        let _scrub = noetl_executor::secret_scrubber::test_lock();
         let dir = std::env::temp_dir().join(format!("noetl-remote-ref-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let pb = dir.join("caller.yaml");

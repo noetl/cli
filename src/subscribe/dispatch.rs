@@ -124,6 +124,11 @@ impl Dispatcher for LocalDispatcher {
         let variables = envelope_to_variables(&envelope);
         let verbose = self.verbose;
 
+        // One scrubbing scope per dispatched message: the run's secrets stay
+        // registered until its error is scrubbed below, before it reaches the
+        // event trail, the spool's dead letters or a log line, and are wiped
+        // once no other run is in flight.
+        let _scrub = noetl_executor::secret_scrubber::begin_run();
         // PlaybookRunner is synchronous + CPU/IO-bound; run it off the async
         // executor so the drain loop stays responsive.
         let outcome = tokio::task::spawn_blocking(move || {
@@ -134,7 +139,13 @@ impl Dispatcher for LocalDispatcher {
                 .run()
         })
         .await
-        .context("local dispatch task panicked")?;
+        // A panic's text can quote a secret: scrub it here, while this
+        // message's values are still registered, not after the guard drops.
+        .map_err(|e| {
+            anyhow::anyhow!(noetl_executor::secret_scrubber::scrub_string(format!(
+                "local dispatch task panicked: {e}"
+            )))
+        })?;
 
         match outcome {
             Ok(run) => Ok(DispatchResult {
@@ -144,12 +155,12 @@ impl Dispatcher for LocalDispatcher {
                 } else {
                     "FAILED".into()
                 },
-                error: run.error,
+                error: run.error.map(noetl_executor::secret_scrubber::scrub_string),
             }),
             Err(e) => Ok(DispatchResult {
                 execution_id,
                 status: "FAILED".into(),
-                error: Some(format!("{e:#}")),
+                error: Some(noetl_executor::secret_scrubber::scrub_error_text(&e)),
             }),
         }
     }

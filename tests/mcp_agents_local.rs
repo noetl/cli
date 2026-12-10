@@ -78,11 +78,13 @@ workflow:
 "#,
     );
     let vars = [("mcp".to_string(), mcp.uri())].into_iter().collect();
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let out = PlaybookRunner::new(p)
         .with_variables(vars)
         .with_quiet(true)
         .run()
         .expect("mcp playbook runs");
+    drop(scrub_lock);
     assert_eq!(out.status, "ok", "{:?}", out.error);
     let r: Value = serde_json::from_str(&out.step_results["read"]).unwrap();
     assert_eq!(r["status"], "ok", "{r}");
@@ -110,7 +112,9 @@ workflow:
 "#,
     );
     let vars = [("mcp".to_string(), mcp.uri())].into_iter().collect();
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let res = PlaybookRunner::new(p).with_variables(vars).with_quiet(true).run();
+    drop(scrub_lock);
     let failed = match res {
         Err(_) => true,
         Ok(o) => o.status != "ok",
@@ -186,11 +190,13 @@ workflow:
     let vars = [("llm".to_string(), llm.uri()), ("mcp".to_string(), mcp.uri())]
         .into_iter()
         .collect();
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let out = PlaybookRunner::new(p)
         .with_variables(vars)
         .with_quiet(true)
         .run()
         .expect("agent runs");
+    drop(scrub_lock);
     assert_eq!(out.status, "ok", "{:?}", out.error);
     let r: Value = serde_json::from_str(&out.step_results["ask"]).unwrap();
     assert_eq!(r["text"], "r1 is a router, per the graph");
@@ -234,11 +240,13 @@ workflow:
 "#,
     );
     let vars = [("peer".to_string(), peer.uri())].into_iter().collect();
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let out = PlaybookRunner::new(p)
         .with_variables(vars)
         .with_quiet(true)
         .run()
         .expect("remote agent runs");
+    drop(scrub_lock);
     assert_eq!(out.status, "ok", "{:?}", out.error);
     let r: Value = serde_json::from_str(&out.step_results["ask"]).unwrap();
     assert_eq!(r["result"]["answer"], "all links up", "{r}");

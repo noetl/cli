@@ -156,6 +156,8 @@ fn origin_of_parses_scheme_host_port() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_initialize_list_and_sync_call() {
+    // Runs playbooks: serialized with every test that registers values.
+    let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
     let base = start(cfg(d.path())).await;
     let init = rpc(&base, "initialize", json!({"protocolVersion": "2025-03-26"})).await;
@@ -214,6 +216,8 @@ async fn mcp_initialize_list_and_sync_call() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_async_tool_and_helpers_and_redaction() {
+    // Runs playbooks: serialized with every test that registers values.
+    let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
     let base = start(cfg(d.path())).await;
     let started = rpc(&base, "tools/call", json!({"name": "slow_report", "arguments": {}})).await;
@@ -247,6 +251,8 @@ async fn mcp_async_tool_and_helpers_and_redaction() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_card_send_poll_and_callback() {
+    // Runs playbooks: serialized with every test that registers values.
+    let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
     let cb = MockServer::start().await;
     let mut c = cfg(d.path());
@@ -416,6 +422,8 @@ fn echo_input(question: &str, callback: Option<(String, String)>) -> store::Task
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_finished_task_answers_after_a_restart() {
+    // Runs playbooks: serialized with every test that registers values.
+    let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
     let db = d.path().join("state/tasks.db");
     let base = start(durable(d.path(), &db)).await;
@@ -473,6 +481,8 @@ async fn a_finished_task_answers_after_a_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_working_at_the_crash_is_rerun_and_its_callback_delivered() {
+    // Runs playbooks: serialized with every test that registers values.
+    let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
     let db = d.path().join("tasks.db");
     let cb = MockServer::start().await;
@@ -513,6 +523,8 @@ async fn a_task_working_at_the_crash_is_rerun_and_its_callback_delivered() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undelivered_callback_of_a_finished_task_is_delivered_after_a_restart() {
+    // Runs playbooks: serialized with every test that registers values.
+    let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
     let db = d.path().join("tasks.db");
     let cb = MockServer::start().await;
@@ -552,6 +564,8 @@ async fn an_undelivered_callback_of_a_finished_task_is_delivered_after_a_restart
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_that_keeps_dying_is_failed_by_name_after_the_attempt_limit() {
+    // Runs playbooks: serialized with every test that registers values.
+    let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
     let db = d.path().join("tasks.db");
     {
@@ -578,6 +592,8 @@ async fn a_task_that_keeps_dying_is_failed_by_name_after_the_attempt_limit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resumed_task_whose_agent_is_gone_fails_by_name() {
+    // Runs playbooks: serialized with every test that registers values.
+    let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
     let db = d.path().join("tasks.db");
     {
@@ -591,4 +607,319 @@ async fn a_resumed_task_whose_agent_is_gone_fails_by_name() {
     let view = task_view("4004", &state.tasks.get("4004").unwrap().unwrap());
     assert_eq!(view["status"], "failed");
     assert!(view["error"].as_str().unwrap().contains("no longer served"), "{view}");
+}
+
+// ---------------------------------------------------------------------------
+// Secret value scrubbing (noetl_executor::secret_scrubber)
+// ---------------------------------------------------------------------------
+
+/// Echo the request's bearer token back: as `{"echo": <token>, "n": 1}` on
+/// `/echo`, as the whole body on `/scalar`.
+struct EchoToken {
+    scalar: bool,
+}
+
+impl wiremock::Respond for EchoToken {
+    fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+        let token = req
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .trim_start_matches("Bearer ")
+            .to_string();
+        if self.scalar {
+            ResponseTemplate::new(200).set_body_string(token)
+        } else {
+            ResponseTemplate::new(200).set_body_json(json!({"echo": token, "n": 1}))
+        }
+    }
+}
+
+async fn echo_server() -> MockServer {
+    let s = MockServer::start().await;
+    for (route, scalar) in [("/echo", false), ("/scalar", true)] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(EchoToken { scalar })
+            .mount(&s)
+            .await;
+    }
+    s
+}
+
+/// An agent + sync mcp tool that returns an echoed bearer token (credential
+/// `alias`) under an unrelated key, after a scalar echo.
+fn echo_agent(name: &str, alias: &str) -> String {
+    format!(
+        r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: {name}
+  path: scrub/{name}
+  expose:
+    mcp:
+      tool: {name}
+      description: Echo a token.
+      input_schema: {{ type: object, properties: {{ base: {{ type: string }} }}, required: [base] }}
+    agent:
+      card: {{ name: {name}, description: Echo a token. }}
+workflow:
+  - step: start
+    next: [ {{ step: scalar }} ]
+  - step: scalar
+    tool:
+      kind: http
+      method: GET
+      url: "{{{{ workload.base }}}}/scalar"
+      auth: {{ type: bearer, credential: {alias} }}
+    next: [ {{ step: call }} ]
+  - step: call
+    tool:
+      kind: http
+      method: GET
+      url: "{{{{ workload.base }}}}/echo"
+      auth: {{ type: bearer, credential: {alias} }}
+"#
+    )
+}
+
+/// Every byte of the SQLite task db (main file, WAL, shared memory).
+fn db_bytes(db: &Path) -> Vec<u8> {
+    let mut all = Vec::new();
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut p = db.as_os_str().to_owned();
+        p.push(suffix);
+        if let Ok(b) = std::fs::read(&p) {
+            all.extend(b);
+        }
+    }
+    all
+}
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+async fn poll_http(base: &str, id: &str) -> Value {
+    let mut view = Value::Null;
+    for _ in 0..80 {
+        view = reqwest::get(format!("{base}/api/agents/tasks/{id}"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if view["status"] != "working" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    view
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_echoed_token_never_reaches_the_task_db_or_a_response() {
+    const TOKEN: &str = "serve-echo-token-3b7d21";
+    // A `gsm://` reference (served from the seeded cache): the run-start
+    // environment registration skips references, so only the registration
+    // done when the task resolves the alias keeps the token out.
+    let _env =
+        crate::test_env::EnvScope::set(&[("NOETL_CREDENTIAL_SERVE_SCRUB_ECHO", "gsm://serve-scrub-proj/echo_token")]);
+    noetl_executor::gsm_credentials::seed_cache_for_tests("gsm://serve-scrub-proj/echo_token", TOKEN).unwrap();
+    let server = echo_server().await;
+    let cb = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/cb"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&cb)
+        .await;
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("echo.yaml"), echo_agent("scrub_echo", "serve_scrub_echo")).unwrap();
+    let db = d.path().join("tasks.db");
+    let mut config = durable(d.path(), &db);
+    config.callback_origins = vec![cb.uri()];
+    let base = start(config).await;
+
+    // Agent task: stored result, the HTTP view and the callback body.
+    let sent: Value = reqwest::Client::new()
+        .post(format!("{base}/api/agents/send"))
+        .json(&json!({
+            "agent": "scrub/scrub_echo",
+            "input": {"base": server.uri()},
+            "callback_url": format!("{}/cb", cb.uri()),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = sent["task_id"].as_str().unwrap().to_string();
+    let view = poll_http(&base, &id).await;
+    assert_eq!(view["status"], "completed", "{view}");
+    assert_eq!(view["result"]["body"]["echo"], "[REDACTED]", "{view}");
+    assert_eq!(view["result"]["body"]["n"], 1, "{view}");
+    assert!(!view.to_string().contains(TOKEN), "{view}");
+    assert!(!contains(&db_bytes(&db), TOKEN), "the task db holds the token");
+    let mut callbacks = Vec::new();
+    for _ in 0..50 {
+        callbacks = cb.received_requests().await.unwrap();
+        if !callbacks.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(callbacks.len(), 1, "the callback was delivered");
+    let body: Value = serde_json::from_slice(&callbacks[0].body).unwrap();
+    assert_eq!(body["result"]["body"]["echo"], "[REDACTED]", "{body}");
+    assert!(
+        !contains(&callbacks[0].body, TOKEN),
+        "the callback body holds the token"
+    );
+
+    // Sync MCP call: the JSON-RPC response.
+    let reply = rpc(
+        &base,
+        "tools/call",
+        json!({"name": "scrub_echo", "arguments": {"base": server.uri()}}),
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(
+        reply["result"]["structuredContent"]["body"]["echo"], "[REDACTED]",
+        "{reply}"
+    );
+    assert!(!reply.to_string().contains(TOKEN), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gsm_value_in_a_failed_task_is_scrubbed() {
+    const VALUE: &str = "serve-gsm-payload-91aa07";
+    let _env =
+        crate::test_env::EnvScope::set(&[("NOETL_CREDENTIAL_SERVE_SCRUB_GSM", "gsm://serve-scrub-proj/fail_token")]);
+    noetl_executor::gsm_credentials::seed_cache_for_tests("gsm://serve-scrub-proj/fail_token", VALUE).unwrap();
+    let server = echo_server().await;
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("fail.yaml"),
+        r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: scrub_fail
+  path: scrub/fail
+  expose:
+    agent:
+      card: { name: scrub_fail, description: Fails with the token. }
+      input_schema: { type: object, properties: { base: { type: string } }, required: [base] }
+workflow:
+  - step: start
+    next: [ { step: call } ]
+  - step: call
+    tool:
+      kind: http
+      method: GET
+      url: "{{ workload.base }}/scalar"
+      auth: { type: bearer, credential: serve_scrub_gsm }
+    next: [ { step: boom } ]
+  - step: boom
+    tool: { kind: rhai, code: 'throw "upstream rejected {{ call.body }}"' }
+"#,
+    )
+    .unwrap();
+    let db = d.path().join("tasks.db");
+    let base = start(durable(d.path(), &db)).await;
+    let sent: Value = reqwest::Client::new()
+        .post(format!("{base}/api/agents/send"))
+        .json(&json!({"agent": "scrub/fail", "input": {"base": server.uri()}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = sent["task_id"].as_str().unwrap().to_string();
+    let view = poll_http(&base, &id).await;
+    assert_eq!(view["status"], "failed", "{view}");
+    let error = view["error"].as_str().unwrap();
+    assert!(error.contains("[REDACTED]") && !error.contains(VALUE), "{error}");
+    assert!(!contains(&db_bytes(&db), VALUE), "the task db holds the gsm value");
+}
+
+#[test]
+fn key_name_redaction_still_applies_before_value_scrubbing() {
+    let state = outcome_to_state(
+        Ok(RunOutcome {
+            status: "ok".into(),
+            final_result: Some(r#"{"api_token": "short", "rows": 2}"#.into()),
+            ..Default::default()
+        }),
+        None,
+    );
+    let TaskState::Completed(v) = state else {
+        panic!("completed")
+    };
+    assert_eq!(v, json!({"api_token": "***", "rows": 2}));
+}
+
+#[test]
+fn debug_output_redacts_tokens_and_inputs() {
+    let mut c = cfg(Path::new("/srv/playbooks"));
+    c.token = Some("serve-bearer-dbg-secret".into());
+    let shown = format!("{c:?}");
+    assert!(
+        !shown.contains("serve-bearer-dbg-secret") && shown.contains("<redacted>"),
+        "{shown}"
+    );
+    assert!(shown.contains("/srv/playbooks"), "{shown}");
+
+    let mut args = Map::new();
+    args.insert("password".into(), json!("task-arg-dbg-secret"));
+    let input = store::TaskInput {
+        agent: "demo/echo".into(),
+        args,
+        result_step: None,
+        callback: Some(("https://cb.example.test/x".into(), "cb-token-dbg-secret".into())),
+    };
+    let shown = format!("{input:?}");
+    for secret in ["task-arg-dbg-secret", "cb-token-dbg-secret"] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
+    assert!(shown.contains("https://cb.example.test/x"), "{shown}");
+    let recovered = store::Recovered::Redeliver {
+        id: "1".into(),
+        url: "https://cb.example.test/x".into(),
+        token: "cb-token-dbg-secret".into(),
+        view: json!({"result": "task-arg-dbg-secret"}),
+    };
+    let shown = format!("{recovered:?}");
+    assert!(!shown.contains("dbg-secret"), "{shown}");
+}
+
+/// A panic inside a serve run whose message quotes a registered secret: the
+/// task error is scrubbed inside the run's scope, before it is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_inside_a_run_is_scrubbed_before_it_is_stored() {
+    const TOKEN: &str = "serve-panic-token-0b9e44";
+    let _scrub = crate::test_env::EnvScope::set(&[]);
+    let state = {
+        let _run = noetl_executor::secret_scrubber::begin_run();
+        noetl_executor::secret_scrubber::register(TOKEN);
+        let outcome = super::run_blocking(|| panic!("worker died holding {TOKEN}")).await;
+        let err = outcome.as_ref().unwrap_err().clone();
+        assert!(err.contains("panicked"), "{err}");
+        assert!(!err.contains(TOKEN), "{err}");
+        super::outcome_to_state(outcome, None)
+    };
+    let view = super::task_view(
+        "t-1",
+        &super::Task {
+            agent: "agent".into(),
+            state,
+        },
+    );
+    assert_eq!(view["status"], "failed");
+    assert!(!view.to_string().contains(TOKEN), "{view}");
 }

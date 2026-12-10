@@ -40,6 +40,24 @@
 //! that task alone. Results pass through a key-based redaction of credential
 //! fields before they leave the process.
 //!
+//! # Secret values
+//!
+//! Each run (an MCP call, an agent task, a resumed task) holds its own
+//! scope of the value scrubber ([`noetl_executor::secret_scrubber`]): every
+//! secret the run resolves or mints (credential values, `gsm://` payloads,
+//! access tokens, ...) is replaced by `[REDACTED]` in its result and error
+//! **before** they enter the task state, the `--task-db` SQLite file, an HTTP
+//! / MCP response or a callback, whatever key they appear under. The
+//! key-based redaction stays as a second layer. A panic inside a run is
+//! scrubbed inside its scope too. Runs in flight at the same time share one
+//! registry, so they may also scrub each other's values; a value is dropped
+//! once every run that was in flight when it was registered has ended.
+//!
+//! NOT scrubbed, by design: what the CALLER sends. A task's `input` and its
+//! callback token are stored raw in `--task-db` (a rerun needs them); they are
+//! inputs, not credentials this process resolved. Do not pass secrets as task
+//! input: name a credential alias (`credential:` / `gsm://`) in the playbook.
+//!
 //! # What this is not
 //!
 //! By default tasks live in memory: they are lost on restart, and the oldest
@@ -86,8 +104,8 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-/// `noetl serve` options.
-#[derive(Debug, Clone)]
+/// `noetl serve` options.  `Debug` redacts the bearer token.
+#[derive(Clone)]
 pub struct ServeConfig {
     pub playbooks: PathBuf,
     pub listen: SocketAddr,
@@ -101,6 +119,22 @@ pub struct ServeConfig {
     pub verbose: bool,
     /// SQLite file for durable agent tasks (`--task-db`); `None` = in memory.
     pub task_db: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for ServeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServeConfig")
+            .field("playbooks", &self.playbooks)
+            .field("listen", &self.listen)
+            .field("mcp", &self.mcp)
+            .field("agents", &self.agents)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("callback_origins", &self.callback_origins)
+            .field("max_concurrent", &self.max_concurrent)
+            .field("verbose", &self.verbose)
+            .field("task_db", &self.task_db)
+            .finish()
+    }
 }
 
 pub mod store;
@@ -605,7 +639,7 @@ async fn run_playbook(file: PathBuf, args: Map<String, Value>, verbose: bool) ->
             (format!("workload.{k}"), defang_template_markers(&s))
         })
         .collect();
-    tokio::task::spawn_blocking(move || {
+    run_blocking(move || {
         PlaybookRunner::new(file)
             .with_variables(vars)
             .with_verbose(verbose)
@@ -613,19 +647,40 @@ async fn run_playbook(file: PathBuf, args: Map<String, Value>, verbose: bool) ->
             .run()
     })
     .await
-    .map_err(|e| format!("run panicked: {e}"))?
-    .map_err(|e| format!("{e:#}"))
 }
 
+/// Run `run` off the async runtime.  Called inside the run's scrubbing scope
+/// ([`run_scoped`]): a panic's text (and an error's chain) can quote a
+/// secret, so both are scrubbed here, before they are stored or logged.
+async fn run_blocking(run: impl FnOnce() -> anyhow::Result<RunOutcome> + Send + 'static) -> Result<RunOutcome, String> {
+    tokio::task::spawn_blocking(run)
+        .await
+        .map_err(|e| noetl_executor::secret_scrubber::scrub_string(format!("run panicked: {e}")))?
+        .map_err(|e| noetl_executor::secret_scrubber::scrub_error_text(&e))
+}
+
+/// The task state for a finished run: the selected result, key-redacted
+/// ([`redact`]) and value-scrubbed, or the scrubbed error.  Call it inside the
+/// run's scrubbing scope ([`run_scoped`]).
 fn outcome_to_state(outcome: Result<RunOutcome, String>, result_step: Option<&str>) -> TaskState {
+    use noetl_executor::secret_scrubber::{scrub_json, scrub_string};
     match outcome {
         Ok(o) if o.status == "ok" => match select_result(&o, result_step) {
-            Ok(v) => TaskState::Completed(redact(&v)),
-            Err(e) => TaskState::Failed(e),
+            Ok(v) => TaskState::Completed(scrub_json(&redact(&v))),
+            Err(e) => TaskState::Failed(scrub_string(e)),
         },
-        Ok(o) => TaskState::Failed(o.error.unwrap_or_else(|| "the playbook failed".into())),
-        Err(e) => TaskState::Failed(e),
+        Ok(o) => TaskState::Failed(scrub_string(o.error.unwrap_or_else(|| "the playbook failed".into()))),
+        Err(e) => TaskState::Failed(scrub_string(e)),
     }
+}
+
+/// Run one playbook and turn its outcome into a [`TaskState`] inside one
+/// scrubbing scope, so its secrets are still registered when the result and
+/// error are scrubbed, and are wiped once no other run is in flight.
+async fn run_scoped(file: PathBuf, args: Map<String, Value>, verbose: bool, result_step: Option<&str>) -> TaskState {
+    let _scrub = noetl_executor::secret_scrubber::begin_run();
+    let outcome = run_playbook(file, args, verbose).await;
+    outcome_to_state(outcome, result_step)
 }
 
 pub(crate) fn task_view(id: &str, t: &Task) -> Value {
@@ -686,9 +741,8 @@ fn spawn_run(
     let span = tracing::info_span!("serve.run", agent = %input.agent, task_id = %task_id);
     tokio::spawn(
         async move {
-            let outcome = run_playbook(file, input.args.clone(), st.cfg.verbose).await;
+            let new_state = run_scoped(file, input.args.clone(), st.cfg.verbose, input.result_step.as_deref()).await;
             drop(permit);
-            let new_state = outcome_to_state(outcome, input.result_step.as_deref());
             if let Err(e) = st.tasks.finish(&task_id, &input.agent, new_state.clone()) {
                 tracing::error!(task_id = %task_id, error = %e, "task store update failed");
             }
@@ -907,7 +961,7 @@ async fn handle_rpc_inner(state: &AppState, msg: &Value) -> Option<Value> {
                             tool_result(&json!("all run slots are busy; retry later"), true, json!({})),
                         ));
                     };
-                    let run = run_playbook(p.file.clone(), args, state.cfg.verbose);
+                    let run = run_scoped(p.file.clone(), args, state.cfg.verbose, m.result_step.as_deref());
                     let outcome = tokio::time::timeout(Duration::from_secs(m.timeout), run).await;
                     drop(permit);
                     match outcome {
@@ -922,7 +976,7 @@ async fn handle_rpc_inner(state: &AppState, msg: &Value) -> Option<Value> {
                                 json!({}),
                             ),
                         ),
-                        Ok(o) => match outcome_to_state(o, m.result_step.as_deref()) {
+                        Ok(state) => match state {
                             TaskState::Completed(v) => {
                                 rpc_result(&id, tool_result(&v, false, json!({"noetl/playbook": p.path})))
                             }
@@ -1085,6 +1139,8 @@ async fn get_task(State(state): State<AppState>, headers: HeaderMap, AxPath(id):
 
 /// Bind and serve until `shutdown` resolves.
 pub async fn serve(cfg: ServeConfig, shutdown: impl std::future::Future<Output = ()> + Send + 'static) -> Result<()> {
+    // A panic message can quote a run's secret: print it scrubbed.
+    noetl_executor::secret_scrubber::install_panic_hook();
     if !cfg.mcp && !cfg.agents {
         anyhow::bail!("nothing to serve: both --no-mcp and --no-agents were given");
     }

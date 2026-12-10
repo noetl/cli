@@ -37,11 +37,13 @@ workflow:
     let vars = [("marker".to_string(), marker.display().to_string())]
         .into_iter()
         .collect();
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let err = PlaybookRunner::new(path)
         .with_variables(vars)
         .with_quiet(true)
         .run()
         .unwrap_err();
+    drop(scrub_lock);
     let msg = format!("{err:#}");
     assert!(
         msg.contains("step `read`: kind `mcp` with catalog server `mcp/noetl-cluster`"),
@@ -65,7 +67,9 @@ async fn a_miscased_kind_is_unsupported_not_skipped() {
         "case",
         "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: { name: c }\nworkflow:\n  - step: s\n    tool: { kind: Shell, cmds: [ 'true' ] }\n",
     );
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let msg = format!("{:#}", PlaybookRunner::new(path).with_quiet(true).run().unwrap_err());
+    drop(scrub_lock);
     assert!(msg.contains("kind `Shell`"), "{msg}");
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -98,10 +102,12 @@ workflow:
     tool: { kind: noop }
 "#,
     );
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let outcome = PlaybookRunner::new(path)
         .with_quiet(true)
         .run()
         .expect("noop steps run");
+    drop(scrub_lock);
     assert_eq!(outcome.status, "ok");
     let json = |s: &str| serde_json::from_str::<serde_json::Value>(&outcome.step_results[s]).unwrap();
     assert_eq!(json("start"), serde_json::json!({"status": "ok", "message": "noop"}));
@@ -129,6 +135,7 @@ async fn an_unsupported_kind_in_a_sub_playbook_fails_the_parent() {
         "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: { name: parent }\nworkflow:\n  - step: call\n    tool: { kind: playbook, path: child.yaml }\n",
     )
     .unwrap();
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let msg = format!(
         "{:#}",
         PlaybookRunner::new(dir.join("parent.yaml"))
@@ -136,6 +143,7 @@ async fn an_unsupported_kind_in_a_sub_playbook_fails_the_parent() {
             .run()
             .unwrap_err()
     );
+    drop(scrub_lock);
     assert!(msg.contains("kind `python`"), "{msg}");
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -157,6 +165,7 @@ async fn a_missing_workbook_action_in_a_sub_playbook_is_the_core_error() {
         "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: { name: parent }\nworkflow:\n  - step: call\n    tool: { kind: playbook, path: child.yaml }\n",
     )
     .unwrap();
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let msg = format!(
         "{:#}",
         PlaybookRunner::new(dir.join("parent.yaml"))
@@ -164,6 +173,7 @@ async fn a_missing_workbook_action_in_a_sub_playbook_is_the_core_error() {
             .run()
             .unwrap_err()
     );
+    drop(scrub_lock);
     assert!(
         msg.contains("Step 's': workbook action 't' not found in playbook.workbook[]"),
         "{msg}"

@@ -64,6 +64,7 @@ workflow:
 }
 
 fn run(path: PathBuf) -> noetl::RunOutcome {
+    let _scrub = noetl_executor::secret_scrubber::test_lock();
     PlaybookRunner::new(path).with_quiet(true).run().expect("playbook runs")
 }
 

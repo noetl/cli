@@ -95,9 +95,14 @@ pub fn resolve(alias: &str) -> Result<String> {
 }
 
 /// [`resolve`] with the Secret Manager fetcher injected (tests).
+///
+/// Every returned value is registered with the run's
+/// [`crate::secret_scrubber`] ([`register_credential_value`]): the final,
+/// dereferenced value, never the `gsm://` reference text.
 pub(crate) fn resolve_with(alias: &str, fetcher: crate::gsm_credentials::Fetcher<'_>) -> Result<String> {
     let value = lookup(alias)?;
     if !crate::gsm_credentials::is_reference(&value) {
+        register_credential_value(&value);
         return Ok(value);
     }
     let fetched = crate::gsm_credentials::dereference_with(alias, &value, fetcher)?;
@@ -109,7 +114,281 @@ pub(crate) fn resolve_with(alias: &str, fetcher: crate::gsm_credentials::Fetcher
             .unwrap_or_default();
         anyhow::bail!("credential `{}`: Secret Manager secret `{}` is empty", alias, shown);
     }
+    register_credential_value(fetched);
     Ok(fetched.to_string())
+}
+
+/// Register a resolved credential value with the run's
+/// [`crate::secret_scrubber`] (a no-op outside a run):
+///
+/// - the whole value;
+/// - for a JSON document (postgres fields, `{"type": .., "data": {..}}`,
+///   `google_oauth`, ...), every scalar leaf whose OWN key names a secret
+///   ([`is_sensitive_key`]: password, secret, token, api_key, ...) — a wrapper
+///   key such as `credentials` / `secrets` / `data` does not make everything
+///   under it sensitive — and the password of any string leaf that is a DSN or
+///   a URL with `user:password@`.  Hosts, users and database names are NOT
+///   registered: scrubbing them would wreck ordinary output;
+/// - for a DSN (`postgres://user:pass@host/db`, libpq `key=value`) or any URL
+///   carrying `user:password@`, its password.
+pub fn register_credential_value(value: &str) {
+    if !crate::secret_scrubber::is_active() {
+        return;
+    }
+    register_credential_value_with(value, &crate::secret_scrubber::register);
+}
+
+/// [`register_credential_value`], owned by `guard` only (a
+/// [`crate::secret_scrubber::begin_pinned`] guard held for a command's
+/// lifetime, for example).
+pub fn register_credential_value_for(guard: &crate::secret_scrubber::RunGuard, value: &str) {
+    register_credential_value_with(value, &|v| guard.register(v));
+}
+
+fn register_credential_value_with(value: &str, register: &dyn Fn(&str)) {
+    register(value);
+    let trimmed = value.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            register_json_leaves(&doc, false, register);
+            // Best effort: wipe the parsed copies of the leaves.
+            zeroize_json(&mut doc);
+        }
+    } else {
+        register_embedded_passwords(trimmed, register);
+    }
+}
+
+/// `sensitive`: the leaf's own key (or, for array items, the array's key)
+/// names a secret.
+fn register_json_leaves(v: &serde_json::Value, sensitive: bool, register: &dyn Fn(&str)) {
+    match v {
+        serde_json::Value::String(s) => {
+            if sensitive {
+                register(s);
+            }
+            register_embedded_passwords(s, register);
+        }
+        serde_json::Value::Number(n) if sensitive => register(&zeroize::Zeroizing::new(n.to_string())),
+        serde_json::Value::Array(items) => items.iter().for_each(|i| register_json_leaves(i, sensitive, register)),
+        serde_json::Value::Object(m) => m
+            .iter()
+            .for_each(|(k, v)| register_json_leaves(v, is_sensitive_key(k), register)),
+        _ => {}
+    }
+}
+
+/// Overwrite every string (keys excluded: a map key cannot be borrowed
+/// mutably) of a parsed credential document before it drops.
+fn zeroize_json(v: &mut serde_json::Value) {
+    use zeroize::Zeroize as _;
+    match v {
+        serde_json::Value::String(s) => s.zeroize(),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(zeroize_json),
+        serde_json::Value::Object(m) => m.values_mut().for_each(zeroize_json),
+        _ => {}
+    }
+}
+
+/// The password of a postgres DSN (and the DSN itself), or of any URL with
+/// `user:password@` userinfo, when `s` is one.
+fn register_embedded_passwords(s: &str, register: &dyn Fn(&str)) {
+    if let Some(password) = crate::tools_bridge::pg_dsn_password(s) {
+        register(s);
+        register(&password);
+    }
+    if let Some(password) = url_userinfo_password(s) {
+        register(s);
+        register(&password);
+        let decoded = percent_decode(&password);
+        if *decoded != *password {
+            register(&decoded);
+        }
+    }
+}
+
+/// The password in `scheme://user:password@host...`, any scheme.
+pub(crate) fn url_userinfo_password(s: &str) -> Option<zeroize::Zeroizing<String>> {
+    let s = s.trim();
+    let (scheme, rest) = s.split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (userinfo, _host) = authority.rsplit_once('@')?;
+    let (_user, password) = userinfo.split_once(':')?;
+    (!password.is_empty()).then(|| zeroize::Zeroizing::new(password.to_string()))
+}
+
+/// `%XX`-decode `s` (invalid UTF-8 replaced).  The buffer is sized up front
+/// (decoding never grows it) and zeroized when dropped.
+fn percent_decode(s: &str) -> zeroize::Zeroizing<String> {
+    let bytes = s.as_bytes();
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(bytes.len()));
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| (b as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    zeroize::Zeroizing::new(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// The words of a key: split on non-alphanumerics and lower-to-upper case
+/// changes, lower-cased (`clientSecret` -> `client`, `secret`).
+fn key_words(key: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in key.chars() {
+        if !c.is_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if c.is_uppercase() && prev_lower && !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+        prev_lower = c.is_lowercase() || c.is_ascii_digit();
+        cur.extend(c.to_lowercase());
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+/// Whether a credential JSON key names a secret, by its own words
+/// (normalized: lower-case, split on `_`, `-`, `.`, spaces and camelCase):
+///
+/// - a word `password`, `passwd`, `pass`, `pwd`, `passphrase`, `passcode`,
+///   `pin`, `otp`, `secret`, `token`, `jwt`, `apikey`, `authorization`,
+///   `bearer`, `session`, `cookie`, `signature`, `assertion` or `dsn`, or
+///   `key` as a whole word (`key`, `private_key`, `access_key`, `secret_key`,
+///   `key_data`; not `monkey`), or `api` + `key`, `connection` + `string`;
+/// - `credential` / `credentials` as the whole key or its LAST word
+///   (`client_credentials`; not `credential_name`, `my_credentials_list`);
+/// - plurals of those words (a trailing `s`: `tokens`, `passwords`,
+///   `secrets`, `api_keys`, `keys`): a leaf under such a key holding a string
+///   or an array of strings is registered item by item, while an OBJECT under
+///   it is a wrapper whose own keys decide;
+/// - `auth` as the whole key, and `auth_header` / `authorization_header`
+///   (the header value);
+/// - but never when the LAST word marks public metadata (`token_uri`,
+///   `token_type`, `private_key_id`, `key_file`, `session_name`,
+///   `token_endpoint`, `token_ttl`, `session_timeout`, `secret_version`,
+///   `session_mode`, `auth_token_header`, `token_audience`, `token_user`,
+///   `key_algorithm`, `secret_region`, ...), nor for `ssl` / `tls` + `key`
+///   (`ssl_key`, libpq's `sslkey`: the path of a key file).
+pub fn is_sensitive_key(key: &str) -> bool {
+    let words = key_words(key);
+    let Some(last) = words.last() else {
+        return false;
+    };
+    const PUBLIC_LAST: &[&str] = &[
+        "uri",
+        "url",
+        "uris",
+        "urls",
+        "type",
+        "id",
+        "ids",
+        "path",
+        "paths",
+        "file",
+        "files",
+        "name",
+        "expiry",
+        "expires",
+        "in",
+        "at",
+        "scope",
+        "scopes",
+        "endpoint",
+        "endpoints",
+        "ttl",
+        "timeout",
+        "duration",
+        "version",
+        "versions",
+        "mode",
+        "policy",
+        "header",
+        "headers",
+        "format",
+        "algorithm",
+        "alg",
+        "region",
+        "location",
+        "domain",
+        "audience",
+        "issuer",
+        "prefix",
+        "length",
+        "encoding",
+        "host",
+        "port",
+        "user",
+        "username",
+    ];
+    // `auth` alone and the header VALUE keys (`auth_header`,
+    // `authorization_header`) hold the credential itself; `auth_token_header`
+    // and friends name a header and stay public.
+    if matches!(
+        words.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+        ["auth"] | ["auth" | "authorization", "header"]
+    ) {
+        return true;
+    }
+    if PUBLIC_LAST.contains(&last.as_str()) || words.len() == 1 && matches!(last.as_str(), "type" | "kind") {
+        return false;
+    }
+    if matches!(last.as_str(), "credential" | "credentials") {
+        return true;
+    }
+    // A word or its plural (`tokens`, `api_keys`).
+    let has = |w: &str| words.iter().any(|x| x == w || x.strip_suffix('s') == Some(w));
+    // libpq `sslkey` / `ssl_key`, `tls_key`: the path of a key file.
+    if (has("ssl") || has("tls")) && last == "key" {
+        return false;
+    }
+    const WORDS: &[&str] = &[
+        "password",
+        "passwd",
+        "pass",
+        "pwd",
+        "passphrase",
+        "passcode",
+        "pin",
+        "otp",
+        "secret",
+        "token",
+        "jwt",
+        "apikey",
+        "authorization",
+        "bearer",
+        "session",
+        "cookie",
+        "signature",
+        "assertion",
+        "dsn",
+        "key",
+        "connectionstring",
+    ];
+    WORDS.iter().any(|w| has(w)) || (has("connection") && has("string")) || (has("conn") && has("str"))
 }
 
 /// The stored value of `alias` (trimmed), before any `gsm://` dereference.
@@ -242,8 +521,9 @@ pub fn list() -> Result<Vec<StoredCredential>> {
 }
 
 /// A Google OAuth refresh-token credential, as `noetl credential google`
-/// writes it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// writes it.  `Debug` redacts `client_secret` and `refresh_token` (serde
+/// output is unchanged).
+#[derive(Clone, Serialize, Deserialize)]
 pub struct GoogleOauthCredential {
     #[serde(rename = "type")]
     pub kind: String,
@@ -257,6 +537,20 @@ pub struct GoogleOauthCredential {
     /// The account the token belongs to, when known — for `list` / humans.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+}
+
+impl std::fmt::Debug for GoogleOauthCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GoogleOauthCredential")
+            .field("kind", &self.kind)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("refresh_token", &"<redacted>")
+            .field("token_uri", &self.token_uri)
+            .field("scopes", &self.scopes)
+            .field("account", &self.account)
+            .finish()
+    }
 }
 
 fn default_token_uri() -> String {
@@ -282,6 +576,8 @@ fn token_cache() -> &'static Mutex<HashMap<String, (String, Instant)>> {
 pub async fn google_access_token(alias: &str) -> Result<String> {
     if let Some((token, until)) = token_cache().lock().unwrap().get(alias).cloned() {
         if Instant::now() < until {
+            // Cached across runs: register it with this run too.
+            crate::secret_scrubber::register(&token);
             return Ok(token);
         }
     }
@@ -334,6 +630,7 @@ pub async fn google_access_token(alias: &str) -> Result<String> {
         .filter(|t| !t.is_empty())
         .context("google token response has no access_token")?
         .to_string();
+    crate::secret_scrubber::register(&token);
     let ttl = body["expires_in"].as_u64().unwrap_or(3600).saturating_sub(60);
     token_cache().lock().unwrap().insert(
         alias.to_string(),
@@ -524,6 +821,347 @@ mod tests {
             .unwrap();
             assert_eq!(got, dsn);
         });
+    }
+
+    // ---- secret value scrubber registration ----
+
+    #[test]
+    fn resolved_values_are_registered_with_the_scrubber() {
+        use crate::secret_scrubber::{begin_run, scrub_str, test_lock};
+        let _s = test_lock();
+        with_store("scrub", |_| {
+            let _g = begin_run();
+            // gsm://: the dereferenced value, not the reference.
+            std::env::set_var("NOETL_CREDENTIAL_LC_SCRUB_GSM", "gsm://lc-scrub-proj/api");
+            let fetcher = fake_gsm(
+                "projects/lc-scrub-proj/secrets/api/versions/latest",
+                "gsm-value-31337\n",
+            );
+            assert_eq!(resolve_with("lc-scrub-gsm", &fetcher).unwrap(), "gsm-value-31337");
+            std::env::remove_var("NOETL_CREDENTIAL_LC_SCRUB_GSM");
+            assert_eq!(scrub_str("failed: gsm-value-31337"), "failed: [REDACTED]");
+
+            // A postgres JSON credential: the password, not host / user / db.
+            let doc = r#"{"type": "postgres", "data": {"host": "db.internal", "user": "app_user",
+                "password": "pg-json-pass", "database": "orders"}}"#;
+            std::env::set_var("NOETL_CREDENTIAL_LC_SCRUB_PG", doc);
+            resolve("lc-scrub-pg").unwrap();
+            std::env::remove_var("NOETL_CREDENTIAL_LC_SCRUB_PG");
+            assert_eq!(
+                scrub_str("app_user@db.internal/orders pw=pg-json-pass"),
+                "app_user@db.internal/orders pw=[REDACTED]"
+            );
+
+            // google_oauth: client_secret and refresh_token, not token_uri.
+            let doc = serde_json::json!({
+                "type": "google_oauth", "client_id": "client-id-public", "client_secret": "cs-secret-9",
+                "refresh_token": "rt-secret-9", "token_uri": GOOGLE_TOKEN_URI,
+            })
+            .to_string();
+            std::env::set_var("NOETL_CREDENTIAL_LC_SCRUB_GOOGLE", &doc);
+            resolve("lc-scrub-google").unwrap();
+            std::env::remove_var("NOETL_CREDENTIAL_LC_SCRUB_GOOGLE");
+            assert_eq!(
+                scrub_str(&format!("client-id-public cs-secret-9 rt-secret-9 {GOOGLE_TOKEN_URI}")),
+                format!("client-id-public [REDACTED] [REDACTED] {GOOGLE_TOKEN_URI}")
+            );
+
+            // A DSN: the whole DSN and its password.
+            std::env::set_var(
+                "NOETL_CREDENTIAL_LC_SCRUB_DSN",
+                "postgresql://app:dsn-pass-77@db.internal:5432/orders",
+            );
+            resolve("lc-scrub-dsn").unwrap();
+            std::env::remove_var("NOETL_CREDENTIAL_LC_SCRUB_DSN");
+            assert_eq!(scrub_str("auth failed for dsn-pass-77"), "auth failed for [REDACTED]");
+            assert_eq!(scrub_str("db.internal:5432"), "db.internal:5432");
+        });
+    }
+
+    #[test]
+    fn google_oauth_debug_is_redacted_and_serde_is_unchanged() {
+        let doc = serde_json::json!({
+            "type": "google_oauth", "client_id": "cid-public", "client_secret": "cs-dbg-secret",
+            "refresh_token": "rt-dbg-secret", "token_uri": GOOGLE_TOKEN_URI, "scopes": [],
+        });
+        let cred: GoogleOauthCredential = serde_json::from_value(doc.clone()).unwrap();
+        let dbg = format!("{cred:?}");
+        assert!(
+            dbg.contains("cid-public") && !dbg.contains("cs-dbg-secret") && !dbg.contains("rt-dbg-secret"),
+            "{dbg}"
+        );
+        assert_eq!(serde_json::to_value(&cred).unwrap(), doc);
+    }
+
+    #[test]
+    fn sensitive_keys() {
+        for k in [
+            "password",
+            "db_password",
+            "passwd",
+            "pass",
+            "db-pass",
+            "client_secret",
+            "clientSecret",
+            "refresh_token",
+            "access_token",
+            "token",
+            "private_key",
+            "access_key",
+            "secret_key",
+            "key",
+            "api_key",
+            "apiKey",
+            "apikey",
+            "credential",
+            "credentials",
+            "Authorization",
+            "bearer",
+            "session",
+            "cookie",
+            "dsn",
+            "connection_string",
+            "connectionString",
+            "tokens",
+            "passwords",
+            "secrets",
+            "api_keys",
+            "keys",
+            "refresh_tokens",
+            "connection_strings",
+            "auth",
+            "Auth",
+            "auth_header",
+            "authHeader",
+            "authorization_header",
+            "jwt",
+            "id_jwt",
+            "pin",
+            "card_pin",
+            "passcode",
+            "otp",
+            "otp_seed",
+            "signature",
+            "request_signature",
+            "assertion",
+            "client_assertion",
+            "client_credential",
+            "client_credentials",
+            "clientCredentials",
+        ] {
+            assert!(is_sensitive_key(k), "{k}");
+        }
+        for k in [
+            "host",
+            "user",
+            "username",
+            "database",
+            "db",
+            "account",
+            "type",
+            "kind",
+            "token_uri",
+            "token_type",
+            "private_key_id",
+            "key_file",
+            "client_id",
+            "monkey",
+            "keyboard",
+            "passport",
+            "credential_name",
+            "my_credentials_list",
+            "private",
+            "secrets_manager_url",
+            "data",
+            "token_endpoint",
+            "tokenEndpoint",
+            "token_ttl",
+            "session_timeout",
+            "token_duration",
+            "ssl_key",
+            "sslkey",
+            "ssl_key_file",
+            "tls_key",
+            "key_path",
+            "spin",
+            "signature_method_type",
+            "client_assertion_type",
+            "credentials_path",
+            "secret_version",
+            "secret_versions",
+            "session_mode",
+            "password_policy",
+            "auth_token_header",
+            "token_headers",
+            "key_format",
+            "key_algorithm",
+            "jwt_alg",
+            "secret_region",
+            "secret_location",
+            "session_domain",
+            "token_audience",
+            "token_issuer",
+            "token_prefix",
+            "key_length",
+            "key_encoding",
+            "secret_host",
+            "session_port",
+            "token_user",
+            "token_username",
+        ] {
+            assert!(!is_sensitive_key(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn only_leaves_with_a_sensitive_own_key_are_registered() {
+        use crate::secret_scrubber::{begin_run, scrub_str, test_lock};
+        let _s = test_lock();
+        let _g = begin_run();
+        let doc = serde_json::json!({
+            "credentials": {
+                "host": "db-host-public",
+                "user": "app-user-public",
+                "db": "orders-db-public",
+                "account": "acct-public-123",
+                "token_uri": "https://oauth.example.test/token",
+                "password": "own-key-password",
+                "nested": {"api_key": "nested-api-key-1", "region": "region-public"},
+                "pins": {"pin_password": 123456789},
+            },
+            "secrets": ["listed-secret-item-1", "listed-secret-item-2"],
+            "tokens": "plural-token-leaf",
+            "api_keys": ["plural-api-key-1"],
+            "private": {"note": "private-wrapper-note"},
+            "wrapper": {"secrets": {"region": "secrets-wrapper-region"}},
+            "data": {"endpoint": "https://svc:url-pass-42@svc.example.test/x"},
+        })
+        .to_string();
+        register_credential_value(&doc);
+        for public in [
+            "db-host-public",
+            "app-user-public",
+            "orders-db-public",
+            "acct-public-123",
+            "https://oauth.example.test/token",
+            "region-public",
+            "private-wrapper-note",
+            "secrets-wrapper-region",
+        ] {
+            assert_eq!(scrub_str(public), public, "{public} was registered");
+        }
+        // A plural sensitive key holding strings / arrays of strings is a leaf:
+        // its items are registered.  (`credentials` above holds an OBJECT, a
+        // wrapper: only its own sensitive keys are.)
+        for secret in [
+            "own-key-password",
+            "nested-api-key-1",
+            "123456789",
+            "url-pass-42",
+            "listed-secret-item-1",
+            "listed-secret-item-2",
+            "plural-token-leaf",
+            "plural-api-key-1",
+        ] {
+            assert_eq!(scrub_str(&format!("<{secret}>")), "<[REDACTED]>", "{secret}");
+        }
+    }
+
+    #[test]
+    fn new_sensitive_words_and_public_suffixes_drive_registration() {
+        use crate::secret_scrubber::{begin_run, scrub_str, test_lock};
+        let _s = test_lock();
+        let _g = begin_run();
+        let doc = serde_json::json!({
+            "client_credentials": "compound-client-cred",
+            "jwt": "eyJ.jwt-leaf-value.sig",
+            "pin": 98765432,
+            "passcode": "passcode-leaf-1",
+            "otp": "otp-leaf-12345",
+            "signature": "sig-leaf-abcdef",
+            "client_assertion": "assertion-leaf-xyz",
+            "token_endpoint": "https://idp.example.test/oauth/token",
+            "token_ttl": 3600000,
+            "session_timeout": "timeout-public-9",
+            "ssl_key": "/etc/ssl/private/client-key.pem",
+            "sslkey": "/etc/ssl/private/libpq-key.pem",
+            "ssl_key_file": "/etc/ssl/private/file-key.pem",
+        })
+        .to_string();
+        register_credential_value(&doc);
+        for secret in [
+            "compound-client-cred",
+            "eyJ.jwt-leaf-value.sig",
+            "98765432",
+            "passcode-leaf-1",
+            "otp-leaf-12345",
+            "sig-leaf-abcdef",
+            "assertion-leaf-xyz",
+        ] {
+            assert_eq!(scrub_str(&format!("<{secret}>")), "<[REDACTED]>", "{secret}");
+        }
+        for public in [
+            "https://idp.example.test/oauth/token",
+            "3600000",
+            "timeout-public-9",
+            "/etc/ssl/private/client-key.pem",
+            "/etc/ssl/private/libpq-key.pem",
+            "/etc/ssl/private/file-key.pem",
+        ] {
+            assert_eq!(scrub_str(public), public, "{public} was registered");
+        }
+    }
+
+    #[test]
+    fn public_metadata_next_to_a_secret_word_is_not_registered() {
+        use crate::secret_scrubber::{begin_run, scrub_str, test_lock};
+        let _s = test_lock();
+        let _g = begin_run();
+        let doc = serde_json::json!({
+            "secret_version": "latest",
+            "session_mode": "transaction",
+            "auth_token_header": "Authorization",
+            "token_audience": "https://api.example.test/aud",
+            "token_user": "svc-account",
+            "auth": "bare-auth-secret-1",
+            "auth_header": "Bearer header-secret-2",
+        })
+        .to_string();
+        register_credential_value(&doc);
+        for public in [
+            "latest",
+            "transaction",
+            "Authorization",
+            "https://api.example.test/aud",
+            "svc-account",
+        ] {
+            assert_eq!(scrub_str(public), public, "{public} was registered");
+        }
+        assert_eq!(scrub_str("<bare-auth-secret-1>"), "<[REDACTED]>");
+        assert_eq!(scrub_str("<Bearer header-secret-2>"), "<[REDACTED]>");
+    }
+
+    #[test]
+    fn url_userinfo_passwords_of_any_scheme_are_registered() {
+        use crate::secret_scrubber::{begin_run, scrub_str, test_lock};
+        let _s = test_lock();
+        let _g = begin_run();
+        register_credential_value("https://svc-user:https-pass%2F99@api.example.test/v1");
+        assert_eq!(scrub_str("pw https-pass%2F99"), "pw [REDACTED]");
+        assert_eq!(scrub_str("pw https-pass/99"), "pw [REDACTED]");
+        assert_eq!(
+            scrub_str("svc-user at api.example.test"),
+            "svc-user at api.example.test"
+        );
+        assert_eq!(
+            url_userinfo_password("amqp://u:amqp-secret@h:5672/")
+                .as_deref()
+                .map(String::as_str),
+            Some("amqp-secret")
+        );
+        assert_eq!(url_userinfo_password("https://user@h/x"), None);
+        assert_eq!(url_userinfo_password("https://h/x?u=a:b@c"), None);
+        assert_eq!(url_userinfo_password("not a url"), None);
     }
 
     // ---- resolve from every runtime context ----

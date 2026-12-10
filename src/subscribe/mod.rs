@@ -10,6 +10,16 @@
 //! in-cluster / Cloud Run trail.  Per RFC §5.3 a received message either runs
 //! the target playbook **in-process** (the pure-local default, via
 //! `PlaybookRunner`) or POSTs `/api/execute` when `--dispatch server` is set.
+//!
+//! Secret values ([`noetl_executor::secret_scrubber`]): each dispatched
+//! message runs in its own scrubbing scope, and its error is scrubbed inside
+//! that scope before any event, dead letter or log line is built from it.
+//! The `--credential` file's content is registered for the command's lifetime
+//! (source build / poll errors, every log line and the JSONL trail are
+//! scrubbed with it).  NOT scrubbed, by design: the inbound messages
+//! themselves — the spool keeps them raw because replay needs the original
+//! message.  Do not put secrets in messages; name a credential alias in the
+//! playbook instead.
 
 mod dispatch;
 mod runtime;
@@ -64,13 +74,15 @@ pub async fn run(args: SubscribeArgs) -> Result<()> {
     // A long-lived listener needs its diagnostics visible: install a tracing
     // subscriber (stderr) honoring `RUST_LOG` (default `info`).  `try_init`
     // is a no-op if the process already installed one.
+    // Every line goes through the secret value scrubber.
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
-        .with_writer(std::io::stderr)
+        .with_writer(crate::scrub_log::ScrubbingMakeWriter::new(std::io::stderr))
         .try_init();
+    noetl_executor::secret_scrubber::install_panic_hook();
 
     // 1. Load + parse the subscription spec.
     let spec_path = PathBuf::from(&args.reference);
@@ -122,7 +134,9 @@ pub async fn run(args: SubscribeArgs) -> Result<()> {
         other => anyhow::bail!("unknown --dispatch '{other}' (use 'local' or 'server')"),
     };
 
-    // 4. Resolve a local credential for the source's auth alias (no server call).
+    // 4. Resolve a local credential for the source's auth alias (no server
+    // call).  `LocalRuntime::new` registers its content with the secret value
+    // scrubber for the command's lifetime (a pinned guard).
     let credential = match (&parsed.auth_alias, &args.credential) {
         (Some(alias), Some(file)) => {
             let json =

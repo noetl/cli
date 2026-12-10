@@ -172,6 +172,7 @@ async fn templated_max_in_flight_runs_locally_like_a_literal() {
     let run = |doc: String, file: &str| {
         let path = dir.path().join(file);
         std::fs::write(&path, doc).unwrap();
+        let _scrub = noetl_executor::secret_scrubber::test_lock();
         PlaybookRunner::new(path)
             .with_quiet(true)
             .run()

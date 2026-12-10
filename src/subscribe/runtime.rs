@@ -52,6 +52,11 @@ pub struct LocalRuntime {
     /// Optional local credential JSON injected into the source-build context
     /// (e.g. a NATS token / Pub/Sub bearer) by alias.  Never a server call.
     credential: Option<(String, String)>,
+    /// Owns the scrubber registration of `credential` (the whole content and
+    /// its sensitive leaves) for the runtime's — i.e. the subscribe
+    /// command's — lifetime: build / poll errors and every per-message run
+    /// scrub it.  Pinned, so per-message values are not kept alive by it.
+    _credential_scrub: Option<noetl_executor::secret_scrubber::RunGuard>,
     stop: StopWhen,
 }
 
@@ -76,12 +81,18 @@ impl LocalRuntime {
         credential: Option<(String, String)>,
         stop: StopWhen,
     ) -> Self {
+        let _credential_scrub = credential.as_ref().map(|(_, content)| {
+            let guard = noetl_executor::secret_scrubber::begin_pinned();
+            noetl_executor::local_credentials::register_credential_value_for(&guard, content);
+            guard
+        });
         Self {
             spec,
             sink,
             dispatcher,
             ids,
             credential,
+            _credential_scrub,
             stop,
         }
     }
@@ -98,7 +109,13 @@ impl LocalRuntime {
         if let Some((alias, json)) = &self.credential {
             ctx.set_secret(alias.clone(), json.clone());
         }
-        let source = build_source(&self.spec.source_cfg, &ctx).map_err(|e| anyhow::anyhow!("build source: {e}"))?;
+        // The build error may quote the credential: scrub it before it is
+        // returned (and printed by the command).
+        let source = build_source(&self.spec.source_cfg, &ctx).map_err(|e| {
+            anyhow::anyhow!(noetl_executor::secret_scrubber::scrub_string(format!(
+                "build source: {e}"
+            )))
+        })?;
         self.run_with_source(source, shutdown).await
     }
 
@@ -207,6 +224,7 @@ impl LocalRuntime {
             let outcome = match outcome {
                 Ok(o) => o,
                 Err(e) => {
+                    let e = noetl_executor::secret_scrubber::scrub_string(e.to_string());
                     tracing::warn!(source = source_name, error = %e, "source poll failed");
                     tokio::time::sleep(Duration::from_millis(POLL_IDLE_MS)).await;
                     continue;
@@ -257,6 +275,7 @@ impl LocalRuntime {
                     }
                     Err(e) => {
                         summary.failed += 1;
+                        let e = noetl_executor::secret_scrubber::scrub_error_text(&e);
                         tracing::warn!(message_id = %msg.id, error = %e, "message dispatch failed");
                     }
                 }

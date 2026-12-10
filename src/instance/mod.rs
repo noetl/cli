@@ -947,6 +947,8 @@ workflow:
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_task_runs_the_local_copy_with_its_payload_and_honours_the_pin() {
+        // Runs a playbook: serialized with every test that registers values.
+        let _scrub = crate::test_env::EnvScope::set(&[]);
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("edge")).unwrap();
         std::fs::write(dir.path().join("edge/hello.yaml"), HELLO).unwrap();

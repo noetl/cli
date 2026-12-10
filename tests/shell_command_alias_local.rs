@@ -31,7 +31,9 @@ workflow:
 "#,
         None,
     );
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let outcome = PlaybookRunner::new(path).with_quiet(true).run().unwrap();
+    drop(scrub_lock);
     assert_eq!(outcome.status, "ok");
     let out = outcome.step_results.get("start").expect("start step has a result");
     assert!(out.contains("hi"), "command: must run: {out:?}");
@@ -61,7 +63,9 @@ workflow:
 "#,
         ),
     );
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let outcome = PlaybookRunner::new(path).with_quiet(true).run().unwrap();
+    drop(scrub_lock);
     let out = outcome.step_results.get("start").cloned().unwrap_or_default();
     assert!(out.contains("hi-from-child"), "{out:?}");
     std::fs::remove_dir_all(&dir).ok();
@@ -81,7 +85,9 @@ workflow:
 "#,
         None,
     );
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let err = PlaybookRunner::new(path).with_quiet(true).run().unwrap_err();
+    drop(scrub_lock);
     let msg = format!("{err:#}");
     assert!(msg.contains("step 'start'") && msg.contains("not both"), "{msg}");
     std::fs::remove_dir_all(&dir).ok();
@@ -107,7 +113,9 @@ workflow:
 "#,
         None,
     );
+    let scrub_lock = noetl_executor::secret_scrubber::test_lock();
     let outcome = PlaybookRunner::new(path).with_quiet(true).run().unwrap();
+    drop(scrub_lock);
     let out = outcome.step_results.get("start").cloned().unwrap_or_default();
     assert!(out.contains("one-process"), "{out:?}");
     std::fs::remove_dir_all(&dir).ok();

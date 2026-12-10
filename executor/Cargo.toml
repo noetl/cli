@@ -1,5 +1,35 @@
 [package]
 name = "noetl-executor"
+# 0.21.0 — run-level secret VALUE scrubber (additive: a new public module, a
+# 0.x MINOR).  New `secret_scrubber`: a process-wide registry of the secret
+# values resolved or minted during the active runs.  `begin_run()` returns an
+# RAII `RunGuard` that owns what is registered while it lives (with every other
+# run guard alive then); a value is dropped and zeroized as soon as no owning
+# guard is left.  `begin_pinned()` + `RunGuard::register` hold a value for a
+# command's lifetime without pinning other runs' values.  Derived forms:
+# JSON-escaped, percent-encoded (upper / lower hex, `+` form), base64 standard
+# and URL-safe, padded and unpadded, basic-auth `user:password`.  Matching is
+# one Aho-Corasick pass (`aho-corasick`, already in the dependency tree at
+# 1.1.5) over the original text with overlapping matches merged, built outside
+# the registry lock.  `scrub_str` / `scrub_json` (structural: keys kept
+# unique, matching numbers become strings) / `scrub_json_to_string` /
+# `scrub_json_text` / `scrub_error`; the matcher is rebuilt only when a NEW
+# form is stored or one is evicted (re-registering a value only adds owners);
+# values over 512 bytes (whole credential documents) skip the encoded forms;
+# values up to 1 MiB; a registration that cannot be honoured poisons the
+# scrubber (fails closed: every scrub returns
+# `[REDACTED: secret scrubber capacity exceeded]`) while its owner lives.
+# `install_panic_hook()` prints panic messages scrubbed.  Registration points:
+# `local_credentials::resolve` (every returned value, leaves whose OWN key is
+# sensitive, DSN / URL userinfo passwords; `register_credential_value[_for]`),
+# `google_access_token`, the Secret Manager ADC token, `tools_bridge`
+# auth (http, provider, agent / mcp, postgres connection strings /
+# `password:` / `PGPASSWORD`).  `local_credentials::is_sensitive_key` matches
+# normalized words instead of substrings; `GoogleOauthCredential`'s `Debug`
+# is redacted (serde unchanged).  Test helpers (`secret_scrubber::test_lock`,
+# `gsm_credentials::seed_cache_for_tests`) are behind the `test-util`
+# feature, not public API.  Adds `zeroize` and `aho-corasick` (both already in
+# the dependency tree).
 # 0.20.1 — `gsm://` credential references (additive, a PATCH).  A local
 # credential value (env `NOETL_CREDENTIAL_<ALIAS>` or the credentials file)
 # that starts with `gsm://` names a Google Secret Manager secret version
@@ -178,7 +208,7 @@ name = "noetl-executor"
 # replaces _prev/_results injection with explicit set:/input: forward-
 # only data binding.  Bumped from noetl-tools "2.21" → "3" so both the
 # CLI and noetl-worker resolve to the same major version.
-version = "0.20.1"
+version = "0.21.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
@@ -269,6 +299,12 @@ base64 = "0.22"
 # dependency tree through noetl-tools; no default features, so it changes no
 # feature set.
 tokio-postgres = { version = "0.7.19", default-features = false }
+# Wipes the secret scrubber's stored values on drop (`secret_scrubber`).
+# Already in the dependency tree at this version.
+zeroize = "1.9.2"
+# One-pass multi-pattern matching for the secret scrubber.  Already in the
+# dependency tree (through `regex`) at this version.
+aho-corasick = "1.1.5"
 
 [features]
 # Derive JsonSchema on the tool types.
@@ -284,6 +320,10 @@ json-schema = ["dep:schemars"]
 # graph.  The bridge's real-duckdb dispatch test is gated on this feature.
 default = []
 duckdb-integration = ["noetl-tools/duckdb-integration"]
+# Test helpers for other crates' tests (`secret_scrubber::test_lock`,
+# `gsm_credentials::seed_cache_for_tests`).  Not part of the public API; the
+# `noetl` crate enables it as a dev-dependency only.
+test-util = []
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
