@@ -72,16 +72,10 @@ pub struct SubscribeArgs {
 /// Entry point dispatched from `main`.
 pub async fn run(args: SubscribeArgs) -> Result<()> {
     // A long-lived listener needs its diagnostics visible: install a tracing
-    // subscriber (stderr) honoring `RUST_LOG` (default `info`).  `try_init`
-    // is a no-op if the process already installed one.
-    // Every line goes through the secret value scrubber.
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_writer(crate::scrub_log::ScrubbingMakeWriter::new(std::io::stderr))
-        .try_init();
+    // subscriber (stderr) honoring `RUST_LOG` (default `info`).  A no-op if
+    // the process already installed one.  Every line goes through the secret
+    // value scrubber.
+    crate::scrub_log::init_stderr();
     noetl_executor::secret_scrubber::install_panic_hook();
 
     // 1. Load + parse the subscription spec.
@@ -184,7 +178,7 @@ pub async fn run(args: SubscribeArgs) -> Result<()> {
     let rt = LocalRuntime::new(parsed, sink, dispatcher, ids, credential, stop);
     let summary = rt
         .run(async move {
-            shutdown_signal().await;
+            crate::signals::shutdown_signal().await;
         })
         .await;
     let _ = stop_tx.send(true);
@@ -208,30 +202,6 @@ pub async fn run(args: SubscribeArgs) -> Result<()> {
     );
     eprintln!("  event-sourced trail: {}", events_path.display());
     Ok(())
-}
-
-/// Resolve on Ctrl-C (SIGINT) or SIGTERM (the K8s/Cloud-Run termination shape,
-/// kept consistent so the same drain-on-shutdown contract holds locally).
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut term = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-                return;
-            }
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }
 
 fn slug(s: &str) -> String {

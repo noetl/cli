@@ -28,6 +28,7 @@ pub mod playbook_runner;
 mod provider_cli;
 pub mod scrub_log;
 pub mod serve;
+pub mod signals;
 mod subscribe;
 #[cfg(test)]
 mod test_env;
@@ -358,6 +359,13 @@ enum Commands {
         /// tokens are stored as sent (do not pass secrets as input)
         #[arg(long, value_name = "FILE")]
         task_db: Option<PathBuf>,
+
+        /// On SIGTERM or Ctrl-C, stop accepting connections and wait at most
+        /// this many seconds for requests and running tasks to finish before
+        /// exiting (0 = do not wait). Keep it under the platform's stop
+        /// timeout (Cloud Run gives 10 s)
+        #[arg(long, value_name = "SECS", default_value_t = serve::DEFAULT_SHUTDOWN_GRACE_SECS)]
+        shutdown_grace: u64,
 
         /// Verbose playbook output
         #[arg(short, long)]
@@ -2933,7 +2941,13 @@ where
         }
     };
 
-    match runtime.block_on(dispatch(cli)) {
+    let result = runtime.block_on(dispatch(cli));
+    // Dropping a runtime waits for every `spawn_blocking` task.  A playbook run
+    // that `noetl serve` abandoned at the end of its shutdown grace is such a
+    // task, and would hold the process past the cap it just enforced: give the
+    // stragglers a moment, then leave.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    match result {
         Ok(()) => 0,
         Err(err) => {
             // Defence in depth only: errors that can carry a secret are
@@ -3077,6 +3091,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     max_concurrent: 4,
                     verbose,
                     task_db: None,
+                    shutdown_grace: std::time::Duration::from_secs(serve::DEFAULT_SHUTDOWN_GRACE_SECS),
                 }),
             };
             // Default the server URL (for --dispatch server) to the resolved
@@ -3111,9 +3126,13 @@ async fn dispatch(cli: Cli) -> Result<()> {
             no_mcp,
             no_agents,
             max_concurrent,
+            shutdown_grace,
             verbose,
             task_db,
         }) => {
+            // Log lines (task results, refused callbacks, store errors) go
+            // through the secret scrubber like `noetl subscribe`'s.
+            scrub_log::init_stderr();
             let cfg = serve::ServeConfig {
                 playbooks,
                 listen,
@@ -3124,11 +3143,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 max_concurrent,
                 verbose,
                 task_db,
+                shutdown_grace: std::time::Duration::from_secs(shutdown_grace),
             };
-            serve::serve(cfg, async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
-            .await?;
+            serve::serve(cfg, signals::shutdown_signal()).await?;
         }
         Some(Commands::RunLegacy {
             reference,

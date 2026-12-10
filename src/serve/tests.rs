@@ -84,6 +84,7 @@ fn cfg(d: &Path) -> ServeConfig {
         max_concurrent: 4,
         verbose: false,
         task_db: None,
+        shutdown_grace: Duration::from_secs(DEFAULT_SHUTDOWN_GRACE_SECS),
     }
 }
 
@@ -922,4 +923,146 @@ async fn a_panic_inside_a_run_is_scrubbed_before_it_is_stored() {
     );
     assert_eq!(view["status"], "failed");
     assert!(!view.to_string().contains(TOKEN), "{view}");
+}
+
+// ---------------------------------------------------------------------------
+// Shutdown: drain, capped
+// ---------------------------------------------------------------------------
+
+fn sleepy(tool: &str, mode: &str, seconds: u32) -> String {
+    format!(
+        r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: {tool}
+  expose:
+    mcp:
+      tool: {tool}
+      description: Sleeps, then answers.
+      mode: {mode}
+      input_schema: {{ type: object, properties: {{}} }}
+workflow:
+  - step: start
+    next: [ {{ step: work }} ]
+  - step: work
+    tool: {{ kind: shell, cmds: [ "sleep {seconds}", "echo finished" ] }}
+"#
+    )
+}
+
+struct Draining {
+    base: String,
+    state: AppState,
+    stop: tokio::sync::oneshot::Sender<()>,
+    server: tokio::task::JoinHandle<Result<()>>,
+}
+
+async fn start_draining(tool: &str, mode: &str, seconds: u32, grace: Duration) -> (Draining, tempfile::TempDir) {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("sleepy.yaml"), sleepy(tool, mode, seconds)).unwrap();
+    let mut c = cfg(d.path());
+    c.shutdown_grace = grace;
+    let state = AppState::new(c);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(run_until_drained(listener, state.clone(), async move {
+        let _ = stopped.await;
+    }));
+    (
+        Draining {
+            base,
+            state,
+            stop,
+            server,
+        },
+        d,
+    )
+}
+
+/// A request in flight when the signal arrives is answered; `serve` returns
+/// once it is, well before the cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_lets_an_in_flight_request_finish() {
+    let (s, _d) = start_draining("nap", "sync", 1, Duration::from_secs(20)).await;
+    let base = s.base.clone();
+    let call = tokio::spawn(async move { rpc(&base, "tools/call", json!({"name": "nap", "arguments": {}})).await });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let signalled = std::time::Instant::now();
+    s.stop.send(()).unwrap();
+
+    let reply = call.await.unwrap();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("finished"));
+    tokio::time::timeout(Duration::from_secs(10), s.server)
+        .await
+        .expect("serve did not return after draining")
+        .unwrap()
+        .unwrap();
+    assert!(signalled.elapsed() < Duration::from_secs(10));
+}
+
+/// A request that outlives the grace is abandoned: `serve` returns at the cap
+/// instead of waiting for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_is_capped_when_a_request_outlives_the_grace() {
+    let (s, _d) = start_draining("stuck", "sync", 3, Duration::from_millis(500)).await;
+    let base = s.base.clone();
+    let call = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!("{base}/mcp"))
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "stuck", "arguments": {}}}))
+            .send()
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let signalled = std::time::Instant::now();
+    s.stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), s.server)
+        .await
+        .expect("serve waited past its grace for a request in flight")
+        .unwrap()
+        .unwrap();
+    assert!(signalled.elapsed() >= Duration::from_millis(450), "{:?}", signalled.elapsed());
+    call.abort();
+}
+
+/// An agent task has no request to wait on, but `serve` still waits for it
+/// (within the grace) and its result is in the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_waits_for_a_running_task() {
+    let (s, _d) = start_draining("bgnap", "async", 1, Duration::from_secs(20)).await;
+    let started = rpc(&s.base, "tools/call", json!({"name": "bgnap", "arguments": {}})).await;
+    let id = started["result"]["structuredContent"]["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    s.stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), s.server)
+        .await
+        .expect("serve did not return after the task finished")
+        .unwrap()
+        .unwrap();
+    let task = s.state.tasks.get(&id).unwrap().expect("task recorded");
+    assert!(matches!(task.state, TaskState::Completed(_)), "{:?}", task.state);
+}
+
+/// With a task still running at the cap, `serve` returns at the cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_is_capped_when_a_task_outlives_the_grace() {
+    let (s, _d) = start_draining("bgstuck", "async", 3, Duration::from_millis(500)).await;
+    let started = rpc(&s.base, "tools/call", json!({"name": "bgstuck", "arguments": {}})).await;
+    assert!(started["result"]["structuredContent"]["execution_id"].is_string());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let signalled = std::time::Instant::now();
+    s.stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), s.server)
+        .await
+        .expect("serve waited past its grace for a running task")
+        .unwrap()
+        .unwrap();
+    assert!(signalled.elapsed() >= Duration::from_millis(450), "{:?}", signalled.elapsed());
 }

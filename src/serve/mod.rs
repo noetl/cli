@@ -67,6 +67,17 @@
 //! delivers callbacks that were still owed. At most `--max-concurrent`
 //! playbooks run at once; more are refused with 503 rather than queued without
 //! bound.
+//!
+//! # Shutdown
+//!
+//! On the shutdown future (the CLI passes Ctrl-C **or SIGTERM**) the listener
+//! stops accepting and `serve` drains: requests in flight finish, and so do
+//! running agent tasks, for at most [`ServeConfig::shutdown_grace`] (`noetl
+//! serve --shutdown-grace`, default [`DEFAULT_SHUTDOWN_GRACE_SECS`], which stays
+//! under the 10 s a Cloud Run instance gets after SIGTERM).  When the cap is
+//! reached `serve` returns anyway and the process exits; a task still working
+//! is left to the durable store (`--task-db`: rerun on the next start,
+//! at-least-once) or lost (memory store).
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -96,6 +107,8 @@ pub const DEFAULT_SYNC_TIMEOUT_SECS: u64 = 30;
 pub const MAX_SYNC_TIMEOUT_SECS: u64 = 120;
 /// Tasks kept in memory; the oldest finished ones are dropped first.
 pub const MAX_TASKS: usize = 1024;
+/// Default cap on the drain after a shutdown signal (seconds).
+pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 8;
 const MAX_SCAN_FILES: usize = 2000;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 
@@ -119,6 +132,9 @@ pub struct ServeConfig {
     pub verbose: bool,
     /// SQLite file for durable agent tasks (`--task-db`); `None` = in memory.
     pub task_db: Option<PathBuf>,
+    /// How long to drain in-flight requests and running tasks after the
+    /// shutdown signal before giving up (`--shutdown-grace`); zero = do not wait.
+    pub shutdown_grace: Duration,
 }
 
 impl std::fmt::Debug for ServeConfig {
@@ -133,6 +149,7 @@ impl std::fmt::Debug for ServeConfig {
             .field("max_concurrent", &self.max_concurrent)
             .field("verbose", &self.verbose)
             .field("task_db", &self.task_db)
+            .field("shutdown_grace", &self.shutdown_grace)
             .finish()
     }
 }
@@ -1182,10 +1199,60 @@ pub async fn serve(cfg: ServeConfig, shutdown: impl std::future::Future<Output =
             db.display()
         );
     }
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown)
-        .await
-        .context("serve")
+    run_until_drained(listener, state, shutdown).await
+}
+
+/// Serve on `listener` until `shutdown` resolves, then drain for at most
+/// `cfg.shutdown_grace`: the listener closes first (axum's graceful shutdown
+/// lets in-flight requests finish), then every run slot must come back (agent
+/// tasks run detached from their request).  Returns when drained or when the
+/// cap is reached, whichever is first.
+async fn run_until_drained(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    let grace = state.cfg.shutdown_grace;
+    let slots = state.slots.clone();
+    let total = state.cfg.max_concurrent.max(1);
+    let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, router(state)).with_graceful_shutdown(async move {
+        shutdown.await;
+        tracing::info!(
+            grace_secs = grace.as_secs_f64(),
+            "shutdown requested: no new connections; draining in-flight work"
+        );
+        let _ = signalled_tx.send(());
+    });
+    // The cap starts at the signal, not at start-up.
+    let cap = async move {
+        if signalled_rx.await.is_err() {
+            // The shutdown future was dropped without resolving: no cap.
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(grace).await;
+    };
+    let drain = async {
+        std::future::IntoFuture::into_future(server).await.context("serve")?;
+        // Requests are done; agent tasks hold their run slot until they end.
+        let _all = slots.acquire_many_owned(total as u32).await;
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::select! {
+        r = drain => {
+            if r.is_ok() {
+                tracing::info!("drained; stopped");
+            }
+            r
+        }
+        _ = cap => {
+            tracing::warn!(
+                grace_secs = grace.as_secs_f64(),
+                "shutdown grace elapsed; stopping with work still in flight"
+            );
+            Ok(())
+        }
+    }
 }
 
 /// Read a bearer token file (trimmed; must not be empty).
