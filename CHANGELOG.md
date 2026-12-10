@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.14.0](https://github.com/noetl/cli/compare/v9.13.0...v9.14.0) (2026-12-10)
+
+### Features
+
+* **subscribe:** subscriptions and webhooks in one daemon ([#160](https://github.com/noetl/cli/issues/160)) ([46b722f](https://github.com/noetl/cli/commit/46b722fe6fa1575c1b85437cfeaf799696740c25))
+
 ## [9.13.0](https://github.com/noetl/cli/compare/v9.12.0...v9.13.0) (2026-12-10)
 
 ### Features
