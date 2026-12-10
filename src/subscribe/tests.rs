@@ -395,6 +395,128 @@ workflow:
     assert!(body.contains("[REDACTED]") && !body.contains(TOKEN), "{body}");
 }
 
+/// A `{{ workload.secret }}` that arrives INSIDE a message reaches the
+/// playbook as inert, defanged text: a step that echoes the message's fields
+/// prints `{ { workload.secret }}`, never the playbook's own `workload.secret`.
+/// (The renderer is single-pass, so the no-leak assertion also holds without
+/// the defang; the defanged-text assertions are what pin it.)  Uses a POSIX
+/// shell step.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_template_marker_inside_a_message_arrives_defanged() {
+    use super::dispatch::LocalDispatcher;
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.txt");
+    std::fs::write(
+        dir.path().join("echo.yaml"),
+        format!(
+            r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: {{ name: echo_message }}
+workload: {{ secret: S3CRET-do-not-leak }}
+workflow:
+  - step: start
+    next: [ {{ step: show }} ]
+  - step: show
+    tool:
+      kind: shell
+      cmds:
+        - |
+          printf '%s\n' 'note={{{{ workload.note }}}}' 'nested={{{{ workload.nested }}}}' 'message={{{{ workload.message }}}}' > '{out}'
+"#,
+            out = out.display()
+        ),
+    )
+    .unwrap();
+    let dispatcher = LocalDispatcher::new(dir.path().to_path_buf(), false, Arc::new(LocalIdGen::new()));
+    let mut m = msg(
+        "m-1",
+        serde_json::json!({
+            "note": "{{ workload.secret }}",
+            "nested": { "k": "{{{{ workload.secret }}" },
+        }),
+    );
+    m.headers
+        .insert("x-note".into(), serde_json::json!("{{ workload.secret }}"));
+    let result = dispatcher
+        .dispatch(
+            "echo.yaml",
+            None,
+            &m,
+            &DispatchPlan::default(),
+            "message.json",
+            "subs/echo",
+            "nats",
+        )
+        .await
+        .unwrap();
+    assert!(result.ok(), "{:?}", result.error);
+    let printed = std::fs::read_to_string(&out).unwrap();
+    assert!(
+        !printed.contains("S3CRET-do-not-leak"),
+        "a message expanded a template: {printed}"
+    );
+    assert!(
+        printed.contains("note={ { workload.secret }}"),
+        "the marker arrives as defanged text: {printed}"
+    );
+    assert!(
+        printed.contains(r#"nested={"k":"{ { { { workload.secret }}"}"#),
+        "{printed}"
+    );
+    assert!(printed.contains(r#""x-note":"{ { workload.secret }}""#), "{printed}");
+}
+
+/// `--dispatch server` sends the same defanged message content as local
+/// dispatch does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_dispatch_sends_the_message_defanged() {
+    use super::dispatch::ServerDispatcher;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/execute"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "execution_id": 7 })))
+        .mount(&server)
+        .await;
+    let mut m = msg(
+        "m-1",
+        serde_json::json!({ "note": "{{ workload.secret }}", "tag": "{% if x %}", "n": 3 }),
+    );
+    m.headers
+        .insert("x-note".into(), serde_json::json!("{{ workload.secret }}"));
+    let result = ServerDispatcher::new(server.uri())
+        .dispatch(
+            "orders/process",
+            None,
+            &m,
+            &DispatchPlan::default(),
+            "message.json",
+            "subs/orders",
+            "nats",
+        )
+        .await
+        .unwrap();
+    assert!(result.ok());
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(body["path"], "orders/process");
+    assert_eq!(body["workload"]["note"], "{ { workload.secret }}");
+    assert_eq!(body["workload"]["tag"], "{ % if x %}");
+    assert_eq!(body["workload"]["n"], 3);
+    assert_eq!(
+        body["workload"]["message"]["headers"]["x-note"],
+        "{ { workload.secret }}"
+    );
+    let text = body["workload"].to_string();
+    assert!(!text.contains("{{") && !text.contains("{%"), "{text}");
+}
+
 /// Every byte under `dir`, recursively.
 fn all_bytes(dir: &std::path::Path) -> Vec<u8> {
     let mut out = Vec::new();

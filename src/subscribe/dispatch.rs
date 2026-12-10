@@ -24,6 +24,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use noetl_tools::tools::source::{DispatchPlan, PolledMessage};
 
+use crate::playbook_runner::defang_value;
 use crate::subscribe::sink::LocalIdGen;
 
 /// Outcome of dispatching one message.
@@ -204,7 +205,9 @@ impl Dispatcher for ServerDispatcher {
         subscription: &str,
         source: &str,
     ) -> Result<DispatchResult> {
-        let envelope = build_envelope(msg, payload_from, plan, subscription, source);
+        // The same untrusted-text rule as local dispatch: message content
+        // reaches the target playbook defanged whichever way it runs.
+        let envelope = defang_value(&build_envelope(msg, payload_from, plan, subscription, source));
         let mut body = serde_json::json!({
             "path": playbook,
             "workload": envelope,
@@ -244,9 +247,12 @@ impl Dispatcher for ServerDispatcher {
 // Envelope construction (shared, mirrors the worker's build_payload)
 // ---------------------------------------------------------------------------
 
-/// Build the per-message execution payload, identical in shape to the worker
-/// runtime's `build_payload` so a playbook reads the same envelope whether it
-/// ran in-cluster or locally.  The full normalized message rides under
+/// Build the per-message execution payload (raw: the dispatchers defang it),
+/// the same shape as the worker runtime's `build_payload` so a playbook reads
+/// the same envelope whether it ran in-cluster or locally.  The content
+/// differs in one way: the local and `--dispatch server` paths send message
+/// text defanged (`{{` -> `{ {`), while the in-cluster worker sends it as is.
+/// The full normalized message rides under
 /// `message`; the `payload_from` selection is merged to the top level (object
 /// body) or placed under `body` (scalar); idempotency key + content type from
 /// directives ride alongside.
@@ -298,7 +304,15 @@ pub fn build_envelope(
 /// as `{{ workload.order_id }}`; nested objects (`message`, the merged body)
 /// are passed as compact JSON strings so `{{ workload.message }}` is available
 /// as a string the playbook can re-parse.
+///
+/// The envelope is message content, i.e. untrusted text: a body, header or
+/// attribute can carry `{{ ... }}`.  Every string in it, at any depth and in
+/// object keys, is passed through [`defang_value`] first (`{{` becomes `{ {`;
+/// `{%` and `{#` likewise), the same treatment `noetl serve` gives a caller's
+/// arguments, so the text reaches the playbook as data and not as a template.
+/// A playbook that re-parses `workload.message` sees the defanged text.
 pub fn envelope_to_variables(envelope: &serde_json::Value) -> HashMap<String, String> {
+    let envelope = defang_value(envelope);
     let mut vars = HashMap::new();
     if let Some(map) = envelope.as_object() {
         for (k, v) in map {
@@ -356,5 +370,60 @@ mod tests {
         // nested object is passed as compact JSON for re-parse.
         assert!(vars.get("message").unwrap().contains("\"order_id\":42"));
         assert!(vars.get("nested").unwrap().contains("\"x\":1"));
+    }
+
+    const MARKER: &str = "{{ workload.secret }}";
+    const DEFANGED: &str = "{ { workload.secret }}";
+
+    #[test]
+    fn variables_defang_template_markers_in_every_message_field() {
+        let mut m = msg(
+            json!({
+                "note": MARKER,
+                "n": 7,
+                "nested": { "deep": [MARKER, { "k": MARKER }], MARKER: "key" },
+            }),
+            json!({ "x-note": MARKER }),
+        );
+        m.attributes = json!({ "attr": MARKER });
+        let env = build_envelope(&m, "message.json", &DispatchPlan::default(), "subs/orders", "nats");
+        let vars = envelope_to_variables(&env);
+
+        // A scalar field arrives as data, `{{` broken.
+        assert_eq!(vars["note"], DEFANGED);
+        // Numbers are untouched.
+        assert_eq!(vars["n"], "7");
+        // Nested values (compact JSON text): values at any depth and keys.
+        let nested: serde_json::Value = serde_json::from_str(&vars["nested"]).unwrap();
+        assert_eq!(nested["deep"][0], DEFANGED);
+        assert_eq!(nested["deep"][1]["k"], DEFANGED);
+        assert_eq!(nested[DEFANGED], "key");
+        // The full normalized message (data, headers, attributes) too.
+        let message: serde_json::Value = serde_json::from_str(&vars["message"]).unwrap();
+        assert_eq!(message["data"]["note"], DEFANGED);
+        assert_eq!(message["headers"]["x-note"], DEFANGED);
+        assert_eq!(message["attributes"]["attr"], DEFANGED);
+        // And nothing anywhere still holds a template opener.
+        for (k, v) in &vars {
+            assert!(!v.contains("{{"), "variable `{k}` still holds `{{{{`: {v}");
+        }
+    }
+
+    #[test]
+    fn variables_defang_scalar_body_and_idempotency_key() {
+        let mut m = msg(json!(MARKER), json!({}));
+        m.attributes = json!({});
+        let plan = DispatchPlan {
+            idempotency_key: Some(MARKER.to_string()),
+            content_type: Some(MARKER.to_string()),
+            ..DispatchPlan::default()
+        };
+        let env = build_envelope(&m, "message.json", &plan, "subs/{{ x }}", "nats");
+        let vars = envelope_to_variables(&env);
+        assert_eq!(vars["body"], DEFANGED);
+        assert_eq!(vars["idempotency_key"], DEFANGED);
+        assert_eq!(vars["content_type"], DEFANGED);
+        assert_eq!(vars["subscription"], "subs/{ { x }}");
+        assert!(vars.values().all(|v| !v.contains("{{")));
     }
 }
