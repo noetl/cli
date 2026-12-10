@@ -1,5 +1,8 @@
 [package]
 name = "noetl-executor"
+# 0.24.0 — `profile` module (a 0.x MINOR: new public API) for `noetl run
+# --profile`: exclusive-time spans over read, preflight, render, conditions
+# and tool calls; one relaxed atomic load per span when off.
 # 0.23.3 — perf only (a PATCH): rhai `when:` conditions share one engine,
 # built once with its `eq` / `ne` / `contains` helpers (module file cache
 # off, as with an engine per call), instead of building a rhai `Engine` per
@@ -239,7 +242,7 @@ name = "noetl-executor"
 # replaces _prev/_results injection with explicit set:/input: forward-
 # only data binding.  Bumped from noetl-tools "2.21" → "3" so both the
 # CLI and noetl-worker resolve to the same major version.
-version = "0.23.3"
+version = "0.24.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"

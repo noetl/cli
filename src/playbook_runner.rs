@@ -198,6 +198,13 @@ mod preflight_cache_tests {
     }
 }
 
+/// `tokio::task::block_in_place` for a tool call, counted as tool I/O by
+/// `noetl run --profile`.
+fn tool_io_block_in_place<T>(f: impl FnOnce() -> T) -> T {
+    let _profile = noetl_executor::profile::span(noetl_executor::profile::Phase::ToolIo);
+    tokio::task::block_in_place(f)
+}
+
 /// Why [`preflight_local`] refused a playbook.
 #[derive(Debug)]
 pub struct PreflightFailure {
@@ -899,6 +906,21 @@ impl PlaybookRunner {
     /// connection pools of `kind: postgres` steps are reused across the run's
     /// steps and dropped when the last concurrent run in the process ends.
     pub fn run(&self) -> Result<RunOutcome> {
+        // `--profile`: the phase table on stderr when this run ends, also on
+        // an error (it is timing only: no values, nothing to scrub).
+        struct ProfileReport(Option<std::time::Instant>);
+        impl Drop for ProfileReport {
+            fn drop(&mut self) {
+                if let Some(start) = self.0 {
+                    let report = noetl_executor::profile::Report::snapshot(start.elapsed());
+                    eprint!("{}", report.render());
+                }
+            }
+        }
+        let _profile = ProfileReport(noetl_executor::profile::is_enabled().then(|| {
+            noetl_executor::profile::reset();
+            std::time::Instant::now()
+        }));
         let _scrub = noetl_executor::secret_scrubber::begin_run();
         // Postgres pools are shared by the steps of this run and dropped when
         // the last run in the process ends (also on an error or a panic);
@@ -941,11 +963,17 @@ impl PlaybookRunner {
         let started_instant = std::time::Instant::now();
 
         // Load, parse and validate with the shared core.  Runs for
-        // sub-playbooks too: they go through this same `run()`.
-        let content = fs::read_to_string(&self.playbook_path).context("Failed to read playbook file")?;
+        // sub-playbooks too: they go through this same `run_unscrubbed()`.
+        let content = {
+            let _profile = noetl_executor::profile::span(noetl_executor::profile::Phase::Read);
+            fs::read_to_string(&self.playbook_path).context("Failed to read playbook file")?
+        };
         // Includes the `executor:` requirements against the local runtime's
         // capabilities (`preflight_local`).
-        let preflight = self.load(&content)?;
+        let preflight = {
+            let _profile = noetl_executor::profile::span(noetl_executor::profile::Phase::Preflight);
+            self.load(&content)?
+        };
         let playbook: &LocalPlaybook = &preflight.playbook;
         *self.join_state() = JoinState {
             plan: JoinPlan::new(&playbook.core.workflow),
@@ -2052,7 +2080,7 @@ impl PlaybookRunner {
                     worker_id: None,
                     command_id: None,
                 };
-                let outcome = tokio::task::block_in_place(|| {
+                let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
@@ -2144,7 +2172,7 @@ impl PlaybookRunner {
                     worker_id: None,
                     command_id: None,
                 };
-                let outcome = tokio::task::block_in_place(|| {
+                let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
@@ -2281,7 +2309,7 @@ impl PlaybookRunner {
                     worker_id: None,
                     command_id: None,
                 };
-                let outcome = tokio::task::block_in_place(|| {
+                let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
@@ -2402,7 +2430,7 @@ impl PlaybookRunner {
                     worker_id: None,
                     command_id: None,
                 };
-                let outcome = tokio::task::block_in_place(|| {
+                let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
@@ -2443,7 +2471,7 @@ impl PlaybookRunner {
                     credential: None,
                     header: None,
                 };
-                let token = tokio::task::block_in_place(|| {
+                let token = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current()
                         .block_on(noetl_executor::tools_bridge::resolve_auth_to_bearer(&auth_cfg))
                 })?;
@@ -2529,7 +2557,7 @@ impl PlaybookRunner {
                         // with `object_store` crate via the executor bridge helper.
                         // Auth flows through ADC / workload-identity — same chain as
                         // `resolve_auth_to_bearer` and the former gsutil call.
-                        tokio::task::block_in_place(|| {
+                        tool_io_block_in_place(|| {
                             tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::gcs_upload(
                                 &rendered_bucket,
                                 &rendered_path,
@@ -2570,7 +2598,7 @@ impl PlaybookRunner {
                     worker_id: None,
                     command_id: None,
                 };
-                let outcome = tokio::task::block_in_place(|| {
+                let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
@@ -2677,7 +2705,7 @@ impl PlaybookRunner {
                     worker_id: None,
                     command_id: None,
                 };
-                let outcome = tokio::task::block_in_place(|| {
+                let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
@@ -2794,7 +2822,7 @@ impl PlaybookRunner {
                     worker_id: None,
                     command_id: None,
                 };
-                let mut session = tokio::task::block_in_place(|| {
+                let mut session = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::start_agent_session(
                         &rendered_tool,
                         &bridge_ctx,
@@ -2811,7 +2839,7 @@ impl PlaybookRunner {
 
                 loop {
                     let turn =
-                        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(session.next_turn()))
+                        tool_io_block_in_place(|| tokio::runtime::Handle::current().block_on(session.next_turn()))
                             .map_err(|e| anyhow::anyhow!("agent turn failed: {}", e))?;
 
                     match turn {
@@ -2827,7 +2855,7 @@ impl PlaybookRunner {
                                 // `mcp_servers:` / `agents:` calls are answered by
                                 // the session itself (the same code the worker
                                 // runs); `tools:` calls run here as sub-playbooks.
-                                let sourced = tokio::task::block_in_place(|| {
+                                let sourced = tool_io_block_in_place(|| {
                                     tokio::runtime::Handle::current().block_on(session.run_source_tool(call))
                                 });
                                 outputs.push(match sourced {
@@ -2893,7 +2921,7 @@ impl PlaybookRunner {
                     worker_id: None,
                     command_id: None,
                 };
-                let outcome = tokio::task::block_in_place(|| {
+                let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
@@ -2985,7 +3013,7 @@ impl PlaybookRunner {
                     worker_id: None,
                     command_id: None,
                 };
-                let outcome = tokio::task::block_in_place(|| {
+                let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,

@@ -155,6 +155,7 @@ fn render_tokens(
     step_results: &HashMap<String, String>,
     result_json: Option<Option<&serde_json::Value>>,
 ) -> String {
+    let _profile = crate::profile::span(crate::profile::Phase::Render);
     let token_regex: &Regex = if result_json.is_some() {
         &RESULT_TOKEN_RE
     } else {
@@ -189,6 +190,7 @@ pub fn render_template_tokens_with(
     step_results: &HashMap<String, String>,
     wrap: &dyn Fn(&str) -> Option<String>,
 ) -> std::result::Result<(String, usize), String> {
+    let _profile = crate::profile::span(crate::profile::Phase::Render);
     let token_regex: &Regex = &TOKEN_RE;
     let mut count = 0usize;
     let mut refused: Option<String> = None;
