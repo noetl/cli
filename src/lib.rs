@@ -322,8 +322,9 @@ enum Commands {
         callback_origins: Vec<String>,
     },
     /// Serve playbooks that opt in with metadata.expose as an MCP server
-    /// (POST /mcp) and as agents with callbacks (/api/agents/*), run on the
-    /// local runtime
+    /// (POST /mcp), as agents with callbacks (/api/agents/*) and, with
+    /// --webhooks, as webhook routes (POST /hooks/<path>), run on the local
+    /// runtime
     Serve {
         /// Directory scanned (recursively, on every request unless --no-rescan) for exposed playbooks
         #[arg(long, value_name = "DIR", default_value = ".")]
@@ -354,7 +355,18 @@ enum Commands {
         #[arg(long)]
         no_rescan: bool,
 
-        /// Bearer token file required on every route but /healthz
+        /// Serve POST /hooks/<path> for playbooks with metadata.expose.webhook
+        /// (each route has its own auth; --token-file does not apply to them)
+        #[arg(long)]
+        webhooks: bool,
+
+        /// Also serve webhook routes declared with auth kind none (only on a
+        /// loopback listener; for local testing)
+        #[arg(long)]
+        allow_unauthenticated_webhooks: bool,
+
+        /// Bearer token file required on /mcp and /api/agents (not on /healthz,
+        /// /readyz or webhook routes, which have their own auth)
         #[arg(long, value_name = "FILE")]
         token_file: Option<PathBuf>,
 
@@ -3121,6 +3133,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     shutdown_grace: std::time::Duration::from_secs(serve::DEFAULT_SHUTDOWN_GRACE_SECS),
                     strict: false,
                     rescan: true,
+                    webhooks: false,
+                    allow_unauthenticated_webhooks: false,
                 }),
             };
             // Default the server URL (for --dispatch server) to the resolved
@@ -3153,6 +3167,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
             port,
             strict,
             no_rescan,
+            webhooks,
+            allow_unauthenticated_webhooks,
             token_file,
             callback_origins,
             no_mcp,
@@ -3183,6 +3199,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 shutdown_grace: std::time::Duration::from_secs(shutdown_grace),
                 strict,
                 rescan: !no_rescan,
+                webhooks,
+                allow_unauthenticated_webhooks,
             };
             // The handlers are installed here, before startup (scan, bind, task-db
             // resume), so a SIGTERM that early still drains instead of killing.

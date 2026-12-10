@@ -12,6 +12,7 @@
 //! | `GET /api/agents/cards/{*path}` | one card |
 //! | `POST /api/agents/send` | `{agent, input, callback_url?}` → `202 {task_id, status, callback_token?}` |
 //! | `GET /api/agents/tasks/{task_id}` | `{task_id, agent, status, result \| error}` |
+//! | `POST /hooks/{*path}` | with `--webhooks`: a playbook with `metadata.expose.webhook`, run synchronously with the JSON body as its typed workload (see [`webhook`]) |
 //! | `GET /healthz` | liveness |
 //! | `GET /readyz` | readiness: `200 {"status":"ready"}`, or `503` while draining, when the playbook directory is gone, or (`--strict`) when an exposed playbook cannot be served |
 //!
@@ -52,7 +53,11 @@
 //! # Exposure
 //!
 //! The listener binds `127.0.0.1` by default. `--token-file` requires
-//! `Authorization: Bearer <token>` on every route except `/healthz`. Callbacks
+//! `Authorization: Bearer <token>` on every route except `/healthz`,
+//! `/readyz` and the webhook routes, which carry their own per-route auth
+//! ([`webhook`]). A non-loopback listener needs `--token-file` while `/mcp`
+//! or `/api/agents` are served; `--no-mcp --no-agents --webhooks` serves only
+//! webhook routes and needs none. Callbacks
 //! go only to origins listed with `--callback-origin` (none → every
 //! `callback_url` is refused), redirects are not followed, and the callback
 //! carries `Authorization: Bearer <callback_token>`, a random token minted for
@@ -162,6 +167,11 @@ pub struct ServeConfig {
     /// Rescan the playbook directory on every request (default); `false`
     /// serves the catalog scanned at startup (`--no-rescan`).
     pub rescan: bool,
+    /// Serve `POST /hooks/<path>` for playbooks with `expose.webhook` (`--webhooks`).
+    pub webhooks: bool,
+    /// Serve `auth.kind: none` webhook routes (loopback listeners only;
+    /// `--allow-unauthenticated-webhooks`).
+    pub allow_unauthenticated_webhooks: bool,
 }
 
 /// Where `noetl serve` listens: `--listen` if given, else `0.0.0.0:<port>`
@@ -207,12 +217,17 @@ impl std::fmt::Debug for ServeConfig {
             .field("shutdown_grace", &self.shutdown_grace)
             .field("strict", &self.strict)
             .field("rescan", &self.rescan)
+            .field("webhooks", &self.webhooks)
+            .field("allow_unauthenticated_webhooks", &self.allow_unauthenticated_webhooks)
             .finish()
     }
 }
 
+pub mod schema;
 pub mod store;
+pub mod webhook;
 use store::{Recovered, TaskInput, TaskStore};
+use webhook::WebhookExpose;
 
 // ---------------------------------------------------------------------------
 // Exposed playbooks
@@ -252,6 +267,8 @@ pub struct Exposed {
     pub file: PathBuf,
     pub mcp: Option<McpExpose>,
     pub agent: Option<AgentExpose>,
+    /// `metadata.expose.webhook` (served with `--webhooks`).
+    pub webhook: Option<WebhookExpose>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -271,6 +288,13 @@ impl Catalog {
         self.playbooks
             .iter()
             .find(|p| p.mcp.as_ref().is_some_and(|m| m.tool == name))
+    }
+
+    fn webhook(&self, route: &str) -> Option<(&Exposed, &WebhookExpose)> {
+        let route = route.trim_matches('/');
+        self.playbooks
+            .iter()
+            .find_map(|p| p.webhook.as_ref().filter(|w| w.route == route).map(|w| (p, w)))
     }
 
     fn agent(&self, path: &str) -> Option<&Exposed> {
@@ -369,7 +393,11 @@ pub fn parse_exposed(path: &str, file: &Path, doc: &serde_yaml::Value) -> Result
             })
         }
     };
-    if mcp.is_none() && agent.is_none() {
+    let webhook = match expose.get("webhook") {
+        None => None,
+        Some(w) => Some(webhook::parse(path, w)?),
+    };
+    if mcp.is_none() && agent.is_none() && webhook.is_none() {
         return Ok(None);
     }
     Ok(Some(Exposed {
@@ -377,6 +405,7 @@ pub fn parse_exposed(path: &str, file: &Path, doc: &serde_yaml::Value) -> Result
         file: file.to_path_buf(),
         mcp,
         agent,
+        webhook,
     }))
 }
 
@@ -436,6 +465,18 @@ pub fn scan(dir: &Path) -> Catalog {
                         cat.problems.push(Problem {
                             source: path.clone(),
                             reason: format!("mcp tool name `{}` is already served by another playbook", m.tool),
+                        });
+                        continue;
+                    }
+                }
+                if let Some(w) = &e.webhook {
+                    if cat.webhook(&w.route).is_some() {
+                        cat.problems.push(Problem {
+                            source: path.clone(),
+                            reason: format!(
+                                "webhook route `/hooks/{}` is already served by another playbook",
+                                w.route
+                            ),
                         });
                         continue;
                     }
@@ -619,7 +660,19 @@ pub struct AppState {
     /// it was taken, so an unauthenticated caller cannot trigger a scan per
     /// request.
     strict_verdict: Arc<std::sync::Mutex<Option<(std::time::Instant, bool)>>>,
+    /// Webhook route lookups under rescanning: the last scan and when it was
+    /// taken, so unauthenticated requests cannot force a scan each.
+    hook_catalog: Arc<std::sync::Mutex<Option<TimedCatalog>>>,
+    /// Set while a webhook catalog rescan runs (others keep the stale one).
+    hook_scanning: Arc<std::sync::atomic::AtomicBool>,
+    /// Ticks each time a webhook catalog rescan finishes.
+    hook_scanned: Arc<tokio::sync::watch::Sender<u64>>,
+    /// Route credential digests (see [`webhook::SecretCache`]).
+    hook_secrets: Arc<webhook::SecretCache>,
 }
+
+/// A catalog scan and when it was taken.
+type TimedCatalog = (std::time::Instant, Arc<Catalog>);
 
 /// How long a `/readyz` strict verdict is reused.
 const READY_SCAN_TTL: Duration = Duration::from_secs(5);
@@ -680,6 +733,10 @@ impl AppState {
         Ok(AppState {
             snapshot,
             strict_verdict: Arc::default(),
+            hook_catalog: Arc::default(),
+            hook_scanning: Arc::default(),
+            hook_scanned: Arc::new(tokio::sync::watch::channel(0).0),
+            hook_secrets: Arc::default(),
             cfg: Arc::new(cfg),
             tasks: Arc::new(tasks),
             slots,
@@ -767,6 +824,50 @@ impl AppState {
         }
     }
 
+    /// The catalog webhook requests are matched against: the snapshot, else a
+    /// scan reused for [`webhook::CATALOG_TTL`]. A rescan runs in a detached
+    /// blocking task, one at a time, and requests keep the stale scan while
+    /// it runs; only before the first scan do they wait for it (`None`: it
+    /// did not finish in time).
+    async fn hook_catalog(&self) -> Option<Arc<Catalog>> {
+        use std::sync::atomic::Ordering;
+        if let Some(c) = &self.snapshot {
+            return Some(c.clone());
+        }
+        let mut done = self.hook_scanned.subscribe();
+        let cached = self.hook_catalog.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((at, cat)) = &cached {
+            if at.elapsed() < webhook::CATALOG_TTL {
+                return Some(cat.clone());
+            }
+        }
+        if self
+            .hook_scanning
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let (slot, flag, tick, dir) = (
+                self.hook_catalog.clone(),
+                self.hook_scanning.clone(),
+                self.hook_scanned.clone(),
+                self.cfg.playbooks.clone(),
+            );
+            tokio::spawn(async move {
+                if let Ok(cat) = tokio::task::spawn_blocking(move || scan(&dir)).await {
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), Arc::new(cat)));
+                }
+                flag.store(false, Ordering::Release);
+                tick.send_modify(|n| *n = n.wrapping_add(1));
+            });
+        }
+        if let Some((_, cat)) = cached {
+            return Some(cat);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(30), done.changed()).await;
+        let cached = self.hook_catalog.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        cached.map(|(_, c)| c)
+    }
+
     /// `None` when ready, else why not (a short, fixed reason: `/readyz` is
     /// unauthenticated).
     fn not_ready(&self) -> Option<&'static str> {
@@ -817,9 +918,43 @@ fn new_token() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// What a run holds until it really ends: it moves into the blocking
+/// closure, so it is released when the playbook returns, not when a caller
+/// stops waiting (a sync timeout). The slot keeps abandoned runs from
+/// oversubscribing `--max-concurrent`; the in-flight count (request-bound
+/// runs) keeps the shutdown drain, and its cap, aware of them.
+pub(crate) struct RunTicket {
+    _slot: tokio::sync::OwnedSemaphorePermit,
+    _inflight: Option<InflightGuard>,
+}
+
+impl RunTicket {
+    /// A request-bound run: its slot plus an in-flight count.
+    fn for_request(state: &AppState, slot: tokio::sync::OwnedSemaphorePermit) -> Self {
+        RunTicket {
+            _slot: slot,
+            _inflight: Some(state.inflight.enter()),
+        }
+    }
+
+    /// A detached task's run (the task already counts as in flight).
+    fn slot_only(slot: tokio::sync::OwnedSemaphorePermit) -> Self {
+        RunTicket {
+            _slot: slot,
+            _inflight: None,
+        }
+    }
+}
+
 /// Run one exposed playbook with `args` as its workload, off the async
-/// runtime (the runner is synchronous).
-async fn run_playbook(file: PathBuf, args: Map<String, Value>, verbose: bool) -> Result<RunOutcome, String> {
+/// runtime (the runner is synchronous). `ticket` is released when the run
+/// really ends ([`RunTicket`]).
+async fn run_playbook(
+    file: PathBuf,
+    args: Map<String, Value>,
+    verbose: bool,
+    ticket: Option<RunTicket>,
+) -> Result<RunOutcome, String> {
     let vars: HashMap<String, String> = args
         .into_iter()
         .map(|(k, v)| {
@@ -831,6 +966,7 @@ async fn run_playbook(file: PathBuf, args: Map<String, Value>, verbose: bool) ->
         })
         .collect();
     run_blocking(move || {
+        let _ticket = ticket;
         PlaybookRunner::new(file)
             .with_variables(vars)
             .with_verbose(verbose)
@@ -868,9 +1004,15 @@ fn outcome_to_state(outcome: Result<RunOutcome, String>, result_step: Option<&st
 /// Run one playbook and turn its outcome into a [`TaskState`] inside one
 /// scrubbing scope, so its secrets are still registered when the result and
 /// error are scrubbed, and are wiped once no other run is in flight.
-async fn run_scoped(file: PathBuf, args: Map<String, Value>, verbose: bool, result_step: Option<&str>) -> TaskState {
+async fn run_scoped(
+    file: PathBuf,
+    args: Map<String, Value>,
+    verbose: bool,
+    result_step: Option<&str>,
+    ticket: Option<RunTicket>,
+) -> TaskState {
     let _scrub = noetl_executor::secret_scrubber::begin_run();
-    let outcome = run_playbook(file, args, verbose).await;
+    let outcome = run_playbook(file, args, verbose, ticket).await;
     outcome_to_state(outcome, result_step)
 }
 
@@ -943,8 +1085,14 @@ fn spawn_run(
     tokio::spawn(
         async move {
             let _guard = guard;
-            let new_state = run_scoped(file, input.args.clone(), st.cfg.verbose, input.result_step.as_deref()).await;
-            drop(permit);
+            let new_state = run_scoped(
+                file,
+                input.args.clone(),
+                st.cfg.verbose,
+                input.result_step.as_deref(),
+                Some(RunTicket::slot_only(permit)),
+            )
+            .await;
             if let Err(e) = st.tasks.finish(&task_id, &input.agent, new_state.clone()) {
                 tracing::error!(task_id = %task_id, error = %e, "task store update failed");
             }
@@ -1049,6 +1197,9 @@ pub fn router(state: AppState) -> Router {
             .route("/api/agents/cards/*path", get(get_card))
             .route("/api/agents/send", post(send))
             .route("/api/agents/tasks/:id", get(get_task));
+    }
+    if state.cfg.webhooks {
+        r = r.route("/hooks/*path", post(webhook::hook));
     }
     r.layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
@@ -1208,9 +1359,15 @@ async fn handle_rpc_inner(state: &AppState, msg: &Value) -> Option<Value> {
                             tool_result(&json!("all run slots are busy; retry later"), true, json!({})),
                         ));
                     };
-                    let run = run_scoped(p.file.clone(), args, state.cfg.verbose, m.result_step.as_deref());
+                    // The slot stays taken until the run really ends, even past the timeout.
+                    let run = run_scoped(
+                        p.file.clone(),
+                        args,
+                        state.cfg.verbose,
+                        m.result_step.as_deref(),
+                        Some(RunTicket::for_request(state, permit)),
+                    );
                     let outcome = tokio::time::timeout(Duration::from_secs(m.timeout), run).await;
-                    drop(permit);
                     match outcome {
                         Err(_) => rpc_result(
                             &id,
@@ -1393,15 +1550,15 @@ pub async fn serve(cfg: ServeConfig, shutdown: impl std::future::Future<Output =
     // once a minute); dropped when it stops.
     let _pg_pools = noetl_executor::postgres_pools::begin_run();
     let _pg_sweeper = noetl_executor::postgres_pools::spawn_idle_sweeper();
-    if !cfg.mcp && !cfg.agents {
-        anyhow::bail!("nothing to serve: both --no-mcp and --no-agents were given");
+    if !cfg.mcp && !cfg.agents && !cfg.webhooks {
+        anyhow::bail!("nothing to serve: both --no-mcp and --no-agents were given (and no --webhooks)");
     }
     if !cfg.playbooks.is_dir() {
         anyhow::bail!("playbook directory {} does not exist", cfg.playbooks.display());
     }
-    if !cfg.listen.ip().is_loopback() && cfg.token.is_none() {
+    if !cfg.listen.ip().is_loopback() && cfg.token.is_none() && (cfg.mcp || cfg.agents) {
         anyhow::bail!(
-            "refusing to listen on {} without --token-file: a non-loopback listener must require a bearer token",
+            "refusing to listen on {} without --token-file: /mcp and /api/agents on a non-loopback listener must require a bearer token (webhook routes carry their own auth: --no-mcp --no-agents --webhooks serves only those)",
             cfg.listen
         );
     }
@@ -1439,6 +1596,11 @@ pub async fn serve(cfg: ServeConfig, shutdown: impl std::future::Future<Output =
             cfg.callback_origins.len()
         );
     }
+    if cfg.webhooks {
+        let refused = check_webhooks(&cat, &webhook::Exposure::of(&cfg), strict).await?;
+        let n = cat.playbooks.iter().filter(|p| p.webhook.is_some()).count();
+        eprintln!("   hooks  : POST /hooks/<path> ({} route(s))", n - refused);
+    }
     for p in &cat.problems {
         eprintln!("   not served: {} — {}", p.source, p.reason);
     }
@@ -1453,6 +1615,46 @@ pub async fn serve(cfg: ServeConfig, shutdown: impl std::future::Future<Output =
         );
     }
     run_until_drained(listener, state, shutdown).await
+}
+
+/// Print each webhook route, resolve its credential once (which also warms
+/// the Secret Manager cache), and refuse unauthenticated routes on a
+/// non-loopback listener. Under `--strict` any problem is fatal. Returns how
+/// many routes are refused.
+async fn check_webhooks(cat: &Catalog, exposure: &webhook::Exposure, strict: bool) -> Result<usize> {
+    let mut problems = Vec::new();
+    let mut refused = 0;
+    // One at a time: a Secret Manager outage can stall startup by its fetch
+    // timeout per route (a known limit).
+    for (p, w) in cat.playbooks.iter().filter_map(|p| p.webhook.as_ref().map(|w| (p, w))) {
+        if !exposure.allows(w) {
+            refused += 1;
+            let why = format!(
+                "/hooks/{} ({}): auth kind none is only served with --allow-unauthenticated-webhooks on a loopback listener; refused",
+                w.route, p.path
+            );
+            eprintln!("   refused: {why}");
+            problems.push(why);
+            continue;
+        }
+        eprintln!("            /hooks/{} → {} (auth: {})", w.route, p.path, w.auth_kind());
+        if let webhook::WebhookAuth::Bearer { credential } = &w.auth {
+            let alias = credential.clone();
+            let resolved = tokio::task::spawn_blocking(move || webhook::resolve_secret(&alias).map(|_| ()))
+                .await
+                .map_err(|e| anyhow::anyhow!("credential check panicked: {e}"))?;
+            if let Err(e) = resolved {
+                let detail = noetl_executor::secret_scrubber::scrub_error_text(&e);
+                let why = format!("/hooks/{}: {detail} (requests get 503 until it resolves)", w.route);
+                eprintln!("   warning: {why}");
+                problems.push(why);
+            }
+        }
+    }
+    if strict && !problems.is_empty() {
+        anyhow::bail!("--strict: webhook route problems:\n  {}", problems.join("\n  "));
+    }
+    Ok(refused)
 }
 
 /// Serve on `listener` until `shutdown` resolves, then drain for at most

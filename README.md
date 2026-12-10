@@ -863,6 +863,67 @@ Kubernetes:
 noetl serve --playbooks /app/playbooks --token-file /secrets/serve-token --strict --no-rescan
 ```
 
+### Webhooks with `noetl serve --webhooks`
+
+A playbook that declares `metadata.expose.webhook` becomes `POST
+/hooks/<path>` when `noetl serve` runs with `--webhooks` (off by default). The
+run is synchronous: the response is the playbook's result
+(`result_step`, else its final result). Examples: `examples/webhook/`.
+
+```yaml
+metadata:
+  path: examples/webhook/order_status
+  expose:
+    webhook:
+      path: orders/status            # POST /hooks/orders/status (default: metadata.path)
+      auth:
+        kind: bearer
+        credential: order_status_hook  # NOETL_CREDENTIAL_ORDER_STATUS_HOOK, the credentials file, or gsm:// in either
+      result_step: respond
+      timeout: 20                    # seconds, 1..=120 (default 30)
+      max_body_bytes: 16384          # default 256 KiB, at most 1 MiB
+      input_schema:                  # required; enforced at every depth
+        type: object
+        required: [order]
+        properties:
+          order:
+            type: object
+            required: [id, qty]
+            properties:
+              id: { type: string, pattern: "^[A-Z]{2}-[0-9]{1,10}$" }
+              qty: { type: integer, minimum: 1 }
+```
+
+- **Auth is per route**: `Authorization: Bearer <secret>`, where the secret is
+  the value of the credential alias (environment, credentials file, or a
+  `gsm://` Secret Manager reference held in either), resolved on every
+  request so a rotated secret needs no restart, and compared in constant
+  time. `--token-file` does not apply to `/hooks/*`. `auth: {kind: none,
+  allow_unauthenticated: true}` is for local testing and is only served on a
+  loopback listener.
+- **The body** must be a JSON object (`Content-Type: application/json`) no
+  larger than `max_body_bytes`. It is validated against `input_schema`
+  (`type`, `properties`, `required`, `additionalProperties`, `items`, `enum`,
+  `const`, length, pattern, number and item bounds; other keywords are refused
+  when the playbook loads). Unknown keys are refused at the top level, and in
+  every object schema that lists `properties`, unless `additionalProperties`
+  allows them. The top-level keys become **typed** workload values
+  (`workload.order.qty` is a number), every string and key is defanged
+  (`{{` → `{ {`), and nothing from the body is ever template-rendered.
+- **Statuses**: `200` result, `401` auth (one generic answer), `404` unknown
+  route, `405` not POST, `413` too large, `415` not JSON, `400` invalid JSON,
+  `422` schema (the locations and rules that failed, never the values),
+  `503` no free slot, shutting down, the route catalog still loading at startup, or a credential that does not resolve,
+  `504` timeout, `500 {"error": "playbook_failed", "request_id"}` (the scrubbed
+  detail only with `expose_errors: true`; the log has it under the same id).
+- **Nothing is stored**: webhook runs never enter the task store, and request
+  bodies are never logged.
+- **In a container**: `noetl serve --webhooks --no-mcp --no-agents --strict
+  --no-rescan --playbooks /app/playbooks` with `PORT` set listens on
+  `0.0.0.0:$PORT` and needs no `--token-file` (only the webhook routes are
+  served). `--strict` refuses to start when a playbook cannot be served or a
+  route credential does not resolve; `/readyz` reports readiness.
+
 ### Running the NoETL Server and Worker
 
 The NoETL server and worker are the Rust binaries **`noetl-control-plane`**
