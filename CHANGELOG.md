@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.13.0](https://github.com/noetl/cli/compare/v9.12.0...v9.13.0) (2026-12-10)
+
+### Features
+
+* **serve:** per-route webhook rate and concurrency limits ([#159](https://github.com/noetl/cli/issues/159)) ([98a8ed8](https://github.com/noetl/cli/commit/98a8ed8061039276acd7cff5b2ee9cd9a3a47ab9))
+
 ## [9.12.0](https://github.com/noetl/cli/compare/v9.11.0...v9.12.0) (2026-12-10)
 
 ### Features
