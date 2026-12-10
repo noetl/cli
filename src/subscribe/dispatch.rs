@@ -205,7 +205,9 @@ impl Dispatcher for ServerDispatcher {
         subscription: &str,
         source: &str,
     ) -> Result<DispatchResult> {
-        let envelope = build_envelope(msg, payload_from, plan, subscription, source);
+        // The same untrusted-text rule as local dispatch: message content
+        // reaches the target playbook defanged whichever way it runs.
+        let envelope = defang_value(&build_envelope(msg, payload_from, plan, subscription, source));
         let mut body = serde_json::json!({
             "path": playbook,
             "workload": envelope,
@@ -245,7 +247,8 @@ impl Dispatcher for ServerDispatcher {
 // Envelope construction (shared, mirrors the worker's build_payload)
 // ---------------------------------------------------------------------------
 
-/// Build the per-message execution payload, identical in shape to the worker
+/// Build the per-message execution payload (raw: the dispatchers defang it),
+/// identical in shape to the worker
 /// runtime's `build_payload` so a playbook reads the same envelope whether it
 /// ran in-cluster or locally.  The full normalized message rides under
 /// `message`; the `payload_from` selection is merged to the top level (object
@@ -302,9 +305,10 @@ pub fn build_envelope(
 ///
 /// The envelope is message content, i.e. untrusted text: a body, header or
 /// attribute can carry `{{ ... }}`.  Every string in it, at any depth and in
-/// object keys, is passed through [`defang_value`] first (`{{` becomes `{ {`),
-/// the same treatment `noetl serve` gives a caller's arguments, so the text
-/// reaches the playbook as data and no renderer can read it as a template.
+/// object keys, is passed through [`defang_value`] first (`{{` becomes `{ {`;
+/// `{%` and `{#` likewise), the same treatment `noetl serve` gives a caller's
+/// arguments, so the text reaches the playbook as data and not as a template.
+/// A playbook that re-parses `workload.message` sees the defanged text.
 pub fn envelope_to_variables(envelope: &serde_json::Value) -> HashMap<String, String> {
     let envelope = defang_value(envelope);
     let mut vars = HashMap::new();

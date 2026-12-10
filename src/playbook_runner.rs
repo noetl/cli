@@ -3318,25 +3318,30 @@ fn json_to_text(value: &serde_json::Value) -> String {
     }
 }
 
-/// Break `{{` in a value that came from outside the playbook (model output,
-/// an HTTP caller, a queue message) so that no renderer downstream can treat
-/// it as a template reference.
+/// Break the template openers `{{`, `{%` and `{#` in a value that came from
+/// outside the playbook (model output, an HTTP caller, a queue message), so
+/// that a renderer reading the value as text does not see a reference,
+/// statement or comment.
 ///
 /// `noetl_executor::template::render_template` now substitutes in a single
-/// pass, so a substituted value is not re-scanned (executor 0.13.1) and tool
-/// configs are escaped before noetl-tools' own pass (0.13.2).  The defang stays
-/// as a second layer: it holds for any renderer that may read the value again
-/// (a tool's own template engine, a future code path), and every ingress
-/// (`noetl serve`, agent tool calls, `noetl subscribe`) treats untrusted text
-/// the same way.  `{{` becomes `{ {`, which no renderer matches.
+/// pass, so a substituted value is not re-scanned (executor 0.13.1), and tool
+/// configs are escaped before noetl-tools' own pass (0.13.2, the same three
+/// openers).  The defang stays as a second layer for any renderer that may
+/// read the value again (a tool's own template engine, a future code path),
+/// and every ingress (`noetl serve`, agent tool calls, `noetl subscribe`)
+/// treats untrusted text the same way.  A space goes after each `{` that is
+/// followed by `{`, `%` or `#` (`{{` becomes `{ {`), so `{{{{` leaves no `{{`
+/// behind.  It holds within one value: two defanged values concatenated by a
+/// template (`...{` then `{...`) can meet again, which is why substitution
+/// must stay single-pass.
 pub(crate) fn defang_template_markers(value: &str) -> String {
-    // One `{ ` per `{` that is followed by `{`.  A plain `replace("{{", "{ {")`
-    // is not enough: `{{{{` becomes `{ {{ {`, which still holds a `{{`.
+    // A plain `replace("{{", "{ {")` is not enough: `{{{{` becomes `{ {{ {`,
+    // which still holds a `{{`.
     let mut out = String::with_capacity(value.len() + 8);
     let mut chars = value.chars().peekable();
     while let Some(c) = chars.next() {
         out.push(c);
-        if c == '{' && chars.peek() == Some(&'{') {
+        if c == '{' && matches!(chars.peek(), Some('{' | '%' | '#')) {
             out.push(' ');
         }
     }
@@ -4373,11 +4378,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn defang_template_markers_table() {
+        for (input, want) in [
+            ("", ""),
+            ("{", "{"),
+            ("{{", "{ {"),
+            ("{{{", "{ { {"),
+            ("{{{{", "{ { { {"),
+            ("{ {", "{ {"),
+            ("{%", "{ %"),
+            ("{#", "{ #"),
+            ("{{%", "{ { %"),
+            ("}}", "}}"),
+            ("%{ #", "%{ #"),
+            ("é{{ü{%ß", "é{ {ü{ %ß"),
+            ("x {{ workload.secret }} y", "x { { workload.secret }} y"),
+        ] {
+            assert_eq!(defang_template_markers(input), want, "input {input:?}");
+            assert_eq!(defang_template_markers(want), want, "not idempotent on {want:?}");
+        }
+    }
+
+    #[test]
     fn defang_value_breaks_template_openers_at_every_depth_and_in_keys() {
         let v = serde_json::json!({
             "a": "x {{ workload.secret }} y",
             "{{ k }}": [ "{{{{", { "n": "{{" }, 1, true, null, 1.5 ],
-            "plain": "no markers { here } and {% raw %}",
+            "tags": "{% raw %} and {# note #}",
+            "plain": "no markers { here } and } }",
         });
         let d = defang_value(&v);
         assert_eq!(d["a"], "x { { workload.secret }} y");
@@ -4387,8 +4415,13 @@ mod tests {
         assert_eq!(d["{ { k }}"][3], true);
         assert!(d["{ { k }}"][4].is_null());
         assert_eq!(d["{ { k }}"][5], 1.5);
+        assert_eq!(d["tags"], "{ % raw %} and { # note #}");
         assert_eq!(d["plain"], v["plain"]);
-        assert!(!d.to_string().contains("{{"), "{d}");
+        let text = d.to_string();
+        assert!(
+            !text.contains("{{") && !text.contains("{%") && !text.contains("{#"),
+            "{d}"
+        );
         assert_eq!(defang_value(&d), d);
     }
 
