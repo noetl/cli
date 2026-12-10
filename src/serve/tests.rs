@@ -1896,7 +1896,7 @@ fn a_duplicate_webhook_route_is_not_served() {
 }
 
 #[tokio::test]
-async fn route_credentials_resolve_once_per_alias_and_failures_are_remembered() {
+async fn concurrent_route_credential_lookups_agree_and_failures_are_remembered() {
     let _env = crate::test_env::EnvScope::set(&[
         (HOOK_SECRET_ENV, HOOK_SECRET),
         ("NOETL_CREDENTIAL_HOOK_TEST_OTHER", "short"),

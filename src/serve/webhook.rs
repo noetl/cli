@@ -26,9 +26,10 @@
 //!    compared in constant time (as SHA-256 digests, so the length does not
 //!    leak either) with the route's credential. The credential is resolved
 //!    once and its digest reused; after 60 s a refresh starts in the
-//!    background while the old digest keeps answering. A rotated secret is
-//!    therefore picked up within about a minute for a credentials-file
-//!    alias, and within a minute plus the executor's Secret Manager cache
+//!    background while the old digest keeps answering (never past 2 minutes:
+//!    an older digest is not used, the request waits for the refresh). A
+//!    rotated secret is therefore picked up within 2 minutes for a credentials-file
+//!    alias, and within 2 minutes plus the executor's Secret Manager cache
 //!    (`NOETL_GSM_CACHE_TTL_SECS`, default 300 s) for a `gsm://` one; an
 //!    environment variable needs a restart. Each alias resolves single-flight
 //!    in a detached task, a failure is remembered for 5 s, and a request
@@ -293,6 +294,11 @@ pub const CATALOG_TTL: Duration = Duration::from_secs(2);
 /// How long a resolved route credential (its digest) is reused before a
 /// refresh starts. A stale digest keeps answering while the refresh runs.
 const SECRET_TTL: Duration = Duration::from_secs(60);
+/// How long past [`SECRET_TTL`] a stale digest may still answer while its
+/// refresh runs; older than that, a request waits for the refresh like a
+/// first use, so a rotated or revoked secret is not accepted after an idle
+/// spell.
+const SECRET_GRACE: Duration = Duration::from_secs(60);
 /// How long a failed resolution is remembered.
 const SECRET_RETRY: Duration = Duration::from_secs(5);
 /// How long a request waits for a credential that has no usable digest yet
@@ -305,7 +311,7 @@ const SECRET_WAIT: Duration = Duration::from_secs(5);
 /// slow Secret Manager fetch never holds a lock, a dropped request does not
 /// cancel it (or start a second one), and one broken alias cannot stall the
 /// routes of another. A stale but valid digest keeps answering while its
-/// refresh runs; a request with no usable digest waits at most
+/// refresh runs (for at most [`SECRET_GRACE`] past its TTL); a request with no usable digest waits at most
 /// [`SECRET_WAIT`].
 #[derive(Default)]
 pub struct SecretCache(std::sync::Mutex<std::collections::HashMap<String, SecretEntry>>);
@@ -329,7 +335,7 @@ impl SecretCache {
                 done: tokio::sync::watch::channel(0).0,
             });
             match entry.resolved {
-                Some((at, Some(d))) => {
+                Some((at, Some(d))) if at.elapsed() < SECRET_TTL + SECRET_GRACE => {
                     if at.elapsed() >= SECRET_TTL {
                         self.refresh(entry, alias, route);
                     }
