@@ -31,10 +31,13 @@ ok()   { pass=$((pass+1)); printf '  ok   %s\n' "$*"; }
 bad()  { fails+=("$*"); printf '  FAIL %s\n' "$*"; }
 step() { printf '\n== %s\n' "$*"; }
 cleanup() {
+  local rc=$?
   podman pod rm -f "$POD" >/dev/null 2>&1 || true
   echo; echo "passed: $pass  failed: ${#fails[@]}"
   for f in ${fails[@]+"${fails[@]}"}; do echo "  - $f"; done
-  [ ${#fails[@]} -eq 0 ]
+  # An EXIT trap's own status is ignored: exit explicitly.
+  if [ "$rc" -ne 0 ] || [ ${#fails[@]} -ne 0 ]; then exit 1; fi
+  exit 0
 }
 trap cleanup EXIT
 
@@ -45,7 +48,8 @@ fi
 
 step "pod: postgres + the serve image"
 podman pod create --name "$POD" -p "127.0.0.1:$PORT:8080" >/dev/null
-podman run -d --pod "$POD" --name "$POD-pg" \
+# The data directory on tmpfs: no anonymous volume is left behind.
+podman run -d --pod "$POD" --name "$POD-pg" --tmpfs /var/lib/postgresql/data \
   -e POSTGRES_USER=app -e POSTGRES_PASSWORD="$DB_PASSWORD" -e POSTGRES_DB=orders \
   "$PG_IMAGE" >/dev/null
 for _ in $(seq 1 60); do
@@ -73,7 +77,7 @@ done
 [ -n "$ready" ] && ok "/readyz 200" || { bad "/readyz never answered 200"; podman logs "$POD-svc" | tail -20; exit 1; }
 uid=$(podman exec "$POD-svc" id -u)
 [ "$uid" = 10001 ] && ok "runs as uid 10001" || bad "runs as uid $uid"
-podman exec "$POD-svc" sh -c 'touch /app/x' 2>/dev/null && bad "rootfs is writable" || ok "rootfs is read-only"
+[ "$(podman inspect --format '{{.HostConfig.ReadonlyRootfs}}' "$POD-svc")" = true ] && ok "rootfs is read-only" || bad "rootfs is writable"
 
 sign() { # $1 timestamp, $2 body
   printf '%s.%s' "$1" "$2" | openssl dgst -sha256 -hmac "$HOOK_SECRET" -r | cut -d' ' -f1

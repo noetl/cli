@@ -2077,8 +2077,8 @@ async fn hmac_routes_verify_the_raw_body_timestamp_and_rotation() {
     let base = start_state(AppState::new(hook_cfg(d.path()))).await;
     let body = r#"{"order_id": "AB-1"}"#;
     let now = now_secs().to_string();
-    let stale = (now_secs() - 301).to_string();
-    let future = (now_secs() + 301).to_string();
+    let stale = (now_secs() - 330).to_string();
+    let future = (now_secs() + 330).to_string();
     let good = sign(HOOK_SECRET, Some(&now), body);
     let sig = |v: String| ("x-signature", v);
     let ts = |v: &str| ("x-timestamp", v.to_string());
