@@ -44,9 +44,14 @@ workflow:
     tool:
       kind: postgres
       auth: orders_db
+      # A WITH ... SELECT so the step returns the row (a bare INSERT ...
+      # RETURNING answers with the affected row count only).
       query: |
-        INSERT INTO order_state (order_id, status, updated_at)
-        VALUES ($1::text, $2::text, now())
-        ON CONFLICT (order_id) DO UPDATE SET status = EXCLUDED.status, updated_at = now()
-        RETURNING order_id, status
+        WITH upserted AS (
+          INSERT INTO order_state (order_id, status, updated_at)
+          VALUES ($1::text, $2::text, now())
+          ON CONFLICT (order_id) DO UPDATE SET status = EXCLUDED.status, updated_at = now()
+          RETURNING order_id, status
+        )
+        SELECT order_id, status FROM upserted
       params: ["{{ workload.order_id }}", "{{ workload.status }}"]
