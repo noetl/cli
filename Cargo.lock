@@ -3256,6 +3256,7 @@ dependencies = [
  "dirs 5.0.1",
  "dotenvy",
  "duckdb",
+ "hmac 0.12.1",
  "ml-dsa",
  "nix 0.29.0",
  "noetl-events",
@@ -3283,6 +3284,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]

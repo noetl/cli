@@ -1,0 +1,45 @@
+# A webhook route signed with HMAC-SHA256, the shape most event senders use:
+#
+#   export NOETL_CREDENTIAL_ORDER_EVENTS_HOOK="$(openssl rand -hex 32)"
+#   noetl serve --webhooks --playbooks examples/webhook
+#   body='{"event": "order.paid", "order_id": "AB-1042"}'; ts=$(date +%s)
+#   sig=$(printf '%s.%s' "$ts" "$body" | openssl dgst -sha256 -hmac "$NOETL_CREDENTIAL_ORDER_EVENTS_HOOK" -r | cut -d' ' -f1)
+#   curl -sS http://127.0.0.1:8765/hooks/orders/events \
+#     -H 'Content-Type: application/json' \
+#     -H "X-Signature: sha256=$sig" -H "X-Timestamp: $ts" -d "$body"
+#
+# The signature covers `<timestamp>.<raw body>`; a timestamp more than five
+# minutes off, a changed byte or a missing header is a 401. To rotate the
+# secret, set NOETL_CREDENTIAL_ORDER_EVENTS_HOOK_OLD to the old one (it is
+# accepted too while it resolves), switch the sender to the new one, then unset
+# it. Both can be gsm://<project>/<secret> references on Cloud Run.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: order_events
+  path: examples/webhook/order_events
+  expose:
+    webhook:
+      path: orders/events
+      auth:
+        kind: hmac
+        credential: order_events_hook
+        previous_credential: order_events_hook_old
+        signature_header: x-signature
+        timestamp_header: x-timestamp
+        tolerance_secs: 300
+      timeout: 20
+      max_body_bytes: 16384
+      input_schema:
+        type: object
+        required: [event, order_id]
+        properties:
+          event: { enum: [order.paid, order.cancelled] }
+          order_id: { type: string, pattern: "^[A-Z]{2}-[0-9]{1,10}$" }
+workflow:
+  - step: start
+    tool:
+      kind: shell
+      cmds:
+        - >-
+          echo '{"accepted": "{{ workload.event }}", "order_id": "{{ workload.order_id }}"}'

@@ -1811,8 +1811,36 @@ fn webhook_declarations_are_checked_when_loaded() {
     for (w, want) in [
         ("{input_schema: {type: object}}", "auth` is required"),
         (
-            "{auth: {kind: hmac, credential: a}, input_schema: {}}",
-            "must be bearer or none",
+            "{auth: {kind: basic, credential: a}, input_schema: {}}",
+            "must be bearer, hmac or none",
+        ),
+        (
+            "{auth: {kind: bearer, credential: a, tolerance_secs: 5}, input_schema: {}}",
+            "applies to kind: hmac only",
+        ),
+        (
+            "{auth: {kind: hmac}, input_schema: {}}",
+            "credential` (a credential alias) is required for kind: hmac",
+        ),
+        (
+            "{auth: {kind: hmac, credential: a, previous_credential: a}, input_schema: {}}",
+            "must differ",
+        ),
+        (
+            "{auth: {kind: hmac, credential: a, tolerance_secs: 0}, input_schema: {}}",
+            "tolerance_secs` must be whole seconds",
+        ),
+        (
+            "{auth: {kind: hmac, credential: a, signature_header: 'x sig'}, input_schema: {}}",
+            "must be an HTTP header name",
+        ),
+        (
+            "{auth: {kind: hmac, credential: a, require_timestamp: maybe}, input_schema: {}}",
+            "must be true or false",
+        ),
+        (
+            "{auth: {kind: hmac, credential: a, allow_unauthenticated: true}, input_schema: {}}",
+            "applies to kind: none only",
         ),
         (
             "{auth: {kind: bearer}, input_schema: {}}",
@@ -1906,7 +1934,7 @@ async fn concurrent_route_credential_lookups_agree_and_failures_are_remembered()
     let calls: Vec<_> = (0..16)
         .map(|_| {
             let c = cache.clone();
-            tokio::spawn(async move { c.digest("hook_test_secret", "r").await })
+            tokio::spawn(async move { c.key("hook_test_secret", "r").await.map(|k| k.fingerprint()) })
         })
         .collect();
     let mut seen = Vec::new();
@@ -1916,9 +1944,9 @@ async fn concurrent_route_credential_lookups_agree_and_failures_are_remembered()
     assert!(seen.iter().all(|d| d.is_some() && *d == seen[0]), "{seen:?}");
 
     // A failure is remembered: fixing the credential is not seen at once.
-    assert!(cache.digest("hook_test_other", "r").await.is_none());
+    assert!(cache.key("hook_test_other", "r").await.is_none());
     std::env::set_var("NOETL_CREDENTIAL_HOOK_TEST_OTHER", HOOK_SECRET);
-    assert!(cache.digest("hook_test_other", "r").await.is_none());
+    assert!(cache.key("hook_test_other", "r").await.is_none());
 }
 
 #[tokio::test]
@@ -1929,15 +1957,335 @@ async fn a_route_digest_past_its_grace_is_not_served() {
     ]);
     let cache = std::sync::Arc::new(webhook::SecretCache::default());
     let now = std::time::Instant::now();
-    let old = [7u8; 32];
+    let old = "an-old-route-secret-0123";
     // Stale but within the grace: still answers (a refresh starts behind it).
     if let Some(at) = now.checked_sub(std::time::Duration::from_secs(90)) {
         cache.seed("hook_test_gone", at, Some(old));
-        assert_eq!(cache.digest("hook_test_gone", "r").await, Some(old));
+        assert!(cache.key("hook_test_gone", "r").await.is_some());
     }
     // Past the grace: the old digest is not used; the failed refresh wins.
     if let Some(at) = now.checked_sub(std::time::Duration::from_secs(121)) {
         cache.seed("hook_test_gone", at, Some(old));
-        assert_eq!(cache.digest("hook_test_gone", "r").await, None);
+        assert!(cache.key("hook_test_gone", "r").await.is_none());
     }
+}
+
+// ---------------------------------------------------------------------------
+// HMAC webhook auth
+// ---------------------------------------------------------------------------
+
+const HOOK_PREV_ENV: &str = "NOETL_CREDENTIAL_HOOK_TEST_PREV";
+const HOOK_PREV: &str = "hook-test-previous-secret-9876";
+
+fn hmac_playbook(name: &str, route: &str, auth_extra: &str, cmd: &str) -> String {
+    format!(
+        r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: {name}
+  expose:
+    webhook:
+      path: {route}
+      auth: {{ kind: hmac, credential: hook_test_secret{auth_extra} }}
+      input_schema: {{ type: object, properties: {{ order_id: {{ type: string }} }} }}
+workflow:
+  - step: start
+    tool: {{ kind: shell, cmds: [ "{cmd}" ] }}
+"#
+    )
+}
+
+fn hmac_dir() -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    let ok = r#"echo '{\"ok\": true}'"#;
+    for (file, body) in [
+        (
+            "signed.yaml",
+            hmac_playbook(
+                "signed",
+                "signed",
+                ", previous_credential: hook_test_prev, timestamp_header: x-timestamp, tolerance_secs: 300",
+                ok,
+            ),
+        ),
+        (
+            "plain.yaml",
+            hmac_playbook(
+                "plain",
+                "plain",
+                ", signature_header: x-hub-signature-256, require_timestamp: false",
+                ok,
+            ),
+        ),
+        (
+            "echo.yaml",
+            hmac_playbook(
+                "echo",
+                "echo",
+                ", require_timestamp: false",
+                &format!(r#"echo '{{\"leak\": \"{HOOK_SECRET}\"}}'"#),
+            ),
+        ),
+    ] {
+        std::fs::write(d.path().join(file), body).unwrap();
+    }
+    d
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn sign(secret: &str, ts: Option<&str>, body: &str) -> String {
+    use hmac::Mac;
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    if let Some(t) = ts {
+        mac.update(t.as_bytes());
+        mac.update(b".");
+    }
+    mac.update(body.as_bytes());
+    hex(&mac.finalize().into_bytes())
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+async fn post_signed(base: &str, route: &str, headers: &[(&str, String)], body: &str) -> (StatusCode, String) {
+    let mut req = reqwest::Client::new()
+        .post(format!("{base}/hooks/{route}"))
+        .header("content-type", "application/json")
+        .body(body.to_string());
+    for (k, v) in headers {
+        req = req.header(*k, v.as_str());
+    }
+    let r = req.send().await.unwrap();
+    (r.status(), r.text().await.unwrap())
+}
+
+#[tokio::test]
+async fn hmac_routes_verify_the_raw_body_timestamp_and_rotation() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET), (HOOK_PREV_ENV, HOOK_PREV)]);
+    let d = hmac_dir();
+    let base = start_state(AppState::new(hook_cfg(d.path()))).await;
+    let body = r#"{"order_id": "AB-1"}"#;
+    let now = now_secs().to_string();
+    let stale = (now_secs() - 301).to_string();
+    let future = (now_secs() + 301).to_string();
+    let good = sign(HOOK_SECRET, Some(&now), body);
+    let sig = |v: String| ("x-signature", v);
+    let ts = |v: &str| ("x-timestamp", v.to_string());
+    let cases: Vec<(&str, Vec<(&str, String)>, &str, StatusCode)> = vec![
+        (
+            "valid",
+            vec![sig(format!("sha256={good}")), ts(&now)],
+            body,
+            StatusCode::OK,
+        ),
+        (
+            "bare hex, upper case",
+            vec![sig(good.to_uppercase()), ts(&now)],
+            body,
+            StatusCode::OK,
+        ),
+        (
+            "t= and v1= in the signature",
+            vec![sig(format!("t={now},v1=00{},v1={good}", &good[2..]))],
+            body,
+            StatusCode::OK,
+        ),
+        (
+            "previous secret",
+            vec![sig(sign(HOOK_PREV, Some(&now), body)), ts(&now)],
+            body,
+            StatusCode::OK,
+        ),
+        (
+            "wrong secret",
+            vec![sig(sign("some-other-secret-value", Some(&now), body)), ts(&now)],
+            body,
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "stale",
+            vec![sig(sign(HOOK_SECRET, Some(&stale), body)), ts(&stale)],
+            body,
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "future",
+            vec![sig(sign(HOOK_SECRET, Some(&future), body)), ts(&future)],
+            body,
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "wrong body",
+            vec![sig(good.clone()), ts(&now)],
+            r#"{"order_id": "AB-2"}"#,
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "truncated",
+            vec![sig(good[..62].to_string()), ts(&now)],
+            body,
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "timestamp not signed",
+            vec![sig(sign(HOOK_SECRET, None, body)), ts(&now)],
+            body,
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "no timestamp",
+            vec![sig(sign(HOOK_SECRET, None, body))],
+            body,
+            StatusCode::UNAUTHORIZED,
+        ),
+        ("no signature", vec![ts(&now)], body, StatusCode::UNAUTHORIZED),
+        (
+            "bearer is not accepted",
+            vec![("authorization", format!("Bearer {HOOK_SECRET}")), ts(&now)],
+            body,
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "signed but not JSON",
+            vec![sig(sign(HOOK_SECRET, Some(&now), "nope")), ts(&now)],
+            "nope",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "unsigned and not JSON",
+            vec![ts(&now)],
+            "nope",
+            StatusCode::UNAUTHORIZED,
+        ),
+    ];
+    for (name, headers, body, want) in cases {
+        let (status, reply) = post_signed(&base, "signed", &headers, body).await;
+        assert_eq!(status, want, "{name}: {reply}");
+        assert!(
+            !reply.contains(HOOK_SECRET) && !reply.contains(HOOK_PREV),
+            "{name}: {reply}"
+        );
+    }
+
+    // A raw-body signature without a timestamp, when the route opts out.
+    let plain = sign(HOOK_SECRET, None, body);
+    let (status, reply) = post_signed(
+        &base,
+        "plain",
+        &[("x-hub-signature-256", format!("sha256={plain}"))],
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, _) = post_signed(
+        &base,
+        "plain",
+        &[("x-hub-signature-256", format!("sha256={good}"))],
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_route_secret_printed_by_a_run_is_scrubbed() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
+    let d = hmac_dir();
+    let base = start_state(AppState::new(hook_cfg(d.path()))).await;
+    let body = "{}";
+    let (status, reply) = post_signed(&base, "echo", &[("x-signature", sign(HOOK_SECRET, None, body))], body).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(reply.contains("leak"), "{reply}");
+    assert!(!reply.contains(HOOK_SECRET), "{reply}");
+}
+
+#[tokio::test]
+async fn an_hmac_secret_can_live_in_secret_manager_and_strict_checks_both() {
+    let _env = crate::test_env::EnvScope::set(&[
+        (HOOK_SECRET_ENV, "gsm://hook-proj/hmac_secret"),
+        (HOOK_PREV_ENV, ""),
+        ("NOETL_CREDENTIALS_DIR", "/nonexistent-noetl-creds"),
+    ]);
+    noetl_executor::gsm_credentials::seed_cache_for_tests("gsm://hook-proj/hmac_secret", HOOK_SECRET).unwrap();
+    let d = hmac_dir();
+    let base = start_state(AppState::new(hook_cfg(d.path()))).await;
+    let body = "{}";
+    let now = now_secs().to_string();
+    let headers = [
+        ("x-signature", sign(HOOK_SECRET, Some(&now), body)),
+        ("x-timestamp", now.clone()),
+    ];
+    let (status, reply) = post_signed(&base, "signed", &headers, body).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    // An unresolved previous secret: a warning, or a refusal under --strict.
+    let cat = scan(d.path());
+    let ex = webhook::Exposure {
+        loopback: true,
+        allow_unauthenticated: false,
+    };
+    assert!(check_webhooks(&cat, &ex, false).await.is_ok());
+    let err = check_webhooks(&cat, &ex, true).await.unwrap_err().to_string();
+    assert!(
+        err.contains("/hooks/signed") && err.contains("previous secret"),
+        "{err}"
+    );
+}
+
+#[test]
+fn signature_headers_are_parsed_without_echoing_them() {
+    let h = webhook::HmacAuth {
+        credential: "a".into(),
+        previous_credential: None,
+        signature_header: "x-signature".into(),
+        timestamp_header: Some("x-timestamp".into()),
+        tolerance_secs: 300,
+        require_timestamp: true,
+    };
+    let sig = "ab".repeat(32);
+    let headers = |pairs: &[(&'static str, String)]| {
+        let mut m = axum::http::HeaderMap::new();
+        for (k, v) in pairs {
+            m.insert(*k, v.parse().unwrap());
+        }
+        m
+    };
+    let now = 1_700_000_000u64;
+    for (pairs, want) in [
+        (vec![], "no_signature"),
+        (vec![("x-signature", "sha256=zz".to_string())], "bad_signature"),
+        (vec![("x-signature", "t=1,t=2,v1=00".to_string())], "bad_signature"),
+        (vec![("x-signature", format!("t={now}"))], "bad_signature"),
+        (
+            vec![(
+                "x-signature",
+                format!("t={now},{}", vec![format!("v1={sig}"); 5].join(",")),
+            )],
+            "bad_signature",
+        ),
+        (vec![("x-signature", sig.clone())], "no_timestamp"),
+        (
+            vec![("x-signature", sig.clone()), ("x-timestamp", "-5".to_string())],
+            "bad_timestamp",
+        ),
+        (
+            vec![("x-signature", sig.clone()), ("x-timestamp", "1699999000".to_string())],
+            "stale_timestamp",
+        ),
+        (
+            vec![("x-signature", sig.clone()), ("x-timestamp", "1700001000".to_string())],
+            "future_timestamp",
+        ),
+    ] {
+        let got = webhook::signed_request(&h, &headers(&pairs), now).unwrap_err();
+        assert_eq!(got, want, "{pairs:?}");
+    }
+    assert!(webhook::signed_request(&h, &headers(&[("x-signature", format!("t={now},v0=x,v1={sig}"))]), now).is_ok());
 }
