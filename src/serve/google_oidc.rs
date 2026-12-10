@@ -323,9 +323,9 @@ pub enum KeyError {
 pub struct GoogleKeys {
     url: String,
     http: reqwest::Client,
-    state: std::sync::Mutex<KeySet>,
-    /// Held while a fetch runs (single-flight).
-    fetching: tokio::sync::Mutex<()>,
+    state: Arc<std::sync::Mutex<KeySet>>,
+    /// Held while a fetch runs (single-flight), by the detached fetch task.
+    fetching: Arc<tokio::sync::Mutex<()>>,
     /// A `kid` miss refetches at most this often ([`MIN_REFETCH`]).
     min_refetch: Duration,
 }
@@ -372,8 +372,8 @@ impl GoogleKeys {
                 .timeout(FETCH_TIMEOUT)
                 .build()
                 .expect("build the Google JWKS HTTP client"),
-            state: std::sync::Mutex::default(),
-            fetching: tokio::sync::Mutex::new(()),
+            state: Arc::default(),
+            fetching: Arc::new(tokio::sync::Mutex::new(())),
             min_refetch: MIN_REFETCH,
         }
     }
@@ -399,7 +399,7 @@ impl GoogleKeys {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, KeySet> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        lock_state(&self.state)
     }
 
     /// The key for `kid`: from a fresh key set, else after a (single-flight)
@@ -417,10 +417,10 @@ impl GoogleKeys {
                 _ => None,
             }
         };
-        let _flight = match (stale, self.fetching.try_lock()) {
+        let flight = match (stale, self.fetching.clone().try_lock_owned()) {
             (_, Ok(g)) => g,
             (Some(k), Err(_)) => return Ok(k),
-            (None, Err(_)) => self.fetching.lock().await,
+            (None, Err(_)) => self.fetching.clone().lock_owned().await,
         };
         // Another request may have fetched while this one waited.
         let refetch = {
@@ -435,7 +435,9 @@ impl GoogleKeys {
             }
         };
         if refetch {
-            self.refresh().await;
+            self.refresh(flight).await;
+        } else {
+            drop(flight);
         }
         let s = self.lock();
         let now = Instant::now();
@@ -447,8 +449,8 @@ impl GoogleKeys {
 
     /// Fetch the key set now (startup warm-up). Returns how many keys it holds.
     pub async fn warm(&self) -> Result<usize, String> {
-        let _flight = self.fetching.lock().await;
-        self.refresh().await;
+        let flight = self.fetching.clone().lock_owned().await;
+        self.refresh(flight).await;
         let s = self.lock();
         if s.usable(Instant::now()) && !s.keys.is_empty() {
             Ok(s.keys.len())
@@ -457,46 +459,57 @@ impl GoogleKeys {
         }
     }
 
-    /// Fetch and store the key set (the caller holds `fetching`).
-    async fn refresh(&self) {
-        // Recorded before the fetch: a request dropped mid-fetch (a caller
-        // hanging up) still counts toward `min_refetch`.
-        self.lock().last_fetch = Some(Instant::now());
-        let fetched = self.fetch().await;
-        let now = Instant::now();
-        let mut s = self.lock();
-        s.last_fetch = Some(now);
-        match fetched {
-            Ok((keys, max_age)) => {
-                s.keys = keys;
-                s.fresh_until = Some(now + max_age);
-                s.usable_until = Some(now + max_age + STALE_GRACE);
+    /// Fetch and store the key set. The fetch runs in a detached task that
+    /// holds `flight` (the single-flight guard) until it has stored its
+    /// result, so a request dropped mid-fetch (a caller hanging up) neither
+    /// cancels it nor lets another fetch start early.
+    async fn refresh(&self, flight: tokio::sync::OwnedMutexGuard<()>) {
+        lock_state(&self.state).last_fetch = Some(Instant::now());
+        let (http, url, state) = (self.http.clone(), self.url.clone(), self.state.clone());
+        let task = tokio::spawn(async move {
+            let fetched = fetch(&http, &url).await;
+            let now = Instant::now();
+            let mut s = lock_state(&state);
+            s.last_fetch = Some(now);
+            match fetched {
+                Ok((keys, max_age)) => {
+                    s.keys = keys;
+                    s.fresh_until = Some(now + max_age);
+                    s.usable_until = Some(now + max_age + STALE_GRACE);
+                }
+                Err(e) => tracing::warn!(url = %url, error = %e, "Google JWKS fetch failed"),
             }
-            Err(e) => tracing::warn!(url = %self.url, error = %e, "Google JWKS fetch failed"),
-        }
+            drop(s);
+            drop(flight);
+        });
+        let _ = task.await;
     }
+}
 
-    async fn fetch(&self) -> Result<(HashMap<String, Arc<DecodingKey>>, Duration), String> {
-        let mut resp = self.http.get(&self.url).send().await.map_err(|e| e.to_string())?;
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status().as_u16()));
-        }
-        let max_age = resp
-            .headers()
-            .get(header::CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok())
-            .and_then(max_age)
-            .map(|d| d.clamp(MIN_MAX_AGE, MAX_MAX_AGE))
-            .unwrap_or(DEFAULT_MAX_AGE);
-        let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-            if body.len() + chunk.len() > MAX_JWKS_BYTES {
-                return Err(format!("the JWKS is larger than {MAX_JWKS_BYTES} bytes"));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok((parse_jwks(&body)?, max_age))
+fn lock_state(state: &std::sync::Mutex<KeySet>) -> std::sync::MutexGuard<'_, KeySet> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+async fn fetch(http: &reqwest::Client, url: &str) -> Result<(HashMap<String, Arc<DecodingKey>>, Duration), String> {
+    let mut resp = http.get(url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
     }
+    let max_age = resp
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .and_then(max_age)
+        .map(|d| d.clamp(MIN_MAX_AGE, MAX_MAX_AGE))
+        .unwrap_or(DEFAULT_MAX_AGE);
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if body.len() + chunk.len() > MAX_JWKS_BYTES {
+            return Err(format!("the JWKS is larger than {MAX_JWKS_BYTES} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((parse_jwks(&body)?, max_age))
 }
 
 /// `max-age=<secs>` from a `Cache-Control` value.

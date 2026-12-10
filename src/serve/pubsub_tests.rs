@@ -291,7 +291,7 @@ async fn a_stale_key_answers_while_another_request_refetches() {
 }
 
 #[tokio::test]
-async fn a_caller_hanging_up_mid_fetch_still_counts_toward_the_refetch_limit() {
+async fn a_caller_hanging_up_mid_fetch_neither_cancels_nor_repeats_the_fetch() {
     let (a, _) = keys();
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -308,10 +308,12 @@ async fn a_caller_hanging_up_mid_fetch_still_counts_toward_the_refetch_limit() {
     assert!(tokio::time::timeout(Duration::from_millis(200), gk.key("made-up"))
         .await
         .is_err());
-    // The next miss does not fetch again (30 s limit).
-    let t = std::time::Instant::now();
-    assert_eq!(gk.key("made-up").await.unwrap_err(), KeyError::Unavailable);
-    assert!(t.elapsed() < Duration::from_millis(500), "waited {:?}", t.elapsed());
+    // The fetch goes on: the next miss waits for it instead of starting
+    // another, then finds the keys it stored.
+    assert_eq!(gk.key("made-up").await.unwrap_err(), KeyError::Unknown);
+    assert!(gk.key("key-a").await.is_ok());
+    // And a miss right after does not fetch again (30 s limit).
+    assert_eq!(gk.key("made-up-2").await.unwrap_err(), KeyError::Unknown);
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
