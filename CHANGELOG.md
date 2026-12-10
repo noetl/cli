@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.15.1](https://github.com/noetl/cli/compare/v9.15.0...v9.15.1) (2026-12-10)
+
+### Performance Improvements
+
+* **template:** compile the token regexes once per process ([#162](https://github.com/noetl/cli/issues/162)) ([56e1628](https://github.com/noetl/cli/commit/56e16280be1bd12670f125eea196d8c9a40230bb))
+
 ## [9.15.0](https://github.com/noetl/cli/compare/v9.14.0...v9.15.0) (2026-12-10)
 
 ### Features
