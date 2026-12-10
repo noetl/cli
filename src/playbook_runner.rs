@@ -610,6 +610,17 @@ fn write_facts_out(out: &std::path::Path, data_str: &str) -> Result<()> {
 /// scrubber at run start: shell steps inherit the environment and could echo
 /// a credential the playbook never resolves.  A `gsm://` reference is not a
 /// secret (its payload is registered when it is resolved), so it is skipped.
+/// A rendered sink destination (file path, duckdb db / table, GCS bucket /
+/// path), refused when it holds a registered secret value: writing to a
+/// `[REDACTED]`-named location instead would silently put the data somewhere
+/// nobody asked for.
+fn sink_target(rendered: String) -> Result<String> {
+    if noetl_executor::secret_scrubber::scrub_str(&rendered) != rendered.as_str() {
+        anyhow::bail!("sink target contains a secret value; refusing to write");
+    }
+    Ok(rendered)
+}
+
 fn register_credential_env() {
     for (name, value) in std::env::vars_os() {
         let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
@@ -2246,6 +2257,16 @@ impl PlaybookRunner {
                 let rendered_auth = opt(auth)?;
                 let rendered_credential = opt(credential)?;
                 let rendered_connection_string = opt_secret(connection_string);
+                let rendered_password = opt_secret(password);
+                // Registered as soon as they are rendered, BEFORE anything
+                // below can print or fail with them (the connection-source
+                // check, the chatty line, a connect error).
+                if let Some(cs) = &rendered_connection_string {
+                    noetl_executor::local_credentials::register_credential_value(cs.expose());
+                }
+                if let Some(pw) = &rendered_password {
+                    noetl_executor::secret_scrubber::register(pw.expose());
+                }
                 // Validated before anything is printed: an alias is shown
                 // only once it is known to be an alias (never a DSN pasted
                 // into `auth:`).  With `connection_string:` the aliases and
@@ -2270,7 +2291,7 @@ impl PlaybookRunner {
                     port: rendered_port,
                     database: opt(database)?,
                     user: opt(user)?,
-                    password: opt_secret(password),
+                    password: rendered_password,
                     schema: opt(schema)?,
                     as_objects: rendered_as_objects,
                 };
@@ -2359,15 +2380,18 @@ impl PlaybookRunner {
                 //
                 // A sink persists outside the run: it gets a SCRUBBED copy of
                 // the payload (structurally when it is a JSON document, so the
-                // written JSON / YAML / CSV stays valid) and scrubbed rendered
-                // names.  The step data in `context` stays intact.
-                use noetl_executor::secret_scrubber::{scrub_json_text, scrub_string};
+                // written JSON / YAML / CSV stays valid).  The step data in
+                // `context` stays intact.  A rendered DESTINATION (path, db,
+                // table, bucket) holding a secret is refused instead of being
+                // written to a `[REDACTED]`-named location; only printed text
+                // is scrubbed.
+                use noetl_executor::secret_scrubber::scrub_json_text;
                 let data = scrub_json_text(&context.last_result().unwrap_or_default()).into_owned();
                 let formatted_data = noetl_executor::tools_bridge::format_sink_payload(format, &data)?;
 
                 match target {
                     SinkTarget::File { path } => {
-                        let rendered_path = scrub_string(self.render_template(path, context)?);
+                        let rendered_path = sink_target(self.render_template(path, context)?)?;
                         let file_path = self.resolve_sink_path(&rendered_path)?;
 
                         if self.chatty() {
@@ -2382,8 +2406,8 @@ impl PlaybookRunner {
                         Ok(Some(format!("Written to {}", file_path.display())))
                     }
                     SinkTarget::DuckDb { db, table } => {
-                        let rendered_db = scrub_string(self.render_template(db, context)?);
-                        let rendered_table = scrub_string(self.render_template(table, context)?);
+                        let rendered_db = sink_target(self.render_template(db, context)?)?;
+                        let rendered_table = sink_target(self.render_template(table, context)?)?;
                         let db_path = self.resolve_duckdb_path(&rendered_db)?;
 
                         if self.chatty() {
@@ -2394,8 +2418,8 @@ impl PlaybookRunner {
                         Ok(Some(format!("Inserted into {}", rendered_table)))
                     }
                     SinkTarget::Gcs { bucket, path } => {
-                        let rendered_bucket = scrub_string(self.render_template(bucket, context)?);
-                        let rendered_path = scrub_string(self.render_template(path, context)?);
+                        let rendered_bucket = sink_target(self.render_template(bucket, context)?)?;
+                        let rendered_path = sink_target(self.render_template(path, context)?)?;
                         let gcs_uri = format!("gs://{}/{}", rendered_bucket, rendered_path);
 
                         if self.chatty() {

@@ -12,8 +12,10 @@ name = "noetl-executor"
 # one Aho-Corasick pass (`aho-corasick`, already in the dependency tree at
 # 1.1.5) over the original text with overlapping matches merged, built outside
 # the registry lock.  `scrub_str` / `scrub_json` (structural: keys kept
-# unique, matching numbers become strings) / `scrub_json_values` /
-# `scrub_json_to_string[_pretty]` / `scrub_json_text` / `scrub_error`;
+# unique, matching numbers become strings) / `scrub_json_to_string` /
+# `scrub_json_text` / `scrub_error`; the matcher is rebuilt only when a NEW
+# form is stored or one is evicted (re-registering a value only adds owners);
+# values over 512 bytes (whole credential documents) skip the encoded forms;
 # values up to 1 MiB; a registration that cannot be honoured poisons the
 # scrubber (fails closed: every scrub returns
 # `[REDACTED: secret scrubber capacity exceeded]`) while its owner lives.

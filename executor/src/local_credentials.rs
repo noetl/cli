@@ -264,6 +264,10 @@ fn key_words(key: &str) -> Vec<String> {
 ///   not `monkey`), or `api` + `key`, `connection` + `string`;
 /// - the whole key `credential` / `credentials` (not a key that merely
 ///   contains the word);
+/// - plurals of those words (a trailing `s`: `tokens`, `passwords`,
+///   `secrets`, `api_keys`, `keys`): a leaf under such a key holding a string
+///   or an array of strings is registered item by item, while an OBJECT under
+///   it is a wrapper whose own keys decide;
 /// - but never when the LAST word marks public metadata (`token_uri`,
 ///   `token_type`, `private_key_id`, `key_file`, `session_name`, ...).
 pub fn is_sensitive_key(key: &str) -> bool {
@@ -298,7 +302,8 @@ pub fn is_sensitive_key(key: &str) -> bool {
         "passphrase",
         "connectionstring",
     ];
-    let has = |w: &str| words.iter().any(|x| x == w);
+    // A word or its plural (`tokens`, `api_keys`).
+    let has = |w: &str| words.iter().any(|x| x == w || x.strip_suffix('s') == Some(w));
     WORDS.iter().any(|w| has(w)) || (has("connection") && has("string")) || (has("conn") && has("str"))
 }
 
@@ -833,6 +838,13 @@ mod tests {
             "dsn",
             "connection_string",
             "connectionString",
+            "tokens",
+            "passwords",
+            "secrets",
+            "api_keys",
+            "keys",
+            "refresh_tokens",
+            "connection_strings",
         ] {
             assert!(is_sensitive_key(k), "{k}");
         }
@@ -879,8 +891,11 @@ mod tests {
                 "nested": {"api_key": "nested-api-key-1", "region": "region-public"},
                 "pins": {"pin_password": 123456789},
             },
-            "secrets": ["listed-not-a-leaf-key"],
+            "secrets": ["listed-secret-item-1", "listed-secret-item-2"],
+            "tokens": "plural-token-leaf",
+            "api_keys": ["plural-api-key-1"],
             "private": {"note": "private-wrapper-note"},
+            "wrapper": {"secrets": {"region": "secrets-wrapper-region"}},
             "data": {"endpoint": "https://svc:url-pass-42@svc.example.test/x"},
         })
         .to_string();
@@ -893,12 +908,23 @@ mod tests {
             "https://oauth.example.test/token",
             "region-public",
             "private-wrapper-note",
+            "secrets-wrapper-region",
         ] {
             assert_eq!(scrub_str(public), public, "{public} was registered");
         }
-        // `secrets` is a wrapper key: its items are not leaves under their own key.
-        assert_eq!(scrub_str("listed-not-a-leaf-key"), "listed-not-a-leaf-key");
-        for secret in ["own-key-password", "nested-api-key-1", "123456789", "url-pass-42"] {
+        // A plural sensitive key holding strings / arrays of strings is a leaf:
+        // its items are registered.  (`credentials` above holds an OBJECT, a
+        // wrapper: only its own sensitive keys are.)
+        for secret in [
+            "own-key-password",
+            "nested-api-key-1",
+            "123456789",
+            "url-pass-42",
+            "listed-secret-item-1",
+            "listed-secret-item-2",
+            "plural-token-leaf",
+            "plural-api-key-1",
+        ] {
             assert_eq!(scrub_str(&format!("<{secret}>")), "<[REDACTED]>", "{secret}");
         }
     }

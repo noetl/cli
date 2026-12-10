@@ -481,9 +481,11 @@ layer.
   `authorization`, `bearer`, `session`, `cookie`, `dsn`, `connection_string`,
   `refresh_token`, `client_secret`, ... (keys are normalized: case,
   `_` / `-` / `.` and camelCase). Not keys ending in public metadata
-  (`token_uri`, `token_type`, `private_key_id`, `key_file`, ...). A wrapper key
-  (`credentials`, `secrets`, `private`, `data`) does **not** make everything
-  under it sensitive. Hosts, users, database and account names are **not**
+  (`token_uri`, `token_type`, `private_key_id`, `key_file`, ...). Plurals
+  count (`tokens`, `passwords`, `secrets`, `api_keys`, `keys`): every string of
+  an array under such a key is registered. An OBJECT under a key
+  (`credentials`, `secrets`, `private`, `data`) is a wrapper and does **not**
+  make everything under it sensitive. Hosts, users, database and account names are **not**
   registered;
 - the password of a postgres DSN (`postgresql://user:pass@host/db` or libpq
   `key=value`) and of any URL with `user:password@` (any scheme), found as the
@@ -504,7 +506,9 @@ layer.
 **Derived forms** registered with each value (when they differ from it): the
 untrimmed value, the JSON-escaped form, the percent-encoded form with upper-
 and lower-case hex (and the `+`-for-space variant), and the base64 in the
-standard and URL-safe alphabets, padded and unpadded.
+standard and URL-safe alphabets, padded and unpadded. A value over 512 bytes
+(typically a whole credential document, whose sensitive leaves are registered
+on their own) keeps only its plain and JSON-escaped forms.
 
 **Matching:** one pass over the original text finds every occurrence of every
 form, overlapping ones included; overlapping matches are merged and replaced
@@ -520,8 +524,10 @@ never rewritten), the `--json` envelope, every progress / `--verbose` line of
 the runner (a response preview is scrubbed before it is cut at 200
 characters), the top-level `Error:` line, panic messages, every `tracing` log
 line the CLI's log subscriber writes, `sink:` targets (`file`, `duckdb`,
-`gcs`: the written payload and the rendered path / table / bucket names; the
-step data later steps see is unchanged), `--facts-out` and `--event-buffer`
+`gcs`: the written payload is scrubbed, and a rendered path / db / table /
+bucket that holds a secret fails the step with "sink target contains a secret
+value; refusing to write" instead of writing to a `[REDACTED]`-named place;
+the step data later steps see is unchanged), `--facts-out` and `--event-buffer`
 records, `noetl serve` results and errors before they enter the task state,
 the `--task-db` SQLite file, MCP / agent HTTP responses and callback bodies,
 `noetl subscribe` dispatch errors (and so the spool's dead letters and log

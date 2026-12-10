@@ -2936,8 +2936,11 @@ where
     match runtime.block_on(dispatch(cli)) {
         Ok(()) => 0,
         Err(err) => {
-            // Errors from a run are already scrubbed inside its scope
-            // (`PlaybookRunner::run`); this is a no-op unless a scope is open.
+            // Defence in depth only: errors that can carry a secret are
+            // scrubbed inside the scope that registered it (`PlaybookRunner::run`,
+            // the `auth login` arm), because every scope has closed (and its
+            // values are gone) by the time this runs.  Here this only does
+            // anything while a longer-lived scope is still open.
             eprintln!(
                 "Error: {}",
                 noetl_executor::secret_scrubber::scrub_str(&format!("{:?}", err))
@@ -5071,334 +5074,342 @@ async fn handle_auth_command(config: &mut Config, base_url: &str, command: AuthC
             // the value scrubber backs up the key-name redaction of everything
             // this command prints.
             let _scrub = noetl_executor::secret_scrubber::begin_run();
-            let mut token =
-                auth0_token.or_else(|| auth0_callback_url.as_deref().and_then(extract_token_from_callback_url));
+            // Every error of the login goes through `scrub_error` while
+            // `_scrub` (and so every value registered below) is alive: the
+            // top-level `Error:` line prints after the scope has closed.
+            let login: Result<()> = async {
+                let mut token =
+                    auth0_token.or_else(|| auth0_callback_url.as_deref().and_then(extract_token_from_callback_url));
 
-            if token.is_none() && use_pkce_flow {
-                if pkce_port == 0 {
-                    anyhow::bail!("--pkce-port cannot be 0.");
-                }
-                let ctx_name_ref = context.as_deref().or(config.current_context.as_deref());
-                let ctx_ref = ctx_name_ref.and_then(|n| config.contexts.get(n));
-                let domain = auth0_domain
-                    .as_deref()
-                    .or_else(|| ctx_ref.and_then(|c| c.gateway_auth0_domain.as_deref()))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("Auth0 domain not set. Use 'noetl context add --auth0-domain <domain>' first.")
-                    })?;
-                let client_id = ctx_ref
-                    .and_then(|c| c.gateway_auth0_client_id.as_deref())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Auth0 client_id not set. Use 'noetl context add --auth0-client-id <id>' first."
+                if token.is_none() && use_pkce_flow {
+                    if pkce_port == 0 {
+                        anyhow::bail!("--pkce-port cannot be 0.");
+                    }
+                    let ctx_name_ref = context.as_deref().or(config.current_context.as_deref());
+                    let ctx_ref = ctx_name_ref.and_then(|n| config.contexts.get(n));
+                    let domain = auth0_domain
+                        .as_deref()
+                        .or_else(|| ctx_ref.and_then(|c| c.gateway_auth0_domain.as_deref()))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Auth0 domain not set. Use 'noetl context add --auth0-domain <domain>' first.")
+                        })?;
+                    let client_id = ctx_ref
+                        .and_then(|c| c.gateway_auth0_client_id.as_deref())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Auth0 client_id not set. Use 'noetl context add --auth0-client-id <id>' first."
+                            )
+                        })?;
+                    let context_redirect_uri = ctx_ref.and_then(|c| c.gateway_auth0_redirect_uri.as_deref());
+                    let redirect_uri =
+                        resolve_pkce_redirect_uri(auth0_redirect_uri.as_deref(), context_redirect_uri, pkce_port)?;
+                    let audience = auth0_audience
+                        .as_deref()
+                        .or_else(|| ctx_ref.and_then(|c| c.gateway_auth0_audience.as_deref()));
+                    let env_client_secret = std::env::var("NOETL_AUTH0_CLIENT_SECRET")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty());
+                    let client_secret = auth0_client_secret
+                        .as_deref()
+                        .or(env_client_secret.as_deref())
+                        .or_else(|| ctx_ref.and_then(|c| c.gateway_auth0_client_secret.as_deref()))
+                        .filter(|s| !s.trim().is_empty());
+                    let login_hint = auth0.as_deref().filter(|v| looks_like_email(v)).map(str::trim);
+
+                    token = Some(
+                        auth0_pkce_authorize(
+                            domain,
+                            client_id,
+                            &redirect_uri,
+                            audience,
+                            client_secret,
+                            login_hint,
+                            !no_browser_open,
+                            json,
                         )
-                    })?;
-                let context_redirect_uri = ctx_ref.and_then(|c| c.gateway_auth0_redirect_uri.as_deref());
-                let redirect_uri =
-                    resolve_pkce_redirect_uri(auth0_redirect_uri.as_deref(), context_redirect_uri, pkce_port)?;
-                let audience = auth0_audience
-                    .as_deref()
-                    .or_else(|| ctx_ref.and_then(|c| c.gateway_auth0_audience.as_deref()));
-                let env_client_secret = std::env::var("NOETL_AUTH0_CLIENT_SECRET")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty());
-                let client_secret = auth0_client_secret
-                    .as_deref()
-                    .or(env_client_secret.as_deref())
-                    .or_else(|| ctx_ref.and_then(|c| c.gateway_auth0_client_secret.as_deref()))
-                    .filter(|s| !s.trim().is_empty());
-                let login_hint = auth0.as_deref().filter(|v| looks_like_email(v)).map(str::trim);
-
-                token = Some(
-                    auth0_pkce_authorize(
-                        domain,
-                        client_id,
-                        &redirect_uri,
-                        audience,
-                        client_secret,
-                        login_hint,
-                        !no_browser_open,
-                        json,
-                    )
-                    .await
-                    .context("Auth0 browser PKCE login failed")?,
-                );
-            }
-
-            if token.is_none() && use_browser_flow {
-                let ctx_name_ref = context.as_deref().or(config.current_context.as_deref());
-                let ctx_ref = ctx_name_ref.and_then(|n| config.contexts.get(n));
-                let domain = auth0_domain
-                    .as_deref()
-                    .or_else(|| ctx_ref.and_then(|c| c.gateway_auth0_domain.as_deref()))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("Auth0 domain not set. Use 'noetl context add --auth0-domain <domain>' first.")
-                    })?;
-                let client_id = ctx_ref
-                    .and_then(|c| c.gateway_auth0_client_id.as_deref())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Auth0 client_id not set. Use 'noetl context add --auth0-client-id <id>' first."
-                        )
-                    })?;
-                let audience = auth0_audience
-                    .as_deref()
-                    .or_else(|| ctx_ref.and_then(|c| c.gateway_auth0_audience.as_deref()));
-                token = Some(
-                    auth0_device_authorize(domain, client_id, audience, !no_browser_open, json)
                         .await
-                        .context("Auth0 browser/device login failed")?,
-                );
-            }
+                        .context("Auth0 browser PKCE login failed")?,
+                    );
+                }
 
-            if token.is_none() {
-                if let Some(auth0_input) = auth0 {
-                    if let Some(parsed) = extract_token_from_callback_url(&auth0_input) {
-                        token = Some(parsed);
-                    } else if looks_like_jwt(&auth0_input) {
-                        token = Some(auth0_input.trim().to_string());
-                    } else if looks_like_email(&auth0_input) {
-                        // Resolve context config
-                        let ctx_name_ref = context.as_deref().or(config.current_context.as_deref());
-                        let ctx_ref = ctx_name_ref.and_then(|n| config.contexts.get(n));
-                        let early_domain = auth0_domain
-                            .as_deref()
-                            .or_else(|| ctx_ref.and_then(|c| c.gateway_auth0_domain.as_deref()));
-                        let early_audience = auth0_audience
-                            .as_deref()
-                            .or_else(|| ctx_ref.and_then(|c| c.gateway_auth0_audience.as_deref()));
-                        let env_client_secret = std::env::var("NOETL_AUTH0_CLIENT_SECRET")
-                            .ok()
-                            .filter(|s| !s.trim().is_empty());
-                        let early_client_id = ctx_ref.and_then(|c| c.gateway_auth0_client_id.as_deref());
-                        let early_client_secret = auth0_client_secret
-                            .as_deref()
-                            .or(env_client_secret.as_deref())
-                            .or_else(|| ctx_ref.and_then(|c| c.gateway_auth0_client_secret.as_deref()))
-                            .filter(|s| !s.trim().is_empty());
-                        let early_redirect_uri = ctx_ref.and_then(|c| c.gateway_auth0_redirect_uri.as_deref());
+                if token.is_none() && use_browser_flow {
+                    let ctx_name_ref = context.as_deref().or(config.current_context.as_deref());
+                    let ctx_ref = ctx_name_ref.and_then(|n| config.contexts.get(n));
+                    let domain = auth0_domain
+                        .as_deref()
+                        .or_else(|| ctx_ref.and_then(|c| c.gateway_auth0_domain.as_deref()))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Auth0 domain not set. Use 'noetl context add --auth0-domain <domain>' first.")
+                        })?;
+                    let client_id = ctx_ref
+                        .and_then(|c| c.gateway_auth0_client_id.as_deref())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Auth0 client_id not set. Use 'noetl context add --auth0-client-id <id>' first."
+                            )
+                        })?;
+                    let audience = auth0_audience
+                        .as_deref()
+                        .or_else(|| ctx_ref.and_then(|c| c.gateway_auth0_audience.as_deref()));
+                    token = Some(
+                        auth0_device_authorize(domain, client_id, audience, !no_browser_open, json)
+                            .await
+                            .context("Auth0 browser/device login failed")?,
+                    );
+                }
 
-                        if use_password_grant || early_client_secret.is_some() {
-                            // Password grant: prompt for password, exchange with Auth0 directly
-                            let domain = early_domain.ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "Auth0 domain not set. Use 'noetl context add --auth0-domain <domain>' first."
-                                )
-                            })?;
-                            let client_id = early_client_id.ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "Auth0 client_id not set. Use 'noetl context add --auth0-client-id <id>' first."
-                                )
-                            })?;
-                            if !json {
-                                eprint!("Password for {}: ", auth0_input.trim());
-                            }
-                            let pwd = rpassword::read_password().context("Failed to read password")?;
-                            if pwd.is_empty() {
-                                anyhow::bail!("Password cannot be empty.");
-                            }
-                            let token_endpoint = format!("https://{}/oauth/token", domain);
-                            if !json {
-                                println!("Authenticating with Auth0...");
-                            }
-                            let http_client = Client::new();
-                            let mut auth_payload = serde_json::json!({
-                                "grant_type": "password",
-                                "client_id": client_id,
-                                "username": auth0_input.trim(),
-                                "password": pwd,
-                                "scope": "openid profile email"
-                            });
-                            if let Some(secret) = early_client_secret {
-                                if !secret.trim().is_empty() {
-                                    auth_payload["client_secret"] =
-                                        serde_json::Value::String(secret.trim().to_string());
+                if token.is_none() {
+                    if let Some(auth0_input) = auth0 {
+                        if let Some(parsed) = extract_token_from_callback_url(&auth0_input) {
+                            token = Some(parsed);
+                        } else if looks_like_jwt(&auth0_input) {
+                            token = Some(auth0_input.trim().to_string());
+                        } else if looks_like_email(&auth0_input) {
+                            // Resolve context config
+                            let ctx_name_ref = context.as_deref().or(config.current_context.as_deref());
+                            let ctx_ref = ctx_name_ref.and_then(|n| config.contexts.get(n));
+                            let early_domain = auth0_domain
+                                .as_deref()
+                                .or_else(|| ctx_ref.and_then(|c| c.gateway_auth0_domain.as_deref()));
+                            let early_audience = auth0_audience
+                                .as_deref()
+                                .or_else(|| ctx_ref.and_then(|c| c.gateway_auth0_audience.as_deref()));
+                            let env_client_secret = std::env::var("NOETL_AUTH0_CLIENT_SECRET")
+                                .ok()
+                                .filter(|s| !s.trim().is_empty());
+                            let early_client_id = ctx_ref.and_then(|c| c.gateway_auth0_client_id.as_deref());
+                            let early_client_secret = auth0_client_secret
+                                .as_deref()
+                                .or(env_client_secret.as_deref())
+                                .or_else(|| ctx_ref.and_then(|c| c.gateway_auth0_client_secret.as_deref()))
+                                .filter(|s| !s.trim().is_empty());
+                            let early_redirect_uri = ctx_ref.and_then(|c| c.gateway_auth0_redirect_uri.as_deref());
+
+                            if use_password_grant || early_client_secret.is_some() {
+                                // Password grant: prompt for password, exchange with Auth0 directly
+                                let domain = early_domain.ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "Auth0 domain not set. Use 'noetl context add --auth0-domain <domain>' first."
+                                    )
+                                })?;
+                                let client_id = early_client_id.ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "Auth0 client_id not set. Use 'noetl context add --auth0-client-id <id>' first."
+                                    )
+                                })?;
+                                if !json {
+                                    eprint!("Password for {}: ", auth0_input.trim());
                                 }
-                            }
-                            if let Some(aud) = early_audience {
-                                if !aud.trim().is_empty() {
-                                    auth_payload["audience"] = serde_json::Value::String(aud.trim().to_string());
+                                let pwd = rpassword::read_password().context("Failed to read password")?;
+                                if pwd.is_empty() {
+                                    anyhow::bail!("Password cannot be empty.");
                                 }
-                            }
-                            let resp = http_client
-                                .post(&token_endpoint)
-                                .json(&auth_payload)
-                                .send()
-                                .await
-                                .context("Failed to reach Auth0 token endpoint")?;
-                            if !resp.status().is_success() {
-                                let status = resp.status();
-                                let body: serde_json::Value = resp.json().await.unwrap_or_default();
-                                let desc = body
-                                    .get("error_description")
+                                let token_endpoint = format!("https://{}/oauth/token", domain);
+                                if !json {
+                                    println!("Authenticating with Auth0...");
+                                }
+                                let http_client = Client::new();
+                                let mut auth_payload = serde_json::json!({
+                                    "grant_type": "password",
+                                    "client_id": client_id,
+                                    "username": auth0_input.trim(),
+                                    "password": pwd,
+                                    "scope": "openid profile email"
+                                });
+                                if let Some(secret) = early_client_secret {
+                                    if !secret.trim().is_empty() {
+                                        auth_payload["client_secret"] =
+                                            serde_json::Value::String(secret.trim().to_string());
+                                    }
+                                }
+                                if let Some(aud) = early_audience {
+                                    if !aud.trim().is_empty() {
+                                        auth_payload["audience"] = serde_json::Value::String(aud.trim().to_string());
+                                    }
+                                }
+                                let resp = http_client
+                                    .post(&token_endpoint)
+                                    .json(&auth_payload)
+                                    .send()
+                                    .await
+                                    .context("Failed to reach Auth0 token endpoint")?;
+                                if !resp.status().is_success() {
+                                    let status = resp.status();
+                                    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+                                    let desc = body
+                                        .get("error_description")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("unknown error");
+                                    anyhow::bail!("Auth0 password grant failed ({}): {}", status, desc);
+                                }
+                                let auth0_resp: serde_json::Value =
+                                    resp.json().await.context("Failed to parse Auth0 token response")?;
+                                let id_token = auth0_resp.get("id_token")
                                     .and_then(|v| v.as_str())
-                                    .unwrap_or("unknown error");
-                                anyhow::bail!("Auth0 password grant failed ({}): {}", status, desc);
-                            }
-                            let auth0_resp: serde_json::Value =
-                                resp.json().await.context("Failed to parse Auth0 token response")?;
-                            let id_token = auth0_resp.get("id_token")
-                                .and_then(|v| v.as_str())
-                                .ok_or_else(|| anyhow::anyhow!(
-                                    "Auth0 response missing id_token. The application may not be authorized for password + openid scope."
-                                ))?;
-                            token = Some(id_token.to_string());
-                        } else {
-                            // Browser flow: print authorization URL
-                            if !json {
-                                println!("Auth0 login hint: {}", auth0_input.trim());
-                                if let (Some(domain), Some(client_id)) = (early_domain, early_client_id) {
-                                    let nonce = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_millis()
-                                        .to_string();
-                                    let redirect = early_redirect_uri.unwrap_or("https://your-app/login");
-                                    let encoded_redirect = redirect.replace(':', "%3A").replace('/', "%2F");
-                                    let encoded_hint = auth0_input.trim().replace('@', "%40");
-                                    println!("Open in browser to authenticate:");
-                                    println!(
-                                        "  https://{}/authorize?response_type=id_token%20token&client_id={}&redirect_uri={}&scope=openid%20profile%20email&nonce={}&login_hint={}",
-                                        domain, client_id, encoded_redirect, nonce, encoded_hint
-                                    );
-                                    println!("After login, copy the full redirect URL (contains #id_token=...) and paste below.");
-                                } else {
-                                    println!("Open your browser and log in via the gateway or Auth0 UI.");
-                                    println!(
-                                        "After login, copy the callback URL (contains #id_token=...) and paste below."
-                                    );
+                                    .ok_or_else(|| anyhow::anyhow!(
+                                        "Auth0 response missing id_token. The application may not be authorized for password + openid scope."
+                                    ))?;
+                                token = Some(id_token.to_string());
+                            } else {
+                                // Browser flow: print authorization URL
+                                if !json {
+                                    println!("Auth0 login hint: {}", auth0_input.trim());
+                                    if let (Some(domain), Some(client_id)) = (early_domain, early_client_id) {
+                                        let nonce = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .unwrap_or_default()
+                                            .as_millis()
+                                            .to_string();
+                                        let redirect = early_redirect_uri.unwrap_or("https://your-app/login");
+                                        let encoded_redirect = redirect.replace(':', "%3A").replace('/', "%2F");
+                                        let encoded_hint = auth0_input.trim().replace('@', "%40");
+                                        println!("Open in browser to authenticate:");
+                                        println!(
+                                            "  https://{}/authorize?response_type=id_token%20token&client_id={}&redirect_uri={}&scope=openid%20profile%20email&nonce={}&login_hint={}",
+                                            domain, client_id, encoded_redirect, nonce, encoded_hint
+                                        );
+                                        println!("After login, copy the full redirect URL (contains #id_token=...) and paste below.");
+                                    } else {
+                                        println!("Open your browser and log in via the gateway or Auth0 UI.");
+                                        println!(
+                                            "After login, copy the callback URL (contains #id_token=...) and paste below."
+                                        );
+                                    }
+                                    println!("Paste callback URL or token:");
                                 }
-                                println!("Paste callback URL or token:");
+                                let provided = prompt_input("> ")?;
+                                token = extract_token_from_callback_url(&provided)
+                                    .or_else(|| (!provided.is_empty()).then_some(provided));
                             }
-                            let provided = prompt_input("> ")?;
-                            token = extract_token_from_callback_url(&provided)
-                                .or_else(|| (!provided.is_empty()).then_some(provided));
+                        } else if !auth0_input.trim().is_empty() {
+                            token = Some(auth0_input.trim().to_string());
                         }
-                    } else if !auth0_input.trim().is_empty() {
-                        token = Some(auth0_input.trim().to_string());
                     }
                 }
-            }
 
-            let token = token.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Missing Auth0 token. Use --auth0-token, --auth0-callback-url, --browser, --browser-pkce, or --auth0 <email|token|callback-url>."
-                )
-            })?;
+                let token = token.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Missing Auth0 token. Use --auth0-token, --auth0-callback-url, --browser, --browser-pkce, or --auth0 <email|token|callback-url>."
+                    )
+                })?;
 
-            let target_context_name = context.or_else(|| config.current_context.clone());
-            let context_auth0_domain = target_context_name
-                .as_ref()
-                .and_then(|name| config.contexts.get(name))
-                .and_then(|ctx| ctx.gateway_auth0_domain.clone());
-            let effective_auth0_domain = auth0_domain.or(context_auth0_domain);
+                let target_context_name = context.or_else(|| config.current_context.clone());
+                let context_auth0_domain = target_context_name
+                    .as_ref()
+                    .and_then(|name| config.contexts.get(name))
+                    .and_then(|ctx| ctx.gateway_auth0_domain.clone());
+                let effective_auth0_domain = auth0_domain.or(context_auth0_domain);
 
-            let gateway_base = base_url.trim_end_matches('/');
-            let login_url = format!("{}/api/auth/login", gateway_base);
-            let client = Client::new();
+                let gateway_base = base_url.trim_end_matches('/');
+                let login_url = format!("{}/api/auth/login", gateway_base);
+                let client = Client::new();
 
-            let mut payload = serde_json::json!({
-                "auth0_token": token,
-                "session_duration_hours": session_duration_hours
-            });
-            if let Some(domain) = effective_auth0_domain.clone() {
-                payload["auth0_domain"] = serde_json::Value::String(domain);
-            }
+                let mut payload = serde_json::json!({
+                    "auth0_token": token,
+                    "session_duration_hours": session_duration_hours
+                });
+                if let Some(domain) = effective_auth0_domain.clone() {
+                    payload["auth0_domain"] = serde_json::Value::String(domain);
+                }
 
-            let response = client
-                .post(&login_url)
-                .json(&payload)
-                .send()
-                .await
-                .context("Failed to call gateway auth login endpoint")?;
+                let response = client
+                    .post(&login_url)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .context("Failed to call gateway auth login endpoint")?;
 
-            // Credentials known for this login; scrubbed from anything we print.
-            let env_client_secret = std::env::var("NOETL_AUTH0_CLIENT_SECRET").ok();
-            let ctx_client_secret = target_context_name
-                .as_ref()
-                .and_then(|name| config.contexts.get(name))
-                .and_then(|ctx| ctx.gateway_auth0_client_secret.clone());
-            let login_secrets: Vec<&str> = [
-                Some(token.as_str()),
-                auth0_client_secret.as_deref(),
-                env_client_secret.as_deref(),
-                ctx_client_secret.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            for secret in &login_secrets {
-                noetl_executor::secret_scrubber::register(secret);
-            }
+                // Credentials known for this login; scrubbed from anything we print.
+                let env_client_secret = std::env::var("NOETL_AUTH0_CLIENT_SECRET").ok();
+                let ctx_client_secret = target_context_name
+                    .as_ref()
+                    .and_then(|name| config.contexts.get(name))
+                    .and_then(|ctx| ctx.gateway_auth0_client_secret.clone());
+                let login_secrets: Vec<&str> = [
+                    Some(token.as_str()),
+                    auth0_client_secret.as_deref(),
+                    env_client_secret.as_deref(),
+                    ctx_client_secret.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                for secret in &login_secrets {
+                    noetl_executor::secret_scrubber::register(secret);
+                }
 
-            if !response.status().is_success() {
-                let status = response.status();
-                let text = response.text().await.unwrap_or_default();
-                // Scrubbed here: the scope closes before `main` prints it.
-                anyhow::bail!(noetl_executor::secret_scrubber::scrub_string(format!(
-                    "Auth login failed at {}: {} - {}. Ensure this server URL points to Gateway (not NoETL API) and token/domain are valid.",
-                    login_url,
-                    status,
-                    redact_error_body(&text, &login_secrets)
-                )));
-            }
+                if !response.status().is_success() {
+                    let status = response.status();
+                    let text = response.text().await.unwrap_or_default();
+                    // Scrubbed here: the scope closes before `main` prints it.
+                    anyhow::bail!(noetl_executor::secret_scrubber::scrub_string(format!(
+                        "Auth login failed at {}: {} - {}. Ensure this server URL points to Gateway (not NoETL API) and token/domain are valid.",
+                        login_url,
+                        status,
+                        redact_error_body(&text, &login_secrets)
+                    )));
+                }
 
-            let login_result: serde_json::Value = response
-                .json()
-                .await
-                .context("Failed to parse gateway auth login response")?;
+                let login_result: serde_json::Value = response
+                    .json()
+                    .await
+                    .context("Failed to parse gateway auth login response")?;
 
-            let session_token = login_result
-                .get("session_token")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("Gateway response missing session_token"))?
-                .to_string();
-            noetl_executor::secret_scrubber::register(&session_token);
+                let session_token = login_result
+                    .get("session_token")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Gateway response missing session_token"))?
+                    .to_string();
+                noetl_executor::secret_scrubber::register(&session_token);
 
-            let mut saved_context = None::<String>;
-            if !no_save {
-                if let Some(context_name) = target_context_name.clone() {
-                    if let Some(ctx) = config.contexts.get_mut(&context_name) {
-                        ctx.gateway_session_token = Some(session_token.clone());
-                        if effective_auth0_domain.is_some() {
-                            ctx.gateway_auth0_domain = effective_auth0_domain.clone();
+                let mut saved_context = None::<String>;
+                if !no_save {
+                    if let Some(context_name) = target_context_name.clone() {
+                        if let Some(ctx) = config.contexts.get_mut(&context_name) {
+                            ctx.gateway_session_token = Some(session_token.clone());
+                            if effective_auth0_domain.is_some() {
+                                ctx.gateway_auth0_domain = effective_auth0_domain.clone();
+                            }
+                            config.save()?;
+                            saved_context = Some(context_name);
+                        } else {
+                            eprintln!("Warning: context '{}' not found, token not saved to config.", {
+                                let mut known: Vec<&str> = vec![session_token.as_str()];
+                                known.extend_from_slice(&login_secrets);
+                                redact_known_values(context_name.as_str(), &known)
+                            });
                         }
-                        config.save()?;
-                        saved_context = Some(context_name);
                     } else {
-                        eprintln!("Warning: context '{}' not found, token not saved to config.", {
-                            let mut known: Vec<&str> = vec![session_token.as_str()];
-                            known.extend_from_slice(&login_secrets);
-                            redact_known_values(context_name.as_str(), &known)
-                        });
+                        eprintln!("Warning: no current context selected, token not saved to config.");
                     }
-                } else {
-                    eprintln!("Warning: no current context selected, token not saved to config.");
                 }
-            }
 
-            if json {
-                let output = login_json_output(
-                    gateway_base,
-                    saved_context.as_deref(),
-                    &session_token,
-                    &login_result,
-                    &login_secrets,
-                );
-                let output = noetl_executor::secret_scrubber::scrub_json(&output);
-                println!("{}", serde_json::to_string(&output)?);
-            } else {
-                for line in login_human_lines(
-                    gateway_base,
-                    saved_context.as_deref(),
-                    no_save,
-                    &session_token,
-                    &login_result,
-                    &login_secrets,
-                ) {
-                    println!("{}", noetl_executor::secret_scrubber::scrub_str(&line));
+                if json {
+                    let output = login_json_output(
+                        gateway_base,
+                        saved_context.as_deref(),
+                        &session_token,
+                        &login_result,
+                        &login_secrets,
+                    );
+                    let output = noetl_executor::secret_scrubber::scrub_json(&output);
+                    println!("{}", serde_json::to_string(&output)?);
+                } else {
+                    for line in login_human_lines(
+                        gateway_base,
+                        saved_context.as_deref(),
+                        no_save,
+                        &session_token,
+                        &login_result,
+                        &login_secrets,
+                    ) {
+                        println!("{}", noetl_executor::secret_scrubber::scrub_str(&line));
+                    }
                 }
+                Ok(())
             }
+            .await;
+            login.map_err(noetl_executor::secret_scrubber::scrub_error)?;
         }
         AuthCommand::Logout { context } => {
             let target_context_name = context.or_else(|| config.current_context.clone());

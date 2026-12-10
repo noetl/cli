@@ -634,3 +634,116 @@ workflow:
     assert!(!String::from_utf8_lossy(&out.stdout).contains(TOKEN));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A credential that lives ONLY in the 0600 credentials file (no
+/// `NOETL_CREDENTIAL_*` variable anywhere, so the run-start environment
+/// registration cannot cover it): the registration done when the alias is
+/// resolved is what keeps the echoed token out of every output.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_echoed_credentials_file_token_is_scrubbed() {
+    use std::os::unix::fs::PermissionsExt;
+    const TOKEN: &str = "file-only-bearer-token-8e7d";
+    const ALIAS: &str = "scrub_file_only";
+    let server = echo_server().await;
+    let (dir, file) = echo_playbook("scrub_file_only", ALIAS);
+    let store = dir.join("creds");
+    std::fs::create_dir_all(&store).unwrap();
+    let cred = store.join(ALIAS);
+    std::fs::write(&cred, format!("{TOKEN}\n")).unwrap();
+    std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_noetl"));
+    cmd.args(["run", "-r", "local", "--json", "--verbose"])
+        .arg(&file)
+        .args(["--set", &format!("base={}", server.uri())])
+        .env("HOME", &dir)
+        .env("NOETL_LOCAL_DIR", dir.join("local"))
+        .env("NOETL_CREDENTIALS_DIR", &store)
+        .env("SCRUB_EXPECT", TOKEN)
+        .env_remove("NOETL_LOCAL_STRICT")
+        .env_remove("RUST_LOG");
+    // No credential variable of any alias reaches the subprocess.
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("NOETL_CREDENTIAL_") {
+            cmd.env_remove(&k);
+        }
+    }
+    let out = cmd.output().expect("noetl binary runs");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let envelope: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON envelope");
+    // The next step saw the real value: the file credential was used.
+    assert_eq!(envelope["step_results"]["same"], "same-value", "{envelope}");
+    assert!(stdout.contains(MARKER), "{stdout}");
+    assert_clean("--json stdout", &stdout, TOKEN);
+    assert_clean("verbose stderr", &stderr, TOKEN);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A sink whose rendered DESTINATION holds a secret is refused with a clear
+/// error instead of writing to a `[REDACTED]`-named location; nothing is
+/// written and nothing prints the value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sink_target_holding_a_secret_is_refused() {
+    const TOKEN: &str = "sink-target-token-3c2b1a";
+    let server = echo_server().await;
+    for (name, target) in [
+        ("file", "{ type: file, path: \"out/{{ call.body.echo }}.json\" }"),
+        (
+            "duckdb",
+            "{ type: duckdb, db: out/sink.duckdb, table: \"t_{{ call.body.echo }}\" }",
+        ),
+        ("gcs", "{ type: gcs, bucket: \"{{ call.body.echo }}\", path: x.json }"),
+    ] {
+        let dir = scratch(&format!("sink-target-{name}"));
+        let file = dir.join("p.yaml");
+        std::fs::write(
+            &file,
+            format!(
+                r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: {{ name: sink_target_{name} }}
+workload: {{ base: "" }}
+workflow:
+  - step: start
+    next: [ {{ step: call }} ]
+  - step: call
+    tool:
+      kind: http
+      method: GET
+      url: "{{{{ workload.base }}}}/echo"
+      auth: {{ type: bearer, credential: sink_target }}
+    next: [ {{ step: save }} ]
+  - step: save
+    tool: {{ kind: sink, format: json, target: {target} }}
+"#
+            ),
+        )
+        .unwrap();
+        let out = noetl_bin(
+            &dir,
+            &[
+                "run",
+                "-r",
+                "local",
+                "--verbose",
+                file.to_str().unwrap(),
+                "--set",
+                &format!("base={}", server.uri()),
+            ],
+            &[("NOETL_CREDENTIAL_SINK_TARGET", TOKEN)],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{name}: the sink must fail: {stderr}");
+        assert!(
+            stderr.contains("sink target contains a secret value; refusing to write"),
+            "{name}: {stderr}"
+        );
+        assert!(!stderr.contains(TOKEN), "{name}: {stderr}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(TOKEN), "{name}");
+        assert!(!dir.join("out").exists(), "{name}: something was written");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

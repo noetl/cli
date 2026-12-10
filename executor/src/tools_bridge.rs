@@ -2555,11 +2555,14 @@ pub async fn dispatch_with_retry(
                 None => None,
             };
             let ctx = to_tools_context(bridge);
-            // Same registration as every other forwarded `auth:` block: inline
-            // tokens / passwords and the resolved credential of a basic pair.
+            // Register the inline token / password (and a basic pair built
+            // from them).  Nothing else to register: provider `credential:`
+            // aliases are NOT resolved from the local store (the tool context's
+            // secrets are empty locally, see README "Provider tools do not use
+            // the local store at all"), so a credential-backed provider auth
+            // fails inside the tool before any secret value exists.
             if let Some(a) = config.auth.as_ref() {
-                let secret = a.credential.as_deref().and_then(|c| ctx.get_secret(c));
-                register_tools_auth(a, secret);
+                register_tools_auth(a, None);
             }
             let result = run_registered(ProviderTool::new(), config, retry, &ctx)
                 .await

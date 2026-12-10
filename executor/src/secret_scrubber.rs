@@ -37,7 +37,11 @@
 //! differ from the value: the JSON-escaped form (a `serde_json` string without
 //! its quotes), the percent-encoded form with upper- and lower-case hex digits
 //! (and the `+`-for-space form variant), and the base64 of the value in the
-//! standard and URL-safe alphabets, padded and unpadded.
+//! standard and URL-safe alphabets, padded and unpadded.  A value longer than
+//! [`ENCODED_FORMS_MAX_LEN`] (512 bytes) — typically a whole credential
+//! document, whose sensitive leaves are registered on their own — keeps only
+//! its plain and JSON-escaped forms: its encoded forms would bloat the matcher
+//! and nobody puts a whole document in a URL or a header.
 //! [`register_basic_auth`] adds the base64 of `user:password`, the form a
 //! `Basic` header carries.
 //!
@@ -48,7 +52,9 @@
 //! # Matching
 //!
 //! All stored forms are compiled into one Aho-Corasick automaton (rebuilt
-//! lazily after the registry changes).  Scrubbing finds every occurrence of
+//! lazily, only after a NEW form is stored, a form is evicted or the poisoned
+//! state changes: re-registering a known value merely adds owners, so the
+//! credential resolves of a busy run do not rebuild it).  Scrubbing finds every occurrence of
 //! every form in the ORIGINAL text — overlapping ones included — merges
 //! overlapping ranges and replaces each merged range once, so two secrets that
 //! overlap (`abcdefXYZ` and `XYZ123456` in `abcdefXYZ123456`) leave a single
@@ -186,19 +192,27 @@ impl Registry {
         newly
     }
 
-    /// Drop entries no live guard owns (zeroized as they drop).
-    fn evict_unowned(&mut self) {
+    /// Drop entries no live guard owns (zeroized as they drop); true when
+    /// something was dropped.
+    fn evict_unowned(&mut self) -> bool {
         let before = self.entries.len();
         self.entries.retain(|e| !e.owners.is_empty());
         if self.entries.len() != before {
             self.total_bytes = self.entries.iter().map(|e| e.form.len()).sum();
+            true
+        } else {
+            false
         }
     }
 
-    /// Store one form for `owners`.  `false` when it cannot be honoured.
-    fn insert(&mut self, form: &str, owners: &[GuardId]) -> bool {
+    /// Store one form for `owners`.  `Some(true)` when the stored forms
+    /// changed (a new entry, possibly after evicting unowned ones), `Some(false)`
+    /// when the form was already stored (only owners were added), `None` when
+    /// it cannot be honoured (anything evicted is reported by the poisoning
+    /// that follows).
+    fn insert(&mut self, form: &str, owners: &[GuardId]) -> Option<bool> {
         if form.is_empty() {
-            return true;
+            return Some(false);
         }
         if let Some(e) = self.entries.iter_mut().find(|e| e.form.as_str() == form) {
             for o in owners {
@@ -206,12 +220,12 @@ impl Registry {
                     e.owners.push(*o);
                 }
             }
-            return true;
+            return Some(false);
         }
         if self.entries.len() >= MAX_ENTRIES || self.total_bytes + form.len() > MAX_TOTAL_BYTES {
             self.evict_unowned();
             if self.entries.len() >= MAX_ENTRIES || self.total_bytes + form.len() > MAX_TOTAL_BYTES {
-                return false;
+                return None;
             }
         }
         self.total_bytes += form.len();
@@ -219,13 +233,30 @@ impl Registry {
             form: Zeroizing::new(form.to_string()),
             owners: owners.to_vec(),
         });
-        true
+        Some(true)
     }
 }
 
 /// Above this many bytes of forms the matcher is a (contiguous) NFA: a DFA's
-/// build time and memory grow far faster with the pattern size.
-const DFA_MAX_BYTES: usize = 64 * 1024;
+/// build time and memory grow far faster with the pattern size, and a few
+/// credential documents would already make a huge one.
+const DFA_MAX_BYTES: usize = 4 * 1024;
+
+/// Values longer than this (in bytes, after trimming) are stored without
+/// their percent-encoded and base64 forms (see the module docs).
+pub const ENCODED_FORMS_MAX_LEN: usize = 512;
+
+/// How many matchers have been built (tests assert that re-registration does
+/// not rebuild).
+#[cfg(any(test, feature = "test-util"))]
+static BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Number of matcher builds so far in this process.  Test helper.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub fn matcher_builds() -> u64 {
+    BUILDS.load(Ordering::SeqCst)
+}
 
 fn build_snapshot(poisoned: bool, forms: &[Zeroizing<String>]) -> Snapshot {
     use aho_corasick::AhoCorasickKind;
@@ -235,6 +266,8 @@ fn build_snapshot(poisoned: bool, forms: &[Zeroizing<String>]) -> Snapshot {
             matcher: None,
         };
     }
+    #[cfg(any(test, feature = "test-util"))]
+    BUILDS.fetch_add(1, Ordering::SeqCst);
     let total: usize = forms.iter().map(|f| f.len()).sum();
     let kind = if total <= DFA_MAX_BYTES {
         AhoCorasickKind::DFA
@@ -330,17 +363,22 @@ impl RunGuard {
 impl Drop for RunGuard {
     fn drop(&mut self) {
         let mut reg = registry();
-        reg.guards.retain(|g| g.id != self.id);
         let id = self.id;
+        let was_poisoned = reg.guards.iter().any(|g| g.id == id && g.poisoned);
+        reg.guards.retain(|g| g.id != id);
         for e in reg.entries.iter_mut() {
             e.owners.retain(|o| *o != id);
         }
         // `Zeroizing` wipes each buffer as it drops.
-        reg.evict_unowned();
+        let evicted = reg.evict_unowned();
         if reg.entries.is_empty() {
             reg.entries.shrink_to_fit();
         }
-        reg.changed();
+        // The matcher only depends on the stored forms and the poisoned
+        // state: leave the cached snapshot alone when neither changed.
+        if evicted || was_poisoned {
+            reg.changed();
+        }
     }
 }
 
@@ -417,6 +455,9 @@ fn forms_of(value: &str) -> Option<Vec<Zeroizing<String>>> {
     if let Ok(json) = serde_json::to_string(trimmed).map(Zeroizing::new) {
         forms.push(Zeroizing::new(json[1..json.len() - 1].to_string()));
     }
+    if trimmed.len() > ENCODED_FORMS_MAX_LEN {
+        return Some(forms);
+    }
     forms.push(Zeroizing::new(percent_encode(trimmed, false, true)));
     forms.push(Zeroizing::new(percent_encode(trimmed, false, false)));
     forms.push(Zeroizing::new(percent_encode(trimmed, true, true)));
@@ -445,15 +486,21 @@ fn store(owners: Option<&[GuardId]>, forms: Option<Vec<Zeroizing<String>>>) {
         match forms {
             Some(forms) if forms.is_empty() => return,
             Some(forms) => {
-                let mut ok = true;
+                let (mut ok, mut added) = (true, false);
                 for f in &forms {
-                    ok &= reg.insert(f, &owners);
+                    match reg.insert(f, &owners) {
+                        Some(new) => added |= new,
+                        None => ok = false,
+                    }
                 }
-                if ok {
-                    reg.changed();
-                    false
-                } else {
+                if !ok {
                     reg.poison(&owners)
+                } else {
+                    // Only owners added: the cached matcher is still exact.
+                    if added {
+                        reg.changed();
+                    }
+                    false
                 }
             }
             None => reg.poison(&owners),
@@ -617,26 +664,21 @@ fn scrub_json_with(snap: &Snapshot, value: &serde_json::Value) -> serde_json::Va
         }
         J::Null => J::Null,
         J::Array(items) => J::Array(items.iter().map(|v| scrub_json_with(snap, v)).collect()),
-        J::Object(map) => J::Object(scrub_object(snap, map, true)),
+        J::Object(map) => J::Object(scrub_object(snap, map)),
     }
 }
 
-/// Scrub an object's values, and its keys when `keys`; renamed keys that
-/// collide get `_2`, `_3`, .. so no value is dropped.
+/// Scrub an object's keys and values; renamed keys that collide get `_2`,
+/// `_3`, .. so no value is dropped.
 fn scrub_object(
     snap: &Snapshot,
     map: &serde_json::Map<String, serde_json::Value>,
-    keys: bool,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut out = serde_json::Map::new();
     let mut renamed = Vec::new();
     for (k, v) in map {
         let v = scrub_json_with(snap, v);
-        match if keys {
-            scrub_with(snap, k)
-        } else {
-            Cow::Borrowed(k.as_str())
-        } {
+        match scrub_with(snap, k) {
             Cow::Borrowed(_) => {
                 out.insert(k.clone(), v);
             }
@@ -655,26 +697,9 @@ fn scrub_object(
     out
 }
 
-/// [`scrub_json`] of an object, scrubbing its values at any depth but keeping
-/// its own (top-level) keys — for maps keyed by playbook-author text such as
-/// step names.  A non-object is scrubbed as [`scrub_json`] does.
-pub fn scrub_json_values(value: &serde_json::Value) -> serde_json::Value {
-    match (current(), value) {
-        (None, _) => value.clone(),
-        (Some(snap), _) if snap.poisoned => serde_json::Value::String(CAPACITY_EXCEEDED.to_string()),
-        (Some(snap), serde_json::Value::Object(map)) => serde_json::Value::Object(scrub_object(&snap, map, false)),
-        (Some(snap), other) => scrub_json_with(&snap, other),
-    }
-}
-
 /// Compact JSON text of `value`, scrubbed structurally BEFORE serializing.
 pub fn scrub_json_to_string(value: &serde_json::Value) -> String {
     scrub_json(value).to_string()
-}
-
-/// Pretty JSON text of `value`, scrubbed structurally before serializing.
-pub fn scrub_json_to_string_pretty(value: &serde_json::Value) -> String {
-    serde_json::to_string_pretty(&scrub_json(value)).unwrap_or_default()
 }
 
 /// Scrub text that may hold a JSON document: an object or array is parsed,
@@ -720,11 +745,42 @@ pub fn scrub_error(err: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// What the panic hook prints instead of the message when the registry lock
+/// is busy (it never waits for it).
+pub const PANIC_WITHHELD: &str = "[REDACTED: panic message withheld, secret scrubber busy]";
+
+/// The snapshot for a context that must not block (the panic hook):
+/// `Some(None)` on the fast path, `Some(Some(_))` with a snapshot (built under
+/// the lock and not cached when none is cached), `None` when the registry
+/// lock is held elsewhere.
+fn try_snapshot() -> Option<Option<Arc<Snapshot>>> {
+    if !SCRUBBING.load(Ordering::SeqCst) {
+        return Some(None);
+    }
+    let reg = match REGISTRY.try_lock() {
+        Ok(reg) => reg,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    if let Some(s) = &reg.snapshot {
+        return Some(Some(s.clone()));
+    }
+    let poisoned = reg.poisoned();
+    let forms: Vec<Zeroizing<String>> = if poisoned {
+        Vec::new()
+    } else {
+        reg.entries.iter().map(|e| e.form.clone()).collect()
+    };
+    drop(reg);
+    Some(Some(Arc::new(build_snapshot(poisoned, &forms))))
+}
+
 /// Install (once per process) a panic hook that prints the panic message
 /// scrubbed instead of the default hook's raw text: `thread '<name>'
 /// panicked at <location>:\n<payload>`.  With `RUST_BACKTRACE` set (not `0`)
 /// a captured backtrace is printed too, scrubbed; otherwise the default
-/// hook's hint is.
+/// hook's hint is.  The hook never blocks on the registry lock: while another
+/// thread holds it, the message is replaced by [`PANIC_WITHHELD`].
 pub fn install_panic_hook() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -732,6 +788,17 @@ pub fn install_panic_hook() {
             use std::io::Write as _;
             let thread = std::thread::current();
             let name = thread.name().unwrap_or("<unnamed>");
+            // Never block here: the panicking thread (or another one) may hold
+            // the registry lock.  When it is busy the message is withheld.
+            let Some(snap) = try_snapshot() else {
+                let location = info
+                    .location()
+                    .map(|l| format!(" at {}:{}:{}", l.file(), l.line(), l.column()))
+                    .unwrap_or_default();
+                let _ = std::io::stderr()
+                    .write_all(format!("\nthread '{name}' panicked{location}:\n{PANIC_WITHHELD}\n").as_bytes());
+                return;
+            };
             let mut text = format!("\nthread '{name}' {info}\n");
             let backtrace = std::env::var("RUST_BACKTRACE").map(|v| v != "0").unwrap_or(false);
             if backtrace {
@@ -742,7 +809,11 @@ pub fn install_panic_hook() {
             } else {
                 text.push_str("note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n");
             }
-            let _ = std::io::stderr().write_all(scrub_str(&text).as_bytes());
+            let out = match &snap {
+                None => Cow::Borrowed(text.as_str()),
+                Some(snap) => scrub_with(snap, &text),
+            };
+            let _ = std::io::stderr().write_all(out.as_bytes());
         }));
     });
 }
@@ -904,7 +975,6 @@ mod tests {
             register(&big);
             assert_eq!(scrub_str("anything at all"), CAPACITY_EXCEEDED);
             assert_eq!(scrub_json(&json!({"a": 1})), json!(CAPACITY_EXCEEDED));
-            assert_eq!(scrub_json_values(&json!({"step": "ok"})), json!(CAPACITY_EXCEEDED));
             assert_eq!(scrub_json_text("{\"a\":1}"), CAPACITY_EXCEEDED);
             assert_eq!(scrub_error(anyhow::anyhow!("boom")).to_string(), CAPACITY_EXCEEDED);
             assert_eq!(scrub_error_text(&anyhow::anyhow!("boom")), CAPACITY_EXCEEDED);
@@ -1015,11 +1085,6 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&text).unwrap(),
             json!({"echo": "[REDACTED]"})
         );
-        let pretty = scrub_json_to_string_pretty(&json!({"echo": 123456}));
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&pretty).unwrap(),
-            json!({"echo": "[REDACTED]"})
-        );
         // scrub_json_text: JSON documents structurally, other text as text.
         let doc = scrub_json_text("{\"echo\": 123456}").into_owned();
         assert_eq!(
@@ -1052,11 +1117,6 @@ mod tests {
         assert_eq!(renamed, vec![json!(1), json!(2)]);
         // Deterministic.
         assert_eq!(scrub_json(&v), out);
-        // scrub_json_values keeps the top-level keys.
-        assert_eq!(
-            scrub_json_values(&json!({"key-secret-aaa": {"key-secret-bbb": "key-secret-aaa"}})),
-            json!({"key-secret-aaa": {"[REDACTED]": "[REDACTED]"}})
-        );
     }
 
     #[test]
@@ -1079,6 +1139,99 @@ mod tests {
         // Generous: debug builds of the matcher are slow, but a per-form
         // rescan of the text would take far longer than this.
         assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
+    }
+
+    #[test]
+    fn reregistering_a_known_value_does_not_rebuild_the_matcher() {
+        let _l = test_lock();
+        // Pinned guards: other tests' free registrations (which would add
+        // forms to an ambient guard) cannot rebuild the matcher meanwhile.
+        let run = begin_pinned();
+        run.register(TOKEN);
+        run.register_basic_auth("svc-user", "hunter22pw");
+        assert_eq!(scrub_str(TOKEN), REDACTED);
+        let builds = matcher_builds();
+        // Every credential resolve registers again: owners only.
+        for _ in 0..50 {
+            run.register(TOKEN);
+            run.register_basic_auth("svc-user", "hunter22pw");
+            assert_eq!(scrub_str(&format!("x {TOKEN}")), "x [REDACTED]");
+        }
+        assert_eq!(matcher_builds(), builds, "re-registration rebuilt the matcher");
+        // A second, overlapping run re-registering the same value: still no
+        // rebuild, and dropping it evicts nothing (the first run owns it too).
+        {
+            let other = begin_pinned();
+            other.register(TOKEN);
+            assert_eq!(scrub_str(TOKEN), REDACTED);
+        }
+        assert_eq!(scrub_str(TOKEN), REDACTED);
+        assert_eq!(
+            matcher_builds(),
+            builds,
+            "a guard drop without eviction rebuilt the matcher"
+        );
+        // A new value does rebuild.
+        run.register("brand-new-secret");
+        assert_eq!(scrub_str("brand-new-secret"), REDACTED);
+        assert_eq!(matcher_builds(), builds + 1);
+        drop(run);
+        assert_eq!(entries(), 0);
+    }
+
+    #[test]
+    fn large_values_skip_the_encoded_forms() {
+        use base64::engine::general_purpose::STANDARD;
+        let _l = test_lock();
+        let _g = begin_run();
+        let small = "s".repeat(ENCODED_FORMS_MAX_LEN - 1) + "/";
+        let large = "l".repeat(ENCODED_FORMS_MAX_LEN) + "/";
+        register(&small);
+        let n = entries();
+        register(&large);
+        // Plain and JSON-escaped (identical here) only.
+        assert_eq!(entries(), n + 1);
+        assert_eq!(scrub_str(&STANDARD.encode(&small)), REDACTED);
+        assert_eq!(scrub_str(&format!("<{large}>")), "<[REDACTED]>");
+        let encoded = STANDARD.encode(&large);
+        assert_eq!(scrub_str(&encoded), encoded);
+    }
+
+    /// A ~40 KB credential document (a service-account style JSON with many
+    /// fields) registered whole and leaf by leaf, re-registered on every
+    /// resolve, then scrubbed many times: builds once, stays fast.
+    #[test]
+    fn large_credential_document_perf_sanity() {
+        let _l = test_lock();
+        let g = begin_pinned();
+        let mut doc = serde_json::Map::new();
+        for i in 0..400 {
+            doc.insert(
+                format!("field_{i:03}"),
+                json!(format!("value-{i:03}-{}", "q".repeat(80))),
+            );
+        }
+        doc.insert(
+            "private_key".into(),
+            json!(format!("-----BEGIN KEY-----{}", "K".repeat(1600))),
+        );
+        let text = serde_json::Value::Object(doc.clone()).to_string();
+        assert!(text.len() > 38 * 1024, "{}", text.len());
+        let private_key = doc["private_key"].as_str().unwrap().to_string();
+        let start = std::time::Instant::now();
+        let builds = matcher_builds();
+        for _ in 0..100 {
+            g.register(&text);
+            g.register(&private_key);
+            let out = scrub_str(&format!("leaked: {private_key} / {text}")).into_owned();
+            assert_eq!(out, "leaked: [REDACTED] / [REDACTED]");
+        }
+        assert_eq!(matcher_builds(), builds + 1, "re-registration rebuilt the matcher");
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
+        // The document keeps plain + JSON-escaped forms only; the key (1.6 KB)
+        // also skips its encoded forms.
+        assert!(entries() <= 4, "{}", entries());
     }
 
     #[test]
@@ -1187,5 +1340,52 @@ mod tests {
                 assert!(stderr.contains("stack backtrace:"), "{stderr}");
             }
         }
+    }
+
+    /// A panic while another thread holds the registry lock neither
+    /// deadlocks the hook nor prints the raw message.
+    #[test]
+    fn panic_hook_does_not_block_on_a_held_lock() {
+        const CHILD: &str = "NOETL_SCRUBBER_PANIC_BUSY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            install_panic_hook();
+            let _g = begin_run();
+            register(TOKEN);
+            let held = registry();
+            let r = std::thread::spawn(|| panic!("leaking {TOKEN} while busy")).join();
+            drop(held);
+            assert!(r.is_err());
+            std::process::exit(7);
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "secret_scrubber::tests::panic_hook_does_not_block_on_a_held_lock",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("RUST_BACKTRACE", "0")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("the panic hook deadlocked on the registry lock");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(7), "{stderr}");
+        assert!(stderr.contains("panicked at "), "{stderr}");
+        assert!(stderr.contains(PANIC_WITHHELD), "{stderr}");
+        assert!(!stderr.contains(TOKEN) && !stdout.contains(TOKEN), "{stderr}\n{stdout}");
     }
 }
