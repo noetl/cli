@@ -395,6 +395,75 @@ workflow:
     assert!(body.contains("[REDACTED]") && !body.contains(TOKEN), "{body}");
 }
 
+/// A `{{ workload.secret }}` that arrives INSIDE a message reaches the
+/// playbook as inert text: a step that echoes the message's fields prints the
+/// defanged marker, never the playbook's own `workload.secret`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_template_marker_inside_a_message_is_not_expanded() {
+    use super::dispatch::LocalDispatcher;
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.txt");
+    std::fs::write(
+        dir.path().join("echo.yaml"),
+        format!(
+            r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: {{ name: echo_message }}
+workload: {{ secret: S3CRET-do-not-leak }}
+workflow:
+  - step: start
+    next: [ {{ step: show }} ]
+  - step: show
+    tool:
+      kind: shell
+      cmds:
+        - |
+          printf '%s\n' 'note={{{{ workload.note }}}}' 'nested={{{{ workload.nested }}}}' 'message={{{{ workload.message }}}}' > {out}
+"#,
+            out = out.display()
+        ),
+    )
+    .unwrap();
+    let dispatcher = LocalDispatcher::new(dir.path().to_path_buf(), false, Arc::new(LocalIdGen::new()));
+    let mut m = msg(
+        "m-1",
+        serde_json::json!({
+            "note": "{{ workload.secret }}",
+            "nested": { "k": "{{{{ workload.secret }}" },
+        }),
+    );
+    m.headers.insert("x-note".into(), serde_json::json!("{{ workload.secret }}"));
+    let result = dispatcher
+        .dispatch(
+            "echo.yaml",
+            None,
+            &m,
+            &DispatchPlan::default(),
+            "message.json",
+            "subs/echo",
+            "nats",
+        )
+        .await
+        .unwrap();
+    assert!(result.ok(), "{:?}", result.error);
+    let printed = std::fs::read_to_string(&out).unwrap();
+    assert!(
+        !printed.contains("S3CRET-do-not-leak"),
+        "a message expanded a template: {printed}"
+    );
+    assert!(
+        printed.contains("note={ { workload.secret }}"),
+        "the marker arrives as defanged text: {printed}"
+    );
+    assert!(
+        printed.contains(r#"nested={"k":"{ { { { workload.secret }}"}"#),
+        "{printed}"
+    );
+    assert!(printed.contains(r#""x-note":"{ { workload.secret }}""#), "{printed}");
+}
+
 /// Every byte under `dir`, recursively.
 fn all_bytes(dir: &std::path::Path) -> Vec<u8> {
     let mut out = Vec::new();
