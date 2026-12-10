@@ -177,22 +177,47 @@ pub async fn run(args: SubscribeArgs) -> Result<()> {
     // agent listener runs for the daemon's lifetime and stops with it.
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let stop_tx = Arc::new(stop_tx);
-    // A server that stops on its own (it cannot bind, `--serve-strict`
-    // refuses a playbook, an error) stops the subscription too.
+    // With `--serve`, the subscription starts only once the server is bound
+    // and its startup checks (`--serve-strict`) passed. A server that stops
+    // on its own later (an error, a panic) stops the subscription too.
     let server_done = Arc::new(tokio::sync::Notify::new());
+    let mut signalled = Box::pin(signalled);
     let server = match args.serve.clone() {
         None => None,
         Some(cfg) => {
             let mut rx = stop_rx.clone();
-            let done = server_done.clone();
-            Some(tokio::spawn(async move {
-                let r = crate::serve::serve(cfg, async move {
-                    let _ = rx.changed().await;
-                })
+            let done = NotifyOnDrop(server_done.clone());
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let h = tokio::spawn(async move {
+                let _done = done;
+                let r = crate::serve::serve_ready(
+                    cfg,
+                    async move {
+                        let _ = rx.changed().await;
+                    },
+                    Some(ready_tx),
+                )
                 .await;
-                done.notify_one();
+                if let Err(e) = &r {
+                    // Logged now (scrubbed), not only when the daemon exits.
+                    tracing::error!(error = %format!("{e:#}"), "serve stopped with an error; stopping the subscription");
+                }
                 r
-            }))
+            });
+            tokio::select! {
+                ready = ready_rx => {
+                    if ready.is_err() {
+                        return join_server(h)
+                            .await
+                            .and_then(|()| Err(anyhow::anyhow!("serve stopped before it was ready")));
+                    }
+                }
+                _ = &mut signalled => {
+                    let _ = stop_tx.send(true);
+                    return join_server(h).await;
+                }
+            }
+            Some(h)
         }
     };
     let rt = LocalRuntime::new(parsed, sink, dispatcher, ids, credential, stop);
@@ -203,9 +228,7 @@ pub async fn run(args: SubscribeArgs) -> Result<()> {
             async move {
                 tokio::select! {
                     _ = signalled => {}
-                    _ = server_done.notified(), if served => {
-                        eprintln!("the server stopped: stopping the subscription");
-                    }
+                    _ = server_done.notified(), if served => {}
                 }
                 let _ = stop_tx.send(true);
             }
@@ -214,10 +237,7 @@ pub async fn run(args: SubscribeArgs) -> Result<()> {
     let _ = stop_tx.send(true);
     let served = match server {
         None => Ok(()),
-        Some(h) => match h.await {
-            Ok(r) => r.context("serve stopped with an error"),
-            Err(e) => Err(anyhow::anyhow!("serve task failed: {e}")),
-        },
+        Some(h) => join_server(h).await,
     };
     let summary = summary?;
 
@@ -232,6 +252,22 @@ pub async fn run(args: SubscribeArgs) -> Result<()> {
     );
     eprintln!("  event-sourced trail: {}", events_path.display());
     served
+}
+
+/// Wakes the subscription when the server task ends, also by a panic.
+struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+async fn join_server(h: tokio::task::JoinHandle<Result<()>>) -> Result<()> {
+    match h.await {
+        Ok(r) => r.context("serve stopped with an error"),
+        Err(e) => Err(anyhow::anyhow!("serve task failed: {e}")),
+    }
 }
 
 fn slug(s: &str) -> String {

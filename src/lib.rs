@@ -307,18 +307,21 @@ enum Commands {
         /// for as long as the daemon runs: as an MCP server (POST /mcp) and as
         /// agents (/api/agents/*), and with --serve-webhooks their webhook
         /// routes (same surface as `noetl serve`). One shutdown signal stops
-        /// both; the server drains for up to 8 s. If the server stops with an
-        /// error (it cannot bind, or --serve-strict refuses a playbook), the
-        /// subscription is stopped too and the command fails
+        /// both; the server drains for up to 8 s. The subscription starts once
+        /// the server is bound and its startup checks passed: if it cannot
+        /// start (bind, --serve-strict), the command fails before any message
+        /// is taken. A server that stops later with an error stops the
+        /// subscription too, and the command fails. With --once or
+        /// --max-messages the server stops when the subscription does
         #[arg(long, value_name = "ADDR")]
         serve: Option<std::net::SocketAddr>,
 
         /// Directory of playbooks to serve (default: --playbook-dir, then the spec dir)
-        #[arg(long, value_name = "DIR")]
+        #[arg(long, value_name = "DIR", requires = "serve")]
         serve_playbooks: Option<PathBuf>,
 
         /// Bearer token file required by the served routes (needed off loopback)
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "FILE", requires = "serve")]
         serve_token_file: Option<PathBuf>,
 
         /// Allowed agent callback origin, scheme://host[:port] (repeatable)
@@ -340,7 +343,7 @@ enum Commands {
         #[arg(long, requires = "serve")]
         serve_webhooks: bool,
 
-        /// Refuse to start the server, and so the daemon, when a served
+        /// Refuse to start the server, and so the subscription, when a served
         /// playbook declares expose but cannot be served or a webhook route
         /// credential does not resolve (`noetl serve --strict`)
         #[arg(long, requires = "serve")]
@@ -10449,6 +10452,12 @@ mod tests {
     #[test]
     fn subscribe_serve_flags_reach_the_server_and_need_serve() {
         use clap::Parser;
+        // Without --serve, the serve defaults do not trip `requires`.
+        let plain = parse_cli(&["noetl", "subscribe", "s.yaml", "--once"]);
+        assert!(matches!(
+            plain.command,
+            Some(crate::Commands::Subscribe { serve: None, .. })
+        ));
         let cli = parse_cli(&[
             "noetl",
             "subscribe",
@@ -10481,7 +10490,13 @@ mod tests {
         assert!(serve_webhooks && serve_strict && serve_no_mcp && !serve_no_agents);
         assert_eq!(serve_task_db.as_deref(), Some(std::path::Path::new("t.db")));
         assert_eq!((serve_max_concurrent, serve_trust_proxy), (2, 1));
-        for flag in ["--serve-webhooks", "--serve-strict", "--serve-no-agents"] {
+        for flag in [
+            "--serve-webhooks",
+            "--serve-strict",
+            "--serve-no-agents",
+            "--serve-playbooks=.",
+            "--serve-token-file=t",
+        ] {
             let err = crate::Cli::try_parse_from(["noetl", "subscribe", "s.yaml", flag])
                 .err()
                 .expect("needs --serve");

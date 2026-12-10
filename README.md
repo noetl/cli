@@ -1015,16 +1015,20 @@ metadata:
   route credential does not resolve; `/readyz` reports readiness.
 - **With a subscription**: `noetl subscribe orders.yaml --serve
   127.0.0.1:8765 --serve-webhooks --serve-task-db ./tasks.db` runs the
-  subscription and serves the playbooks (`--serve-playbooks`, default the
-  spec's directory) in one daemon. The `noetl serve` options are there
-  with a `serve-` prefix: `--serve-webhooks`, `--serve-strict`,
-  `--serve-task-db`, `--serve-max-concurrent` (served runs only;
-  subscription dispatches are not counted), `--serve-trust-proxy`,
-  `--serve-no-mcp`, `--serve-no-agents`, `--serve-token-file`. One
-  shutdown signal stops both. A server that stops on its own (it cannot
-  bind, `--serve-strict` refuses a playbook) stops the subscription too and
-  the command exits non-zero; messages may already have been dispatched by
-  then.
+  subscription and serves the playbooks (`--serve-playbooks`, default
+  `--playbook-dir`, then the spec's directory) in one daemon. These
+  `noetl serve` options are there with a `serve-` prefix and apply to the
+  served side only: `--serve-webhooks`, `--serve-strict`, `--serve-task-db`,
+  `--serve-max-concurrent` (subscription dispatches are not counted),
+  `--serve-trust-proxy`, `--serve-no-mcp`, `--serve-no-agents`,
+  `--serve-token-file` (and `--callback-origin`). Not available there:
+  `--allow-unauthenticated-webhooks`, `--no-rescan`, `--shutdown-grace`
+  (8 s) and `--check`. The subscription starts once the server is bound
+  and its startup checks passed, so a server that cannot start
+  (`--serve-strict`, bind) fails the command before any message is taken.
+  One shutdown signal stops both; a server that stops later with an error
+  stops the subscription too and the command exits non-zero. With `--once`
+  or `--max-messages` the server lives as long as the subscription.
 
 ### Running the NoETL Server and Worker
 
