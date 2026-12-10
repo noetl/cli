@@ -324,7 +324,13 @@ async fn a_failed_dispatch_error_and_its_events_are_scrubbed() {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const TOKEN: &str = "subscribe-bearer-token-6ce0aa";
-    let _env = crate::test_env::EnvScope::set(&[("NOETL_CREDENTIAL_SUBSCRIBE_SCRUB", TOKEN)]);
+    // A `gsm://` reference (seeded cache): registered only when the run
+    // resolves the alias, never by the run-start environment pass.
+    let _env = crate::test_env::EnvScope::set(&[(
+        "NOETL_CREDENTIAL_SUBSCRIBE_SCRUB",
+        "gsm://subscribe-scrub-proj/subscribe_scrub",
+    )]);
+    noetl_executor::gsm_credentials::seed_cache_for_tests("gsm://subscribe-scrub-proj/subscribe_scrub", TOKEN).unwrap();
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(200).set_body_string(TOKEN))
@@ -413,7 +419,14 @@ async fn a_dead_lettered_replay_never_writes_a_run_secret() {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const TOKEN: &str = "dead-letter-bearer-token-5e7d";
-    let _env = crate::test_env::EnvScope::set(&[("NOETL_CREDENTIAL_DEAD_LETTER_SCRUB", TOKEN)]);
+    // A `gsm://` reference (seeded cache): registered only when the run
+    // resolves the alias, never by the run-start environment pass.
+    let _env = crate::test_env::EnvScope::set(&[(
+        "NOETL_CREDENTIAL_DEAD_LETTER_SCRUB",
+        "gsm://subscribe-scrub-proj/dead_letter_scrub",
+    )]);
+    noetl_executor::gsm_credentials::seed_cache_for_tests("gsm://subscribe-scrub-proj/dead_letter_scrub", TOKEN)
+        .unwrap();
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(200).set_body_string(TOKEN))
@@ -596,7 +609,13 @@ async fn the_local_runtime_trail_never_holds_a_run_secret() {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const TOKEN: &str = "runtime-trail-token-48ab";
-    let _env = crate::test_env::EnvScope::set(&[("NOETL_CREDENTIAL_RUNTIME_TRAIL", TOKEN)]);
+    // A `gsm://` reference (seeded cache): registered only when the run
+    // resolves the alias, never by the run-start environment pass.
+    let _env = crate::test_env::EnvScope::set(&[(
+        "NOETL_CREDENTIAL_RUNTIME_TRAIL",
+        "gsm://subscribe-scrub-proj/runtime_trail",
+    )]);
+    noetl_executor::gsm_credentials::seed_cache_for_tests("gsm://subscribe-scrub-proj/runtime_trail", TOKEN).unwrap();
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"echo": TOKEN})))

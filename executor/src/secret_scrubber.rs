@@ -104,7 +104,8 @@
 //! automaton's own copy of the forms (dropped when the registry changes and
 //! the last in-flight scrub using it finishes); the caller's copies of a value
 //! (a resolved credential string, an HTTP response body, a parsed JSON
-//! document's object keys); and allocator / OS copies (freed heap pages,
+//! document's object keys, the intermediate strings built while a postgres
+//! DSN is parsed for its password); and allocator / OS copies (freed heap pages,
 //! swap).  Zeroizing reduces the window, it does not make memory secret.
 //!
 //! # Not covered
@@ -712,8 +713,8 @@ fn scrub_json_with(snap: &Snapshot, value: &serde_json::Value) -> serde_json::Va
         J::Number(_) | J::Bool(_) => {
             let text = value.to_string();
             match scrub_with(snap, &text) {
-                Cow::Borrowed(_) => value.clone(),
-                Cow::Owned(s) => J::String(s),
+                Cow::Borrowed(b) if std::ptr::eq(b, text.as_str()) => value.clone(),
+                other => J::String(other.into_owned()),
             }
         }
         J::Null => J::Null,
@@ -733,10 +734,10 @@ fn scrub_object(
     for (k, v) in map {
         let v = scrub_json_with(snap, v);
         match scrub_with(snap, k) {
-            Cow::Borrowed(_) => {
+            Cow::Borrowed(b) if std::ptr::eq(b, k.as_str()) => {
                 out.insert(k.clone(), v);
             }
-            Cow::Owned(new_key) => renamed.push((new_key, v)),
+            other => renamed.push((other.into_owned(), v)),
         }
     }
     for (key, v) in renamed {
@@ -759,7 +760,7 @@ pub fn scrub_json_to_string(value: &serde_json::Value) -> String {
 /// Whether scrubbing `value` structurally would change anything (no clone).
 fn json_has_match(snap: &Snapshot, value: &serde_json::Value) -> bool {
     use serde_json::Value as J;
-    let hit = |s: &str| matches!(scrub_with(snap, s), Cow::Owned(_));
+    let hit = |s: &str| !matches!(scrub_with(snap, s), Cow::Borrowed(b) if std::ptr::eq(b, s));
     match value {
         J::String(s) => hit(s),
         J::Number(_) | J::Bool(_) => hit(&value.to_string()),
@@ -774,7 +775,8 @@ fn json_has_match(snap: &Snapshot, value: &serde_json::Value) -> bool {
 /// 1. The RAW text is scrubbed as text.  Nothing found and no `\` escape
 ///    (which could decode into a registered form): the text is returned
 ///    borrowed, without parsing.
-/// 2. Text that is not a JSON object / array, or does not parse, or whose
+/// 2. Text that is not a JSON object / array / string literal, or does not
+///    parse, or whose
 ///    parsed document holds no registered form: the text-scrubbed raw text
 ///    (borrowed when step 1 found nothing).  This covers what a parse loses
 ///    — a duplicate key's earlier value, an integer beyond `u64`.
@@ -793,7 +795,9 @@ pub fn scrub_json_text(text: &str) -> Cow<'_, str> {
         return plain;
     }
     let t = text.trim_start();
-    if !(t.starts_with('{') || t.starts_with('[')) {
+    // A single JSON string literal (`"a\u002db"`) may hide a form behind
+    // escapes too.
+    if !(t.starts_with('{') || t.starts_with('[') || t.starts_with('"')) {
         return plain;
     }
     let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -804,8 +808,8 @@ pub fn scrub_json_text(text: &str) -> Cow<'_, str> {
     }
     let out = scrub_json_with(&snap, &v).to_string();
     match scrub_with(&snap, &out) {
-        Cow::Borrowed(_) => Cow::Owned(out),
-        Cow::Owned(rescrubbed) => Cow::Owned(rescrubbed),
+        Cow::Borrowed(b) if std::ptr::eq(b, out.as_str()) => Cow::Owned(out),
+        other => Cow::Owned(other.into_owned()),
     }
 }
 
@@ -1218,9 +1222,23 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&out).unwrap(),
             json!({"e": REDACTED})
         );
+        // A single JSON string literal hiding the secret behind an escape.
+        let literal = format!("  \"{}\\u002d{}\"", &TOKEN[..3], &TOKEN[4..]);
+        assert!(!literal.contains(TOKEN));
+        let out = scrub_json_text(&literal);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            json!(REDACTED)
+        );
         // Unchanged text stays borrowed (and keeps its formatting), with or
         // without a JSON escape.
-        for clean in ["{ \"clean\" : 1 }", "[1, 2]", "{\"q\": \"a\\nb\"}", "plain words"] {
+        for clean in [
+            "{ \"clean\" : 1 }",
+            "[1, 2]",
+            "{\"q\": \"a\\nb\"}",
+            "\"a\\nb\"",
+            "plain words",
+        ] {
             assert!(
                 matches!(scrub_json_text(clean), Cow::Borrowed(b) if b == clean),
                 "{clean}"

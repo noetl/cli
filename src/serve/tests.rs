@@ -722,7 +722,12 @@ async fn poll_http(base: &str, id: &str) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_echoed_token_never_reaches_the_task_db_or_a_response() {
     const TOKEN: &str = "serve-echo-token-3b7d21";
-    let _env = crate::test_env::EnvScope::set(&[("NOETL_CREDENTIAL_SERVE_SCRUB_ECHO", TOKEN)]);
+    // A `gsm://` reference (served from the seeded cache): the run-start
+    // environment registration skips references, so only the registration
+    // done when the task resolves the alias keeps the token out.
+    let _env =
+        crate::test_env::EnvScope::set(&[("NOETL_CREDENTIAL_SERVE_SCRUB_ECHO", "gsm://serve-scrub-proj/echo_token")]);
+    noetl_executor::gsm_credentials::seed_cache_for_tests("gsm://serve-scrub-proj/echo_token", TOKEN).unwrap();
     let server = echo_server().await;
     let cb = MockServer::start().await;
     Mock::given(method("POST"))

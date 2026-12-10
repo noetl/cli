@@ -575,15 +575,29 @@ struct Transition {
 /// playbook-author text that callers look results up by, so a registered
 /// value such as `postgres` never renames a `postgres_version` step.
 /// `status` and the timestamps are produced by the runner.
+///
+/// While the scrubber is poisoned (capacity exceeded) nothing can be
+/// checked, so every scrubbed string field — step result values included —
+/// becomes [`CAPACITY_EXCEEDED`](noetl_executor::secret_scrubber::CAPACITY_EXCEEDED).
 pub(crate) fn scrub_outcome(mut outcome: RunOutcome) -> RunOutcome {
-    use noetl_executor::secret_scrubber::{scrub_json_text, scrub_string};
-    if !noetl_executor::secret_scrubber::is_scrubbing() {
+    use noetl_executor::secret_scrubber::{self as scrubber, scrub_json_text, scrub_string};
+    if !scrubber::is_scrubbing() {
         return outcome;
     }
-    let text = |s: String| match scrub_json_text(&s) {
-        std::borrow::Cow::Borrowed(_) => s,
-        std::borrow::Cow::Owned(o) => o,
-    };
+    if scrubber::is_poisoned() {
+        let cap = || scrubber::CAPACITY_EXCEEDED.to_string();
+        outcome.playbook_name = cap();
+        outcome.playbook_path = cap();
+        for v in outcome.step_results.values_mut() {
+            *v = cap();
+        }
+        outcome.final_result = outcome.final_result.map(|_| cap());
+        outcome.error = outcome.error.map(|_| cap());
+        return outcome;
+    }
+    // `into_owned`, never "Borrowed means unchanged": a poisoned scrub
+    // returns a borrowed static, not the input.
+    let text = |s: String| scrub_json_text(&s).into_owned();
     outcome.playbook_name = scrub_string(outcome.playbook_name);
     outcome.playbook_path = scrub_string(outcome.playbook_path);
     outcome.step_results = std::mem::take(&mut outcome.step_results)
@@ -4498,6 +4512,43 @@ workflow:
         assert_eq!(out.playbook_name, "[REDACTED]_report");
         assert_eq!(out.playbook_path, "/pb/[REDACTED].yaml");
         assert_eq!(out.error.as_deref(), Some("connect as [REDACTED] failed"));
+    }
+
+    #[test]
+    fn a_poisoned_scrubber_replaces_every_outcome_string() {
+        use noetl_executor::secret_scrubber::{self as scrubber, CAPACITY_EXCEEDED, MAX_VALUE_LEN};
+        const TOKEN: &str = "outcome-token-8f7e6d";
+        let _l = scrubber::test_lock();
+        let _g = scrubber::begin_run();
+        scrubber::register(TOKEN);
+        scrubber::register(&"x".repeat(MAX_VALUE_LEN + 1));
+        assert!(scrubber::is_poisoned());
+        let outcome = RunOutcome {
+            status: "ok".into(),
+            playbook_name: format!("pb-{TOKEN}"),
+            playbook_path: format!("/pb/{TOKEN}.yaml"),
+            executed_steps: vec!["fetch".into()],
+            step_results: [
+                ("fetch".to_string(), format!(r#"{{"echo": "{TOKEN}"}}"#)),
+                ("plain".to_string(), format!("got {TOKEN}")),
+                ("clean".to_string(), "nothing here".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            final_result: Some(format!(r#"{{"echo": "{TOKEN}"}}"#)),
+            error: Some(format!("failed with {TOKEN}")),
+            ..Default::default()
+        };
+        let out = scrub_outcome(outcome);
+        let json = serde_json::to_string(&out).unwrap();
+        assert!(!json.contains(TOKEN), "{json}");
+        assert!(out.step_results.values().all(|v| v == CAPACITY_EXCEEDED), "{json}");
+        assert_eq!(out.final_result.as_deref(), Some(CAPACITY_EXCEEDED));
+        assert_eq!(out.error.as_deref(), Some(CAPACITY_EXCEEDED));
+        assert_eq!(out.playbook_name, CAPACITY_EXCEEDED);
+        // Step names are kept: callers look results up by them.
+        assert_eq!(out.executed_steps, vec!["fetch".to_string()]);
+        assert!(out.step_results.contains_key("fetch"));
     }
 
     #[test]

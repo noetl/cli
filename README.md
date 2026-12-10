@@ -580,7 +580,10 @@ value) is logged.
   in `--task-db`, and the inbound messages of `noetl subscribe` are kept raw
   in the spool (replay needs the original message). Do not pass secrets as
   task input or in messages; name a credential alias (`credential:` /
-  `gsm://`) in the playbook instead;
+  `gsm://`) in the playbook instead. The same goes for the token passed to
+  `noetl provider drift` / `noetl provider adopt` with `--auth-token`: it is
+  never registered, so if the upstream echoes it, it shows up in stdout and
+  in `--facts-out`;
 - secrets used only inside the tool library's own internals are not visible
   to the registry: the `get_gcp_token` rhai function, and the ADC token of the
   GCS object-store client behind `sink: gcs`;
@@ -590,7 +593,14 @@ value) is logged.
   embedded in a larger base64 blob, re-encoded) is not recognised;
 - a password that is a common word (`postgres`, `password`) is scrubbed
   wherever that word appears, so ordinary text (`postgres 16`) shows
-  `[REDACTED]` too. Use strong, random secrets;
+  `[REDACTED]` too. A sink whose rendered path / db / table / bucket holds
+  that word (`out/postgres.json`) is refused like any other target holding a
+  secret. Use strong, random secrets;
+- sink payloads are rewritten, not just masked: a number or bool whose text
+  holds a secret becomes the string `"[REDACTED]"` (so a numeric column may
+  turn into a string), and an object key holding a secret is renamed to
+  `[REDACTED]`, then `[REDACTED]_2`, `[REDACTED]_3`, .. when several collide,
+  so no value is dropped but the key names change;
 - concurrent runs (`noetl serve` tasks, overlapping messages) scrub each
   other's values;
 - `--facts-out` is scrubbed: a fact whose value legitimately equals a

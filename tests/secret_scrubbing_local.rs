@@ -180,7 +180,14 @@ fn assert_clean(what: &str, text: &str, token: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_echoed_bearer_token_is_scrubbed_from_the_outcome() {
     const TOKEN: &str = "echo-bearer-token-5a1f9e";
-    let _env = EnvScope::set(&[("NOETL_CREDENTIAL_SCRUB_ECHO_LIB", TOKEN), ("SCRUB_EXPECT", TOKEN)]);
+    // A `gsm://` reference (seeded cache): the run-start environment pass
+    // skips references, so the registration done when the alias resolves is
+    // what scrubs the echo.
+    let _env = EnvScope::set(&[
+        ("NOETL_CREDENTIAL_SCRUB_ECHO_LIB", "gsm://scrub-proj/echo_lib_token"),
+        ("SCRUB_EXPECT", TOKEN),
+    ]);
+    noetl_executor::gsm_credentials::seed_cache_for_tests("gsm://scrub-proj/echo_lib_token", TOKEN).unwrap();
     let server = echo_server().await;
     let (dir, file) = echo_playbook("scrub_echo_lib", "scrub_echo_lib");
     let vars: HashMap<String, String> = [("base".to_string(), server.uri())].into_iter().collect();
@@ -209,24 +216,39 @@ async fn an_echoed_bearer_token_is_scrubbed_from_the_outcome() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The credential lives in the 0600 credentials file (no `NOETL_CREDENTIAL_*`
+/// variable reaches the subprocess), so the registration done when the alias
+/// resolves is what keeps the token out.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_binary_never_prints_the_echoed_token() {
+    use std::os::unix::fs::PermissionsExt;
     const TOKEN: &str = "echo-bearer-token-bin-77c3";
+    const ALIAS: &str = "scrub_echo_bin";
     let server = echo_server().await;
-    let (dir, file) = echo_playbook("scrub_echo_bin", "scrub_echo_bin");
+    let (dir, file) = echo_playbook("scrub_echo_bin", ALIAS);
+    let store = dir.join("creds");
+    std::fs::create_dir_all(&store).unwrap();
+    let cred = store.join(ALIAS);
+    std::fs::write(&cred, format!("{TOKEN}\n")).unwrap();
+    std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
     let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_noetl"))
-            .args(["run", "-r", "local"])
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_noetl"));
+        cmd.args(["run", "-r", "local"])
             .args(extra)
             .arg(&file)
             .args(["--set", &format!("base={}", server.uri())])
             .env("HOME", &dir)
             .env("NOETL_LOCAL_DIR", dir.join("local"))
-            .env("NOETL_CREDENTIAL_SCRUB_ECHO_BIN", TOKEN)
+            .env("NOETL_CREDENTIALS_DIR", &store)
             .env("SCRUB_EXPECT", TOKEN)
-            .env_remove("NOETL_LOCAL_STRICT")
-            .output()
-            .expect("noetl binary runs")
+            .env_remove("NOETL_LOCAL_STRICT");
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("NOETL_CREDENTIAL_") {
+                cmd.env_remove(&k);
+            }
+        }
+        cmd.output().expect("noetl binary runs")
     };
     // Verbose: progress lines (the response previews) on stderr.
     let verbose = run(&["--verbose"]);
@@ -746,4 +768,83 @@ workflow:
         assert!(!dir.join("out").exists(), "{name}: something was written");
         std::fs::remove_dir_all(&dir).ok();
     }
+}
+
+/// Over capacity (more forms than the scrubber can hold), the `--json`
+/// envelope fails closed: every step result is the capacity marker and no
+/// registered value is printed.
+#[test]
+fn an_over_capacity_run_prints_no_value_in_the_json_envelope() {
+    use noetl_executor::secret_scrubber::CAPACITY_EXCEEDED;
+    let dir = scratch("over-capacity");
+    let file = dir.join("p.yaml");
+    std::fs::write(
+        &file,
+        r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: over_capacity }
+workflow:
+  - step: start
+    next: [ { step: leak } ]
+  - step: leak
+    tool: { kind: shell, cmds: [ 'echo "{\"echo\": \"$NOETL_CREDENTIAL_CAP_0\"}"' ] }
+"#,
+    )
+    .unwrap();
+    // A space, `~` and `*` make every percent-encoded variant distinct: each
+    // value stores about ten forms, so 1000 of them exceed MAX_ENTRIES (4096).
+    let values: Vec<(String, String)> = (0..1000)
+        .map(|i| {
+            (
+                format!("NOETL_CREDENTIAL_CAP_{i}"),
+                format!("capacity-value-{i:04} ~*zz"),
+            )
+        })
+        .collect();
+    let env: Vec<(&str, &str)> = values.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let out = noetl_bin(&dir, &["run", "-r", "local", "--json", file.to_str().unwrap()], &env);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let envelope: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON envelope");
+    assert_eq!(envelope["step_results"]["leak"], CAPACITY_EXCEEDED, "{envelope}");
+    assert!(!stdout.contains("capacity-value-"), "{stdout}");
+    assert!(!stderr.contains("capacity-value-"), "{stderr}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Public metadata next to a secret in a credential document (`secret_version:
+/// latest`) is not registered, so a sink whose path holds that word still
+/// writes.
+#[test]
+fn a_public_credential_field_does_not_block_a_sink_path() {
+    let dir = scratch("public-field-sink");
+    let file = dir.join("p.yaml");
+    std::fs::write(
+        &file,
+        r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: public_field_sink }
+workflow:
+  - step: start
+    next: [ { step: make } ]
+  - step: make
+    tool: { kind: shell, cmds: [ "echo '{\"rows\": 1}'" ] }
+    next: [ { step: save } ]
+  - step: save
+    tool: { kind: sink, format: json, target: { type: file, path: out/latest.json } }
+"#,
+    )
+    .unwrap();
+    let doc = json!({"token": "public-field-token-6b5a", "secret_version": "latest"}).to_string();
+    let out = noetl_bin(
+        &dir,
+        &["run", "-r", "local", "--json", file.to_str().unwrap()],
+        &[("NOETL_CREDENTIAL_PUBLIC_FIELD", &doc)],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(dir.join("out/latest.json").exists(), "the sink wrote its file");
+    std::fs::remove_dir_all(&dir).ok();
 }

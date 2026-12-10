@@ -169,7 +169,7 @@ fn register_json_leaves(v: &serde_json::Value, sensitive: bool, register: &dyn F
             }
             register_embedded_passwords(s, register);
         }
-        serde_json::Value::Number(n) if sensitive => register(&n.to_string()),
+        serde_json::Value::Number(n) if sensitive => register(&zeroize::Zeroizing::new(n.to_string())),
         serde_json::Value::Array(items) => items.iter().for_each(|i| register_json_leaves(i, sensitive, register)),
         serde_json::Value::Object(m) => m
             .iter()
@@ -285,10 +285,14 @@ fn key_words(key: &str) -> Vec<String> {
 ///   `secrets`, `api_keys`, `keys`): a leaf under such a key holding a string
 ///   or an array of strings is registered item by item, while an OBJECT under
 ///   it is a wrapper whose own keys decide;
+/// - `auth` as the whole key, and `auth_header` / `authorization_header`
+///   (the header value);
 /// - but never when the LAST word marks public metadata (`token_uri`,
 ///   `token_type`, `private_key_id`, `key_file`, `session_name`,
-///   `token_endpoint`, `token_ttl`, `session_timeout`, ...), nor for `ssl` /
-///   `tls` + `key` (`ssl_key`, libpq's `sslkey`: the path of a key file).
+///   `token_endpoint`, `token_ttl`, `session_timeout`, `secret_version`,
+///   `session_mode`, `auth_token_header`, `token_audience`, `token_user`,
+///   `key_algorithm`, `secret_region`, ...), nor for `ssl` / `tls` + `key`
+///   (`ssl_key`, libpq's `sslkey`: the path of a key file).
 pub fn is_sensitive_key(key: &str) -> bool {
     let words = key_words(key);
     let Some(last) = words.last() else {
@@ -318,7 +322,37 @@ pub fn is_sensitive_key(key: &str) -> bool {
         "ttl",
         "timeout",
         "duration",
+        "version",
+        "versions",
+        "mode",
+        "policy",
+        "header",
+        "headers",
+        "format",
+        "algorithm",
+        "alg",
+        "region",
+        "location",
+        "domain",
+        "audience",
+        "issuer",
+        "prefix",
+        "length",
+        "encoding",
+        "host",
+        "port",
+        "user",
+        "username",
     ];
+    // `auth` alone and the header VALUE keys (`auth_header`,
+    // `authorization_header`) hold the credential itself; `auth_token_header`
+    // and friends name a header and stay public.
+    if matches!(
+        words.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+        ["auth"] | ["auth" | "authorization", "header"]
+    ) {
+        return true;
+    }
     if PUBLIC_LAST.contains(&last.as_str()) || words.len() == 1 && matches!(last.as_str(), "type" | "kind") {
         return false;
     }
@@ -895,6 +929,11 @@ mod tests {
             "keys",
             "refresh_tokens",
             "connection_strings",
+            "auth",
+            "Auth",
+            "auth_header",
+            "authHeader",
+            "authorization_header",
             "jwt",
             "id_jwt",
             "pin",
@@ -948,6 +987,27 @@ mod tests {
             "signature_method_type",
             "client_assertion_type",
             "credentials_path",
+            "secret_version",
+            "secret_versions",
+            "session_mode",
+            "password_policy",
+            "auth_token_header",
+            "token_headers",
+            "key_format",
+            "key_algorithm",
+            "jwt_alg",
+            "secret_region",
+            "secret_location",
+            "session_domain",
+            "token_audience",
+            "token_issuer",
+            "token_prefix",
+            "key_length",
+            "key_encoding",
+            "secret_host",
+            "session_port",
+            "token_user",
+            "token_username",
         ] {
             assert!(!is_sensitive_key(k), "{k}");
         }
@@ -1050,6 +1110,35 @@ mod tests {
         ] {
             assert_eq!(scrub_str(public), public, "{public} was registered");
         }
+    }
+
+    #[test]
+    fn public_metadata_next_to_a_secret_word_is_not_registered() {
+        use crate::secret_scrubber::{begin_run, scrub_str, test_lock};
+        let _s = test_lock();
+        let _g = begin_run();
+        let doc = serde_json::json!({
+            "secret_version": "latest",
+            "session_mode": "transaction",
+            "auth_token_header": "Authorization",
+            "token_audience": "https://api.example.test/aud",
+            "token_user": "svc-account",
+            "auth": "bare-auth-secret-1",
+            "auth_header": "Bearer header-secret-2",
+        })
+        .to_string();
+        register_credential_value(&doc);
+        for public in [
+            "latest",
+            "transaction",
+            "Authorization",
+            "https://api.example.test/aud",
+            "svc-account",
+        ] {
+            assert_eq!(scrub_str(public), public, "{public} was registered");
+        }
+        assert_eq!(scrub_str("<bare-auth-secret-1>"), "<[REDACTED]>");
+        assert_eq!(scrub_str("<Bearer header-secret-2>"), "<[REDACTED]>");
     }
 
     #[test]
