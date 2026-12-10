@@ -1,6 +1,18 @@
+// The tests hold the scrubber lock across awaits on purpose: the registry is
+// process-wide and other tests (which open a scope and fill it) must not run
+// while a server run is scrubbing.
+#![allow(clippy::await_holding_lock)]
+
 use super::*;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// Serialize with every other test that uses the process-wide secret scrubber
+/// (a run's result is scrubbed against the registry, which a test that fills
+/// it to capacity turns into `[REDACTED: secret scrubber capacity exceeded]`).
+fn scrub_lock() -> std::sync::MutexGuard<'static, ()> {
+    noetl_executor::secret_scrubber::test_lock()
+}
 
 const ECHO: &str = r#"
 apiVersion: noetl.io/v2
@@ -157,6 +169,7 @@ fn origin_of_parses_scheme_host_port() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_initialize_list_and_sync_call() {
+    let _scrub = scrub_lock();
     // Runs playbooks: serialized with every test that registers values.
     let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
@@ -217,6 +230,7 @@ async fn mcp_initialize_list_and_sync_call() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_async_tool_and_helpers_and_redaction() {
+    let _scrub = scrub_lock();
     // Runs playbooks: serialized with every test that registers values.
     let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
@@ -252,6 +266,7 @@ async fn mcp_async_tool_and_helpers_and_redaction() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_card_send_poll_and_callback() {
+    let _scrub = scrub_lock();
     // Runs playbooks: serialized with every test that registers values.
     let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
@@ -350,6 +365,7 @@ async fn agent_card_send_poll_and_callback() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_token_guards_every_route_but_healthz() {
+    let _scrub = scrub_lock();
     let d = dir();
     let mut c = cfg(d.path());
     c.token = Some("0123456789abcdef-token".into());
@@ -379,6 +395,7 @@ async fn a_token_guards_every_route_but_healthz() {
 
 #[tokio::test]
 async fn a_non_loopback_listener_needs_a_token() {
+    let _scrub = scrub_lock();
     let d = dir();
     let mut c = cfg(d.path());
     c.listen = "0.0.0.0:0".parse().unwrap();
@@ -423,6 +440,7 @@ fn echo_input(question: &str, callback: Option<(String, String)>) -> store::Task
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_finished_task_answers_after_a_restart() {
+    let _scrub = scrub_lock();
     // Runs playbooks: serialized with every test that registers values.
     let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
@@ -482,6 +500,7 @@ async fn a_finished_task_answers_after_a_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_working_at_the_crash_is_rerun_and_its_callback_delivered() {
+    let _scrub = scrub_lock();
     // Runs playbooks: serialized with every test that registers values.
     let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
@@ -524,6 +543,7 @@ async fn a_task_working_at_the_crash_is_rerun_and_its_callback_delivered() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undelivered_callback_of_a_finished_task_is_delivered_after_a_restart() {
+    let _scrub = scrub_lock();
     // Runs playbooks: serialized with every test that registers values.
     let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
@@ -565,6 +585,7 @@ async fn an_undelivered_callback_of_a_finished_task_is_delivered_after_a_restart
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_that_keeps_dying_is_failed_by_name_after_the_attempt_limit() {
+    let _scrub = scrub_lock();
     // Runs playbooks: serialized with every test that registers values.
     let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
@@ -593,6 +614,7 @@ async fn a_task_that_keeps_dying_is_failed_by_name_after_the_attempt_limit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resumed_task_whose_agent_is_gone_fails_by_name() {
+    let _scrub = scrub_lock();
     // Runs playbooks: serialized with every test that registers values.
     let _scrub = crate::test_env::EnvScope::set(&[]);
     let d = dir();
@@ -722,6 +744,7 @@ async fn poll_http(base: &str, id: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_echoed_token_never_reaches_the_task_db_or_a_response() {
+    let _scrub = scrub_lock();
     const TOKEN: &str = "serve-echo-token-3b7d21";
     // A `gsm://` reference (served from the seeded cache): the run-start
     // environment registration skips references, so only the registration
@@ -797,6 +820,7 @@ async fn an_echoed_token_never_reaches_the_task_db_or_a_response() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_gsm_value_in_a_failed_task_is_scrubbed() {
+    let _scrub = scrub_lock();
     const VALUE: &str = "serve-gsm-payload-91aa07";
     let _env =
         crate::test_env::EnvScope::set(&[("NOETL_CREDENTIAL_SERVE_SCRUB_GSM", "gsm://serve-scrub-proj/fail_token")]);
@@ -903,6 +927,7 @@ fn debug_output_redacts_tokens_and_inputs() {
 /// task error is scrubbed inside the run's scope, before it is stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_panic_inside_a_run_is_scrubbed_before_it_is_stored() {
+    let _scrub = scrub_lock();
     const TOKEN: &str = "serve-panic-token-0b9e44";
     let _scrub = crate::test_env::EnvScope::set(&[]);
     let state = {
@@ -985,6 +1010,7 @@ async fn start_draining(tool: &str, mode: &str, seconds: u32, grace: Duration) -
 /// once it is, well before the cap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_lets_an_in_flight_request_finish() {
+    let _scrub = scrub_lock();
     let (s, _d) = start_draining("nap", "sync", 1, Duration::from_secs(20)).await;
     let base = s.base.clone();
     let call = tokio::spawn(async move { rpc(&base, "tools/call", json!({"name": "nap", "arguments": {}})).await });
@@ -1010,6 +1036,7 @@ async fn shutdown_lets_an_in_flight_request_finish() {
 /// instead of waiting for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_is_capped_when_a_request_outlives_the_grace() {
+    let _scrub = scrub_lock();
     let (s, _d) = start_draining("stuck", "sync", 3, Duration::from_millis(500)).await;
     let base = s.base.clone();
     let call = tokio::spawn(async move {
@@ -1040,6 +1067,7 @@ async fn shutdown_is_capped_when_a_request_outlives_the_grace() {
 /// (within the grace) and its result is in the store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_waits_for_a_running_task() {
+    let _scrub = scrub_lock();
     let (s, _d) = start_draining("bgnap", "async", 1, Duration::from_secs(20)).await;
     let started = rpc(&s.base, "tools/call", json!({"name": "bgnap", "arguments": {}})).await;
     let id = started["result"]["structuredContent"]["execution_id"]
@@ -1060,6 +1088,7 @@ async fn shutdown_waits_for_a_running_task() {
 /// With a task still running at the cap, `serve` returns at the cap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_is_capped_when_a_task_outlives_the_grace() {
+    let _scrub = scrub_lock();
     let (s, _d) = start_draining("bgstuck", "async", 3, Duration::from_millis(500)).await;
     let started = rpc(&s.base, "tools/call", json!({"name": "bgstuck", "arguments": {}})).await;
     assert!(started["result"]["structuredContent"]["execution_id"].is_string());
