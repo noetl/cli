@@ -1339,6 +1339,7 @@ pub fn local_tool_keys(kind: &str) -> Option<&'static [&'static str]> {
         ],
         "rhai" => &["code", "args"],
         "noop" => &["message", "result"],
+        "wasm" => &["module", "plugin", "entry", "input", "args"],
         // noetl-tools `SubscriptionConfig`.
         "subscription" => &[
             "source",
