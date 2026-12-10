@@ -10,9 +10,11 @@
 #
 # The signature covers `<timestamp>.<raw body>`; a timestamp more than five
 # minutes off, a changed byte or a missing header is a 401. To rotate the
-# secret, set NOETL_CREDENTIAL_ORDER_EVENTS_HOOK_OLD to the old one (it is
-# accepted too while it resolves), switch the sender to the new one, then unset
-# it. Both can be gsm://<project>/<secret> references on Cloud Run.
+# secret: uncomment `previous_credential` below, set
+# NOETL_CREDENTIAL_ORDER_EVENTS_HOOK_OLD to the old secret and
+# NOETL_CREDENTIAL_ORDER_EVENTS_HOOK to the new one, switch the sender, then
+# comment the line out again. Both can be gsm://<project>/<secret> references
+# on Cloud Run.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
@@ -24,7 +26,7 @@ metadata:
       auth:
         kind: hmac
         credential: order_events_hook
-        previous_credential: order_events_hook_old
+        # previous_credential: order_events_hook_old   # while rotating
         signature_header: x-signature
         timestamp_header: x-timestamp
         tolerance_secs: 300

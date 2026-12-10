@@ -1598,6 +1598,13 @@ pub async fn serve(cfg: ServeConfig, shutdown: impl std::future::Future<Output =
     }
     if cfg.webhooks {
         let refused = check_webhooks(&cat, &webhook::Exposure::of(&cfg), strict).await?;
+        // Warm the route-key cache, so a rotation's previous secret (looked
+        // up without waiting) is ready for the first request.
+        for w in cat.playbooks.iter().filter_map(|p| p.webhook.as_ref()) {
+            for alias in w.auth.credentials() {
+                let _ = state.hook_secrets.key_cached(alias, &w.route);
+            }
+        }
         let n = cat.playbooks.iter().filter(|p| p.webhook.is_some()).count();
         eprintln!("   hooks  : POST /hooks/<path> ({} route(s))", n - refused);
     }

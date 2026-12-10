@@ -39,17 +39,31 @@
 //! body, which only `require_timestamp: false` allows (no replay window: use
 //! it only for senders that cannot sign a timestamp). The HMAC-SHA256 is
 //! compared in constant time, under the current secret and, when that does
-//! not match, the previous one. Verification runs on the raw bytes before
+//! not match, the previous one (only if it is already resolved: a request
+//! never waits for it; it is resolved at startup and refreshed in the
+//! background). Verification runs on the raw bytes before
 //! anything is parsed. Every failure is the same `401`; the debug log names a
 //! reason code (`no_signature`, `bad_signature`, `no_timestamp`,
 //! `bad_timestamp`, `stale_timestamp`, `future_timestamp`, `mismatch`), never
 //! a header value. Rotation: put the new secret in `credential` and the old
-//! one in `previous_credential`, switch the sender, then drop
-//! `previous_credential`.
+//! one in `previous_credential`, switch the sender, then remove the
+//! `previous_credential` line.
 //!
-//! Route secrets are held as a SHA-256 digest and a keyed HMAC state, never
-//! as text, and each one is registered with the secret scrubber for the
-//! server's lifetime: a run that prints it has it scrubbed.
+//! The window bounds replays, it does not stop them: a captured request is
+//! accepted again until its timestamp is `tolerance_secs` old (there is no
+//! nonce store), so a route whose effect must not repeat should be
+//! idempotent. With `require_timestamp: false` there is no window at all,
+//! and since the signed bytes carry no domain separation, a signature
+//! captured from a timestamped route sharing the secret signs the body
+//! `<timestamp>.<body>` there (refused only because it is not a JSON
+//! object): give such routes their own secret.
+//!
+//! The cache keeps a route secret as its SHA-256 digest and a keyed HMAC
+//! state (key-equivalent, not wiped on drop) rather than as a string; the
+//! resolved string is wiped after use. Each alias's current secret is also
+//! registered with the secret scrubber (its forms live in the scrubber's
+//! registry until the next refresh), so a run that prints it has it
+//! scrubbed.
 //!
 //! # A request, in order
 //!
@@ -492,9 +506,10 @@ impl RouteKey {
     }
 }
 
-/// Route credentials by alias, kept as [`RouteKey`]s. Every resolved secret
-/// is also registered with the secret scrubber for the server's lifetime, so
-/// a run that prints it (through the same alias, say) is scrubbed.
+/// Route credentials by alias, kept as [`RouteKey`]s. Each alias's current
+/// secret is also registered with the secret scrubber (under a pinned guard
+/// of its own, replaced at every refresh), so a run that prints it (through
+/// the same alias, say) is scrubbed.
 ///
 /// Resolution is single-flight per alias and runs as a detached task, so a
 /// slow Secret Manager fetch never holds a lock, a dropped request does not
@@ -505,16 +520,6 @@ impl RouteKey {
 #[derive(Default)]
 pub struct SecretCache {
     map: std::sync::Mutex<std::collections::HashMap<String, SecretEntry>>,
-    scrub: Option<noetl_executor::secret_scrubber::RunGuard>,
-}
-
-impl Default for SecretCache {
-    fn default() -> Self {
-        SecretCache {
-            map: Default::default(),
-            scrub: Some(noetl_executor::secret_scrubber::begin_pinned()),
-        }
-    }
 }
 
 /// One alias: its last resolution (when, and the digest, `None` when it
@@ -522,6 +527,8 @@ impl Default for SecretCache {
 /// one finishes.
 struct SecretEntry {
     resolved: Option<(Instant, Option<Arc<RouteKey>>)>,
+    /// Owns the scrubber registration of the current secret.
+    scrub: Option<noetl_executor::secret_scrubber::RunGuard>,
     refreshing: bool,
     done: tokio::sync::watch::Sender<u64>,
 }
@@ -532,6 +539,7 @@ impl SecretCache {
             let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
             let entry = map.entry(alias.to_string()).or_insert_with(|| SecretEntry {
                 resolved: None,
+                scrub: None,
                 refreshing: false,
                 done: tokio::sync::watch::channel(0).0,
             });
@@ -568,10 +576,38 @@ impl SecretCache {
             alias.to_string(),
             SecretEntry {
                 resolved: Some((at, secret.map(|s| Arc::new(RouteKey::new(s.as_bytes()))))),
+                scrub: None,
                 refreshing: false,
                 done: tokio::sync::watch::channel(0).0,
             },
         );
+    }
+
+    /// The usable key of `alias` if one is cached, without waiting; else
+    /// `None`, and a refresh starts in the background. For the previous
+    /// secret of a rotation, so a bad signature cannot make a request wait.
+    pub(super) fn key_cached(self: &Arc<Self>, alias: &str, route: &str) -> Option<Arc<RouteKey>> {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(alias.to_string()).or_insert_with(|| SecretEntry {
+            resolved: None,
+            scrub: None,
+            refreshing: false,
+            done: tokio::sync::watch::channel(0).0,
+        });
+        match &entry.resolved {
+            Some((at, Some(d))) if at.elapsed() < SECRET_TTL + SECRET_GRACE => {
+                let d = d.clone();
+                if at.elapsed() >= SECRET_TTL {
+                    self.refresh(entry, alias, route);
+                }
+                Some(d)
+            }
+            Some((at, None)) if at.elapsed() < SECRET_RETRY => None,
+            _ => {
+                self.refresh(entry, alias, route);
+                None
+            }
+        }
     }
 
     /// Start a detached resolution of `alias` unless one is running.
@@ -584,12 +620,11 @@ impl SecretCache {
         tokio::spawn(async move {
             let owned = alias.clone();
             let resolved = tokio::task::spawn_blocking(move || resolve_secret(&owned)).await;
+            let mut scrub = None;
             let d = match resolved {
                 Ok(Ok(secret)) => {
                     let secret = zeroize::Zeroizing::new(secret);
-                    if let Some(g) = &cache.scrub {
-                        noetl_executor::local_credentials::register_credential_value_for(g, &secret);
-                    }
+                    scrub = scrub_guard(&secret, &route);
                     Some(Arc::new(RouteKey::new(secret.as_bytes())))
                 }
                 Ok(Err(e)) => {
@@ -602,11 +637,30 @@ impl SecretCache {
             let mut map = cache.map.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = map.get_mut(&alias) {
                 entry.resolved = Some((Instant::now(), d));
+                // The old secret's registration goes with its guard.
+                entry.scrub = scrub;
                 entry.refreshing = false;
                 entry.done.send_modify(|n| *n = n.wrapping_add(1));
             }
         });
     }
+}
+
+/// Register `secret` with the scrubber under a pinned guard of its own. A
+/// registration the scrubber cannot hold (it is full) would poison every
+/// scrub while the guard lives, so then the guard is dropped at once (which
+/// heals it) and the secret is left unregistered, with a warning.
+fn scrub_guard(secret: &str, route: &str) -> Option<noetl_executor::secret_scrubber::RunGuard> {
+    use noetl_executor::secret_scrubber as scrubber;
+    let poisoned_before = scrubber::is_poisoned();
+    let guard = scrubber::begin_pinned();
+    noetl_executor::local_credentials::register_credential_value_for(&guard, secret);
+    if !poisoned_before && scrubber::is_poisoned() {
+        drop(guard);
+        tracing::warn!(route = ?route, "webhook credential not registered with the secret scrubber (it is full)");
+        return None;
+    }
+    Some(guard)
 }
 
 /// Constant-time bearer check against a secret's digest: the presented token
@@ -757,6 +811,12 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
+/// `401` for a signature failure: no `WWW-Authenticate` (there is no
+/// standard scheme for it, and naming one would only mislead).
+fn bad_signature() -> Response {
+    (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response()
+}
+
 /// Which webhook routes this server may serve.
 #[derive(Debug, Clone, Copy)]
 pub struct Exposure {
@@ -829,7 +889,7 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
                 Ok(s) => s,
                 Err(reason) => {
                     tracing::debug!(route = ?route, reason, "webhook auth failed");
-                    return unauthorized();
+                    return bad_signature();
                 }
             };
             // The previous secret is consulted only when the current one does
@@ -837,14 +897,14 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
             let mut ok = signed.verify(&current, &body);
             if !ok {
                 if let Some(prev) = &h.previous_credential {
-                    if let Some(prev) = state.hook_secrets.key(prev, route).await {
+                    if let Some(prev) = state.hook_secrets.key_cached(prev, route) {
                         ok = signed.verify(&prev, &body);
                     }
                 }
             }
             if !ok {
                 tracing::debug!(route = ?route, reason = "mismatch", "webhook auth failed");
-                return unauthorized();
+                return bad_signature();
             }
         }
         WebhookAuth::None => {}

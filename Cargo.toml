@@ -164,7 +164,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # `noetl serve` HMAC webhook auth (src/serve/webhook.rs).
 hmac = "0.12"
 sha2 = "0.10"
-# Wipes resolved route secrets after use (src/serve/webhook.rs).
+# Wipes the resolved route-secret string after use (src/serve/webhook.rs).
 zeroize = "1"
 # `noetl instance` identity (src/instance/identity.rs, noetl/ai-meta#544 item 9):
 # ML-DSA-87 (FIPS 204), RustCrypto's pure-Rust implementation. The same pin as
