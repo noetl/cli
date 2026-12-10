@@ -306,6 +306,8 @@ pub struct GoogleKeys {
     state: std::sync::Mutex<KeySet>,
     /// Held while a fetch runs (single-flight).
     fetching: tokio::sync::Mutex<()>,
+    /// A `kid` miss refetches at most this often ([`MIN_REFETCH`]).
+    min_refetch: Duration,
 }
 
 #[derive(Default)]
@@ -350,7 +352,15 @@ impl GoogleKeys {
                 .unwrap_or_default(),
             state: std::sync::Mutex::default(),
             fetching: tokio::sync::Mutex::new(()),
+            min_refetch: MIN_REFETCH,
         }
+    }
+
+    /// With another refetch interval (tests).
+    #[cfg(test)]
+    pub fn with_min_refetch(mut self, d: Duration) -> Self {
+        self.min_refetch = d;
+        self
     }
 
     pub fn url(&self) -> &str {
@@ -380,9 +390,9 @@ impl GoogleKeys {
             match s.keys.get(kid) {
                 Some(k) if s.fresh(now) => return Ok(k.clone()),
                 // Stale: refetch, unless an attempt just failed.
-                Some(_) => !s.fetched_within(now, MIN_REFETCH),
-                // A miss: refetch at most every MIN_REFETCH.
-                None => !s.fetched_within(now, MIN_REFETCH),
+                Some(_) => !s.fetched_within(now, self.min_refetch),
+                // A miss: refetch at most every `min_refetch`.
+                None => !s.fetched_within(now, self.min_refetch),
             }
         };
         if refetch {

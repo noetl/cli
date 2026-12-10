@@ -181,7 +181,7 @@ async fn the_header_is_checked_before_any_key_is_fetched() {
 }
 
 #[tokio::test]
-async fn a_kid_miss_refetches_the_keys_at_most_every_30_seconds() {
+async fn a_kid_miss_refetches_the_keys_at_most_every_min_refetch() {
     let (a, b) = keys();
     let server = MockServer::start().await;
     // First the set holds key A only, then A and B (Google rotated).
@@ -196,11 +196,15 @@ async fn a_kid_miss_refetches_the_keys_at_most_every_30_seconds() {
         .respond_with(ResponseTemplate::new(200).set_body_json(jwks(&[a, b])))
         .mount(&server)
         .await;
-    let gk = GoogleKeys::new(Some(&format!("{}/certs", server.uri())));
+    let gk = GoogleKeys::new(Some(&format!("{}/certs", server.uri()))).with_min_refetch(Duration::from_millis(300));
     assert_eq!(gk.warm().await, Ok(1));
     assert!(gk.key("key-a").await.is_ok(), "fresh: no fetch");
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
-    // A kid the cached set lacks refetches once, and finds the new key.
+    // Right after a fetch, a miss does not refetch.
+    assert_eq!(gk.key("key-b").await.unwrap_err(), KeyError::Unknown);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    // Later, a kid the cached set lacks refetches once, and finds the new key.
+    tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(gk.key("key-b").await.is_ok());
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
     // Made-up kids right after do not refetch.

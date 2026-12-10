@@ -1825,7 +1825,7 @@ fn webhook_declarations_are_checked_when_loaded() {
         ("{input_schema: {type: object}}", "auth` is required"),
         (
             "{auth: {kind: basic, credential: a}, input_schema: {}}",
-            "must be bearer, hmac or none",
+            "must be bearer, hmac, google_oidc or none",
         ),
         (
             "{auth: {kind: bearer, credential: a, tolerance_secs: 5}, input_schema: {}}",
