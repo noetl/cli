@@ -403,9 +403,13 @@ or run.
   payloads to a `text` column.
 - The result is the tool's own shape, the worker's:
   `{"columns": [...], "rows": [{...}], "row_count": N}` when the statement
-  starts with `SELECT` or `WITH` (rows are arrays with `as_objects: false`),
-  otherwise `{"affected_rows": N}`. Read it as `{{ step.rows }}`,
-  `{{ step.row_count }}` or `{{ step.affected_rows }}`.
+  returns rows (rows are arrays with `as_objects: false`), otherwise
+  `{"affected_rows": N}`. The server decides, not the SQL prefix:
+  `INSERT/UPDATE/DELETE ... RETURNING`, `VALUES` and `SHOW` return rows
+  too. Row results of statements other than SELECT/WITH also carry
+  `affected_rows`, equal to `row_count` (for RETURNING, the rows written).
+  Since noetl 9.10.1 (noetl-tools 6.2.2). Read it as
+  `{{ step.rows }}`, `{{ step.row_count }}` or `{{ step.affected_rows }}`.
 - A `command:` with several `;`-separated statements and no `params` runs
   them in order. The leading statements go to the server as one batch (one
   implicit transaction: all or nothing); the last runs separately and commits

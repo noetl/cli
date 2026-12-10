@@ -14,7 +14,10 @@
 #   CREATE TABLE order_state (order_id text PRIMARY KEY, status text NOT NULL,
 #                             updated_at timestamptz NOT NULL DEFAULT now());
 # Values are bound as query parameters, never spliced into the SQL text. The
-# upsert makes a replayed delivery harmless (same row, same answer).
+# upsert makes an immediate retry harmless (same row, same answer); it does not
+# order events, so a stale replay (`paid` after `shipped`) wins. Add an event
+# sequence column and a guarded update if deliveries can arrive out of order.
+# Needs noetl-tools >= 6.2.2 (noetl >= 9.10.1) for INSERT ... RETURNING rows.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
@@ -44,14 +47,9 @@ workflow:
     tool:
       kind: postgres
       auth: orders_db
-      # A WITH ... SELECT so the step returns the row (a bare INSERT ...
-      # RETURNING answers with the affected row count only).
       query: |
-        WITH upserted AS (
-          INSERT INTO order_state (order_id, status, updated_at)
-          VALUES ($1::text, $2::text, now())
-          ON CONFLICT (order_id) DO UPDATE SET status = EXCLUDED.status, updated_at = now()
-          RETURNING order_id, status
-        )
-        SELECT order_id, status FROM upserted
+        INSERT INTO order_state (order_id, status, updated_at)
+        VALUES ($1::text, $2::text, now())
+        ON CONFLICT (order_id) DO UPDATE SET status = EXCLUDED.status, updated_at = now()
+        RETURNING order_id, status
       params: ["{{ workload.order_id }}", "{{ workload.status }}"]

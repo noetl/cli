@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.10.1](https://github.com/noetl/cli/compare/v9.10.0...v9.10.1) (2026-12-10)
+
+### Bug Fixes
+
+* noetl-tools 6.2.2, plain INSERT ... RETURNING in the webhook example ([#156](https://github.com/noetl/cli/issues/156)) ([25a8296](https://github.com/noetl/cli/commit/25a8296063a9d3d2074a0297c26d3e9cc9687728))
+
 ## [9.10.0](https://github.com/noetl/cli/compare/v9.9.0...v9.10.0) (2026-12-10)
 
 ### Features
