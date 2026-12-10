@@ -19,10 +19,13 @@ pub const MAX_ROUTE_CONCURRENCY: usize = 1024;
 /// are forgotten first (then all of them).
 pub const MAX_TRACKED_CALLERS: usize = 10_000;
 /// Highest `--trust-proxy`.
-pub const MAX_TRUSTED_PROXIES: usize = 10;
+pub const MAX_TRUSTED_PROXIES: u64 = 10;
+/// Route limit states kept (one per route and `rate_limit` seen); past it,
+/// the ones with no run going are dropped.
+const MAX_ROUTE_STATES: usize = 4096;
 
 /// `expose.webhook.rate_limit`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct RateLimit {
     /// Route-wide requests per minute (checked after auth).
     pub per_minute: Option<u64>,
@@ -74,19 +77,19 @@ impl Bucket {
 }
 
 struct RouteLimits {
-    cfg: RateLimit,
     bucket: Bucket,
     callers: HashMap<Option<IpAddr>, Bucket>,
     slots: Option<Arc<Semaphore>>,
+    slots_max: usize,
 }
 
 impl RouteLimits {
     fn new(cfg: &RateLimit, now_ms: u64) -> Self {
         RouteLimits {
-            cfg: cfg.clone(),
             bucket: Bucket::full(cfg.burst, now_ms),
             callers: HashMap::new(),
             slots: cfg.max_concurrent.map(|n| Arc::new(Semaphore::new(n))),
+            slots_max: cfg.max_concurrent.unwrap_or(0),
         }
     }
 }
@@ -100,11 +103,13 @@ pub enum Limited {
     Busy,
 }
 
-/// The limit state of every route, keyed by route. A route whose
-/// `rate_limit` changed (a rescan) starts over with full buckets.
+/// The limit state of every route, keyed by route and `rate_limit`: a
+/// route whose `rate_limit` changed (a rescan) starts over with full
+/// buckets and an empty `max_concurrent`, while requests still holding the
+/// older catalog keep using the older state (no flapping between the two).
 pub struct Limits {
     epoch: Instant,
-    routes: Mutex<HashMap<String, RouteLimits>>,
+    routes: Mutex<HashMap<(String, RateLimit), RouteLimits>>,
 }
 
 impl Default for Limits {
@@ -123,12 +128,11 @@ impl Limits {
 
     fn with<T>(&self, route: &str, cfg: &RateLimit, now_ms: u64, f: impl FnOnce(&mut RouteLimits) -> T) -> T {
         let mut routes = self.routes.lock().unwrap();
-        let r = routes
-            .entry(route.to_string())
-            .or_insert_with(|| RouteLimits::new(cfg, now_ms));
-        if r.cfg != *cfg {
-            *r = RouteLimits::new(cfg, now_ms);
+        let key = (route.to_string(), cfg.clone());
+        if !routes.contains_key(&key) && routes.len() >= MAX_ROUTE_STATES {
+            routes.retain(|_, r| r.slots.as_ref().is_some_and(|s| s.available_permits() < r.slots_max));
         }
+        let r = routes.entry(key).or_insert_with(|| RouteLimits::new(cfg, now_ms));
         f(r)
     }
 
@@ -189,16 +193,18 @@ pub fn caller_ip(peer: Option<IpAddr>, headers: &HeaderMap, trusted_proxies: usi
     let ip = if trusted_proxies == 0 {
         peer
     } else {
-        let hops: Vec<&str> = headers
+        // Read from the right: entries a client wrote itself are further left.
+        let values: Vec<&str> = headers
             .get_all("x-forwarded-for")
             .iter()
             .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .map(str::trim)
             .collect();
-        hops.len()
-            .checked_sub(trusted_proxies)
-            .and_then(|i| parse_hop(hops[i]))
+        values
+            .iter()
+            .rev()
+            .flat_map(|v| v.rsplit(','))
+            .nth(trusted_proxies - 1)
+            .and_then(|h| parse_hop(h.trim()))
             .or(peer)
     };
     ip.map(|ip| match ip {

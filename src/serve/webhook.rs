@@ -129,7 +129,8 @@
 //!         max_concurrent: 2           # runs of this route at once
 //! ```
 //!
-//! Each is optional (at least one is set). A request over a token bucket
+//! At least one of `per_caller_per_minute`, `per_minute` and
+//! `max_concurrent` is set; a burst defaults to its per-minute rate. A request over a token bucket
 //! gets `429 {"error": "rate_limited"}` with `Retry-After` (seconds until a
 //! token is back); over `max_concurrent`, `429 {"error": "route_busy"}`
 //! with `Retry-After: 1` (all of `--max-concurrent` busy stays `503`). The
@@ -139,9 +140,16 @@
 //! is the TCP peer, or with `--trust-proxy N` the `N`th `X-Forwarded-For`
 //! entry from the right (Cloud Run: `--trust-proxy 1`); IPv6 counts per
 //! `/64`. Buckets are in memory and per instance, start full, and start
-//! over when a rescan finds the route's `rate_limit` changed. Every request
-//! counts, idempotent repeats too. Restarted (resumed) tasks do not take a
-//! `max_concurrent` slot. A body must arrive within 10 s (`408`).
+//! over when a rescan finds the route's `rate_limit` changed (runs started
+//! under the old one do not count against the new `max_concurrent`).
+//! Every request counts against the buckets, idempotent repeats too; a
+//! repeat is answered before the `max_concurrent` slot. Restarted
+//! (resumed) tasks do not take a `max_concurrent` slot. Per route, at most
+//! 10 000 callers are tracked: past it, callers whose bucket is full again
+//! are forgotten, then all of them (the route bucket still holds). Behind a
+//! proxy without `--trust-proxy` every caller shares the proxy's bucket,
+//! which anonymous traffic can drain. A body must arrive within 10 s
+//! (`408`), at least ~100 KB/s for a 1 MiB body.
 //!
 //! # Idempotency keys
 //!
@@ -154,7 +162,8 @@
 //!
 //! A request without the header runs as usual. With it (1..=200 visible
 //! ASCII characters, else `400`), the key is claimed once the body passed
-//! its checks and a run slot is free; the first delivery runs, and a repeat
+//! its checks (before a run slot is taken: a first delivery that then
+//! finds no slot releases it); the first delivery runs, and a repeat
 //! of the same key within `ttl_secs`:
 //!
 //! - with another body (SHA-256 of the raw bytes): `422`;
@@ -173,9 +182,8 @@
 //! a sync route's `timeout`); a run that outlives its `504` past `ttl_secs`
 //! can be started again by a retry. On a route that records tasks, a
 //! finished key is kept for `min(ttl_secs, retention_secs)`, so a replay
-//! never names a task that is gone. A malformed key is refused before a run
-//! slot is taken; a repeat needs a free slot like any request (`503`
-//! otherwise) before it is answered. Keep `ttl_secs` well above the
+//! never names a task that is gone. A repeat is answered without a run slot.
+//! Keep `ttl_secs` well above the
 //! timeout: with them equal, a retry right after the `504` can start a
 //! second run. Of the key and the body only digests are stored (the answer
 //! too when `persist` keeps results, scrubbed like the task row), in the memory store (at most
@@ -1292,18 +1300,20 @@ async fn handle(
             "shutting down; retry on another instance",
         );
     }
+    let request_id = super::new_id();
+    // A repeated idempotency key is answered here, before any run slot: a
+    // retry while the first delivery runs gets `409 in_progress`. A key
+    // claimed by a request that then finds no slot is released (dropped).
+    let delivery = match claim(state, route, hook, key, body_sha256.as_deref(), &request_id) {
+        Ok(d) => d,
+        Err(answer) => return answer,
+    };
     let route_slot = match rate.map(|rl| state.limits.route_slot(route, rl)).transpose() {
         Ok(s) => s.flatten(),
         Err(l) => return limited(route, l),
     };
     let Ok(permit) = state.slots.clone().try_acquire_owned() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "all run slots are busy; retry later");
-    };
-    let request_id = super::new_id();
-    // A repeated idempotency key is answered here; the slot is not used.
-    let delivery = match claim(state, route, hook, key, body_sha256.as_deref(), &request_id) {
-        Ok(d) => d,
-        Err(answer) => return answer,
     };
     if hook.records_tasks() {
         return start_task(

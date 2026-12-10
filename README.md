@@ -991,12 +991,15 @@ metadata:
   least a sync route's `timeout` (a run that outlives its `504` past
   `ttl_secs` can be started again by a retry). On routes that record tasks
   a finished key is kept for `min(ttl_secs, retention_secs)`. A malformed key
-  gets `400`; a repeat needs a free run slot (`503` otherwise). Keep
-  `ttl_secs` well above `timeout`. Of the key and body only digests are
-  stored (plus the scrubbed answer when `persist` keeps results) (in memory, or in `--task-db` across restarts), and
-  per instance: keep playbooks idempotent too.
+  gets `400`; a repeat is answered without a run slot. Keep `ttl_secs` well
+  above `timeout`. Of the key and body only digests are stored, plus the
+  scrubbed answer when `persist` keeps results; in memory, or in
+  `--task-db` across restarts, and per instance: keep playbooks idempotent
+  too.
 - **Rate and concurrency limits**: `rate_limit: {per_caller_per_minute: 60,
-  per_minute: 600, burst: 50, max_concurrent: 2}` (each optional). Over a
+  per_caller_burst: 10, per_minute: 600, burst: 50, max_concurrent: 2}`
+  (at least one of the rates or `max_concurrent`; a burst defaults to its
+  per-minute rate). Over a
   bucket: `429 {"error": "rate_limited"}` with `Retry-After`; over the
   route's `max_concurrent`: `429 {"error": "route_busy"}` (all of
   `--max-concurrent` busy stays `503`). The per-caller bucket is checked
@@ -1004,7 +1007,7 @@ metadata:
   The caller is the TCP peer, or behind proxies `--trust-proxy N` (Cloud
   Run: 1) the `N`th `X-Forwarded-For` entry from the right; IPv6 per `/64`.
   Buckets are in memory, per instance. A body must arrive within 10 s
-  (`408`).
+  (`408`; about 100 KB/s for a 1 MiB body).
 - **In a container**: `noetl serve --webhooks --no-mcp --no-agents --strict
   --no-rescan --playbooks /app/playbooks` with `PORT` set listens on
   `0.0.0.0:$PORT` and needs no `--token-file` (only the webhook routes are

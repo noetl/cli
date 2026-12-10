@@ -365,12 +365,12 @@ enum Commands {
         #[arg(long)]
         allow_unauthenticated_webhooks: bool,
 
-        /// Proxies in front of this server (a load balancer; Cloud Run: 1).
-        /// Webhook per-caller rate limits then use the client address the
-        /// nearest one recorded in X-Forwarded-For (the Nth entry from the
-        /// right) instead of the TCP peer. Only set it behind such proxies:
-        /// otherwise callers choose their own address [0..=10]
-        #[arg(long, value_name = "N", default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=10))]
+        /// Proxies in front of this server that append to X-Forwarded-For
+        /// (Cloud Run's front end: 1). Webhook per-caller rate limits then key
+        /// on the Nth X-Forwarded-For entry from the right (the client as the
+        /// outermost proxy saw it) instead of the TCP peer. Set it only behind
+        /// such proxies, or callers choose their own address [0..=10]
+        #[arg(long, value_name = "N", default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=serve::limits::MAX_TRUSTED_PROXIES))]
         trust_proxy: u64,
 
         /// Do not serve: check what would be served with these flags (flag

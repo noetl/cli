@@ -3531,6 +3531,41 @@ async fn limited_webhook_requests_get_429_with_retry_after() {
 }
 
 #[tokio::test]
+async fn a_body_over_the_global_limit_is_413_and_a_busy_route_still_answers_repeats() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
+    let d = limit_dir();
+    std::fs::write(
+        d.path().join("l_idem.yaml"),
+        hook_playbook(
+            "l_idem",
+            "l/idem",
+            "      rate_limit: { max_concurrent: 1 }\n      idempotency: { header: x-event-id }",
+            "sleep 2",
+        ),
+    )
+    .unwrap();
+    let base = start_state(AppState::new(hook_cfg(d.path()))).await;
+    let big = format!(r#"{{"x": "{}"}}"#, "a".repeat(super::MAX_BODY_BYTES));
+    let (status, _) = post_hook(&base, "l/caller", Some(HOOK_SECRET), "application/json", &big).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    // A retry of a running key gets 409 in_progress, not 429 route_busy.
+    let first = {
+        let base = base.clone();
+        tokio::spawn(async move { post_keyed(&base, "l/idem", Some("evt-1"), "{}").await })
+    };
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let (status, _, v) = post_keyed(&base, "l/idem", Some("evt-1"), "{}").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"], "in_progress");
+    // Another key finds the route busy, and its key is released.
+    let (status, _, v) = post_keyed(&base, "l/idem", Some("evt-2"), "{}").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert_eq!(first.await.unwrap().0, StatusCode::OK);
+    let (status, replayed, _) = post_keyed(&base, "l/idem", Some("evt-2"), "{}").await;
+    assert_eq!((status, replayed), (StatusCode::OK, None), "evt-2 runs now");
+}
+
+#[tokio::test]
 async fn all_global_slots_busy_stays_503_not_429() {
     let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
     let d = limit_dir();
