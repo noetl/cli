@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.10.0](https://github.com/noetl/cli/compare/v9.9.0...v9.10.0) (2026-12-10)
+
+### Features
+
+* serve image target, serve --check and a Cloud Run guide ([#155](https://github.com/noetl/cli/issues/155)) ([8fbcda7](https://github.com/noetl/cli/commit/8fbcda74d65a6c10e75bf78a481649d0e53237e1))
+
 ## [9.9.0](https://github.com/noetl/cli/compare/v9.8.0...v9.9.0) (2026-12-10)
 
 ### Features
