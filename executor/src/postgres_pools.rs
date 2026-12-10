@@ -17,8 +17,11 @@
 //! At most `NOETL_PG_POOL_MAX` pools (default [`DEFAULT_MAX_POOLS`]; least
 //! recently used evicted first), each dropped once unused for
 //! `NOETL_PG_POOL_IDLE_SECS` seconds (default [`DEFAULT_IDLE_SECS`]; `0` = no
-//! idle expiry).  Both are read once, when the first postgres step runs; an
-//! invalid value falls back to the default with a warning on stderr.
+//! idle expiry; at most [`MAX_IDLE_SECS`], one year, larger values are capped
+//! with a warning).  Both are read once per process, at the start of the
+//! first run (for `noetl serve` / `noetl subscribe`, when the command
+//! starts); later changes to the environment have no effect.  An invalid
+//! value falls back to the default with a warning on stderr.
 //!
 //! Idle expiry is lazy, not a timer: noetl-tools drops expired pools whenever
 //! the cache is next used (a lookup by the next postgres step in this
@@ -54,8 +57,14 @@
 //! period starts; a guard begun on a different runtime while guards are
 //! active first drops every pool (dropped, not closed: a step still holding
 //! a connection keeps it until it returns it) and records the new runtime.
-//! Embedders should still not overlap runs on different runtimes: each
-//! switch empties the cache, so the overlapping runs keep reopening pools.
+//!
+//! Overlapping runs on different tokio runtimes in one process are
+//! **unsupported** for embedders.  The switch above only keeps a pool from
+//! being used across runtimes; it does not make overlapping runs work well:
+//! each switch empties the cache (so the runs keep reopening pools), and a
+//! step of the earlier runtime may still be holding a connection whose pool
+//! was dropped under it.  Run one runtime's runs at a time (the `noetl`
+//! commands always do).
 
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -66,6 +75,8 @@ use noetl_tools::tools::PostgresTool;
 pub const DEFAULT_MAX_POOLS: usize = 16;
 /// Default `NOETL_PG_POOL_IDLE_SECS`.
 pub const DEFAULT_IDLE_SECS: u64 = 300;
+/// Largest `NOETL_PG_POOL_IDLE_SECS` (one year); larger values are capped.
+pub const MAX_IDLE_SECS: u64 = 31_536_000;
 
 /// A pool cache plus the count of runs using it.
 pub struct PgPools {
@@ -173,7 +184,8 @@ impl Drop for RunGuard<'_> {
 /// read through `env`, plus a warning for each value that was invalid and
 /// replaced by its default.  `NOETL_PG_POOL_MAX` must be a whole number >= 1;
 /// `NOETL_PG_POOL_IDLE_SECS` a whole number of seconds, `0` meaning no idle
-/// expiry.  Blank counts as unset.
+/// expiry, capped at [`MAX_IDLE_SECS`] (with a warning).  Blank counts as
+/// unset.
 pub fn settings_from(env: &dyn Fn(&str) -> Option<String>) -> (usize, Option<Duration>, Vec<String>) {
     let mut warnings = Vec::new();
     let get = |k: &str| env(k).filter(|v| !v.trim().is_empty());
@@ -192,6 +204,13 @@ pub fn settings_from(env: &dyn Fn(&str) -> Option<String>) -> (usize, Option<Dur
     let idle = match get("NOETL_PG_POOL_IDLE_SECS") {
         None => DEFAULT_IDLE_SECS,
         Some(v) => match v.trim().parse::<u64>() {
+            Ok(n) if n > MAX_IDLE_SECS => {
+                warnings.push(format!(
+                    "NOETL_PG_POOL_IDLE_SECS must be at most {MAX_IDLE_SECS} seconds (1 year); using \
+                     {MAX_IDLE_SECS}"
+                ));
+                MAX_IDLE_SECS
+            }
             Ok(n) => n,
             Err(_) => {
                 warnings.push(format!(
@@ -308,6 +327,21 @@ mod tests {
         }
         let blank = |_: &str| Some("  ".to_string());
         assert_eq!(settings_from(&blank).2.len(), 0);
+
+        // The idle TTL is capped at one year.
+        let at_cap = MAX_IDLE_SECS.to_string();
+        let (_, ttl, w) = settings_from(&|k| (k == "NOETL_PG_POOL_IDLE_SECS").then(|| at_cap.clone()));
+        assert_eq!(ttl, Some(Duration::from_secs(MAX_IDLE_SECS)));
+        assert!(w.is_empty(), "{w:?}");
+        for v in [(MAX_IDLE_SECS + 1).to_string(), u64::MAX.to_string()] {
+            let (max, ttl, w) = settings_from(&|k| (k == "NOETL_PG_POOL_IDLE_SECS").then(|| v.clone()));
+            assert_eq!(
+                (max, ttl),
+                (DEFAULT_MAX_POOLS, Some(Duration::from_secs(MAX_IDLE_SECS)))
+            );
+            assert_eq!(w.len(), 1, "{v}");
+            assert!(w[0].starts_with("NOETL_PG_POOL_IDLE_SECS"), "{w:?}");
+        }
     }
 
     #[test]
@@ -323,6 +357,13 @@ mod tests {
         assert_eq!(pools.pool_count(), 0);
     }
 
+    /// The runtime bookkeeping only.  That the switch also drops the cached
+    /// pools is checked in `tools_bridge`
+    /// (`a_guard_from_another_runtime_drops_the_cached_pools`), whose test
+    /// helpers can put a pool in the cache without a server.  The background
+    /// sweeper has no unit test: noetl-tools drops expired pools inside
+    /// `pool_count` itself, so a test could not tell a sweep from the lazy
+    /// expiry of its own check.
     #[test]
     fn a_guard_from_another_runtime_starts_a_new_period() {
         let pools = PgPools::new(4, None);

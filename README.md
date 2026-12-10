@@ -270,6 +270,12 @@ CLI resolves only the connection:
    counts as unset). The `PG*` variables are not
    read at all in cases 1 and 2.
 
+   Unlike libpq, this includes the TLS variables: `PGSSLMODE`,
+   `PGSSLROOTCERT`, `PGSSLCERT` and `PGSSLKEY` do **not** apply to a step
+   that uses a credential alias or `connection_string:`. Put the TLS keys in
+   the credential (JSON fields or the DSN) or in the connection string
+   instead.
+
 In cases 2 and 3, `host`, `port`, `user`, `password` and `database` set on the
 step override the credential or the environment, as on the worker: by key
 presence, so a set-but-empty value counts (`password: ""` drops the
@@ -300,7 +306,8 @@ must render to `true` / `True` / `false` / `False`.
 TLS follows libpq's `sslmode` (noetl-tools' rustls connector, the same code
 the worker runs). Give it in a DSN (`?sslmode=...&sslrootcert=...` or
 `sslmode=... sslrootcert=...`), as JSON credential fields, or in `PGSSLMODE` /
-`PGSSLROOTCERT` / `PGSSLCERT` / `PGSSLKEY`:
+`PGSSLROOTCERT` / `PGSSLCERT` / `PGSSLKEY` (only for a step with neither a
+credential alias nor `connection_string:`, see above):
 
 | `sslmode`     | connection                    | server certificate                         |
 |---------------|-------------------------------|--------------------------------------------|
@@ -351,15 +358,17 @@ never share a pool; nothing is keyed or logged by the raw DSN). `noetl run`
 drops its pools when the run ends (also on an error): idle connections
 close, checked-out ones close when returned. `noetl serve` and
 `noetl subscribe` keep them from run to run while they are up. The cache is
-bounded by two environment variables, read once when the first postgres
-step runs:
+bounded by two environment variables, read once per process at the start of
+the first run (for `noetl serve` / `noetl subscribe`, when the command
+starts); changing them later has no effect:
 
 | variable                  | default | meaning                                                     |
 |---------------------------|---------|-------------------------------------------------------------|
 | `NOETL_PG_POOL_MAX`       | `16`    | most pools kept (least recently used dropped first; >= 1)   |
-| `NOETL_PG_POOL_IDLE_SECS` | `300`   | drop a pool unused for this many seconds (`0`: never)       |
+| `NOETL_PG_POOL_IDLE_SECS` | `300`   | drop a pool unused for this many seconds (`0`: never; at most `31536000`, one year) |
 
-An invalid value falls back to the default with a warning on stderr.
+An invalid value falls back to the default with a warning on stderr; an
+idle time above one year is capped at `31536000` with a warning.
 
 Idle expiry is lazy, not a timer: a pool idle past `NOETL_PG_POOL_IDLE_SECS`
 is dropped the next time the cache is used, i.e. by the next postgres step in

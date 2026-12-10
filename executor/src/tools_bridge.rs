@@ -1465,9 +1465,16 @@ fn pg_tls_word(key: &str, value: &str, what: &str) -> Result<String> {
 }
 
 /// `dsn` with the TLS fields of `tls` appended (URL query pairs or quoted
-/// key=value words).  noetl-tools reads a later occurrence of a key over an
-/// earlier one, so these override the DSN's own.  `sslmode` must already be
-/// checked ([`pg_check_tls`]).
+/// key=value words).  `sslmode` must already be checked ([`pg_check_tls`]).
+///
+/// Contract relied on: noetl-tools (>= 6.2, its `split_ssl_params`)
+/// documents and tests that when a TLS key occurs more than once in a
+/// connection string, the later occurrence wins.  Appending is therefore
+/// enough for these fields to override the DSN's own (e.g. a URL with
+/// `sslmode=disable` plus a credential field `sslmode: verify-full` connects
+/// with `verify-full`); the DSN's earlier occurrence is left in place.  The
+/// live test `json_tls_fields_override_the_url_sslmode` in
+/// `tests/postgres_tls_live.rs` checks this end to end.
 fn pg_append_tls(dsn: &str, tls: &PgConnFields, what: &str) -> Result<String> {
     let mut out = dsn.to_string();
     let url = pg_url_rest(dsn).is_some();
@@ -5256,6 +5263,33 @@ params: ["{{ tenant_id }}", "{{ fetch.body }}"]
             run_registered(small.tool(), config, None, &ctx).await.unwrap_err();
         }
         assert_eq!(small.pool_count(), 2);
+    }
+
+    #[test]
+    fn a_guard_from_another_runtime_drops_the_cached_pools() {
+        // As above: nothing listens on port 1, but the pool is cached.
+        let pools = crate::postgres_pools::PgPools::new(8, None);
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let (rt_a, rt_b) = (runtime(), runtime());
+        let outer = rt_a.block_on(async {
+            let run = pools.begin_run();
+            let (config, ctx) = pg_config("postgresql://u:hunter1@127.0.0.1:1/d");
+            run_registered(pools.tool(), config, None, &ctx).await.unwrap_err();
+            run
+        });
+        assert_eq!(pools.pool_count(), 1);
+        // A run begun on another runtime while `outer` is active must not
+        // see pools opened on runtime A.
+        let other = rt_b.block_on(async { pools.begin_run() });
+        assert_eq!(pools.pool_count(), 0);
+        assert_eq!(pools.active_runs(), 2);
+        drop((outer, other));
+        assert_eq!(pools.active_runs(), 0);
     }
 
     #[test]

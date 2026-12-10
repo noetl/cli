@@ -93,7 +93,8 @@ impl Env {
 }
 
 /// Sets a credential variable for one test and removes it (and the temp dir)
-/// on drop, even when an assertion fails.
+/// on drop, even when an assertion fails.  Create it only through
+/// [`with_credential`], which holds the scrubber test lock for its whole life.
 struct Credential {
     var: String,
     dir: std::path::PathBuf,
@@ -114,6 +115,17 @@ impl Drop for Credential {
         std::env::remove_var(&self.var);
         std::fs::remove_dir_all(&self.dir).ok();
     }
+}
+
+/// Run `f` with credential `alias` set to `value`.  The scrubber test lock is
+/// taken before the variable is set and released only after it is removed,
+/// so no other run in this binary sees it (as in the `PGSSL*` test).
+fn with_credential<T>(alias: &str, value: &str, f: impl FnOnce(&Credential) -> T) -> T {
+    let _scrub = noetl_executor::secret_scrubber::test_lock();
+    let cred = Credential::new(alias, value);
+    let out = f(&cred);
+    drop(cred);
+    out
 }
 
 /// Sets process environment variables and restores their previous values
@@ -171,10 +183,9 @@ workflow:
         .run()
 }
 
-/// [`run_probe`] with credential `alias`.
-fn run_ssl_probe(cred: &Credential, alias: &str) -> anyhow::Result<noetl::playbook_runner::RunOutcome> {
-    let _scrub = noetl_executor::secret_scrubber::test_lock();
-    run_probe(&cred.dir, Some(alias))
+/// [`run_probe`] with credential `alias` set to `value` ([`with_credential`]).
+fn run_ssl_probe(alias: &str, value: &str) -> anyhow::Result<noetl::playbook_runner::RunOutcome> {
+    with_credential(alias, value, |cred| run_probe(&cred.dir, Some(alias)))
 }
 
 /// No secret material in `err`.
@@ -200,29 +211,42 @@ fn assert_ssl(outcome: &noetl::playbook_runner::RunOutcome) {
 async fn verify_full_with_the_ca_connects() {
     let e = env_or_skip!();
     // URL credential.
-    let alias = "pg_tls_vf_url";
-    let cred = Credential::new(alias, &e.url(&e.host, &format!("sslmode=verify-full&{}", e.ca_param())));
-    assert_ssl(&run_ssl_probe(&cred, alias).expect("verify-full over a URL credential"));
-    drop(cred);
+    let dsn = e.url(&e.host, &format!("sslmode=verify-full&{}", e.ca_param()));
+    assert_ssl(&run_ssl_probe("pg_tls_vf_url", &dsn).expect("verify-full over a URL credential"));
 
     // JSON credential fields (the server keychain shape).
-    let alias = "pg_tls_vf_json";
     let json = serde_json::json!({"type": "postgres", "data": {
         "db_host": e.host, "db_port": e.port, "db_user": e.user, "db_password": e.password,
         "db_name": e.db, "sslmode": "verify-full", "sslrootcert": e.ca,
     }});
-    let cred = Credential::new(alias, &json.to_string());
-    assert_ssl(&run_ssl_probe(&cred, alias).expect("verify-full over JSON credential fields"));
+    let outcome = run_ssl_probe("pg_tls_vf_json", &json.to_string());
+    assert_ssl(&outcome.expect("verify-full over JSON credential fields"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a TLS postgres: see tests/fixtures/pg-tls/run-live.sh"]
+async fn json_tls_fields_override_the_url_sslmode() {
+    let e = env_or_skip!();
+    // A JSON credential holding a URL that says `sslmode=disable`, with TLS
+    // fields beside it.  The CLI appends the fields after the URL's own and
+    // noetl-tools lets the later occurrence of a TLS key win, so this must
+    // connect with verify-full; with `disable` the TLS-only server would
+    // refuse the session.
+    let json = serde_json::json!({
+        "url": e.url(&e.host, "sslmode=disable"),
+        "sslmode": "verify-full",
+        "sslrootcert": e.ca,
+    });
+    let outcome = run_ssl_probe("pg_tls_json_override", &json.to_string());
+    assert_ssl(&outcome.expect("JSON sslmode/sslrootcert over the URL's sslmode=disable"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a TLS postgres: see tests/fixtures/pg-tls/run-live.sh"]
 async fn verify_full_with_a_wrong_host_fails_readably() {
     let e = env_or_skip!();
-    let alias = "pg_tls_wrong_host";
     let dsn = e.url(&e.wrong_host, &format!("sslmode=verify-full&{}", e.ca_param()));
-    let cred = Credential::new(alias, &dsn);
-    let err = format!("{:#}", run_ssl_probe(&cred, alias).unwrap_err());
+    let err = format!("{:#}", run_ssl_probe("pg_tls_wrong_host", &dsn).unwrap_err());
     assert!(err.to_lowercase().contains("certificate"), "{err}");
     assert!(!err.contains(&dsn), "the DSN leaked into the error: {err}");
     if !e.password.is_empty() {
@@ -240,7 +264,6 @@ async fn require_connects_without_verification() {
     let e = env_or_skip!();
     // key=value credential, against the name the certificate does not cover:
     // `require` encrypts but checks nothing.
-    let alias = "pg_tls_require";
     let quote = |s: &str| format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"));
     let dsn = format!(
         "host={} port={} user={} password={} dbname={} sslmode=require",
@@ -250,15 +273,13 @@ async fn require_connects_without_verification() {
         quote(&e.password),
         quote(&e.db)
     );
-    let cred = Credential::new(alias, &dsn);
-    assert_ssl(&run_ssl_probe(&cred, alias).expect("sslmode=require"));
+    assert_ssl(&run_ssl_probe("pg_tls_require", &dsn).expect("sslmode=require"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a TLS postgres: see tests/fixtures/pg-tls/run-live.sh"]
 async fn no_sslmode_stays_plaintext_and_a_hostssl_server_refuses_it() {
     let e = env_or_skip!();
-    let alias = "pg_tls_plain";
     let dsn = format!(
         "postgresql://{}:{}@{}:{}/{}",
         enc(&e.user),
@@ -267,8 +288,7 @@ async fn no_sslmode_stays_plaintext_and_a_hostssl_server_refuses_it() {
         e.port,
         enc(&e.db)
     );
-    let cred = Credential::new(alias, &dsn);
-    let err = format!("{:#}", run_ssl_probe(&cred, alias).unwrap_err());
+    let err = format!("{:#}", run_ssl_probe("pg_tls_plain", &dsn).unwrap_err());
     // The server's refusal of a plaintext session, not some other failure.
     assert!(err.contains("no pg_hba.conf entry"), "{err}");
     assert!(err.contains("no encryption"), "{err}");
@@ -281,12 +301,8 @@ async fn verify_ca_with_the_ca_connects_under_any_name() {
     let e = env_or_skip!();
     // verify-ca checks the chain only, so the name the certificate does not
     // cover is fine.
-    let alias = "pg_tls_vca";
-    let cred = Credential::new(
-        alias,
-        &e.url(&e.wrong_host, &format!("sslmode=verify-ca&{}", e.ca_param())),
-    );
-    assert_ssl(&run_ssl_probe(&cred, alias).expect("verify-ca with the right CA"));
+    let dsn = e.url(&e.wrong_host, &format!("sslmode=verify-ca&{}", e.ca_param()));
+    assert_ssl(&run_ssl_probe("pg_tls_vca", &dsn).expect("verify-ca with the right CA"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -297,10 +313,8 @@ async fn verify_full_with_another_ca_fails_readably() {
         eprintln!("skipping: NOETL_PG_TLS_TEST_OTHER_CA is not set");
         return;
     };
-    let alias = "pg_tls_other_ca";
     let dsn = e.url(&e.host, &format!("sslmode=verify-full&sslrootcert={}", enc(&other_ca)));
-    let cred = Credential::new(alias, &dsn);
-    let err = format!("{:#}", run_ssl_probe(&cred, alias).unwrap_err());
+    let err = format!("{:#}", run_ssl_probe("pg_tls_other_ca", &dsn).unwrap_err());
     assert!(err.to_lowercase().contains("certificate"), "{err}");
     assert_no_leak(&e, &err, &dsn);
 }
@@ -336,31 +350,30 @@ async fn pgsslmode_and_pgsslrootcert_from_the_environment_connect() {
 async fn consecutive_steps_reuse_one_pooled_connection() {
     let e = env_or_skip!();
     let alias = "pg_tls_reuse";
-    let cred = Credential::new(alias, &e.url(&e.host, &format!("sslmode=verify-full&{}", e.ca_param())));
-    let path = cred.dir.join("reuse.yaml");
     let step = |name: &str, next: &str| {
         format!(
             "  - step: {name}\n    tool:\n      kind: postgres\n      auth: {alias}\n      \
              query: \"SELECT pg_backend_pid() AS pid\"\n{next}"
         )
     };
-    std::fs::write(
-        &path,
-        format!(
-            "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: {{ name: pg_tls_reuse }}\nworkflow:\n{}{}",
-            step("start", "    next: [ { step: second } ]\n"),
-            step("second", "")
-        ),
-    )
-    .unwrap();
-    let outcome = {
-        let _scrub = noetl_executor::secret_scrubber::test_lock();
+    let dsn = e.url(&e.host, &format!("sslmode=verify-full&{}", e.ca_param()));
+    let outcome = with_credential(alias, &dsn, |cred| {
+        let path = cred.dir.join("reuse.yaml");
+        std::fs::write(
+            &path,
+            format!(
+                "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: {{ name: pg_tls_reuse }}\nworkflow:\n{}{}",
+                step("start", "    next: [ { step: second } ]\n"),
+                step("second", "")
+            ),
+        )
+        .unwrap();
         PlaybookRunner::new(path)
             .with_variables(HashMap::new())
             .with_quiet(true)
             .run()
-            .expect("two postgres steps")
-    };
+    })
+    .expect("two postgres steps");
     let pid = |step: &str| -> serde_json::Value {
         serde_json::from_str::<serde_json::Value>(&outcome.step_results[step]).unwrap()["rows"][0]["pid"].clone()
     };
