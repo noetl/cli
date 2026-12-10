@@ -2334,3 +2334,31 @@ fn signature_headers_are_parsed_without_echoing_them() {
     }
     assert!(webhook::signed_request(&h, &headers(&[("x-signature", format!("t={now},v0=x,v1={sig}"))]), now).is_ok());
 }
+
+#[tokio::test]
+async fn the_previous_secret_is_used_at_any_age_until_a_refresh_fails() {
+    let _env = crate::test_env::EnvScope::set(&[
+        ("NOETL_CREDENTIAL_HOOK_TEST_GONE", ""),
+        ("NOETL_CREDENTIALS_DIR", "/nonexistent-noetl-creds"),
+    ]);
+    let cache = std::sync::Arc::new(webhook::SecretCache::default());
+    let Some(at) = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3600)) else {
+        return;
+    };
+    cache.seed("hook_test_gone", at, Some("an-hour-old-route-secret"));
+    assert!(
+        cache.key_cached("hook_test_gone", "r").is_some(),
+        "an hour old, still used"
+    );
+    // The refresh it started fails (the alias no longer resolves): from then
+    // on the old secret is not accepted.
+    let mut gone = false;
+    for _ in 0..100 {
+        if cache.key_cached("hook_test_gone", "r").is_none() {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(gone, "a failed refresh stops accepting the previous secret");
+}

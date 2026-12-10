@@ -664,7 +664,7 @@ fn scrub_guard(secret: &str, route: &str) -> Option<noetl_executor::secret_scrub
     noetl_executor::local_credentials::register_credential_value_for(&guard, secret);
     if guard.is_poisoned() {
         drop(guard);
-        tracing::warn!(route = ?route, "webhook credential not registered with the secret scrubber (it is full)");
+        tracing::warn!(route = ?route, "webhook credential not registered with the secret scrubber (over its capacity)");
         return None;
     }
     Some(guard)
