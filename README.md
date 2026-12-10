@@ -974,7 +974,9 @@ metadata:
   A sync route with `persist` other than `none` records its run too: a `504`
   then carries `task_id` and `status_url`, and the task says `"timed_out":
   true`. A finished task is deleted `retention_secs` after it finished
-  (default 86400, 60..=2592000; `expires_at` is in unix seconds). Request
+  (default 86400, 60..=2592000; `expires_at` is in unix seconds), or earlier
+  when the store's row cap (1024 in memory, 10 000 in `--task-db`, shared
+  with agent tasks) pushes the oldest finished rows out. Request
   bodies are never logged. An older `--task-db` file is migrated in place
   (`PRAGMA user_version` 2); do not open a migrated file with a 9.10 or older
   binary.

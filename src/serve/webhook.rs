@@ -147,7 +147,9 @@
 //! timeout (`"timed_out": true` in the task). A sync route with the default
 //! `persist: none` stores nothing, as before. A finished task is deleted
 //! `retention_secs` after it finished (checked every minute, on every
-//! finish, and on every read). The sender's retry (with an idempotent
+//! finish, and on every read), or earlier when the store's row cap (1024
+//! in memory, 10 000 in `--task-db`, shared with agent tasks) pushes the
+//! oldest finished rows out. The sender's retry (with an idempotent
 //! playbook) covers a task that a restart failed.
 //!
 //! The request body is not logged; log lines carry the route, status, latency and
@@ -1245,8 +1247,9 @@ fn spawn_task(
 /// for a slot; otherwise fail it by name.
 pub(super) fn resume_task(state: &AppState, id: String, input: TaskInput, attempt: i64) {
     let cat = state.catalog();
-    let served = cat
-        .webhook(&input.agent)
+    let served = (state.cfg.webhooks)
+        .then(|| cat.webhook(&input.agent))
+        .flatten()
         .filter(|(_, h)| Exposure::of(&state.cfg).allows(h))
         .filter(|(_, h)| h.mode == HookMode::Async && h.persist == Persist::InputAndResult);
     let current = served.map(|(p, h)| {
