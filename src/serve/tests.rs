@@ -3286,7 +3286,7 @@ fn idempotency_blocks_are_checked_when_loaded() {
         .unwrap()
         .unwrap();
     let i = ok.webhook.unwrap().idempotency.unwrap();
-    assert_eq!((i.header.as_str(), i.ttl_secs, i.replay), ("x-event-id", 86_400, true));
+    assert_eq!((i.header.as_deref(), i.ttl_secs, i.replay), (Some("x-event-id"), 86_400, true));
     for (w, want) in [
         ("idempotency: {}", "header` (an HTTP header name) is required"),
         (
