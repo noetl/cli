@@ -58,8 +58,9 @@ impl<'a, M: MakeWriter<'a>> MakeWriter<'a> for ScrubbingMakeWriter<M> {
 }
 
 /// The subscriber the long-running commands install: `RUST_LOG` filtering
-/// (default `info`) and `make_writer` wrapped in [`ScrubbingMakeWriter`].
-pub fn subscriber<M>(make_writer: M) -> impl tracing::Subscriber + Send + Sync + 'static
+/// (default `info`) and `make_writer` wrapped in [`ScrubbingMakeWriter`];
+/// `ansi` turns colour codes on or off.
+pub fn subscriber<M>(make_writer: M, ansi: bool) -> impl tracing::Subscriber + Send + Sync + 'static
 where
     M: for<'a> MakeWriter<'a> + Send + Sync + 'static,
 {
@@ -69,13 +70,15 @@ where
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .with_writer(ScrubbingMakeWriter::new(make_writer))
+        .with_ansi(ansi)
         .finish()
 }
 
-/// Install [`subscriber`] on stderr as the process-wide default.  A no-op if
-/// the process already installed one.
+/// Install [`subscriber`] on stderr as the process-wide default (colours only
+/// when stderr is a terminal).  A no-op if the process already installed one.
 pub fn init_stderr() {
-    let _ = subscriber(std::io::stderr).try_init();
+    use std::io::IsTerminal;
+    let _ = subscriber(std::io::stderr, std::io::stderr().is_terminal()).try_init();
 }
 
 #[cfg(test)]
@@ -126,7 +129,7 @@ mod tests {
         let _l = noetl_executor::secret_scrubber::test_lock();
         let capture = Capture::default();
         let sink = capture.clone();
-        tracing::subscriber::with_default(subscriber(move || sink.clone()), || {
+        tracing::subscriber::with_default(subscriber(move || sink.clone(), false), || {
             let _g = noetl_executor::secret_scrubber::begin_run();
             noetl_executor::secret_scrubber::register(TOKEN);
             tracing::warn!(error = %format!("upstream said {TOKEN}"), "task failed: {TOKEN}");

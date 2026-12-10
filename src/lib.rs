@@ -361,9 +361,9 @@ enum Commands {
         task_db: Option<PathBuf>,
 
         /// On SIGTERM or Ctrl-C, stop accepting connections and wait at most
-        /// this many seconds for requests and running tasks to finish before
-        /// exiting (0 = do not wait). Keep it under the platform's stop
-        /// timeout (Cloud Run gives 10 s)
+        /// this many seconds for requests and running tasks to finish, then
+        /// exit (up to 0.5 s later when work is abandoned; 0 = do not wait).
+        /// Keep it under the platform's stop timeout (Cloud Run gives 10 s)
         #[arg(long, value_name = "SECS", default_value_t = serve::DEFAULT_SHUTDOWN_GRACE_SECS)]
         shutdown_grace: u64,
 
@@ -2945,8 +2945,13 @@ where
     // Dropping a runtime waits for every `spawn_blocking` task.  A playbook run
     // that `noetl serve` abandoned at the end of its shutdown grace is such a
     // task, and would hold the process past the cap it just enforced: give the
-    // stragglers a moment, then leave.
-    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    // stragglers half a second, then leave.  Every other command keeps the
+    // plain drop (embedders included).
+    if serve::abandoned_work() {
+        runtime.shutdown_timeout(std::time::Duration::from_millis(500));
+    } else {
+        drop(runtime);
+    }
     match result {
         Ok(()) => 0,
         Err(err) => {
@@ -3145,6 +3150,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 task_db,
                 shutdown_grace: std::time::Duration::from_secs(shutdown_grace),
             };
+            // The handlers are installed here, before startup (scan, bind, task-db
+            // resume), so a SIGTERM that early still drains instead of killing.
             serve::serve(cfg, signals::shutdown_signal()).await?;
         }
         Some(Commands::RunLegacy {

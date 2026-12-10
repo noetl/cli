@@ -78,6 +78,10 @@ pub async fn run(args: SubscribeArgs) -> Result<()> {
     crate::scrub_log::init_stderr();
     noetl_executor::secret_scrubber::install_panic_hook();
 
+    // The signal stops the subscription and the served routes together, so the
+    // two drains overlap instead of adding up.  Handlers go in before any setup.
+    let signalled = crate::signals::shutdown_signal();
+
     // 1. Load + parse the subscription spec.
     let spec_path = PathBuf::from(&args.reference);
     let yaml_str = std::fs::read_to_string(&spec_path)
@@ -166,6 +170,7 @@ pub async fn run(args: SubscribeArgs) -> Result<()> {
     // 6. Run with a Ctrl-C / SIGTERM shutdown.  With `--serve`, the MCP /
     // agent listener runs for the daemon's lifetime and stops with it.
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let stop_tx = Arc::new(stop_tx);
     let server = match args.serve.clone() {
         None => None,
         Some(cfg) => {
@@ -177,8 +182,12 @@ pub async fn run(args: SubscribeArgs) -> Result<()> {
     };
     let rt = LocalRuntime::new(parsed, sink, dispatcher, ids, credential, stop);
     let summary = rt
-        .run(async move {
-            crate::signals::shutdown_signal().await;
+        .run({
+            let stop_tx = stop_tx.clone();
+            async move {
+                signalled.await;
+                let _ = stop_tx.send(true);
+            }
         })
         .await;
     let _ = stop_tx.send(true);

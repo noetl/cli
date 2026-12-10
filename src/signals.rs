@@ -1,48 +1,52 @@
 //! Process shutdown signals shared by the long-running commands
 //! (`noetl serve`, `noetl subscribe`).
 
-/// Resolve on Ctrl-C (SIGINT) or SIGTERM (the K8s / Cloud Run termination
-/// shape), so the same drain-on-shutdown contract holds locally and when
-/// containerised.  Where SIGTERM cannot be installed, Ctrl-C alone is used.
-pub async fn shutdown_signal() {
+use std::future::Future;
+
+/// A future that resolves on Ctrl-C (SIGINT) or SIGTERM (the K8s / Cloud Run
+/// termination shape), so the same drain-on-shutdown contract holds locally
+/// and when containerised.
+///
+/// The handlers are installed **when this function is called**, not when the
+/// future is first polled: call it before startup work (binding, resuming a
+/// task store) and a signal that arrives meanwhile is kept for the future
+/// instead of killing the process.  Must be called inside a Tokio runtime.
+/// Where a handler cannot be installed, that signal keeps its default action.
+pub fn shutdown_signal() -> impl Future<Output = ()> + Send + 'static {
     #[cfg(unix)]
-    {
+    let (mut int, mut term) = {
         use tokio::signal::unix::{signal, SignalKind};
-        let mut term = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(_) => {
+        (
+            signal(SignalKind::interrupt()).ok(),
+            signal(SignalKind::terminate()).ok(),
+        )
+    };
+    async move {
+        #[cfg(unix)]
+        {
+            async fn next(s: &mut Option<tokio::signal::unix::Signal>) {
+                match s {
+                    Some(s) => {
+                        s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            }
+            if int.is_none() && term.is_none() {
                 let _ = tokio::signal::ctrl_c().await;
                 return;
             }
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
+            tokio::select! {
+                _ = next(&mut int) => {}
+                _ = next(&mut term) => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }
 
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    /// SIGTERM resolves [`shutdown_signal`] (and, once its handler is
-    /// installed, does not kill the process).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn sigterm_resolves_the_shutdown_signal() {
-        let waiting = tokio::spawn(shutdown_signal());
-        // Let the task install its handler before the signal is raised.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(!waiting.is_finished(), "resolved before any signal");
-        nix::sys::signal::raise(nix::sys::signal::Signal::SIGTERM).expect("raise SIGTERM");
-        tokio::time::timeout(Duration::from_secs(5), waiting)
-            .await
-            .expect("SIGTERM did not resolve shutdown_signal")
-            .unwrap();
-    }
-}
+// SIGTERM handling is tested end to end in `tests/serve_shutdown.rs`, against the
+// real binary: a unit test would raise the signal in the shared test process.

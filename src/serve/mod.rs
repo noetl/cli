@@ -550,6 +550,51 @@ pub struct AppState {
     tasks: Arc<TaskStore>,
     slots: Arc<Semaphore>,
     http: reqwest::Client,
+    /// Background work (a task's run, its store update and callback; owed
+    /// callbacks) that shutdown waits for.
+    inflight: Arc<Inflight>,
+    /// `true` once shutdown was requested: resumed tasks still queued for a
+    /// slot are left `working` in the store instead of starting.
+    draining: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+/// A count of background jobs with an "all done" wait (see [`AppState::inflight`]).
+#[derive(Default)]
+struct Inflight {
+    count: std::sync::atomic::AtomicUsize,
+    idle: tokio::sync::Notify,
+}
+
+struct InflightGuard(Arc<Inflight>);
+
+impl Inflight {
+    fn enter(self: &Arc<Self>) -> InflightGuard {
+        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        InflightGuard(self.clone())
+    }
+
+    fn running(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn wait_idle(&self) {
+        loop {
+            // Created before the check: a wake-up between them is not lost.
+            let woken = self.idle.notified();
+            if self.running() == 0 {
+                return;
+            }
+            woken.await;
+        }
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if self.0.count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
 }
 
 impl AppState {
@@ -574,7 +619,13 @@ impl AppState {
                 .timeout(Duration::from_secs(10))
                 .build()
                 .unwrap_or_default(),
+            inflight: Arc::new(Inflight::default()),
+            draining: Arc::new(tokio::sync::watch::channel(false).0),
         })
+    }
+
+    fn is_draining(&self) -> bool {
+        *self.draining.borrow()
     }
 
     /// Resume what a previous process left behind in the durable store: rerun
@@ -603,16 +654,31 @@ impl AppState {
                     let file = p.file.clone();
                     tokio::spawn(async move {
                         // Wait for a slot: a resumed task is queued, not refused.
-                        let Ok(permit) = st.slots.clone().acquire_owned().await else {
+                        // Once shutdown starts it is not started at all: it stays
+                        // `working` in the store and the next start reruns it.
+                        let mut draining = st.draining.subscribe();
+                        let permit = tokio::select! {
+                            p = st.slots.clone().acquire_owned() => p,
+                            _ = draining.wait_for(|d| *d) => return,
+                        };
+                        let Ok(permit) = permit else {
                             return;
                         };
-                        spawn_run(&st, id, input, file, permit);
+                        // Count the run before looking at the flag: shutdown sets the
+                        // flag, then waits for the count to reach zero.
+                        let guard = st.inflight.enter();
+                        if st.is_draining() {
+                            return;
+                        }
+                        spawn_run(&st, id, input, file, permit, guard);
                     });
                 }
                 Recovered::Redeliver { id, url, token, view } => {
                     redeliveries += 1;
                     let st = self.clone();
+                    let guard = st.inflight.enter();
                     tokio::spawn(async move {
+                        let _guard = guard;
                         if deliver_callback(&st.http, &url, &token, &view).await {
                             let _ = st.tasks.callback_delivered(&id);
                         }
@@ -742,22 +808,27 @@ fn start_task(
         tracing::error!(error = %e, "task store insert failed");
         return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "could not record the task"));
     }
-    spawn_run(state, id.clone(), input, file, permit);
+    let guard = state.inflight.enter();
+    spawn_run(state, id.clone(), input, file, permit, guard);
     Ok(id)
 }
 
-/// Run a recorded task, store its outcome, deliver its callback.
+/// Run a recorded task, store its outcome, deliver its callback.  `guard`
+/// keeps shutdown waiting until all of that is done (the run slot is freed
+/// as soon as the playbook returns, long before a callback is delivered).
 fn spawn_run(
     state: &AppState,
     task_id: String,
     input: TaskInput,
     file: PathBuf,
     permit: tokio::sync::OwnedSemaphorePermit,
+    guard: InflightGuard,
 ) {
     let st = state.clone();
     let span = tracing::info_span!("serve.run", agent = %input.agent, task_id = %task_id);
     tokio::spawn(
         async move {
+            let _guard = guard;
             let new_state = run_scoped(file, input.args.clone(), st.cfg.verbose, input.result_step.as_deref()).await;
             drop(permit);
             if let Err(e) = st.tasks.finish(&task_id, &input.agent, new_state.clone()) {
@@ -1204,20 +1275,22 @@ pub async fn serve(cfg: ServeConfig, shutdown: impl std::future::Future<Output =
 
 /// Serve on `listener` until `shutdown` resolves, then drain for at most
 /// `cfg.shutdown_grace`: the listener closes first (axum's graceful shutdown
-/// lets in-flight requests finish), then every run slot must come back (agent
-/// tasks run detached from their request).  Returns when drained or when the
-/// cap is reached, whichever is first.
+/// lets in-flight requests finish), then every background job must end (agent
+/// tasks run detached from their request: their run, store update and
+/// callback).  Resumed tasks still waiting for a slot are not started.
+/// Returns when drained or when the cap is reached, whichever is first.
 async fn run_until_drained(
     listener: tokio::net::TcpListener,
     state: AppState,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     let grace = state.cfg.shutdown_grace;
-    let slots = state.slots.clone();
-    let total = state.cfg.max_concurrent.max(1);
+    let inflight = state.inflight.clone();
+    let draining = state.draining.clone();
     let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel::<()>();
     let server = axum::serve(listener, router(state)).with_graceful_shutdown(async move {
         shutdown.await;
+        draining.send_replace(true);
         tracing::info!(
             grace_secs = grace.as_secs_f64(),
             "shutdown requested: no new connections; draining in-flight work"
@@ -1234,8 +1307,7 @@ async fn run_until_drained(
     };
     let drain = async {
         std::future::IntoFuture::into_future(server).await.context("serve")?;
-        // Requests are done; agent tasks hold their run slot until they end.
-        let _all = slots.acquire_many_owned(total as u32).await;
+        inflight.wait_idle().await;
         Ok::<(), anyhow::Error>(())
     };
     tokio::select! {
@@ -1246,13 +1318,25 @@ async fn run_until_drained(
             r
         }
         _ = cap => {
+            ABANDONED_WORK.store(true, std::sync::atomic::Ordering::SeqCst);
             tracing::warn!(
                 grace_secs = grace.as_secs_f64(),
+                background_jobs = inflight.running(),
                 "shutdown grace elapsed; stopping with work still in flight"
             );
             Ok(())
         }
     }
+}
+
+/// Set when a drain hit its cap with work still running.  A runtime waits for
+/// its `spawn_blocking` tasks when dropped, which would hold the process past
+/// the cap: [`abandoned_work`] lets the CLI bound that wait.
+static ABANDONED_WORK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `true` once a shutdown drain gave up on work still in flight.
+pub fn abandoned_work() -> bool {
+    ABANDONED_WORK.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Read a bearer token file (trimmed; must not be empty).
