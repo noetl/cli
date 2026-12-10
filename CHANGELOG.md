@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.18.0](https://github.com/noetl/cli/compare/v9.17.0...v9.18.0) (2026-12-10)
+
+### Features
+
+* **run:** noetl run x.noetl runs a compiled bundle from memory ([#169](https://github.com/noetl/cli/issues/169)) ([7c4b80e](https://github.com/noetl/cli/commit/7c4b80e907c812fb03e3e7e7a6dc36cd00d9555d))
+
 ## [9.17.0](https://github.com/noetl/cli/compare/v9.16.0...v9.17.0) (2026-12-10)
 
 ### Features
