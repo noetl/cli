@@ -1,4 +1,4 @@
-//! `examples/webhook/` against the real binary: both playbooks load, and the
+//! `examples/webhook/` against the real binary: every playbook loads, and the
 //! order-status route answers a signed-in request with its result.
 
 #![cfg(unix)]
@@ -31,12 +31,16 @@ fn the_examples_load_as_webhook_routes() {
         .filter_map(|p| p.webhook.as_ref().map(|w| w.route.clone()))
         .collect();
     routes.sort();
-    assert_eq!(routes, ["orders/status", "records/lookup"]);
+    assert_eq!(routes, ["orders/events", "orders/status", "records/lookup"]);
 }
 
 #[test]
 fn the_examples_validate() {
-    for name in ["order_status.yaml", "record_lookup_postgres.yaml"] {
+    for name in [
+        "order_events_hmac.yaml",
+        "order_status.yaml",
+        "record_lookup_postgres.yaml",
+    ] {
         let out = Command::new(env!("CARGO_BIN_EXE_noetl"))
             .args(["dsl", "validate", "--runtime", "local"])
             .arg(examples().join(name))

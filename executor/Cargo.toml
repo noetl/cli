@@ -221,7 +221,7 @@ name = "noetl-executor"
 # replaces _prev/_results injection with explicit set:/input: forward-
 # only data binding.  Bumped from noetl-tools "2.21" → "3" so both the
 # CLI and noetl-worker resolve to the same major version.
-version = "0.22.0"
+version = "0.22.1"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"

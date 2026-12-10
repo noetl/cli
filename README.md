@@ -894,13 +894,46 @@ metadata:
               qty: { type: integer, minimum: 1 }
 ```
 
-- **Auth is per route**: `Authorization: Bearer <secret>`, where the secret is
-  the value of the credential alias (environment, credentials file, or a
-  `gsm://` Secret Manager reference held in either), resolved on every
-  request so a rotated secret needs no restart, and compared in constant
-  time. `--token-file` does not apply to `/hooks/*`. `auth: {kind: none,
-  allow_unauthenticated: true}` is for local testing and is only served on a
-  loopback listener.
+- **Auth is per route**: `Authorization: Bearer <secret>` (`kind: bearer`)
+  or an HMAC-SHA256 signature of the raw body (`kind: hmac`, below). The
+  secret is the value of a credential alias (environment, credentials file,
+  or a `gsm://` Secret Manager reference held in either), compared in
+  constant time, and re-resolved in the background every 60 s, so a rotated
+  secret is picked up within 2 minutes (plus `NOETL_GSM_CACHE_TTL_SECS` for
+  `gsm://`) without a restart. `--token-file` does not apply to `/hooks/*`.
+  `auth: {kind: none, allow_unauthenticated: true}` is for local testing:
+  it also needs `--allow-unauthenticated-webhooks` and a loopback listener.
+- **HMAC signatures** (`kind: hmac`), checked on the raw bytes before the
+  body is parsed:
+
+  ```yaml
+      auth:
+        kind: hmac
+        credential: order_events_hook          # the signing secret
+        previous_credential: order_events_old  # optional; accepted too while rotating
+        signature_header: x-signature          # default; `sha256=<hex>`, `<hex>`, or `t=<unix>,v1=<hex>`
+        timestamp_header: x-timestamp          # optional when the signature carries `t=`
+        tolerance_secs: 300                    # replay window (default 300, at most 3600)
+  ```
+
+  With a timestamp the signed bytes are `<timestamp>.<raw body>` and a
+  timestamp outside `tolerance_secs` is refused. A sender that cannot sign a
+  timestamp needs `require_timestamp: false` (raw-body signature, no replay
+  window). Every failure is the same `401`. The window bounds replays but
+  does not stop them (a captured request is accepted again while its
+  timestamp is fresh; there is no nonce store), so make the playbook
+  idempotent where a repeat matters. To rotate, put the new secret in
+  `credential` and the old one in `previous_credential` (resolved at startup,
+  tried only when the current secret does not match, and re-resolved in the
+  background when used after a minute), switch the
+  sender, then remove `previous_credential`. Sign a test request:
+
+  ```bash
+  body='{"event": "order.paid", "order_id": "AB-12"}'; ts=$(date +%s)
+  sig=$(printf '%s.%s' "$ts" "$body" | openssl dgst -sha256 -hmac "$SECRET" -r | cut -d' ' -f1)
+  curl -s localhost:8765/hooks/orders/events -H 'content-type: application/json' \
+    -H "x-signature: sha256=$sig" -H "x-timestamp: $ts" -d "$body"
+  ```
 - **The body** must be a JSON object (`Content-Type: application/json`) no
   larger than `max_body_bytes`. It is validated against `input_schema`
   (`type`, `properties`, `required`, `additionalProperties`, `items`, `enum`,

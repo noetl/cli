@@ -9,7 +9,7 @@
 //!     webhook:
 //!       path: order-status            # route: POST /hooks/order-status (default: metadata.path)
 //!       auth:
-//!         kind: bearer                # bearer | none
+//!         kind: bearer                # bearer | hmac | none
 //!         credential: order_hook      # alias: NOETL_CREDENTIAL_ORDER_HOOK, the credentials file, or a gsm:// reference in either
 //!       input_schema: { ... }         # required, hand-written, enforced at every depth (see `schema`)
 //!       result_step: respond          # optional; else the playbook's final result
@@ -18,12 +18,62 @@
 //!       expose_errors: false          # true: a failed run's (scrubbed) error goes back to the caller
 //! ```
 //!
+//! `auth.kind: hmac` checks a signature of the raw request bytes instead:
+//!
+//! ```yaml
+//!       auth:
+//!         kind: hmac
+//!         credential: order_hook          # the signing secret (alias, as for bearer)
+//!         previous_credential: order_hook_old  # optional: also accepted while rotating
+//!         signature_header: x-signature   # default x-signature
+//!         timestamp_header: x-timestamp   # optional; or `t=` inside the signature
+//!         tolerance_secs: 300             # replay window, 1..=3600 (default 300)
+//!         require_timestamp: true         # default; false accepts raw-body signatures without a window
+//! ```
+//!
+//! The signature header holds `sha256=<hex>` or `<hex>` (one signature), or
+//! `t=<unix>,v1=<hex>[,v1=<hex>…]` (at most 4 signatures; other fields such as
+//! `v0=` are ignored). With a timestamp (`t=` first, else `timestamp_header`)
+//! the signed bytes are `<timestamp>.<raw body>`, and a timestamp more than
+//! `tolerance_secs` away from now is refused; without one they are the raw
+//! body, which only `require_timestamp: false` allows (no replay window: use
+//! it only for senders that cannot sign a timestamp). The HMAC-SHA256 is
+//! compared in constant time, under the current secret and, when that does
+//! not match, the previous one (a request never waits for it: it is
+//! resolved at startup, then refreshed in the background when a request
+//! needs it and its last resolution is over a minute old; the last value
+//! that resolved is used meanwhile, so a sender retrying hours later still
+//! gets in, and a failed refresh stops accepting it). Verification runs on the raw bytes before
+//! anything is parsed. Every failure is the same `401`; the debug log names a
+//! reason code (`no_signature`, `bad_signature`, `no_timestamp`,
+//! `bad_timestamp`, `stale_timestamp`, `future_timestamp`, `mismatch`), never
+//! a header value. Rotation: put the new secret in `credential` and the old
+//! one in `previous_credential`, switch the sender, then remove the
+//! `previous_credential` line.
+//!
+//! The window bounds replays, it does not stop them: a captured request is
+//! accepted again until its timestamp is `tolerance_secs` old (there is no
+//! nonce store), so a route whose effect must not repeat should be
+//! idempotent. With `require_timestamp: false` there is no window at all,
+//! and since the signed bytes carry no domain separation, a signature
+//! captured from a timestamped route sharing the secret signs the body
+//! `<timestamp>.<body>` there (refused only because it is not a JSON
+//! object): give such routes their own secret.
+//!
+//! The cache keeps a route secret as its SHA-256 digest and a keyed HMAC
+//! state (key-equivalent, not wiped on drop) rather than as a string; the
+//! resolved string is wiped after use. Each alias's current secret is also
+//! registered with the secret scrubber (its forms live in the scrubber's
+//! registry until the next refresh), so a run that prints it has it
+//! scrubbed.
+//!
 //! # A request, in order
 //!
 //! 1. Unknown route `404`; any method but `POST` `405`; shutting down, or the route
 //!    catalog still loading at startup, `503`.
 //! 2. Auth, before the body is parsed (it has been read, up to the global
-//!    1 MiB cap): `Authorization: Bearer <secret>` (scheme in any case),
+//!    1 MiB cap): the HMAC signature (above), or `Authorization: Bearer
+//!    <secret>` (scheme in any case),
 //!    compared in constant time (as SHA-256 digests, so the length does not
 //!    leak either) with the route's credential. The credential is resolved
 //!    once and its digest reused; after 60 s a refresh starts in the
@@ -106,8 +156,47 @@ const MAX_ROUTE_LEN: usize = 200;
 pub enum WebhookAuth {
     /// `Authorization: Bearer <value of the credential alias>`.
     Bearer { credential: String },
+    /// An HMAC-SHA256 signature of the raw body (see [`HmacAuth`]).
+    Hmac(HmacAuth),
     /// No auth (`allow_unauthenticated: true`); loopback listeners only.
     None,
+}
+
+/// `auth.kind: hmac`: the sender signs the exact request bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HmacAuth {
+    /// Alias of the signing secret.
+    pub credential: String,
+    /// Alias of the secret being rotated out, also accepted while set.
+    pub previous_credential: Option<String>,
+    /// Lowercase header holding `sha256=<hex>`, `<hex>`, or `t=<unix>,v1=<hex>[,v1=<hex>]`.
+    pub signature_header: String,
+    /// Lowercase header holding the unix timestamp, when the signature does
+    /// not carry `t=`.
+    pub timestamp_header: Option<String>,
+    /// Largest accepted distance between the timestamp and now.
+    pub tolerance_secs: u64,
+    /// Refuse a request without a timestamp (no replay window otherwise).
+    pub require_timestamp: bool,
+}
+
+/// Default `tolerance_secs`.
+pub const DEFAULT_HMAC_TOLERANCE_SECS: u64 = 300;
+const MAX_HMAC_TOLERANCE_SECS: u64 = 3600;
+/// At most this many `v1=` signatures are tried.
+const MAX_SIGNATURES: usize = 4;
+
+impl WebhookAuth {
+    /// The credential aliases this auth resolves: the current one first.
+    pub fn credentials(&self) -> Vec<&str> {
+        match self {
+            WebhookAuth::Bearer { credential } => vec![credential],
+            WebhookAuth::Hmac(h) => std::iter::once(h.credential.as_str())
+                .chain(h.previous_credential.as_deref())
+                .collect(),
+            WebhookAuth::None => vec![],
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +215,7 @@ impl WebhookExpose {
     pub fn auth_kind(&self) -> &'static str {
         match self.auth {
             WebhookAuth::Bearer { .. } => "bearer",
+            WebhookAuth::Hmac(_) => "hmac",
             WebhookAuth::None => "none",
         }
     }
@@ -158,6 +248,70 @@ fn keys_of(m: &serde_yaml::Value, allowed: &[&str], at: &str) -> Result<(), Stri
         }
     }
     Ok(())
+}
+
+fn parse_hmac(auth: &serde_yaml::Value) -> Result<HmacAuth, String> {
+    if auth.get("allow_unauthenticated").is_some() {
+        return Err("`expose.webhook.auth.allow_unauthenticated` applies to kind: none only".into());
+    }
+    let alias = |k: &str| -> Result<Option<String>, String> {
+        match auth.get(k) {
+            None => Ok(None),
+            Some(v) => {
+                let a = v
+                    .as_str()
+                    .ok_or_else(|| format!("`expose.webhook.auth.{k}` must be a credential alias"))?;
+                noetl_executor::local_credentials::validate_alias(a).map_err(|e| e.to_string())?;
+                Ok(Some(a.to_string()))
+            }
+        }
+    };
+    let credential = alias("credential")?
+        .ok_or("`expose.webhook.auth.credential` (a credential alias) is required for kind: hmac")?;
+    let previous_credential = alias("previous_credential")?;
+    if previous_credential.as_deref() == Some(credential.as_str()) {
+        return Err("`expose.webhook.auth.previous_credential` must differ from `credential`".into());
+    }
+    let header = |k: &str| -> Result<Option<String>, String> {
+        match auth.get(k) {
+            None => Ok(None),
+            Some(v) => {
+                let h = v
+                    .as_str()
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| axum::http::HeaderName::from_bytes(h.as_bytes()).is_ok())
+                    .ok_or_else(|| format!("`expose.webhook.auth.{k}` must be an HTTP header name"))?;
+                Ok(Some(h))
+            }
+        }
+    };
+    let signature_header = header("signature_header")?.unwrap_or_else(|| "x-signature".to_string());
+    let timestamp_header = header("timestamp_header")?;
+    let tolerance_secs = match auth.get("tolerance_secs") {
+        None => DEFAULT_HMAC_TOLERANCE_SECS,
+        Some(v) => match v.as_u64() {
+            Some(n) if (1..=MAX_HMAC_TOLERANCE_SECS).contains(&n) => n,
+            _ => {
+                return Err(format!(
+                    "`expose.webhook.auth.tolerance_secs` must be whole seconds, 1..={MAX_HMAC_TOLERANCE_SECS}"
+                ))
+            }
+        },
+    };
+    let require_timestamp = match auth.get("require_timestamp") {
+        None => true,
+        Some(v) => v
+            .as_bool()
+            .ok_or("`expose.webhook.auth.require_timestamp` must be true or false")?,
+    };
+    Ok(HmacAuth {
+        credential,
+        previous_credential,
+        signature_header,
+        timestamp_header,
+        tolerance_secs,
+        require_timestamp,
+    })
 }
 
 /// Parse `metadata.expose.webhook`. `path` is the playbook's catalog path
@@ -196,14 +350,38 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
         Some(other) => return Err(format!("`expose.webhook.mode` must be sync, got `{other}`")),
     }
     let auth = w.get("auth").ok_or(
-        "`expose.webhook.auth` is required: `{kind: bearer, credential: <alias>}` (or `{kind: none, allow_unauthenticated: true}` for local testing)",
+        "`expose.webhook.auth` is required: `{kind: bearer, credential: <alias>}`, `{kind: hmac, credential: <alias>, ...}` (or `{kind: none, allow_unauthenticated: true}` for local testing)",
     )?;
     keys_of(
         auth,
-        &["kind", "credential", "allow_unauthenticated"],
+        &[
+            "kind",
+            "credential",
+            "allow_unauthenticated",
+            "previous_credential",
+            "signature_header",
+            "timestamp_header",
+            "tolerance_secs",
+            "require_timestamp",
+        ],
         "expose.webhook.auth",
     )?;
-    let auth = match text(auth.get("kind")).as_deref() {
+    let kind = text(auth.get("kind"));
+    if kind.as_deref() != Some("hmac") {
+        for k in [
+            "previous_credential",
+            "signature_header",
+            "timestamp_header",
+            "tolerance_secs",
+            "require_timestamp",
+        ] {
+            if auth.get(k).is_some() {
+                return Err(format!("`expose.webhook.auth.{k}` applies to kind: hmac only"));
+            }
+        }
+    }
+    let auth = match kind.as_deref() {
+        Some("hmac") => WebhookAuth::Hmac(parse_hmac(auth)?),
         Some("bearer") => {
             let credential = text(auth.get("credential"))
                 .ok_or("`expose.webhook.auth.credential` (a credential alias) is required for kind: bearer")?;
@@ -218,10 +396,10 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
         }
         Some(other) => {
             return Err(format!(
-                "`expose.webhook.auth.kind` must be bearer or none, got `{other}`"
+                "`expose.webhook.auth.kind` must be bearer, hmac or none, got `{other}`"
             ))
         }
-        None => return Err("`expose.webhook.auth.kind` is required (bearer or none)".into()),
+        None => return Err("`expose.webhook.auth.kind` is required (bearer, hmac or none)".into()),
     };
     let input_schema = w
         .get("input_schema")
@@ -306,7 +484,34 @@ const SECRET_RETRY: Duration = Duration::from_secs(5);
 /// (first use, or after a failure) before it is answered `503`.
 const SECRET_WAIT: Duration = Duration::from_secs(5);
 
-/// Route credential digests by alias. Only the SHA-256 of a secret is kept.
+/// What a resolved route credential is kept as: the SHA-256 of the secret
+/// (bearer checks) and an HMAC-SHA256 state keyed with it (signature checks).
+/// Neither holds the secret text.
+pub(super) struct RouteKey {
+    digest: [u8; 32],
+    mac: hmac::Hmac<sha2::Sha256>,
+}
+
+impl RouteKey {
+    /// The SHA-256 of the secret (tests).
+    #[cfg(test)]
+    pub(super) fn fingerprint(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    fn new(secret: &[u8]) -> Self {
+        use hmac::Mac;
+        RouteKey {
+            digest: digest(secret),
+            mac: hmac::Hmac::<sha2::Sha256>::new_from_slice(secret).expect("HMAC takes a key of any length"),
+        }
+    }
+}
+
+/// Route credentials by alias, kept as [`RouteKey`]s. Each alias's current
+/// secret is also registered with the secret scrubber (under a pinned guard
+/// of its own, replaced at every refresh), so a run that prints it (through
+/// the same alias, say) is scrubbed.
 ///
 /// Resolution is single-flight per alias and runs as a detached task, so a
 /// slow Secret Manager fetch never holds a lock, a dropped request does not
@@ -315,28 +520,34 @@ const SECRET_WAIT: Duration = Duration::from_secs(5);
 /// refresh runs (for at most [`SECRET_GRACE`] past its TTL); a request with no usable digest waits at most
 /// [`SECRET_WAIT`].
 #[derive(Default)]
-pub struct SecretCache(std::sync::Mutex<std::collections::HashMap<String, SecretEntry>>);
+pub struct SecretCache {
+    map: std::sync::Mutex<std::collections::HashMap<String, SecretEntry>>,
+}
 
 /// One alias: its last resolution (when, and the digest, `None` when it
 /// failed), whether a refresh is running, and a channel that ticks each time
 /// one finishes.
 struct SecretEntry {
-    resolved: Option<(Instant, Option<[u8; 32]>)>,
+    resolved: Option<(Instant, Option<Arc<RouteKey>>)>,
+    /// Owns the scrubber registration of the current secret.
+    scrub: Option<noetl_executor::secret_scrubber::RunGuard>,
     refreshing: bool,
     done: tokio::sync::watch::Sender<u64>,
 }
 
 impl SecretCache {
-    pub(super) async fn digest(self: &Arc<Self>, alias: &str, route: &str) -> Option<[u8; 32]> {
+    pub(super) async fn key(self: &Arc<Self>, alias: &str, route: &str) -> Option<Arc<RouteKey>> {
         let mut rx = {
-            let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
             let entry = map.entry(alias.to_string()).or_insert_with(|| SecretEntry {
                 resolved: None,
+                scrub: None,
                 refreshing: false,
                 done: tokio::sync::watch::channel(0).0,
             });
-            match entry.resolved {
+            match &entry.resolved {
                 Some((at, Some(d))) if at.elapsed() < SECRET_TTL + SECRET_GRACE => {
+                    let d = d.clone();
                     if at.elapsed() >= SECRET_TTL {
                         self.refresh(entry, alias, route);
                     }
@@ -353,22 +564,58 @@ impl SecretCache {
             tracing::warn!(route = ?route, "webhook credential is still resolving");
             return None;
         }
-        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(alias).and_then(|e| e.resolved).and_then(|(_, d)| d)
+        let map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(alias)
+            .and_then(|e| e.resolved.as_ref())
+            .and_then(|(_, d)| d.clone())
     }
 
     /// Store a resolution as if it happened at `at` (tests).
     #[cfg(test)]
-    pub(super) fn seed(&self, alias: &str, at: Instant, digest: Option<[u8; 32]>) {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+    pub(super) fn seed(&self, alias: &str, at: Instant, secret: Option<&str>) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         map.insert(
             alias.to_string(),
             SecretEntry {
-                resolved: Some((at, digest)),
+                resolved: Some((at, secret.map(|s| Arc::new(RouteKey::new(s.as_bytes()))))),
+                scrub: None,
                 refreshing: false,
                 done: tokio::sync::watch::channel(0).0,
             },
         );
+    }
+
+    /// The last key of `alias` that resolved, whatever its age, without
+    /// waiting (a refresh starts in the background when it is older than
+    /// [`SECRET_TTL`]); `None` when it never resolved or its last refresh
+    /// failed. For the previous
+    /// secret of a rotation, so a bad signature cannot make a request wait.
+    pub(super) fn key_cached(self: &Arc<Self>, alias: &str, route: &str) -> Option<Arc<RouteKey>> {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(alias.to_string()).or_insert_with(|| SecretEntry {
+            resolved: None,
+            scrub: None,
+            refreshing: false,
+            done: tokio::sync::watch::channel(0).0,
+        });
+        match &entry.resolved {
+            // Any age: the previous secret is old by design, and a sender
+            // retrying hours later must still get in. A refresh starts, and
+            // its result (a new value, or a failure that stops accepting it)
+            // applies from the next request.
+            Some((at, Some(d))) => {
+                let d = d.clone();
+                if at.elapsed() >= SECRET_TTL {
+                    self.refresh(entry, alias, route);
+                }
+                Some(d)
+            }
+            Some((at, None)) if at.elapsed() < SECRET_RETRY => None,
+            _ => {
+                self.refresh(entry, alias, route);
+                None
+            }
+        }
     }
 
     /// Start a detached resolution of `alias` unless one is running.
@@ -381,8 +628,13 @@ impl SecretCache {
         tokio::spawn(async move {
             let owned = alias.clone();
             let resolved = tokio::task::spawn_blocking(move || resolve_secret(&owned)).await;
+            let mut scrub = None;
             let d = match resolved {
-                Ok(Ok(secret)) => Some(digest(secret.as_bytes())),
+                Ok(Ok(secret)) => {
+                    let secret = zeroize::Zeroizing::new(secret);
+                    scrub = scrub_guard(&secret, &route);
+                    Some(Arc::new(RouteKey::new(secret.as_bytes())))
+                }
                 Ok(Err(e)) => {
                     let detail = noetl_executor::secret_scrubber::scrub_error_text(&e);
                     tracing::error!(route = ?route, error = %detail, "webhook credential does not resolve");
@@ -390,14 +642,32 @@ impl SecretCache {
                 }
                 Err(_) => None,
             };
-            let mut map = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = cache.map.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = map.get_mut(&alias) {
                 entry.resolved = Some((Instant::now(), d));
+                // The old secret's registration goes with its guard.
+                entry.scrub = scrub;
                 entry.refreshing = false;
                 entry.done.send_modify(|n| *n = n.wrapping_add(1));
             }
         });
     }
+}
+
+/// Register `secret` with the scrubber under a pinned guard of its own. A
+/// registration the scrubber cannot hold (it is full) would poison every
+/// scrub while the guard lives, so then the guard is dropped at once (which
+/// heals it) and the secret is left unregistered, with a warning.
+fn scrub_guard(secret: &str, route: &str) -> Option<noetl_executor::secret_scrubber::RunGuard> {
+    use noetl_executor::secret_scrubber as scrubber;
+    let guard = scrubber::begin_pinned();
+    noetl_executor::local_credentials::register_credential_value_for(&guard, secret);
+    if guard.is_poisoned() {
+        drop(guard);
+        tracing::warn!(route = ?route, "webhook credential not registered with the secret scrubber (over its capacity)");
+        return None;
+    }
+    Some(guard)
 }
 
 /// Constant-time bearer check against a secret's digest: the presented token
@@ -417,6 +687,120 @@ pub(super) fn bearer_matches(headers: &HeaderMap, want: &[u8; 32]) -> bool {
     std::hint::black_box(diff) == 0 && !got.is_empty()
 }
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// What a signed request claims: its timestamp (signed as `<t>.<body>`) and
+/// up to [`MAX_SIGNATURES`] HMAC-SHA256 signatures.
+#[derive(Debug)]
+pub(super) struct Signed {
+    timestamp: Option<String>,
+    signatures: Vec<[u8; 32]>,
+}
+
+impl Signed {
+    /// Whether any signature is the HMAC of this request under `key`
+    /// (constant-time comparison).
+    pub(super) fn verify(&self, key: &RouteKey, body: &[u8]) -> bool {
+        use hmac::Mac;
+        let mut mac = key.mac.clone();
+        if let Some(t) = &self.timestamp {
+            mac.update(t.as_bytes());
+            mac.update(b".");
+        }
+        mac.update(body);
+        let mut ok = false;
+        for sig in &self.signatures {
+            ok |= mac.clone().verify_slice(sig).is_ok();
+        }
+        ok
+    }
+}
+
+fn hex32(s: &str) -> Option<[u8; 32]> {
+    let b = s.trim().as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in b.chunks(2).enumerate() {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out[i] = (hi * 16 + lo) as u8;
+    }
+    Some(out)
+}
+
+/// Read the signature (and timestamp) headers and check the replay window.
+/// `Err` carries a reason code for the debug log, never header values.
+pub(super) fn signed_request(h: &HmacAuth, headers: &HeaderMap, now: u64) -> Result<Signed, &'static str> {
+    let raw = headers
+        .get(h.signature_header.as_str())
+        .and_then(|v| v.to_str().ok())
+        .ok_or("no_signature")?;
+    let mut timestamp = None;
+    let mut sigs = Vec::new();
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.iter().any(|p| p.starts_with("t=") || p.starts_with("v1=")) {
+        for p in parts {
+            match p.split_once('=') {
+                Some(("t", t)) => {
+                    if timestamp.replace(t.to_string()).is_some() {
+                        return Err("bad_signature");
+                    }
+                }
+                Some(("v1", sig)) => sigs.push(sig),
+                _ => {} // other schemes (v0=, ...) are ignored
+            }
+        }
+    } else {
+        let v = raw.trim();
+        let v = match v.get(..7) {
+            Some(p) if p.eq_ignore_ascii_case("sha256=") => &v[7..],
+            _ => v,
+        };
+        sigs.push(v);
+    }
+    if sigs.is_empty() || sigs.len() > MAX_SIGNATURES {
+        return Err("bad_signature");
+    }
+    let signatures = sigs
+        .into_iter()
+        .map(hex32)
+        .collect::<Option<Vec<_>>>()
+        .ok_or("bad_signature")?;
+    if timestamp.is_none() {
+        if let Some(th) = &h.timestamp_header {
+            timestamp = headers
+                .get(th.as_str())
+                .and_then(|v| v.to_str().ok())
+                .map(|t| t.trim().to_string());
+        }
+    }
+    match &timestamp {
+        None if h.require_timestamp => return Err("no_timestamp"),
+        None => {}
+        Some(t) => {
+            if t.is_empty() || t.len() > 12 || !t.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("bad_timestamp");
+            }
+            let ts: u64 = t.parse().map_err(|_| "bad_timestamp")?;
+            if ts.abs_diff(now) > h.tolerance_secs {
+                return Err(if ts < now {
+                    "stale_timestamp"
+                } else {
+                    "future_timestamp"
+                });
+            }
+        }
+    }
+    Ok(Signed { timestamp, signatures })
+}
+
 fn is_json(headers: &HeaderMap) -> bool {
     let Some(ct) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
         return false;
@@ -432,6 +816,12 @@ fn unauthorized() -> Response {
         Json(json!({"error": "unauthorized"})),
     )
         .into_response()
+}
+
+/// `401` for a signature failure: no `WWW-Authenticate` (there is no
+/// standard scheme for it, and naming one would only mislead).
+fn bad_signature() -> Response {
+    (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response()
 }
 
 /// Which webhook routes this server may serve.
@@ -488,14 +878,43 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
     let Some((p, hook)) = cat.webhook(route).filter(|(_, h)| exposure.allows(h)) else {
         return error(StatusCode::NOT_FOUND, "no such webhook");
     };
-    if let WebhookAuth::Bearer { credential } = &hook.auth {
-        let Some(want) = state.hook_secrets.digest(credential, route).await else {
-            return error(StatusCode::SERVICE_UNAVAILABLE, "webhook unavailable");
-        };
-        if !bearer_matches(headers, &want) {
-            tracing::debug!(route = ?route, "webhook auth failed");
-            return unauthorized();
+    match &hook.auth {
+        WebhookAuth::Bearer { credential } => {
+            let Some(want) = state.hook_secrets.key(credential, route).await else {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "webhook unavailable");
+            };
+            if !bearer_matches(headers, &want.digest) {
+                tracing::debug!(route = ?route, "webhook auth failed");
+                return unauthorized();
+            }
         }
+        WebhookAuth::Hmac(h) => {
+            let Some(current) = state.hook_secrets.key(&h.credential, route).await else {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "webhook unavailable");
+            };
+            let signed = match signed_request(h, headers, unix_now()) {
+                Ok(s) => s,
+                Err(reason) => {
+                    tracing::debug!(route = ?route, reason, "webhook auth failed");
+                    return bad_signature();
+                }
+            };
+            // The previous secret is consulted only when the current one does
+            // not match, so a broken previous alias never slows other requests.
+            let mut ok = signed.verify(&current, &body);
+            if !ok {
+                if let Some(prev) = &h.previous_credential {
+                    if let Some(prev) = state.hook_secrets.key_cached(prev, route) {
+                        ok = signed.verify(&prev, &body);
+                    }
+                }
+            }
+            if !ok {
+                tracing::debug!(route = ?route, reason = "mismatch", "webhook auth failed");
+                return bad_signature();
+            }
+        }
+        WebhookAuth::None => {}
     }
     if !is_json(headers) {
         return error(

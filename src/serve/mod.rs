@@ -1598,6 +1598,13 @@ pub async fn serve(cfg: ServeConfig, shutdown: impl std::future::Future<Output =
     }
     if cfg.webhooks {
         let refused = check_webhooks(&cat, &webhook::Exposure::of(&cfg), strict).await?;
+        // Warm the route-key cache, so a rotation's previous secret (looked
+        // up without waiting) is ready for the first request.
+        for w in cat.playbooks.iter().filter_map(|p| p.webhook.as_ref()) {
+            for alias in w.auth.credentials() {
+                let _ = state.hook_secrets.key_cached(alias, &w.route);
+            }
+        }
         let n = cat.playbooks.iter().filter(|p| p.webhook.is_some()).count();
         eprintln!("   hooks  : POST /hooks/<path> ({} route(s))", n - refused);
     }
@@ -1638,14 +1645,19 @@ async fn check_webhooks(cat: &Catalog, exposure: &webhook::Exposure, strict: boo
             continue;
         }
         eprintln!("            /hooks/{} → {} (auth: {})", w.route, p.path, w.auth_kind());
-        if let webhook::WebhookAuth::Bearer { credential } = &w.auth {
-            let alias = credential.clone();
+        for (i, credential) in w.auth.credentials().into_iter().enumerate() {
+            let alias = credential.to_string();
             let resolved = tokio::task::spawn_blocking(move || webhook::resolve_secret(&alias).map(|_| ()))
                 .await
                 .map_err(|e| anyhow::anyhow!("credential check panicked: {e}"))?;
             if let Err(e) = resolved {
                 let detail = noetl_executor::secret_scrubber::scrub_error_text(&e);
-                let why = format!("/hooks/{}: {detail} (requests get 503 until it resolves)", w.route);
+                let effect = if i == 0 {
+                    "requests get 503 until it resolves"
+                } else {
+                    "the previous secret is not accepted until it resolves"
+                };
+                let why = format!("/hooks/{}: {detail} ({effect})", w.route);
                 eprintln!("   warning: {why}");
                 problems.push(why);
             }
