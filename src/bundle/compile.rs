@@ -203,8 +203,10 @@ pub fn compile(opts: &CompileOptions) -> Result<Compiled> {
                 let child = lexical(&dir.join(rel))?;
                 // `noetl run` lets the OS resolve `..` after symlinks; the
                 // bundle resolves it lexically. Refuse where they differ.
-                if let (Ok(os), Ok(lex)) = (std::fs::canonicalize(dir.join(rel)), std::fs::canonicalize(&child)) {
-                    if os != lex {
+                {
+                    let os = std::fs::canonicalize(dir.join(rel)).ok();
+                    let lex = std::fs::canonicalize(&child).ok();
+                    if os != lex && (os.is_some() || lex.is_some()) {
                         bail!(
                             "{}: step `{label}` calls `{rel}`, which a symlinked directory resolves differently \
                              from its plain path; use a path without `..` through the link",
@@ -238,7 +240,10 @@ pub fn compile(opts: &CompileOptions) -> Result<Compiled> {
         None => meta_str(entry_doc, "name")
             .ok_or_else(|| anyhow!("the entry playbook has no metadata.name; pass --name"))?,
     };
-    check_name(&name).map_err(|e| anyhow!("{e} (pass --name)"))?;
+    match &opts.name {
+        Some(_) => check_name(&name)?,
+        None => check_name(&name).map_err(|e| anyhow!("{e} (from metadata.name; pass --name)"))?,
+    }
     let version = match &opts.version {
         Some(v) => v.clone(),
         None => meta_str(entry_doc, "version").unwrap_or_else(|| "0.1.0".to_string()),

@@ -296,15 +296,12 @@ fn long_names_hardlinks_size_lies_and_trailing_bytes_are_refused() {
     lie[header_at..header_at + 512].copy_from_slice(h.as_bytes());
     lie.truncate(lie.len() - 1024);
     let err = read(&lie).unwrap_err();
-    assert!(
-        !format!("{err:#}").contains("appears twice"),
-        "the short read is caught first: {err:#}"
-    );
+    assert!(format!("{err:#}").contains("does not hold the size"), "{err:#}");
     // A PAX record that renames the next, safe-looking entry to `../x`.
-    let record = b"19 path=src/../../x\n";
+    let record = b"20 path=src/../../x\n";
     let pax = with_raw_entry(&bytes, b"PaxHeader", tar::EntryType::XHeader, record);
     let pax = with_raw_entry(&pax, b"src/ok.yaml", tar::EntryType::Regular, b"x");
-    assert!(read(&pax).is_err());
+    refused(&pax, "`..`");
     // Junk after the end marker changes nothing the id covers: refused.
     let mut junk = bytes.clone();
     junk.extend_from_slice(&[7u8; 512]);

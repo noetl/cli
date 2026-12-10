@@ -27,6 +27,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 /// The format this noetl writes and reads.
 pub const FORMAT: &str = "noetl-bundle/1";
@@ -136,7 +138,12 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// A member path is relative, `/`-separated, and made of plain names only.
 pub fn check_member_path(path: &str) -> Result<()> {
     if path.is_empty() || path.len() > MAX_PATH_LEN {
-        bail!("bundle member path `{path}` is empty or longer than {MAX_PATH_LEN} bytes");
+        let shown: String = path.chars().take(60).collect();
+        bail!(
+            "bundle member path `{}…` ({} bytes) is empty or longer than {MAX_PATH_LEN} bytes",
+            shown.escape_debug(),
+            path.len()
+        );
     }
     if !path.is_ascii() || path.starts_with('/') || path.contains('\\') || path.chars().any(|c| c.is_ascii_control()) {
         bail!(
@@ -395,6 +402,144 @@ fn check_format(manifest: &Manifest) -> Result<()> {
     semver::Version::parse(&manifest.version)
         .with_context(|| format!("the bundle version `{}` is not semver", manifest.version))?;
     Ok(())
+}
+
+/// A verified bundle mounted for `noetl run x.noetl`.
+///
+/// Its playbooks appear under the `.noetl` file itself, used as a virtual
+/// directory: `src/lib/a.yaml` of `/work/app.noetl` is `/work/app.noetl/lib/a.yaml`.
+/// No real file can be at such a path (the `.noetl` is a file), and two
+/// bundles never share one. Sources are read from memory only: a path that is
+/// not one of the bundle's playbooks is refused, never read from disk. Any of
+/// the bundle's playbooks may be called as a child, not only the pinned
+/// `children` (compile pins every literal child, so a compiled bundle carries
+/// them all).
+///
+/// A bundle is verified, not sandboxed: its playbooks can do what YAML
+/// playbooks can (shell, http, files). Relative data paths (a file sink, a
+/// DuckDB file) resolve against the `.noetl` file's directory
+/// ([`Self::real_dir`]), not where the sources were compiled from.
+#[derive(Debug)]
+pub struct Mounted {
+    pub bundle: Bundle,
+    /// The `.noetl` file, absolute and lexically normalised: the virtual root.
+    pub root: PathBuf,
+    /// Its directory.
+    pub dir: PathBuf,
+}
+
+impl Mounted {
+    /// [`read_file`], then mount it.
+    pub fn open(file: &Path) -> Result<Arc<Mounted>> {
+        let bundle = read_file(file)?;
+        let root = lexical(&std::path::absolute(file).with_context(|| format!("resolving {}", file.display()))?);
+        let dir = root
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        Ok(Arc::new(Mounted { bundle, root, dir }))
+    }
+
+    /// Where member `member` appears.
+    pub fn path_of(&self, member: &str) -> PathBuf {
+        self.root.join(member.strip_prefix(SRC_PREFIX).unwrap_or(member))
+    }
+
+    /// The member at `path`: the path is normalised lexically first (as
+    /// compile resolves children), then taken relative to the virtual root.
+    pub fn member_of(&self, path: &Path) -> Option<String> {
+        let full = lexical(path);
+        let rel = full.strip_prefix(&self.root).ok()?;
+        let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
+        let parts = parts?;
+        if parts.is_empty() {
+            return None;
+        }
+        Some(format!("{SRC_PREFIX}{}", parts.join("/")))
+    }
+
+    /// The source of the playbook at `path`, which must be one of the
+    /// bundle's playbooks.
+    pub fn source_at(&self, path: &Path) -> Result<&str> {
+        let member = self.member_of(path);
+        member
+            .as_deref()
+            .filter(|m| self.bundle.playbook(m).is_some())
+            .and_then(|m| self.bundle.source(m))
+            .ok_or_else(|| match &member {
+                Some(m) => anyhow::anyhow!(
+                    "`{m}` is not a playbook in the bundle {} (a bundle runs only the playbooks it carries)",
+                    self.root.display()
+                ),
+                None => anyhow::anyhow!(
+                    "{} is outside the bundle {} (a bundle runs only the playbooks it carries)",
+                    path.display(),
+                    self.root.display()
+                ),
+            })
+    }
+
+    /// The real directory for data paths of a playbook whose (virtual)
+    /// directory is `virtual_dir`: the same place relative to the `.noetl`
+    /// file's directory.
+    pub fn real_dir(&self, virtual_dir: &Path) -> PathBuf {
+        match lexical(virtual_dir).strip_prefix(&self.root) {
+            Ok(rel) => self.dir.join(rel),
+            Err(_) => virtual_dir.to_path_buf(),
+        }
+    }
+
+    /// The member `noetl run x.noetl#<selector>` runs: the entry without a
+    /// selector, else a member path (with or without `src/`) or a
+    /// `metadata.name`.
+    pub fn select(&self, selector: Option<&str>) -> Result<String> {
+        let m = &self.bundle.manifest;
+        let Some(sel) = selector.filter(|s| !s.is_empty()) else {
+            return Ok(m.entry.clone());
+        };
+        for candidate in [sel.to_string(), format!("{SRC_PREFIX}{sel}")] {
+            if self.bundle.playbook(&candidate).is_some() {
+                return Ok(candidate);
+            }
+        }
+        let named: Vec<&PlaybookEntry> = m.playbooks.iter().filter(|p| p.name == sel).collect();
+        match named.as_slice() {
+            [one] => Ok(one.path.clone()),
+            [] => bail!("the bundle {} has no playbook `{sel}`", self.root.display()),
+            _ => bail!(
+                "`{sel}` names {} playbooks in {}; use its path",
+                named.len(),
+                self.root.display()
+            ),
+        }
+    }
+}
+
+/// `p` with `.` and `..` removed lexically.
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// `x.noetl` or `x.noetl#selector` as (file, selector). A reference that
+/// itself ends in `.noetl` has no selector (a `#` in a directory name stays
+/// part of the path); otherwise the last `#` splits.
+pub fn split_reference(reference: &str) -> Option<(PathBuf, Option<String>)> {
+    if reference.ends_with(".noetl") {
+        return Some((PathBuf::from(reference), None));
+    }
+    let (file, selector) = reference.rsplit_once('#')?;
+    file.ends_with(".noetl")
+        .then(|| (PathBuf::from(file), Some(selector.to_string())))
 }
 
 /// `noetl bundle inspect`.

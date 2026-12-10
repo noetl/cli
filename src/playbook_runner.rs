@@ -762,6 +762,9 @@ pub struct PlaybookRunner {
     facts_out: Option<PathBuf>,
     /// Fan-in state of the current `run()` (reset at its start).
     joins: Mutex<JoinState>,
+    /// `noetl run x.noetl`: playbooks (this one and every sub-playbook) come
+    /// from the mounted bundle, never from disk. Propagated to sub-playbooks.
+    bundle: Option<Arc<crate::bundle::Mounted>>,
 }
 
 impl PlaybookRunner {
@@ -778,7 +781,14 @@ impl PlaybookRunner {
             emit_json: false,
             facts_out: None,
             joins: Mutex::new(JoinState::default()),
+            bundle: None,
         }
+    }
+
+    /// Run from a mounted bundle (see [`crate::bundle::Mounted`]).
+    pub fn with_bundle(mut self, bundle: Option<Arc<crate::bundle::Mounted>>) -> Self {
+        self.bundle = bundle;
+        self
     }
 
     pub fn with_facts_out(mut self, facts_out: Option<PathBuf>) -> Self {
@@ -966,7 +976,10 @@ impl PlaybookRunner {
         // sub-playbooks too: they go through this same `run_unscrubbed()`.
         let content = {
             let _profile = noetl_executor::profile::span(noetl_executor::profile::Phase::Read);
-            fs::read_to_string(&self.playbook_path).context("Failed to read playbook file")?
+            match &self.bundle {
+                Some(b) => b.source_at(&self.playbook_path)?.to_string(),
+                None => fs::read_to_string(&self.playbook_path).context("Failed to read playbook file")?,
+            }
         };
         // Includes the `executor:` requirements against the local runtime's
         // capabilities (`preflight_local`).
@@ -2234,7 +2247,8 @@ impl PlaybookRunner {
                     .with_workload(overrides)
                     .with_verbose(self.verbose)
                     .with_quiet(self.quiet)
-                    .with_strict(self.strict);
+                    .with_strict(self.strict)
+                    .with_bundle(self.bundle.clone());
                 let sub_outcome = sub_runner.run_unscrubbed()?;
 
                 if !*return_result {
@@ -3105,7 +3119,8 @@ impl PlaybookRunner {
             .with_workload(overrides)
             .with_verbose(self.verbose)
             .with_quiet(self.quiet)
-            .with_strict(self.strict);
+            .with_strict(self.strict)
+            .with_bundle(self.bundle.clone());
         match sub_runner.run_unscrubbed() {
             Ok(outcome) if outcome.status == "ok" => noetl_tools::tools::AgentToolOutput {
                 tool_use_id: call.id.clone(),
@@ -3190,11 +3205,7 @@ impl PlaybookRunner {
             Ok(PathBuf::from(expanded.as_ref()))
         } else {
             // Relative to playbook directory
-            let base_dir = self
-                .playbook_path
-                .parent()
-                .context("Failed to get playbook directory")?;
-            Ok(base_dir.join(db_path))
+            Ok(self.data_dir()?.join(db_path))
         }
     }
 
@@ -3204,11 +3215,7 @@ impl PlaybookRunner {
             let expanded = shellexpand::tilde(file_path);
             Ok(PathBuf::from(expanded.as_ref()))
         } else {
-            let base_dir = self
-                .playbook_path
-                .parent()
-                .context("Failed to get playbook directory")?;
-            Ok(base_dir.join(file_path))
+            Ok(self.data_dir()?.join(file_path))
         }
     }
 
@@ -3299,6 +3306,20 @@ impl PlaybookRunner {
             &context.step_results,
             result_json,
         )
+    }
+
+    /// Where relative data paths (DuckDB files, file sinks) resolve: the
+    /// playbook's directory, or for a bundle the matching real directory
+    /// next to the `.noetl` file ([`crate::bundle::Mounted::real_dir`]).
+    fn data_dir(&self) -> Result<PathBuf> {
+        let dir = self
+            .playbook_path
+            .parent()
+            .context("Failed to get playbook directory")?;
+        Ok(match &self.bundle {
+            Some(b) => b.real_dir(dir),
+            None => dir.to_path_buf(),
+        })
     }
 
     /// Get a value from JSON using a path like "status", "body.name", "items[0].id"
