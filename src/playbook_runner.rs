@@ -2834,6 +2834,98 @@ impl PlaybookRunner {
                 })?;
                 Ok(outcome.result)
             }
+            Tool::Subscription {
+                source,
+                operation,
+                auth,
+                batch,
+                timeout_ms,
+                ack,
+                ack_ids,
+                nack_delay_ms,
+                url,
+                user,
+                password,
+                token,
+                stream,
+                consumer,
+                subscription,
+                endpoint,
+                brokers,
+                topic,
+                group,
+                every,
+                immediate,
+                payload,
+            } => {
+                let opt = |v: &Option<String>| -> Result<Option<String>> {
+                    v.as_ref().map(|s| self.render_template(s, context)).transpose()
+                };
+                let yaml = |v: &Option<serde_yaml::Value>| -> Result<Option<serde_yaml::Value>> {
+                    v.as_ref().map(|y| self.render_yaml_typed(y, context)).transpose()
+                };
+                // Secrets are data to their last byte (as for postgres).
+                let secret =
+                    |v: &Option<noetl_executor::playbook::SecretString>| -> Option<noetl_executor::playbook::SecretString> {
+                        v.as_ref().map(|s| {
+                            noetl_executor::template::render_template_verbatim(
+                                s.expose(),
+                                &context.variables,
+                                &context.step_results,
+                            )
+                            .into()
+                        })
+                    };
+                let rendered_tool = Tool::Subscription {
+                    source: self.render_template(source, context)?,
+                    operation: opt(operation)?,
+                    auth: opt(auth)?,
+                    batch: yaml(batch)?,
+                    timeout_ms: yaml(timeout_ms)?,
+                    ack: yaml(ack)?,
+                    ack_ids: yaml(ack_ids)?,
+                    nack_delay_ms: yaml(nack_delay_ms)?,
+                    url: opt(url)?,
+                    user: opt(user)?,
+                    password: secret(password),
+                    token: secret(token),
+                    stream: opt(stream)?,
+                    consumer: opt(consumer)?,
+                    subscription: opt(subscription)?,
+                    endpoint: opt(endpoint)?,
+                    brokers: yaml(brokers)?,
+                    topic: opt(topic)?,
+                    group: opt(group)?,
+                    every: yaml(every)?,
+                    immediate: yaml(immediate)?,
+                    payload: yaml(payload)?,
+                };
+                if self.chatty() {
+                    if let Tool::Subscription { source, operation, .. } = &rendered_tool {
+                        scrubbed_eprintln!(
+                            "   📬 Subscription {} {}",
+                            source,
+                            operation.as_deref().unwrap_or("poll")
+                        );
+                    }
+                }
+                let bridge_ctx = noetl_executor::tools_bridge::BridgeContext {
+                    execution_id: 0,
+                    step: "<cli-local>",
+                    variables: &context.variables,
+                    server_url: String::new(),
+                    worker_id: None,
+                    command_id: None,
+                };
+                let outcome = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
+                        &rendered_tool,
+                        &bridge_ctx,
+                        retry,
+                    ))
+                })?;
+                Ok(outcome.result)
+            }
             Tool::Noop { message, result } => {
                 // The worker's NoopTool: render `message` / `result`, return
                 // the explicit result or `{status: "ok", message}`.

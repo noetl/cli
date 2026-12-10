@@ -64,7 +64,9 @@ use noetl_tools::error::ToolError;
 pub use noetl_tools::registry::RetryConfig;
 use noetl_tools::registry::{AuthConfig as ToolsAuthConfig, Tool as ToolsRegistryTool, ToolConfig, ToolRegistry};
 use noetl_tools::result::{ToolResult, ToolStatus};
-use noetl_tools::tools::{AgentSession, DuckdbTool, HttpTool, McpTool, ProviderTool, RhaiTool, ShellTool};
+use noetl_tools::tools::{
+    AgentSession, DuckdbTool, HttpTool, McpTool, ProviderTool, RhaiTool, ShellTool, SubscriptionTool,
+};
 use object_store::path::Path as StorePath;
 use object_store::ObjectStore;
 use object_store::PutPayload;
@@ -566,6 +568,60 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
             );
             put("client_name", Some(serde_json::json!("noetl-cli")));
             ("mcp", serde_json::Value::Object(cfg))
+        }
+        Tool::Subscription {
+            source,
+            operation,
+            auth,
+            batch,
+            timeout_ms,
+            ack,
+            ack_ids,
+            nack_delay_ms,
+            url,
+            user,
+            password,
+            token,
+            stream,
+            consumer,
+            subscription,
+            endpoint,
+            brokers,
+            topic,
+            group,
+            every,
+            immediate,
+            payload,
+        } => {
+            let mut cfg = serde_json::Map::new();
+            let mut put = |k: &str, v: Option<serde_json::Value>| {
+                if let Some(v) = v {
+                    cfg.insert(k.into(), v);
+                }
+            };
+            put("source", Some(serde_json::json!(source)));
+            put("operation", operation.as_ref().map(|v| serde_json::json!(v)));
+            put("auth", auth.as_ref().map(|v| serde_json::json!(v)));
+            put("batch", batch.as_ref().map(yaml_to_json));
+            put("timeout_ms", timeout_ms.as_ref().map(yaml_to_json));
+            put("ack", ack.as_ref().map(yaml_to_json));
+            put("ack_ids", ack_ids.as_ref().map(yaml_to_json));
+            put("nack_delay_ms", nack_delay_ms.as_ref().map(yaml_to_json));
+            put("url", url.as_ref().map(|v| serde_json::json!(v)));
+            put("user", user.as_ref().map(|v| serde_json::json!(v)));
+            put("password", password.as_ref().map(|v| serde_json::json!(v.expose())));
+            put("token", token.as_ref().map(|v| serde_json::json!(v.expose())));
+            put("stream", stream.as_ref().map(|v| serde_json::json!(v)));
+            put("consumer", consumer.as_ref().map(|v| serde_json::json!(v)));
+            put("subscription", subscription.as_ref().map(|v| serde_json::json!(v)));
+            put("endpoint", endpoint.as_ref().map(|v| serde_json::json!(v)));
+            put("brokers", brokers.as_ref().map(yaml_to_json));
+            put("topic", topic.as_ref().map(|v| serde_json::json!(v)));
+            put("group", group.as_ref().map(|v| serde_json::json!(v)));
+            put("every", every.as_ref().map(yaml_to_json));
+            put("immediate", immediate.as_ref().map(yaml_to_json));
+            put("payload", payload.as_ref().map(yaml_to_json));
+            ("subscription", serde_json::Value::Object(cfg))
         }
         Tool::Noop { message, result } => (
             "noop",
@@ -2653,11 +2709,13 @@ pub async fn dispatch_with_retry(
             // key=value `connection_string`, see `postgres_tool_config`).
             // The tool owns everything else: param binding, multi-statement
             // `command:` (leading statements via `batch_execute`, only when
-            // `params` is empty), the SELECT/WITH detection and the result.
+            // `params` is empty), deciding rows vs. a count and the result.
             //
             // Result shape = the tool's `data`, unreshaped, as the worker
-            // binds it at step level:
-            //   SELECT / WITH: {"columns": [..], "rows": [{..}], "row_count": N}
+            // binds it at step level (noetl-tools 6.2.2: the statement's row
+            // description decides, not its text):
+            //   returns rows:  {"columns": [..], "rows": [{..}], "row_count": N}
+            //                  (+ "affected_rows" for INSERT/UPDATE/DELETE … RETURNING)
             //   otherwise:     {"affected_rows": N}
             // A failure is the tool's `Database` error, which carries the
             // server's `severity: message (SQLSTATE code)` (+ DETAIL / HINT).
@@ -2810,6 +2868,16 @@ pub async fn dispatch_with_retry(
             // would answer its tool calls with nothing; fail loudly instead.
             anyhow::bail!("agent steps are driven by the runner via start_agent_session")
         }
+        Tool::Subscription { .. } => {
+            // Same noetl-tools SubscriptionTool as the worker. `auth:`
+            // resolves from the local credential store (env var, then the
+            // 0600 file; the value is registered with the scrubber).
+            let (config, ctx) = subscription_tool_config(tool, bridge)?;
+            let result = run_registered(SubscriptionTool::new(), escape_prerendered(config), retry, &ctx)
+                .await
+                .map_err(|e| anyhow::anyhow!("subscription dispatch failed: {}", e))?;
+            from_tools_result(result)
+        }
         Tool::Noop { message, result } => from_tools_result(ToolResult::success(noop_result(
             message.as_deref(),
             result.as_ref().map(yaml_to_json),
@@ -2903,6 +2971,61 @@ fn source_credential_aliases(cfg: &serde_json::Value) -> Vec<String> {
         push(r);
     }
     out
+}
+
+/// The noetl-tools config and context for a (template-rendered)
+/// `Tool::Subscription`: the `auth` alias resolved from the local credential
+/// store into the context (an alias with no value is an error naming the
+/// variable to set); `password` / `token` naming a stored secret resolved
+/// too (the worker's lookup), else registered as written; a password in
+/// `url` / `endpoint` / `brokers` registered with the scrubber.
+pub fn subscription_tool_config(
+    tool: &Tool,
+    bridge: &BridgeContext<'_>,
+) -> Result<(ToolConfig, ToolsExecutionContext)> {
+    let (auth, password, token, url, endpoint, brokers) = match tool {
+        Tool::Subscription {
+            auth,
+            password,
+            token,
+            url,
+            endpoint,
+            brokers,
+            ..
+        } => (auth, password, token, url, endpoint, brokers),
+        _ => anyhow::bail!("subscription_tool_config called with a non-subscription tool"),
+    };
+    let mut ctx = to_tools_context(bridge);
+    // As on the worker, `password` / `token` may name a secret: one found
+    // in the local credential store is used (and registered by `resolve`);
+    // otherwise the value is used as written, and registered here.
+    for inline in [password, token].into_iter().flatten() {
+        let v = inline.expose();
+        let named = crate::local_credentials::validate_alias(v.trim())
+            .ok()
+            .and_then(|()| crate::local_credentials::resolve(v.trim()).ok());
+        match named {
+            Some(secret) => ctx.set_secret(v, secret),
+            None => crate::secret_scrubber::register(v),
+        }
+    }
+    // A password in a connection URL (`nats://user:pass@host`) is echoed by
+    // connect errors: register it like a DSN's.
+    for conn in [url, endpoint].into_iter().flatten() {
+        crate::local_credentials::register_credential_value(conn);
+    }
+    match brokers.as_ref().map(yaml_to_json) {
+        Some(serde_json::Value::String(s)) => crate::local_credentials::register_credential_value(&s),
+        Some(serde_json::Value::Array(a)) => a
+            .iter()
+            .filter_map(|b| b.as_str())
+            .for_each(crate::local_credentials::register_credential_value),
+        _ => {}
+    }
+    if let Some(alias) = auth.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+        ctx.set_secret(alias, crate::local_credentials::resolve(alias)?);
+    }
+    Ok((to_tools_config(tool), ctx))
 }
 
 /// The noetl-tools config and context for a (template-rendered) `Tool::Mcp`.
@@ -4715,6 +4838,38 @@ mod tests {
         ] {
             let escaped = escape_template_markers(s);
             assert_eq!(engine.render(&escaped, &ctx).unwrap(), s, "escaped: {escaped}");
+        }
+    }
+
+    #[test]
+    fn a_subscription_tool_maps_every_set_field_and_registers_inline_secrets() {
+        let _lock = crate::secret_scrubber::test_lock();
+        let _run = crate::secret_scrubber::begin_run();
+        let tool: Tool = serde_yaml::from_str(
+            "kind: subscription\nsource: nats\nurl: nats://u:sub-url-pw-41d2@h:4222\npassword: sub-pass-7c1e9a\ntoken: sub-tok-90b3\nstream: S\nconsumer: C\nbatch: 5\nack: defer\nack_ids: [a1, a2]\n",
+        )
+        .unwrap();
+        assert!(
+            !format!("{tool:?}").contains("sub-pass-7c1e9a"),
+            "Debug redacts the password"
+        );
+        let vars = empty_vars();
+        let (cfg, _ctx) = subscription_tool_config(&tool, &bridge_ctx(&vars)).unwrap();
+        assert_eq!(cfg.kind, "subscription");
+        assert_eq!(
+            cfg.config,
+            serde_json::json!({
+                "source": "nats", "url": "nats://u:sub-url-pw-41d2@h:4222", "password": "sub-pass-7c1e9a",
+                "token": "sub-tok-90b3", "stream": "S", "consumer": "C", "batch": 5, "ack": "defer",
+                "ack_ids": ["a1", "a2"]
+            })
+        );
+        for secret in ["sub-pass-7c1e9a", "sub-tok-90b3", "sub-url-pw-41d2"] {
+            let text = format!("connect failed: {secret}");
+            assert!(
+                !crate::secret_scrubber::scrub_str(&text).contains(secret),
+                "{secret} is scrubbed"
+            );
         }
     }
 

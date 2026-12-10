@@ -89,7 +89,7 @@ duckdb-integration = ["dep:duckdb", "noetl-tools/duckdb-integration"]
 # dev uses the path; `cargo publish` resolves against the crates.io
 # version constraint.  R-1.2 PR-1 set the executor's `publish = true`
 # so this dependency can be satisfied from crates.io.
-noetl-executor = { path = "executor", version = "0.22.1" }
+noetl-executor = { path = "executor", version = "0.23.0" }
 
 # The playbook grammar, parser and validator the server runs (plan issue #6,
 # "one playbook language"): the CLI parses and validates every local playbook
@@ -186,5 +186,5 @@ tempfile = "3"
 wiremock = "0.6"
 # tests/local_tool_keys.rs: the shared-tool key lists in `dsl` are checked
 # against the executor `Tool` model's schema (test builds only).
-noetl-executor = { path = "executor", version = "0.22.1", features = ["json-schema", "test-util"] }
+noetl-executor = { path = "executor", version = "0.23.0", features = ["json-schema", "test-util"] }
 schemars = "1"
