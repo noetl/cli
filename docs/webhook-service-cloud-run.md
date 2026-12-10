@@ -37,8 +37,10 @@ Rules worth knowing before you deploy:
   SQL text.
 - Make writes idempotent (upsert by a natural key). Senders retry, and an
   HMAC timestamp window bounds replays but does not stop them.
-- Runs are synchronous: the caller waits for the result, up to the route's
-  `timeout` (at most 120 s).
+- Keep routes synchronous on Cloud Run (the default): the caller waits for
+  the result, up to the route's `timeout` (at most 120 s). `mode: async`
+  routes exist (`202` and `GET /hooks/tasks/<id>`), but see CPU and
+  filesystem below.
 
 Check the playbooks locally first. `--check` resolves every route credential,
 and `--offline` skips that step:
@@ -168,16 +170,23 @@ Settings that matter:
   busy") instead of queueing inside Cloud Run.
 - **Timeout.** Set the request `--timeout` above the longest route
   `timeout`.
-- **CPU.** Request-based CPU allocation is fine because runs are
-  synchronous: no work continues after the response.
+- **CPU.** Request-based CPU allocation is fine for synchronous routes: no
+  work continues after the response. An async route keeps running after its
+  `202`, which request-based allocation throttles: use "CPU always
+  allocated" (instance-based billing) or keep the route sync.
 - **Health checks.** Use `/readyz` as the startup probe and `/healthz` as the
   liveness probe. Both are unauthenticated and say nothing about the routes.
 - **Shutdown.** On SIGTERM the server stops accepting connections and drains
   in-flight runs for up to `--shutdown-grace` (default 8 s, under Cloud Run's
   10 s).
 - **Filesystem.** The container filesystem is in memory and per instance.
-  Nothing is stored there: webhook runs never enter the task store, and
-  request bodies are never written or logged.
+  A sync route with the default `persist: none` stores nothing; request bodies
+  are never logged. Async tasks (and sync routes with `persist`) live in
+  memory or in a `--task-db` file under `/tmp`, so they are per instance and
+  lost on scale-in or redeploy: a poll may reach another instance and get
+  `404`. Use them on a single instance, or keep routes sync. Polling
+  (`GET /hooks/tasks/<id>`) needs `--token-file` off loopback, so the
+  webhooks-only setup above answers it with `403`.
 
 ## 6. Operate
 
@@ -191,7 +200,6 @@ Settings that matter:
   - `504` timeout (the run finishes in the background)
   - `500` playbook failure (detail only with `expose_errors: true`)
 - **Not supported yet:**
-  - asynchronous (`202`) routes
   - idempotency keys
   - rate limits
   - structured (`--log-format json`) logs

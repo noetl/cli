@@ -102,7 +102,7 @@ pub async fn report(cfg: &ServeConfig, offline: bool, out: &mut dyn std::io::Wri
             let aliases = w.auth.credentials();
             writeln!(
                 out,
-                "  route     POST /hooks/{} → {} (auth: {}{})",
+                "  route     POST /hooks/{} → {} (auth: {}{}{})",
                 w.route,
                 p.path,
                 w.auth_kind(),
@@ -110,6 +110,20 @@ pub async fn report(cfg: &ServeConfig, offline: bool, out: &mut dyn std::io::Wri
                     String::new()
                 } else {
                     format!(", credential: {}", aliases.join(", "))
+                },
+                if w.records_tasks() {
+                    format!(
+                        ", mode: {}, persist: {}, retention: {}s",
+                        if w.mode == webhook::HookMode::Async {
+                            "async"
+                        } else {
+                            "sync"
+                        },
+                        w.persist.as_str(),
+                        w.retention_secs
+                    )
+                } else {
+                    String::new()
                 }
             )?;
             if offline {

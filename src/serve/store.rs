@@ -11,6 +11,23 @@
 //!
 //! The file is created `0600` on Unix: rows hold task inputs and callback
 //! tokens.
+//!
+//! Webhook tasks (`mode: async`, or a sync route with `persist:` other than
+//! `none`) share the table, marked `kind = 'hook'`. What a hook row keeps
+//! follows the route's [`Persist`] policy: with `none` (the default) the
+//! request body never reaches the file (`args` is `{}`), nor the result, nor
+//! the error text; `result` adds the scrubbed result; only
+//! `input_and_result` keeps the (defanged, validated) body, and is the only
+//! hook task a restart reruns. A finished hook row expires `retention_secs`
+//! after it finished and is deleted by [`TaskStore::sweep`].
+//!
+//! Schema versions (`PRAGMA user_version`): 0/1 is the 9.x file (agent tasks
+//! only); [`SCHEMA_VERSION`] 2 adds `kind`, `persist`, `expires_at` and
+//! `timed_out`. An older file is migrated in place when opened; a newer one
+//! is refused. A 9.x binary does not check the version: do not point one at
+//! a migrated file (it would treat webhook rows as agent tasks).
+//! `secure_delete` is on, so expired rows are overwritten in the file (the
+//! WAL keeps recent pages until its next checkpoint).
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -25,15 +42,60 @@ use super::{Task, TaskState, Tasks};
 pub const MAX_ATTEMPTS: i64 = 3;
 /// Finished rows kept in the file; the oldest finished ones are deleted first.
 pub const MAX_DURABLE_TASKS: i64 = 10_000;
+/// The task db schema this build writes (`PRAGMA user_version`).
+pub const SCHEMA_VERSION: i64 = 2;
+/// How long a finished hook row is kept when nothing else says (24 h).
+pub const DEFAULT_RETENTION_SECS: u64 = 86_400;
+
+/// What a webhook task keeps (`expose.webhook.persist`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Persist {
+    /// Status only: no body, no result, no error text.
+    None,
+    /// Status and the scrubbed result (and, with `expose_errors`, the scrubbed error).
+    Result,
+    /// Also the request body, so a restart can rerun the task.
+    InputAndResult,
+}
+
+impl Persist {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Persist::None => "none",
+            Persist::Result => "result",
+            Persist::InputAndResult => "input_and_result",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "none" => Some(Persist::None),
+            "result" => Some(Persist::Result),
+            "input_and_result" => Some(Persist::InputAndResult),
+            _ => None,
+        }
+    }
+}
+
+/// Who started a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskKind {
+    /// `POST /api/agents/send` (or an MCP async call).
+    Agent,
+    /// A webhook route, with its persistence policy.
+    Hook(Persist),
+}
 
 /// What a run needs, as persisted.  `Debug` redacts the caller's args and
 /// the callback token.
 #[derive(Clone, PartialEq)]
 pub struct TaskInput {
+    /// The agent path, or the webhook route for [`TaskKind::Hook`].
     pub agent: String,
     pub args: Map<String, Value>,
     pub result_step: Option<String>,
     pub callback: Option<(String, String)>,
+    pub kind: TaskKind,
 }
 
 impl std::fmt::Debug for TaskInput {
@@ -43,6 +105,7 @@ impl std::fmt::Debug for TaskInput {
             .field("args", &format_args!("<{} redacted>", self.args.len()))
             .field("result_step", &self.result_step)
             .field("callback", &self.callback.as_ref().map(|(url, _)| (url, "<redacted>")))
+            .field("kind", &self.kind)
             .finish()
     }
 }
@@ -105,7 +168,46 @@ CREATE TABLE IF NOT EXISTS serve_task (
 CREATE INDEX IF NOT EXISTS serve_task_state ON serve_task(state, updated_at);
 ";
 
-fn now() -> i64 {
+/// 9.x file (user_version 0) -> 2.
+const MIGRATE_V2: &str = "
+ALTER TABLE serve_task ADD COLUMN kind TEXT NOT NULL DEFAULT 'agent' CHECK (kind IN ('agent','hook'));
+ALTER TABLE serve_task ADD COLUMN persist TEXT;
+ALTER TABLE serve_task ADD COLUMN expires_at INTEGER;
+ALTER TABLE serve_task ADD COLUMN timed_out INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS serve_task_expiry ON serve_task(expires_at) WHERE expires_at IS NOT NULL;
+";
+
+/// Bring the schema to [`SCHEMA_VERSION`], in one transaction.
+fn migrate(conn: &mut Connection) -> Result<()> {
+    // IMMEDIATE: the write lock first, then the version, so two processes
+    // opening the same old file migrate it once.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version > SCHEMA_VERSION {
+        anyhow::bail!(
+            "the task db has schema version {version}, newer than this noetl understands ({SCHEMA_VERSION}); use a newer noetl or another --task-db file"
+        );
+    }
+    tx.execute_batch(SCHEMA).context("task db schema")?;
+    if version < 2 {
+        tx.execute_batch(MIGRATE_V2).context("task db migration to schema 2")?;
+    }
+    if version < SCHEMA_VERSION {
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn kind_of(kind: &str, persist: Option<&str>) -> TaskKind {
+    match kind {
+        // An unknown policy reads as the strictest.
+        "hook" => TaskKind::Hook(persist.and_then(Persist::parse).unwrap_or(Persist::None)),
+        _ => TaskKind::Agent,
+    }
+}
+
+pub(crate) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -135,7 +237,7 @@ impl TaskStore {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
         let existed = path.exists();
-        let conn = Connection::open(path).with_context(|| format!("open task db {}", path.display()))?;
+        let mut conn = Connection::open(path).with_context(|| format!("open task db {}", path.display()))?;
         #[cfg(unix)]
         if !existed {
             use std::os::unix::fs::PermissionsExt;
@@ -147,8 +249,13 @@ impl TaskStore {
         // FULL: a 202 for a task means the row is on disk.
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch(SCHEMA).context("task db schema")?;
-        Ok(TaskStore::Sqlite(Mutex::new(conn)))
+        // Deleted rows (expired tasks, bodies) are overwritten, not left in
+        // free pages.
+        conn.pragma_update(None, "secure_delete", "ON")?;
+        migrate(&mut conn)?;
+        let store = TaskStore::Sqlite(Mutex::new(conn));
+        store.sweep(now())?;
+        Ok(store)
     }
 
     /// Record a new working task.
@@ -160,6 +267,9 @@ impl TaskStore {
                     Task {
                         agent: input.agent.clone(),
                         state: TaskState::Working,
+                        kind: input.kind,
+                        timed_out: false,
+                        expires_at: None,
                     },
                 );
                 Ok(())
@@ -170,18 +280,23 @@ impl TaskStore {
                     Some((u, k)) => (Some(u.as_str()), Some(k.as_str())),
                     None => (None, None),
                 };
+                // A hook task keeps its body only with `input_and_result`.
+                let (kind, persist, args) = match input.kind {
+                    TaskKind::Agent => ("agent", None, Value::Object(input.args.clone()).to_string()),
+                    TaskKind::Hook(p) => (
+                        "hook",
+                        Some(p.as_str()),
+                        if p == Persist::InputAndResult {
+                            Value::Object(input.args.clone()).to_string()
+                        } else {
+                            "{}".to_string()
+                        },
+                    ),
+                };
                 c.lock().unwrap().execute(
-                    "INSERT INTO serve_task (id, agent, args, result_step, callback_url, callback_token, state, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'working', ?7, ?7)",
-                    params![
-                        id,
-                        input.agent,
-                        Value::Object(input.args.clone()).to_string(),
-                        input.result_step,
-                        url,
-                        token,
-                        t
-                    ],
+                    "INSERT INTO serve_task (id, agent, args, result_step, callback_url, callback_token, state, created_at, updated_at, kind, persist)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'working', ?7, ?7, ?8, ?9)",
+                    params![id, input.agent, args, input.result_step, url, token, t, kind, persist],
                 )?;
                 Ok(())
             }
@@ -190,14 +305,26 @@ impl TaskStore {
 
     /// Record a task's final state.
     pub fn finish(&self, id: &str, agent: &str, state: TaskState) -> Result<()> {
+        self.finish_until(id, agent, state, None)
+    }
+
+    /// Record a task's final state, kept until `expires_at` (unix ms) when
+    /// given. The caller has already applied the task's [`Persist`] policy
+    /// to `state`.
+    pub fn finish_until(&self, id: &str, agent: &str, state: TaskState, expires_at: Option<i64>) -> Result<()> {
         match self {
             TaskStore::Memory(m) => {
                 let mut tasks = m.lock().unwrap();
+                tasks.sweep(now());
                 let entry = tasks.by_id.entry(id.to_string()).or_insert(Task {
                     agent: agent.to_string(),
                     state: TaskState::Working,
+                    kind: TaskKind::Agent,
+                    timed_out: false,
+                    expires_at: None,
                 });
                 entry.state = state;
+                entry.expires_at = expires_at;
                 Ok(())
             }
             TaskStore::Sqlite(c) => {
@@ -207,9 +334,14 @@ impl TaskStore {
                     TaskState::Failed(e) => ("failed", None, Some(e.clone())),
                 };
                 let conn = c.lock().unwrap();
+                let t = now();
                 conn.execute(
-                    "UPDATE serve_task SET state = ?2, result = ?3, error = ?4, updated_at = ?5 WHERE id = ?1",
-                    params![id, s, result, error, now()],
+                    "UPDATE serve_task SET state = ?2, result = ?3, error = ?4, updated_at = ?5, expires_at = ?6 WHERE id = ?1",
+                    params![id, s, result, error, t, expires_at],
+                )?;
+                conn.execute(
+                    "DELETE FROM serve_task WHERE expires_at IS NOT NULL AND expires_at <= ?1 AND state <> 'working'",
+                    params![t],
                 )?;
                 // Retention: drop the oldest finished rows past the cap.
                 conn.execute(
@@ -224,6 +356,34 @@ impl TaskStore {
         }
     }
 
+    /// A sync webhook run outlived its timeout (its caller got a `504`).
+    pub fn mark_timed_out(&self, id: &str) -> Result<()> {
+        match self {
+            TaskStore::Memory(m) => {
+                if let Some(t) = m.lock().unwrap().by_id.get_mut(id) {
+                    t.timed_out = true;
+                }
+            }
+            TaskStore::Sqlite(c) => {
+                c.lock()
+                    .unwrap()
+                    .execute("UPDATE serve_task SET timed_out = 1 WHERE id = ?1", params![id])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete finished rows whose retention ended by `now_ms`; returns how many.
+    pub fn sweep(&self, now_ms: i64) -> Result<usize> {
+        match self {
+            TaskStore::Memory(m) => Ok(m.lock().unwrap().sweep(now_ms)),
+            TaskStore::Sqlite(c) => Ok(c.lock().unwrap().execute(
+                "DELETE FROM serve_task WHERE expires_at IS NOT NULL AND expires_at <= ?1 AND state <> 'working'",
+                params![now_ms],
+            )?),
+        }
+    }
+
     pub fn callback_delivered(&self, id: &str) -> Result<()> {
         if let TaskStore::Sqlite(c) = self {
             c.lock()
@@ -233,24 +393,30 @@ impl TaskStore {
         Ok(())
     }
 
+    /// A task by id; an expired one (not yet swept) reads as gone.
     pub fn get(&self, id: &str) -> Result<Option<Task>> {
-        match self {
-            TaskStore::Memory(m) => Ok(m.lock().unwrap().by_id.get(id).cloned()),
-            TaskStore::Sqlite(c) => Ok(c
+        let t = now();
+        let task = match self {
+            TaskStore::Memory(m) => m.lock().unwrap().by_id.get(id).cloned(),
+            TaskStore::Sqlite(c) => c
                 .lock()
                 .unwrap()
                 .query_row(
-                    "SELECT agent, state, result, error FROM serve_task WHERE id = ?1",
+                    "SELECT agent, state, result, error, kind, persist, timed_out, expires_at FROM serve_task WHERE id = ?1",
                     params![id],
                     |r| {
                         Ok(Task {
                             agent: r.get(0)?,
                             state: row_state(&r.get::<_, String>(1)?, r.get(2)?, r.get(3)?),
+                            kind: kind_of(&r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?.as_deref()),
+                            timed_out: r.get::<_, i64>(6)? != 0,
+                            expires_at: r.get(7)?,
                         })
                     },
                 )
-                .optional()?),
-        }
+                .optional()?,
+        };
+        Ok(task.filter(|task| task.expires_at.is_none_or(|e| e > t)))
     }
 
     /// Start of a process: the tasks a previous process left unfinished.
@@ -264,11 +430,20 @@ impl TaskStore {
         };
         let conn = c.lock().unwrap();
         let t = now();
+        // A hook task without its body cannot run again: failed by name, kept
+        // for the default retention so a poll can still see why.
+        conn.execute(
+            "UPDATE serve_task SET state = 'failed', updated_at = ?1, expires_at = ?2,
+               error = 'interrupted by a restart; the request body was not retained (persist: ' || coalesce(persist, 'none') || '), so it was not run again'
+             WHERE state = 'working' AND kind = 'hook' AND coalesce(persist, 'none') <> 'input_and_result'",
+            params![t, t + DEFAULT_RETENTION_SECS as i64 * 1000],
+        )?;
         conn.execute(
             "UPDATE serve_task SET state = 'failed', updated_at = ?2,
-               error = 'interrupted by a restart ' || attempts || ' time(s); not retried again (max ' || ?1 || ')'
+               error = 'interrupted by a restart ' || attempts || ' time(s); not retried again (max ' || ?1 || ')',
+               expires_at = CASE WHEN kind = 'hook' THEN ?3 ELSE expires_at END
              WHERE state = 'working' AND attempts >= ?1",
-            params![MAX_ATTEMPTS, t],
+            params![MAX_ATTEMPTS, t, t + DEFAULT_RETENTION_SECS as i64 * 1000],
         )?;
         conn.execute(
             "UPDATE serve_task SET attempts = attempts + 1, updated_at = ?1 WHERE state = 'working'",
@@ -276,7 +451,7 @@ impl TaskStore {
         )?;
         let mut out = Vec::new();
         let mut q = conn.prepare(
-            "SELECT id, agent, args, result_step, callback_url, callback_token, attempts
+            "SELECT id, agent, args, result_step, callback_url, callback_token, attempts, kind, persist
              FROM serve_task WHERE state = 'working' ORDER BY created_at",
         )?;
         let rows = q.query_map([], |r| {
@@ -288,10 +463,11 @@ impl TaskStore {
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, i64>(6)?,
+                kind_of(&r.get::<_, String>(7)?, r.get::<_, Option<String>>(8)?.as_deref()),
             ))
         })?;
         for row in rows {
-            let (id, agent, args, result_step, url, token, attempt) = row?;
+            let (id, agent, args, result_step, url, token, attempt, kind) = row?;
             let args = match serde_json::from_str::<Value>(&args) {
                 Ok(Value::Object(m)) => m,
                 _ => Map::new(),
@@ -303,6 +479,7 @@ impl TaskStore {
                     args,
                     result_step,
                     callback: url.zip(token),
+                    kind,
                 },
                 attempt,
             });
@@ -328,6 +505,9 @@ impl TaskStore {
             let task = Task {
                 agent,
                 state: row_state(&state, result, error),
+                kind: TaskKind::Agent,
+                timed_out: false,
+                expires_at: None,
             };
             out.push(Recovered::Redeliver {
                 view: super::task_view(&id, &task),
