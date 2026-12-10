@@ -994,7 +994,10 @@ async fn shutdown_lets_an_in_flight_request_finish() {
 
     let reply = call.await.unwrap();
     assert_eq!(reply["result"]["isError"], false, "{reply}");
-    assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("finished"));
+    assert!(reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("finished"));
     tokio::time::timeout(Duration::from_secs(10), s.server)
         .await
         .expect("serve did not return after draining")
@@ -1025,7 +1028,11 @@ async fn shutdown_is_capped_when_a_request_outlives_the_grace() {
         .expect("serve waited past its grace for a request in flight")
         .unwrap()
         .unwrap();
-    assert!(signalled.elapsed() >= Duration::from_millis(450), "{:?}", signalled.elapsed());
+    assert!(
+        signalled.elapsed() >= Duration::from_millis(450),
+        "{:?}",
+        signalled.elapsed()
+    );
     call.abort();
 }
 
@@ -1064,5 +1071,9 @@ async fn shutdown_is_capped_when_a_task_outlives_the_grace() {
         .expect("serve waited past its grace for a running task")
         .unwrap()
         .unwrap();
-    assert!(signalled.elapsed() >= Duration::from_millis(450), "{:?}", signalled.elapsed());
+    assert!(
+        signalled.elapsed() >= Duration::from_millis(450),
+        "{:?}",
+        signalled.elapsed()
+    );
 }
