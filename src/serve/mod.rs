@@ -13,6 +13,7 @@
 //! | `POST /api/agents/send` | `{agent, input, callback_url?}` → `202 {task_id, status, callback_token?}` |
 //! | `GET /api/agents/tasks/{task_id}` | `{task_id, agent, status, result \| error}` |
 //! | `GET /healthz` | liveness |
+//! | `GET /readyz` | readiness: `200 {"status":"ready"}`, or `503` while draining, when the playbook directory is gone, or (`--strict`) when an exposed playbook cannot be served |
 //!
 //! # Same opt-in as the server
 //!
@@ -30,6 +31,23 @@
 //! The playbook directory is rescanned on every listing and call, so editing a
 //! playbook needs no restart. Files that declare `expose:` but cannot be
 //! served are reported under `_meta["noetl/not_served"]` / `not_served`.
+//!
+//! # Service mode (containers, Cloud Run)
+//!
+//! - `--port N` listens on `0.0.0.0:N`. Without `--listen` and `--port`, the
+//!   `PORT` environment variable (which Cloud Run sets) is used the same way
+//!   when set and not empty, and the startup line says so; `PORT` is ignored
+//!   (not even parsed) when `--listen` or `--port` is given. A non-loopback
+//!   listener still needs `--token-file`.
+//! - `--no-rescan` scans the playbook directory once at startup and serves
+//!   that snapshot (an immutable image needs no per-request scan); the
+//!   playbook *files* are still read when a run starts.
+//! - `--strict` refuses to start when a file declares `expose:` but cannot be
+//!   served (a typo would otherwise only show up as `not_served`), and turns
+//!   `/readyz` to `503` if that happens later under rescanning (that check
+//!   rescans at most every 5 s).
+//! - `GET /readyz` answers without the bearer token, like `/healthz`, and
+//!   says nothing but the status.
 //!
 //! # Exposure
 //!
@@ -110,6 +128,8 @@ pub const MAX_SYNC_TIMEOUT_SECS: u64 = 120;
 pub const MAX_TASKS: usize = 1024;
 /// Default cap on the drain after a shutdown signal (seconds).
 pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 8;
+/// The loopback port `noetl serve` listens on without `--listen` / `--port`.
+pub const DEFAULT_PORT: u16 = 8765;
 const MAX_SCAN_FILES: usize = 2000;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 
@@ -136,6 +156,40 @@ pub struct ServeConfig {
     /// How long to drain in-flight requests and running tasks after the
     /// shutdown signal before giving up (`--shutdown-grace`); zero = do not wait.
     pub shutdown_grace: Duration,
+    /// Refuse to start (and report not ready) when a playbook declares
+    /// `expose` but cannot be served (`--strict`).
+    pub strict: bool,
+    /// Rescan the playbook directory on every request (default); `false`
+    /// serves the catalog scanned at startup (`--no-rescan`).
+    pub rescan: bool,
+}
+
+/// Where `noetl serve` listens: `--listen` if given, else `0.0.0.0:<port>`
+/// for `--port`, else `0.0.0.0:$PORT` when the `PORT` environment variable
+/// (`port_env`) is set and not empty, else the loopback default. `PORT` is
+/// not even parsed when `--listen` or `--port` is given. The flag is `true`
+/// when the address came from `PORT`.
+pub fn resolve_listen(
+    listen: Option<SocketAddr>,
+    port: Option<u16>,
+    port_env: Option<&str>,
+) -> Result<(SocketAddr, bool)> {
+    let all = |p: u16| SocketAddr::from(([0, 0, 0, 0], p));
+    if let Some(l) = listen {
+        return Ok((l, false));
+    }
+    if let Some(p) = port {
+        return Ok((all(p), false));
+    }
+    match port_env.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => {
+            let p: u16 = v
+                .parse()
+                .map_err(|_| anyhow::anyhow!("the PORT environment variable must be a port number (0-65535), got `{v}`; pass --listen to ignore it"))?;
+            Ok((all(p), true))
+        }
+        None => Ok((SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)), false)),
+    }
 }
 
 impl std::fmt::Debug for ServeConfig {
@@ -151,6 +205,8 @@ impl std::fmt::Debug for ServeConfig {
             .field("verbose", &self.verbose)
             .field("task_db", &self.task_db)
             .field("shutdown_grace", &self.shutdown_grace)
+            .field("strict", &self.strict)
+            .field("rescan", &self.rescan)
             .finish()
     }
 }
@@ -557,7 +613,16 @@ pub struct AppState {
     /// `true` once shutdown was requested: resumed tasks still queued for a
     /// slot are left `working` in the store instead of starting.
     draining: Arc<tokio::sync::watch::Sender<bool>>,
+    /// The catalog scanned at startup when `cfg.rescan` is off.
+    snapshot: Option<Arc<Catalog>>,
+    /// `/readyz` under `--strict` with rescanning: the last verdict and when
+    /// it was taken, so an unauthenticated caller cannot trigger a scan per
+    /// request.
+    strict_verdict: Arc<std::sync::Mutex<Option<(std::time::Instant, bool)>>>,
 }
+
+/// How long a `/readyz` strict verdict is reused.
+const READY_SCAN_TTL: Duration = Duration::from_secs(5);
 
 /// A count of background jobs with an "all done" wait (see [`AppState::inflight`]).
 #[derive(Default)]
@@ -611,7 +676,10 @@ impl AppState {
             Some(path) => TaskStore::open_sqlite(path)?,
             None => TaskStore::memory(),
         };
+        let snapshot = (!cfg.rescan).then(|| Arc::new(scan(&cfg.playbooks)));
         Ok(AppState {
+            snapshot,
+            strict_verdict: Arc::default(),
             cfg: Arc::new(cfg),
             tasks: Arc::new(tasks),
             slots,
@@ -690,8 +758,47 @@ impl AppState {
         Ok((reruns, redeliveries))
     }
 
-    fn catalog(&self) -> Catalog {
-        scan(&self.cfg.playbooks)
+    /// The served catalog: the startup snapshot (`--no-rescan`), else a
+    /// fresh scan.
+    fn catalog(&self) -> Arc<Catalog> {
+        match &self.snapshot {
+            Some(c) => c.clone(),
+            None => Arc::new(scan(&self.cfg.playbooks)),
+        }
+    }
+
+    /// `None` when ready, else why not (a short, fixed reason: `/readyz` is
+    /// unauthenticated).
+    fn not_ready(&self) -> Option<&'static str> {
+        if self.is_draining() {
+            return Some("draining");
+        }
+        if !self.cfg.playbooks.is_dir() {
+            return Some("playbook directory missing");
+        }
+        if self.cfg.strict && !self.strict_clean() {
+            return Some("a playbook cannot be served");
+        }
+        None
+    }
+
+    /// `true` when the catalog has no problems; rescans at most every
+    /// [`READY_SCAN_TTL`].
+    fn strict_clean(&self) -> bool {
+        if let Some(c) = &self.snapshot {
+            return c.problems.is_empty();
+        }
+        let cached = *self.strict_verdict.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, clean)) = cached {
+            if at.elapsed() < READY_SCAN_TTL {
+                return clean;
+            }
+        }
+        // Scan without the lock held: concurrent callers may scan twice, but
+        // none waits on another's scan.
+        let clean = self.catalog().problems.is_empty();
+        *self.strict_verdict.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), clean));
+        clean
     }
 }
 
@@ -930,7 +1037,9 @@ fn authorized(state: &AppState, headers: &HeaderMap) -> bool {
 }
 
 pub fn router(state: AppState) -> Router {
-    let mut r = Router::new().route("/healthz", get(|| async { Json(json!({"status": "ok"})) }));
+    let mut r = Router::new()
+        .route("/healthz", get(|| async { Json(json!({"status": "ok"})) }))
+        .route("/readyz", get(readyz));
     if state.cfg.mcp {
         r = r.route("/mcp", post(mcp_post).get(|| async { StatusCode::METHOD_NOT_ALLOWED }));
     }
@@ -943,6 +1052,17 @@ pub fn router(state: AppState) -> Router {
     }
     r.layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
+}
+
+async fn readyz(State(state): State<AppState>) -> Response {
+    match state.not_ready() {
+        None => Json(json!({"status": "ready"})).into_response(),
+        Some(reason) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status": "not_ready", "reason": reason})),
+        )
+            .into_response(),
+    }
 }
 
 fn rpc_result(id: &Value, result: Value) -> Value {
@@ -1285,7 +1405,24 @@ pub async fn serve(cfg: ServeConfig, shutdown: impl std::future::Future<Output =
             cfg.listen
         );
     }
-    let cat = scan(&cfg.playbooks);
+    let durable = cfg.task_db.clone();
+    let strict = cfg.strict;
+    let rescan = cfg.rescan;
+    let state = AppState::open(cfg)?;
+    let cfg = state.cfg.clone();
+    let cat = state.catalog();
+    if strict && !cat.problems.is_empty() {
+        let list: Vec<String> = cat
+            .problems
+            .iter()
+            .map(|p| format!("  {} — {}", p.source, p.reason))
+            .collect();
+        anyhow::bail!(
+            "--strict: {} playbook(s) declare expose but cannot be served:\n{}",
+            cat.problems.len(),
+            list.join("\n")
+        );
+    }
     let listener = tokio::net::TcpListener::bind(cfg.listen)
         .await
         .with_context(|| format!("bind {}", cfg.listen))?;
@@ -1305,8 +1442,9 @@ pub async fn serve(cfg: ServeConfig, shutdown: impl std::future::Future<Output =
     for p in &cat.problems {
         eprintln!("   not served: {} — {}", p.source, p.reason);
     }
-    let durable = cfg.task_db.clone();
-    let state = AppState::open(cfg)?;
+    if !rescan {
+        eprintln!("   catalog: scanned once at startup (--no-rescan)");
+    }
     if let Some(db) = durable {
         let (reruns, redeliveries) = state.resume()?;
         eprintln!(

@@ -97,6 +97,8 @@ fn cfg(d: &Path) -> ServeConfig {
         verbose: false,
         task_db: None,
         shutdown_grace: Duration::from_secs(DEFAULT_SHUTDOWN_GRACE_SECS),
+        strict: false,
+        rescan: true,
     }
 }
 
@@ -1211,4 +1213,135 @@ async fn mcp_calls_are_refused_while_draining() {
             "{r}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Service mode: --port / PORT, --strict, --no-rescan, /readyz
+// ---------------------------------------------------------------------------
+
+#[test]
+fn listen_address_resolution() {
+    let given: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+    let r = |l, p, e| resolve_listen(l, p, e).map_err(|e| e.to_string());
+    assert_eq!(r(None, None, None), Ok(("127.0.0.1:8765".parse().unwrap(), false)));
+    assert_eq!(r(None, None, Some("")), Ok(("127.0.0.1:8765".parse().unwrap(), false)));
+    assert_eq!(r(None, Some(8080), None), Ok(("0.0.0.0:8080".parse().unwrap(), false)));
+    assert_eq!(r(None, None, Some("8081")), Ok(("0.0.0.0:8081".parse().unwrap(), true)));
+    assert_eq!(
+        r(None, Some(8080), Some("8081")),
+        Ok(("0.0.0.0:8080".parse().unwrap(), false))
+    );
+    // --listen wins, and a bad PORT is then not even looked at.
+    assert_eq!(r(Some(given), Some(8080), Some("abc")), Ok((given, false)));
+    assert_eq!(r(Some(given), None, Some("70000")), Ok((given, false)));
+    let err = r(None, None, Some("abc")).unwrap_err();
+    assert!(err.contains("PORT") && err.contains("abc"), "{err}");
+}
+
+/// Serve an already-built state (its startup snapshot, if any, is taken now).
+async fn start_state(state: AppState) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, router(state)).await.unwrap();
+    });
+    base
+}
+
+async fn readyz_of(state: AppState) -> (StatusCode, Value) {
+    let base = start_state(state).await;
+    let r = reqwest::get(format!("{base}/readyz")).await.unwrap();
+    (r.status(), r.json().await.unwrap())
+}
+
+#[tokio::test]
+async fn readyz_is_ready_then_not_while_draining() {
+    let d = dir();
+    let mut c = cfg(d.path());
+    c.token = Some("a-token-that-readyz-does-not-need".into());
+    let state = AppState::new(c);
+    let (status, body) = readyz_of(state.clone()).await;
+    assert_eq!(status, StatusCode::OK, "readyz needs no bearer: {body}");
+    assert_eq!(body, json!({"status": "ready"}));
+    state.draining.send_replace(true);
+    let (status, body) = readyz_of(state).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["reason"], "draining");
+}
+
+#[tokio::test]
+async fn readyz_under_strict_reports_a_broken_playbook_without_naming_it() {
+    let d = dir();
+    let lenient = AppState::new(cfg(d.path()));
+    assert_eq!(
+        readyz_of(lenient).await.0,
+        StatusCode::OK,
+        "not strict: broken.yaml is only not_served"
+    );
+    let strict = AppState::new(ServeConfig {
+        strict: true,
+        ..cfg(d.path())
+    });
+    let (status, body) = readyz_of(strict).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!body.to_string().contains("broken"), "{body}");
+}
+
+#[tokio::test]
+async fn readyz_is_not_ready_when_the_playbook_directory_is_gone() {
+    let d = tempfile::tempdir().unwrap();
+    let state = AppState::new(cfg(&d.path().join("gone")));
+    let (status, body) = readyz_of(state).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["reason"], "playbook directory missing");
+}
+
+#[tokio::test]
+async fn strict_refuses_to_start_with_a_broken_playbook() {
+    let d = dir();
+    let c = ServeConfig {
+        strict: true,
+        ..cfg(d.path())
+    };
+    let err = serve(c, std::future::pending()).await.expect_err("strict refuses");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("--strict") && msg.contains("broken"), "{msg}");
+
+    std::fs::remove_file(d.path().join("broken.yaml")).unwrap();
+    let c = ServeConfig {
+        strict: true,
+        ..cfg(d.path())
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve(c, async move {
+        let _ = stopped.await;
+    }));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!server.is_finished(), "a clean directory starts under --strict");
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn no_rescan_serves_the_startup_snapshot() {
+    let d = dir();
+    let snap = start_state(AppState::new(ServeConfig {
+        rescan: false,
+        ..cfg(d.path())
+    }))
+    .await;
+    let live = start(cfg(d.path())).await;
+    std::fs::write(d.path().join("later.yaml"), sleepy("later_tool", "sync", 0)).unwrap();
+    let names = |list: &Value| -> Vec<String> {
+        list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let snapped = names(&rpc(&snap, "tools/list", json!({})).await);
+    let rescanned = names(&rpc(&live, "tools/list", json!({})).await);
+    assert!(!snapped.contains(&"later_tool".to_string()), "{snapped:?}");
+    assert!(rescanned.contains(&"later_tool".to_string()), "{rescanned:?}");
 }
