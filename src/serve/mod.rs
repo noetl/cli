@@ -13,7 +13,7 @@
 //! | `POST /api/agents/send` | `{agent, input, callback_url?}` → `202 {task_id, status, callback_token?}` |
 //! | `GET /api/agents/tasks/{task_id}` | `{task_id, agent, status, result \| error}` |
 //! | `POST /hooks/{*path}` | with `--webhooks`: a playbook with `metadata.expose.webhook`, run with the JSON body as its typed workload, synchronously or (`mode: async`) as a task (see [`webhook`]) |
-//! | `GET /hooks/tasks/{task_id}` | with `--webhooks`: a webhook task's `{task_id, route, status, result? \| error?, timed_out?}` (global bearer) |
+//! | `GET /hooks/tasks/{task_id}` | with `--webhooks`: a webhook task's `{task_id, route, status, result? \| error?, timed_out?, expires_at?}` (global bearer) |
 //! | `GET /healthz` | liveness |
 //! | `GET /readyz` | readiness: `200 {"status":"ready"}`, or `503` while draining, when the playbook directory is gone, or (`--strict`) when an exposed playbook cannot be served |
 //!
@@ -1450,6 +1450,8 @@ fn call_helper(state: &AppState, name: &str, args: Option<&Value>) -> Result<Val
         .tasks
         .get(&eid)
         .map_err(|e| format!("task store: {e}"))?
+        // Webhook tasks are polled on /hooks/tasks only.
+        .filter(|t| !t.is_hook())
         .ok_or_else(|| format!("no execution `{eid}` on this server"))?;
     let view = task_view(&eid, &t);
     match name {

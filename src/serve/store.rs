@@ -24,7 +24,10 @@
 //! Schema versions (`PRAGMA user_version`): 0/1 is the 9.x file (agent tasks
 //! only); [`SCHEMA_VERSION`] 2 adds `kind`, `persist`, `expires_at` and
 //! `timed_out`. An older file is migrated in place when opened; a newer one
-//! is refused.
+//! is refused. A 9.x binary does not check the version: do not point one at
+//! a migrated file (it would treat webhook rows as agent tasks).
+//! `secure_delete` is on, so expired rows are overwritten in the file (the
+//! WAL keeps recent pages until its next checkpoint).
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -176,13 +179,15 @@ CREATE INDEX IF NOT EXISTS serve_task_expiry ON serve_task(expires_at) WHERE exp
 
 /// Bring the schema to [`SCHEMA_VERSION`], in one transaction.
 fn migrate(conn: &mut Connection) -> Result<()> {
-    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    // IMMEDIATE: the write lock first, then the version, so two processes
+    // opening the same old file migrate it once.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version > SCHEMA_VERSION {
         anyhow::bail!(
             "the task db has schema version {version}, newer than this noetl understands ({SCHEMA_VERSION}); use a newer noetl or another --task-db file"
         );
     }
-    let tx = conn.transaction()?;
     tx.execute_batch(SCHEMA).context("task db schema")?;
     if version < 2 {
         tx.execute_batch(MIGRATE_V2).context("task db migration to schema 2")?;
@@ -244,6 +249,9 @@ impl TaskStore {
         // FULL: a 202 for a task means the row is on disk.
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Deleted rows (expired tasks, bodies) are overwritten, not left in
+        // free pages.
+        conn.pragma_update(None, "secure_delete", "ON")?;
         migrate(&mut conn)?;
         let store = TaskStore::Sqlite(Mutex::new(conn));
         store.sweep(now())?;
@@ -432,9 +440,10 @@ impl TaskStore {
         )?;
         conn.execute(
             "UPDATE serve_task SET state = 'failed', updated_at = ?2,
-               error = 'interrupted by a restart ' || attempts || ' time(s); not retried again (max ' || ?1 || ')'
+               error = 'interrupted by a restart ' || attempts || ' time(s); not retried again (max ' || ?1 || ')',
+               expires_at = CASE WHEN kind = 'hook' THEN ?3 ELSE expires_at END
              WHERE state = 'working' AND attempts >= ?1",
-            params![MAX_ATTEMPTS, t],
+            params![MAX_ATTEMPTS, t, t + DEFAULT_RETENTION_SECS as i64 * 1000],
         )?;
         conn.execute(
             "UPDATE serve_task SET attempts = attempts + 1, updated_at = ?1 WHERE state = 'working'",

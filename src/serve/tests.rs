@@ -1887,6 +1887,10 @@ fn webhook_declarations_are_checked_when_loaded() {
             "`tasks` is reserved",
         ),
         (
+            "{auth: {kind: bearer, credential: a}, input_schema: {}, persist: input_and_result}",
+            "needs mode: async",
+        ),
+        (
             "{auth: {kind: bearer, credential: a}, input_schema: {}, persist: all}",
             "`expose.webhook.persist` must be none, result or input_and_result",
         ),
@@ -2566,9 +2570,11 @@ fn async_dir() -> tempfile::TempDir {
             "s_result.yaml",
             "s_result",
             "s/result",
-            "      persist: result\n      timeout: 1",
+            "      persist: result\n      timeout: 2",
         ),
         ("s_plain.yaml", "s_plain", "s/plain", "      timeout: 5"),
+        // Shares the `tasks` prefix without being under `tasks/`.
+        ("s_tasks.yaml", "s_tasks", "tasks-sync", "      timeout: 5"),
     ] {
         std::fs::write(d.path().join(file), async_hook(name, route, extra)).unwrap();
     }
@@ -2629,11 +2635,11 @@ async fn an_async_webhook_answers_202_and_its_task_is_polled_with_the_global_bea
     let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
     let d = async_dir();
     let token = "global-poll-token-1234567";
-    let base = start_state(AppState::new(ServeConfig {
+    let state = AppState::new(ServeConfig {
         token: Some(token.into()),
         ..hook_cfg(d.path())
-    }))
-    .await;
+    });
+    let base = start_state(state.clone()).await;
     let (status, reply) = post_hook(
         &base,
         "a/result",
@@ -2665,13 +2671,27 @@ async fn an_async_webhook_answers_202_and_its_task_is_polled_with_the_global_bea
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
-    assert_eq!(get_hook_task(&base, "123", Some(token)).await.0, StatusCode::NOT_FOUND);
-    // POST to the reserved prefix is not a route.
-    let (status, _) = post_hook(&base, "tasks/x", Some(HOOK_SECRET), "application/json", "{}").await;
-    assert!(
-        status == StatusCode::METHOD_NOT_ALLOWED || status == StatusCode::NOT_FOUND,
-        "{status}"
+    assert!(super::call_helper(&state, super::HELPER_STATUS, Some(&json!({"execution_id": id}))).is_err());
+    state.tasks.insert("424242", &echo_input("q", None)).unwrap();
+    assert_eq!(
+        get_hook_task(&base, "424242", Some(token)).await.0,
+        StatusCode::NOT_FOUND
     );
+    assert!(super::call_helper(&state, super::HELPER_STATUS, Some(&json!({"execution_id": "424242"}))).is_ok());
+    // POST under the reserved prefix is the poll route's 405; a route that
+    // only shares the prefix is served.
+    let (status, _) = post_hook(&base, "tasks/x", Some(HOOK_SECRET), "application/json", "{}").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let (status, reply) = post_hook(
+        &base,
+        "tasks-sync",
+        Some(HOOK_SECRET),
+        "application/json",
+        &body("t", false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply, json!({"got": "t"}));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2790,7 +2810,7 @@ async fn a_persisting_sync_route_names_its_task_on_timeout() {
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply, json!({"got": "quick"}));
     // Slow: 504 with the task, which finishes later and says it timed out.
-    let slow = json!({"item": "slow", "nap": 2}).to_string();
+    let slow = json!({"item": "slow", "nap": 4}).to_string();
     let (status, reply) = post_hook(&base, "s/result", Some(HOOK_SECRET), "application/json", &slow).await;
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{reply}");
     assert_eq!(reply["error"], "timed_out");
@@ -2845,13 +2865,27 @@ async fn a_restart_reruns_only_hook_tasks_that_kept_their_body() {
         store
             .insert("4", &hook_input("s/result", store::Persist::InputAndResult, "sync"))
             .unwrap();
+        store
+            .insert("5", &hook_input("a/input", store::Persist::InputAndResult, "dies"))
+            .unwrap();
+        let mut bad = hook_input("a/input", store::Persist::InputAndResult, "x");
+        bad.args.insert("item".into(), json!(7));
+        store.insert("6", &bad).unwrap();
     }
+    // Task 5 already crashed the process twice before.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE serve_task SET attempts = 3 WHERE id = '5'", [])
+        .unwrap();
     let state = AppState::new(ServeConfig {
         task_db: Some(db.clone()),
         ..hook_cfg(d.path())
     });
     let (reruns, _) = state.resume().unwrap();
-    assert_eq!(reruns, 2, "the two rows that kept their body are considered");
+    assert_eq!(
+        reruns, 3,
+        "the rows that kept their body and are under the attempt limit"
+    );
     let base = start_state(state.clone()).await;
     let view = poll_hook_task(&base, "1", None).await;
     assert_eq!(view["status"], "completed", "{view}");
@@ -2871,6 +2905,13 @@ async fn a_restart_reruns_only_hook_tasks_that_kept_their_body() {
             .contains("no longer served as mode: async"),
         "{view}"
     );
+    // Past the attempt limit: failed by name, and it still expires.
+    let view = poll_hook_task(&base, "5", None).await;
+    assert!(view["error"].as_str().unwrap().contains("not retried again"), "{view}");
+    assert!(view["expires_at"].as_i64().is_some(), "{view}");
+    // A body the route's schema no longer accepts is not rerun.
+    let view = poll_hook_task(&base, "6", None).await;
+    assert!(view["error"].as_str().unwrap().contains("no longer matches"), "{view}");
 }
 
 #[test]

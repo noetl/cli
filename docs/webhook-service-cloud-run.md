@@ -184,7 +184,9 @@ Settings that matter:
   are never logged. Async tasks (and sync routes with `persist`) live in
   memory or in a `--task-db` file under `/tmp`, so they are per instance and
   lost on scale-in or redeploy: a poll may reach another instance and get
-  `404`. Use them on a single instance, or keep routes sync.
+  `404`. Use them on a single instance, or keep routes sync. Polling
+  (`GET /hooks/tasks/<id>`) needs `--token-file` off loopback, so the
+  webhooks-only setup above answers it with `403`.
 
 ## 6. Operate
 

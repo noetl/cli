@@ -124,11 +124,12 @@
 //! "status_url": "/hooks/tasks/<id>"}` once the task is recorded (step 8
 //! becomes this); the run goes on in the background, holding its slot.
 //! `GET /hooks/tasks/<id>` answers `{task_id, route, status, result? |
-//! error?, timed_out?, expires_at?}` and is guarded by the global
+//! error?, timed_out?, expires_at?}` (`expires_at`: unix seconds) and is
+//! guarded by the global
 //! `--token-file` bearer (providers cannot send it, so this is for your own
 //! systems); without a token it is answered on a loopback listener only
-//! (`403` otherwise). It never shows agent tasks, nor
-//! `/api/agents/tasks/<id>` webhook tasks. `timeout` applies to sync routes
+//! (`403` otherwise). It never shows agent tasks, nor do
+//! `/api/agents/tasks/<id>` and the MCP execution helpers show webhook tasks. `timeout` applies to sync routes
 //! only; the route `tasks/...` is reserved for polling.
 //!
 //! What a task keeps, in the memory store or in `--task-db`, is the route's
@@ -138,7 +139,7 @@
 //! |---|---|---|
 //! | `none` (default) | status only: no body, no result, a failure is `playbook_failed` | failed by name ("the request body was not retained") |
 //! | `result` | also the scrubbed result; the scrubbed error only with `expose_errors: true` | failed by name |
-//! | `input_and_result` | also the (defanged, validated) body | rerun, async routes only (at least once, up to 3 starts) |
+//! | `input_and_result` (async only) | also the (defanged, validated) body | rerun (at least once, up to 3 starts), if it still passes the route's `input_schema` |
 //!
 //! A sync route records a task only when `persist` is not `none`: the
 //! request id is then the task id, and a `504` carries `task_id` and
@@ -432,6 +433,12 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
             }
         },
     };
+    if mode == HookMode::Sync && persist == Persist::InputAndResult {
+        return Err(
+            "`expose.webhook.persist: input_and_result` needs mode: async (a sync task is never rerun, so its body would be kept for nothing); use persist: result"
+                .into(),
+        );
+    }
     let auth = w.get("auth").ok_or(
         "`expose.webhook.auth` is required: `{kind: bearer, credential: <alias>}`, `{kind: hmac, credential: <alias>, ...}` (or `{kind: none, allow_unauthenticated: true}` for local testing)",
     )?;
@@ -1213,8 +1220,12 @@ fn spawn_task(
             }
             let expires_at = super::store::now().saturating_add(run.retention_secs.saturating_mul(1000) as i64);
             let keep = kept(&done, run.persist, run.expose_errors);
-            if let Err(e) = st.tasks.finish_until(&id, &run.route, keep, Some(expires_at)) {
-                tracing::error!(task_id = %id, error = %e, "task store update failed");
+            // SQLite with FULL sync: off the async workers.
+            let (tasks, row, route) = (st.tasks.clone(), id.clone(), run.route.clone());
+            match tokio::task::spawn_blocking(move || tasks.finish_until(&row, &route, keep, Some(expires_at))).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::error!(task_id = %id, error = %e, "task store update failed"),
+                Err(e) => tracing::error!(task_id = %id, error = %e, "task store update panicked"),
             }
             let status = match &done {
                 TaskState::Completed(_) => "completed",
@@ -1238,11 +1249,21 @@ pub(super) fn resume_task(state: &AppState, id: String, input: TaskInput, attemp
         .webhook(&input.agent)
         .filter(|(_, h)| Exposure::of(&state.cfg).allows(h))
         .filter(|(_, h)| h.mode == HookMode::Async && h.persist == Persist::InputAndResult);
-    let Some((p, hook)) = served else {
-        let why = format!(
-            "webhook route {} is no longer served as mode: async with persist: input_and_result; not rerun after restart",
-            input.agent
-        );
+    let current = served.map(|(p, h)| {
+        let fits = schema::validate(&h.input_schema, &Value::Object(input.args.clone())).is_ok();
+        (p, h, fits)
+    });
+    let Some((p, hook, true)) = current else {
+        let why = match current {
+            Some(_) => format!(
+                "the body of this task no longer matches the input_schema of webhook route {}; not rerun after restart",
+                input.agent
+            ),
+            None => format!(
+                "webhook route {} is no longer served as mode: async with persist: input_and_result; not rerun after restart",
+                input.agent
+            ),
+        };
         let expires_at = super::store::now() + DEFAULT_RETENTION_SECS as i64 * 1000;
         let _ = state
             .tasks

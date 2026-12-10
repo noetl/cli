@@ -966,19 +966,22 @@ metadata:
     `playbook_failed`). A sync route with `persist: none` stores nothing.
   - `result`: also the scrubbed result (and the scrubbed error with
     `expose_errors: true`).
-  - `input_and_result`: also the validated body, so a restart reruns an async
-    task that was running (at least once, up to 3 starts). Otherwise a task a
+  - `input_and_result` (`mode: async` only): also the validated body, so a
+    restart reruns a task that was running (at least once, up to 3 starts, if
+    the body still passes the route's `input_schema`). Otherwise a task a
     restart interrupted is failed by name.
 
   A sync route with `persist` other than `none` records its run too: a `504`
   then carries `task_id` and `status_url`, and the task says `"timed_out":
   true`. A finished task is deleted `retention_secs` after it finished
-  (default 86400, 60..=2592000). Request bodies are never logged. An older
-  `--task-db` file is migrated in place (`PRAGMA user_version` 2).
+  (default 86400, 60..=2592000; `expires_at` is in unix seconds). Request
+  bodies are never logged. An older `--task-db` file is migrated in place
+  (`PRAGMA user_version` 2); do not open a migrated file with a 9.10 or older
+  binary.
 - **In a container**: `noetl serve --webhooks --no-mcp --no-agents --strict
   --no-rescan --playbooks /app/playbooks` with `PORT` set listens on
   `0.0.0.0:$PORT` and needs no `--token-file` (only the webhook routes are
-  served). `--strict` refuses to start when a playbook cannot be served or a
+  served; without one, `GET /hooks/tasks/<id>` answers `403` there). `--strict` refuses to start when a playbook cannot be served or a
   route credential does not resolve; `/readyz` reports readiness.
 
 ### Running the NoETL Server and Worker
