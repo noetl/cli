@@ -223,6 +223,11 @@ enum Commands {
     ///   - A catalog reference: catalog://amadeus_ai_api@2.0
     ///   - A database ID: pbk_01J... (playbook ID from catalog)
     ///   - A catalog path: workflows/etl-pipeline (requires --runtime distributed)
+    ///   - A compiled bundle (`noetl compile`): app.noetl, or app.noetl#<playbook>
+    ///     (a member path or metadata.name; default: the bundle's entry). Local
+    ///     runtime only; the bundle is verified first and its playbooks, including
+    ///     sub-playbooks, are read from it, never from disk. Verified is not
+    ///     sandboxed: relative data paths land next to the .noetl file.
     ///
     /// Where it runs is resolved by a precedence ladder (flag > context > default).
     /// 1. --runtime local|distributed on the command line always wins.
@@ -237,6 +242,7 @@ enum Commands {
     ///     noetl run ./playbooks/http_test.yaml -r local            # force local
     ///     noetl run catalog://amadeus_ai_api@2.0 -r distributed    # catalog + distributed
     ///     noetl run my-playbook --runtime distributed              # catalog path
+    ///     noetl run dist/app.noetl#child                           # a bundle's playbook
     ///     noetl run ./foo.yaml --set key=value --verbose           # with variables
     ///     noetl run pbk_01J... -r distributed                      # by db ID
     #[command(verbatim_doc_comment)]
@@ -2011,6 +2017,8 @@ enum RefType {
     DatabaseId(String),
     /// Catalog path (requires distributed): workflows/etl-pipeline
     CatalogPath(String),
+    /// A compiled bundle (local runtime): app.noetl or app.noetl#playbook
+    Bundle { file: PathBuf, selector: Option<String> },
 }
 
 /// Execution context parsed from reference
@@ -2038,6 +2046,18 @@ fn parse_exec_reference(reference: &str, version_override: Option<&str>) -> Resu
                 version: version.clone(),
             },
             version,
+            inferred_target: None,
+        });
+    }
+
+    // Pattern 1b: a compiled bundle, `x.noetl` or `x.noetl#playbook`.
+    if let Some((file, selector)) = bundle::split_reference(reference) {
+        if version_override.is_some() {
+            bail!("--version does not apply to a bundle: it is pinned when compiled (`noetl bundle inspect` shows it)");
+        }
+        return Ok(ExecContext {
+            ref_type: RefType::Bundle { file, selector },
+            version: None,
             inferred_target: None,
         });
     }
@@ -2256,6 +2276,20 @@ async fn run_playbook(
             }
             RefType::DatabaseId(id) => println!("  DB ID: {}", id),
             RefType::CatalogPath(path) => println!("  Path: {}", path),
+            RefType::Bundle { file, selector } => {
+                // Verified and resolved, so a dry run fails as the run would.
+                if effective_runtime != "local" {
+                    bail!(
+                        "{} is a compiled bundle; bundles run on the local runtime: noetl run {} --runtime local",
+                        file.display(),
+                        reference
+                    );
+                }
+                let mounted = bundle::Mounted::open(file)?;
+                let member = mounted.select(selector.as_deref())?;
+                println!("  Bundle: {} (sha256:{})", file.display(), mounted.bundle.id);
+                println!("  Playbook: {}", member);
+            }
         }
         return Ok(());
     }
@@ -2263,8 +2297,13 @@ async fn run_playbook(
     match effective_runtime.as_str() {
         "local" => {
             // Local execution using Rust interpreter
-            let playbook_path = match &exec_ctx.ref_type {
-                RefType::File(path) => path.clone(),
+            let (playbook_path, mounted) = match &exec_ctx.ref_type {
+                RefType::File(path) => (path.clone(), None),
+                RefType::Bundle { file, selector } => {
+                    let mounted = bundle::Mounted::open(file)?;
+                    let member = mounted.select(selector.as_deref())?;
+                    (mounted.path_of(&member), Some(mounted))
+                }
                 RefType::Catalog { .. } | RefType::DatabaseId(_) | RefType::CatalogPath(_) => {
                     eprintln!("Error: Local runtime requires a file path reference");
                     eprintln!("  Use: noetl run ./path/to/playbook.yaml");
@@ -2287,6 +2326,7 @@ async fn run_playbook(
             // lets the agent bridge (and any other programmatic
             // consumer) get clean JSON to pipe into `jq`.
             let runner = playbook_runner::PlaybookRunner::new(playbook_path.clone())
+                .with_bundle(mounted)
                 .with_variables(vars)
                 .with_verbose(verbose)
                 .with_target(effective_target)
@@ -2337,6 +2377,11 @@ async fn run_playbook(
                     (id.clone(), None) // Server handles ID lookup
                 }
                 RefType::CatalogPath(path) => (path.clone(), exec_ctx.version.clone()),
+                RefType::Bundle { file, .. } => bail!(
+                    "{} is a compiled bundle; bundles run on the local runtime: noetl run {} --runtime local",
+                    file.display(),
+                    reference
+                ),
             };
 
             let request_payload = build_distributed_payload(input.as_ref(), payload.as_deref(), &variables)?;
