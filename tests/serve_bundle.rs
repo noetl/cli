@@ -215,3 +215,57 @@ fn check_validates_bundle_members_and_names_the_bundle_in_problems() {
     assert!(!out.status.success(), "{all}");
     assert!(all.contains("greet.noetl#src/greet.yaml"), "{all}");
 }
+
+/// Two versions of one bundle in `--plugins-dir`: only the newer is served,
+/// and a `plugin://` reference resolves to the served copy even when the
+/// plugin home holds a newer matching version.
+#[test]
+fn plugins_dir_serves_one_version_and_plugin_refs_follow_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let make = |version: &str, out: &Path| {
+        std::fs::write(
+            src.path().join("g.yaml"),
+            format!(
+                "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata:\n  name: gv\n  version: {version}\n  expose:\n    mcp:\n      tool: gv\n      description: v\n      input_schema: {{ type: object, properties: {{}} }}\nworkflow:\n  - step: start\n    tool: {{ kind: shell, cmds: [ \"echo gv-{version}\" ] }}\n"
+            ),
+        )
+        .unwrap();
+        let c = compile(&CompileOptions {
+            input: src.path().join("g.yaml"),
+            ..Default::default()
+        })
+        .unwrap();
+        std::fs::write(out, c.bytes).unwrap();
+    };
+    make("1.1.0", &dir.path().join("a.noetl"));
+    make("1.0.0", &dir.path().join("b.noetl"));
+    // As `noetl serve --plugins-dir` does.
+    bundle::plugin::add_search_dir(dir.path());
+    let served = bundle::mount_all(&[], Some(dir.path())).unwrap();
+    assert_eq!(served.len(), 1);
+    assert_eq!(served[0].bundle.manifest.version, "1.1.0");
+    let empty = tempfile::tempdir().unwrap();
+    let cat = noetl::serve::scan(empty.path());
+    let gv = |p: &&noetl::serve::Exposed| p.mcp.as_ref().is_some_and(|m| m.tool == "gv");
+    assert_eq!(cat.playbooks.iter().filter(gv).count(), 1, "{:?}", cat.problems);
+    assert!(
+        !cat.problems.iter().any(|p| p.source.contains("gv")),
+        "{:?}",
+        cat.problems
+    );
+    let home = tempfile::tempdir().unwrap();
+    make("1.5.0", &home.path().join("newer.noetl"));
+    std::env::set_var("NOETL_PLUGIN_PATH", home.path());
+    // A narrower range the served copy does not match pins 1.0.0 first...
+    let narrow = bundle::plugin::parse("plugin://gv@~1.0").unwrap().unwrap();
+    assert_eq!(
+        bundle::plugin::resolve(&narrow).unwrap().bundle.manifest.version,
+        "1.0.0"
+    );
+    // ...and `^1` still follows the served 1.1.0.
+    let r = bundle::plugin::parse("plugin://gv@^1").unwrap().unwrap();
+    let m = bundle::plugin::resolve(&r).unwrap();
+    std::env::remove_var("NOETL_PLUGIN_PATH");
+    assert!(std::sync::Arc::ptr_eq(&m, &served[0]));
+}
