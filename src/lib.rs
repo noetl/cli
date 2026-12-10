@@ -344,7 +344,8 @@ enum Commands {
         #[arg(long, value_name = "DIR", requires = "serve")]
         serve_playbooks: Option<PathBuf>,
 
-        /// A compiled bundle to load (and verify) at startup; repeatable. With
+        /// A compiled bundle to load (and verify) at startup; repeatable.
+        /// Of several bundles with one name, only the highest release is served. With
         /// --serve its exposed playbooks are served too. Separately,
         /// `dispatch.playbook` may be `path/to/app.noetl#<member or name>`: that
         /// path (relative to the cwd, then --playbook-dir) is loaded on first use,
@@ -352,7 +353,10 @@ enum Commands {
         #[arg(long = "bundle", value_name = "FILE")]
         bundles: Vec<PathBuf>,
 
-        /// Also load every `*.noetl` directly in this directory (not recursive)
+        /// Also load every `*.noetl` directly in this directory (not recursive). With
+        /// serving, their exposed playbooks become routes (the highest version per
+        /// bundle name). The directory is also first on the `plugin://` search path,
+        /// and a served bundle decides the version a matching `plugin://` uses
         #[arg(long, value_name = "DIR")]
         plugins_dir: Option<PathBuf>,
 
@@ -408,13 +412,17 @@ enum Commands {
         playbooks: PathBuf,
 
         /// A compiled bundle (`noetl compile`) to load at startup; repeatable.
+        /// Of several bundles with one name, only the highest release is served.
         /// It is verified once and served from memory, alongside the playbook
         /// directory (point that at an empty directory to serve bundles only).
         /// Replacing the file takes a restart
         #[arg(long = "bundle", value_name = "FILE")]
         bundles: Vec<PathBuf>,
 
-        /// Also load every `*.noetl` directly in this directory (not recursive)
+        /// Also load every `*.noetl` directly in this directory (not recursive). With
+        /// serving, their exposed playbooks become routes (the highest version per
+        /// bundle name). The directory is also first on the `plugin://` search path,
+        /// and a served bundle decides the version a matching `plugin://` uses
         #[arg(long, value_name = "DIR")]
         plugins_dir: Option<PathBuf>,
 

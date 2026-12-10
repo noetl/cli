@@ -33,7 +33,8 @@ instead. Plain `http://` is refused. `gs://` objects are read with
 ```
 
 An agent tool's `playbook:` binding and a subscription's `dispatch.playbook`
-take the same form. From the command line, use
+(local dispatch only; `--dispatch server` sends the reference to the server
+as is) take the same form. From the command line, use
 `noetl run plugin://orders@^1#refund` (local runtime).
 
 The range is a Cargo-style semver requirement:
@@ -55,7 +56,11 @@ A directory can hold `*.noetl` files directly, identified by their manifest,
 or use the installed `<name>/<version>/` layout. When two directories hold
 the same version, the earlier one wins. On `noetl serve`, the `*.noetl` files
 directly in `--plugins-dir` are also *served*: their exposed playbooks become
-routes. The installed layout is never served.
+routes. Only the highest version of each bundle name is served (with `--bundle`
+files too; a release ranks above a pre-release, and for the same version
+the first file loaded wins), and a served
+bundle decides the version a matching `plugin://` reference uses, so routes
+and plugin calls run the same code. The installed layout is never served.
 
 The first resolution of a plugin is pinned for the life of the process, and
 a later reference to the same plugin reuses a pinned version when it
@@ -63,7 +68,11 @@ satisfies the range. A long-running `noetl serve` therefore does not switch
 versions under running work: installing a newer version takes a restart.
 
 Relative data paths in a plugin (a file sink, a DuckDB file) resolve next to
-its bundle, i.e. in `~/.noetl/plugins/<name>/<version>/`. Each version has
+its bundle file. For an installed plugin that is
+`~/.noetl/plugins/<name>/<version>/`. For a flat `*.noetl` in `--plugins-dir`
+or `NOETL_PLUGIN_PATH` it is that shared directory, so two flat plugins that
+write the same relative file overwrite each other, and a read-only image
+directory (such as `/app` on Cloud Run) fails the write. Each version has
 its own data. `noetl plugin remove` refuses to delete a version folder that
 holds anything besides the bundle unless you pass `--force`. Use absolute
 paths for data that has to outlive a version.

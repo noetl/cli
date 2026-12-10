@@ -241,6 +241,20 @@ fn pinned(key: &PinKey, req: &VersionReq) -> Option<Arc<Mounted>> {
 /// two threads resolve the same reference at once, the first pin wins.
 pub fn resolve(r: &PluginRef) -> Result<Arc<Mounted>> {
     let key = (r.name.clone(), r.req.to_string());
+    // A bundle this process serves (`--bundle`, `--plugins-dir`) decides the
+    // version when it satisfies the range: routes and plugin calls agree.
+    // Checked before earlier pins (the served set is fixed at startup), so
+    // the answer does not depend on which reference was resolved first.
+    let served = super::registered()
+        .into_iter()
+        .filter(|m| m.bundle.manifest.name == r.name)
+        .filter_map(|m| Version::parse(&m.bundle.manifest.version).ok().map(|v| (v, m)))
+        .filter(|(v, _)| r.req.matches(v))
+        .max_by(|(a, _), (b, _)| a.cmp_precedence(b))
+        .map(|(_, m)| m);
+    if let Some(m) = served {
+        return Ok(m);
+    }
     if let Some(m) = pinned(&key, &r.req) {
         return Ok(m);
     }
@@ -290,8 +304,8 @@ pub fn resolve(r: &PluginRef) -> Result<Arc<Mounted>> {
         .is_some_and(|v| v.cmp_precedence(&best.version).is_eq());
     if m.bundle.manifest.name != r.name || !chosen || !running.as_ref().is_some_and(|v| r.req.matches(v)) {
         bail!(
-            "{} was chosen as {}@{} but the loaded bundle is {}@{} (was the file replaced after it was loaded? \
-             restart to pick up the new file)",
+            "{} was chosen as {}@{} but the loaded bundle is {}@{} (a version folder named differently from \
+             its bundle's manifest, or a file replaced after it was loaded: fix the folder, or restart)",
             best.file.display(),
             best.name,
             best.version,
@@ -519,10 +533,12 @@ pub fn remove(spec: &str, force: bool, quiet: bool) -> Result<()> {
             Ok(rd) => {
                 let mut v: Vec<PathBuf> = rd
                     .filter_map(|e| e.ok().map(|e| e.path()))
+                    // Only version folders: `remove name` leaves anything else
+                    // under <name>/ (and every dot-file) alone.
                     .filter(|p| {
-                        !p.file_name()
+                        p.file_name()
                             .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with('.'))
+                            .is_some_and(|n| Version::parse(n).is_ok())
                     })
                     .collect();
                 v.sort();

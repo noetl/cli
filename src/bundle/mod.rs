@@ -619,11 +619,65 @@ pub fn mount_all(files: &[PathBuf], plugins_dir: Option<&Path>) -> Result<Vec<Ar
         found.sort();
         all.extend(found);
     }
-    let mut out: Vec<Arc<Mounted>> = Vec::new();
+    // Verify everything first (mounted not-served), then serve one bundle
+    // per name: the highest version. The served copy is also what a
+    // `plugin://` reference to that name resolves to (see `plugin::resolve`),
+    // so routes and plugin calls in one process run the same version.
+    let mut opened: Vec<(PathBuf, Arc<Mounted>)> = Vec::new();
     for f in &all {
-        let m = mount(f, true)?;
-        if !out.iter().any(|o| Arc::ptr_eq(o, &m)) {
-            out.push(m);
+        let m = mount(f, false)?;
+        if !opened.iter().any(|(_, o)| Arc::ptr_eq(o, &m)) {
+            opened.push((f.clone(), m));
+        }
+    }
+    // Rank: a release over a pre-release (a plain `plugin://x@^1` never
+    // matches a pre-release), then the higher version; for equal rank the
+    // earlier file (`--bundle` before `--plugins-dir`, then by name) wins.
+    let rank = |m: &Mounted| {
+        let v = semver::Version::parse(&m.bundle.manifest.version).ok();
+        (v.as_ref().is_some_and(|v| v.pre.is_empty()), v)
+    };
+    let better = |a: &Mounted, b: &Mounted| {
+        let (sa, va) = rank(a);
+        let (sb, vb) = rank(b);
+        sa.cmp(&sb).then_with(|| match (va, vb) {
+            (Some(x), Some(y)) => x.cmp_precedence(&y),
+            (x, y) => x.is_some().cmp(&y.is_some()),
+        })
+    };
+    let mut out: Vec<Arc<Mounted>> = Vec::new();
+    for (f, m) in &opened {
+        let mut best = m.clone();
+        for (_, o) in opened
+            .iter()
+            .filter(|(_, o)| o.bundle.manifest.name == m.bundle.manifest.name)
+        {
+            if better(o, &best).is_gt() {
+                best = o.clone();
+            }
+        }
+        // Equal rank: the first in order.
+        let first_equal = opened
+            .iter()
+            .find(|(_, o)| o.bundle.manifest.name == m.bundle.manifest.name && better(o, &best).is_eq())
+            .map(|(_, o)| o.clone())
+            .expect("best itself");
+        if Arc::ptr_eq(&first_equal, m) {
+            out.push(mount(f, true)?);
+        } else {
+            let why = if better(&first_equal, m).is_eq() {
+                "the same version is loaded earlier"
+            } else {
+                "is newer"
+            };
+            eprintln!(
+                "   bundle : not serving {} ({}@{}): {}@{} {why}",
+                f.display(),
+                m.bundle.manifest.name,
+                m.bundle.manifest.version,
+                first_equal.bundle.manifest.name,
+                first_equal.bundle.manifest.version
+            );
         }
     }
     Ok(out)
