@@ -320,12 +320,12 @@ async fn a_failed_dispatch_error_and_its_events_are_scrubbed() {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const TOKEN: &str = "subscribe-bearer-token-6ce0aa";
+    let _env = crate::test_env::EnvScope::set(&[("NOETL_CREDENTIAL_SUBSCRIBE_SCRUB", TOKEN)]);
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(200).set_body_string(TOKEN))
         .mount(&server)
         .await;
-    std::env::set_var("NOETL_CREDENTIAL_SUBSCRIBE_SCRUB", TOKEN);
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("fail.yaml"),
@@ -390,6 +390,8 @@ workflow:
 #[tokio::test]
 async fn the_file_event_sink_scrubs_registered_values() {
     const TOKEN: &str = "sink-registered-token-11f2";
+    // The shared scrubber / environment test lock (no variables to set).
+    let _l = crate::test_env::EnvScope::set(&[]);
     let dir = tempfile::tempdir().unwrap();
     let trail = dir.path().join("trail.jsonl");
     let sink = FileEventSink::create(&trail, false).unwrap();
@@ -415,4 +417,155 @@ async fn the_file_event_sink_scrubs_registered_values() {
     let event: ExecutorEvent = serde_json::from_str(body.trim()).expect("still one valid JSON line");
     assert_eq!(event.step, "[REDACTED]");
     assert_eq!(event.context["echo"], "[REDACTED]");
+}
+
+/// The JSONL trail written by a real `LocalRuntime` (real in-process
+/// dispatcher, failing run that quotes a resolved credential) never holds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_local_runtime_trail_never_holds_a_run_secret() {
+    use super::dispatch::LocalDispatcher;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const TOKEN: &str = "runtime-trail-token-48ab";
+    let _env = crate::test_env::EnvScope::set(&[("NOETL_CREDENTIAL_RUNTIME_TRAIL", TOKEN)]);
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"echo": TOKEN})))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("p.yaml"),
+        r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: runtime_trail }
+workflow:
+  - step: start
+    next: [ { step: call } ]
+  - step: call
+    tool:
+      kind: http
+      method: GET
+      url: "{{ workload.base }}/token"
+      auth: { type: bearer, credential: runtime_trail }
+    next: [ { step: boom } ]
+  - step: boom
+    tool: { kind: rhai, code: 'throw "rejected {{ call.body.echo }}"' }
+"#,
+    )
+    .unwrap();
+    let trail = dir.path().join("trail.jsonl");
+    let sink: Arc<dyn EventSink> = Arc::new(FileEventSink::create(&trail, false).unwrap());
+    let ids = Arc::new(LocalIdGen::new());
+    let dispatcher = Arc::new(LocalDispatcher::new(dir.path().to_path_buf(), false, ids.clone()));
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "kind: Subscription\nspec:\n  source: nats\n  url: nats://x\n  stream: S\n  consumer: C\n  dispatch: { playbook: p.yaml }\n",
+    )
+    .unwrap();
+    let spec = parse_spec(&yaml, "subs/trail", None).unwrap();
+    let rt = super::runtime::LocalRuntime::new(spec, sink, dispatcher, ids, None, super::runtime::StopWhen::OneDrain);
+    let source = Box::new(VecSource::new(vec![msg(
+        "m1",
+        serde_json::json!({"base": server.uri()}),
+    )]));
+    let summary = rt.run_with_source(source, futures_pending()).await.unwrap();
+    assert_eq!(summary.failed, 1);
+    let bytes = std::fs::read(&trail).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!text.contains(TOKEN), "{text}");
+    let events = read_events(&trail);
+    let failed = events
+        .iter()
+        .find(|e| e.status == "FAILED" && e.context.to_string().contains("rejected"))
+        .expect("a failed playbook event");
+    assert!(
+        failed.context.to_string().contains("[REDACTED]"),
+        "{:?}",
+        failed.context
+    );
+}
+
+/// A source whose every poll fails, quoting `text`.
+struct FailingSource {
+    text: String,
+}
+
+#[async_trait]
+impl SourceClient for FailingSource {
+    fn source_name(&self) -> &'static str {
+        "nats"
+    }
+    async fn poll(&self, _opts: &PollOptions) -> Result<PollOutcome, ToolError> {
+        Err(ToolError::ExecutionFailed(format!("auth rejected for {}", self.text)))
+    }
+}
+
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `--credential` content is registered for the runtime's lifetime (a
+/// pinned guard): a poll error quoting it is scrubbed before it is logged,
+/// even through a writer that does not scrub; the registration ends with the
+/// runtime.
+#[tokio::test(flavor = "current_thread")]
+async fn the_subscribe_credential_is_registered_for_the_command_lifetime() {
+    const PASSWORD: &str = "sub-cred-password-73e1";
+    // The shared scrubber / environment test lock (no variables to set).
+    let _l = crate::test_env::EnvScope::set(&[]);
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let _default = tracing::subscriber::set_default(subscriber);
+
+    let dir = tempfile::tempdir().unwrap();
+    let sink: Arc<dyn EventSink> = Arc::new(FileEventSink::create(dir.path().join("t.jsonl"), false).unwrap());
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "kind: Subscription\nspec:\n  source: nats\n  url: nats://x\n  stream: S\n  consumer: C\n  dispatch: { playbook: p.yaml }\n",
+    )
+    .unwrap();
+    let spec = parse_spec(&yaml, "subs/cred", None).unwrap();
+    let credential = serde_json::json!({"user": "nats-user-public", "password": PASSWORD}).to_string();
+    let rt = super::runtime::LocalRuntime::new(
+        spec,
+        sink,
+        Arc::new(RecordingDispatcher::default()),
+        Arc::new(LocalIdGen::new()),
+        Some(("nats_cred".into(), credential.clone())),
+        super::runtime::StopWhen::Never,
+    );
+    assert_eq!(noetl_executor::secret_scrubber::scrub_str(PASSWORD), "[REDACTED]");
+    assert_eq!(noetl_executor::secret_scrubber::scrub_str(&credential), "[REDACTED]");
+    assert_eq!(
+        noetl_executor::secret_scrubber::scrub_str("nats-user-public"),
+        "nats-user-public"
+    );
+    let source = Box::new(FailingSource {
+        text: format!("password={PASSWORD}"),
+    });
+    rt.run_with_source(source, tokio::time::sleep(std::time::Duration::from_millis(400)))
+        .await
+        .unwrap();
+    let logged = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(logged.contains("source poll failed"), "{logged}");
+    assert!(
+        logged.contains("password=[REDACTED]") && !logged.contains(PASSWORD),
+        "{logged}"
+    );
+    drop(rt);
+    assert_eq!(noetl_executor::secret_scrubber::scrub_str(PASSWORD), PASSWORD);
 }

@@ -541,6 +541,9 @@ where
     let token = tokio::time::timeout(options.token_timeout, token())
         .await
         .map_err(|_| GsmError::AdcTimeout)??;
+    // The ADC bearer token is a secret too: register it with the run's value
+    // scrubber before it goes into a request (and so into any error text).
+    crate::secret_scrubber::register(&token);
     let client = reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
@@ -785,6 +788,7 @@ pub(crate) fn dereference_in(
 /// Tests only (other crates cannot inject a fetcher): put `value` in the
 /// process-wide cache for `reference` with the configured TTL, so a run that
 /// resolves a credential holding `reference` gets `value` without a fetch.
+#[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub fn seed_cache_for_tests(reference: &str, value: &str) -> Result<()> {
     let secret = parse_reference(reference)?;

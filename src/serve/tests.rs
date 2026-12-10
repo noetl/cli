@@ -706,17 +706,29 @@ async fn poll_http(base: &str, id: &str) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_echoed_token_never_reaches_the_task_db_or_a_response() {
     const TOKEN: &str = "serve-echo-token-3b7d21";
+    let _env = crate::test_env::EnvScope::set(&[("NOETL_CREDENTIAL_SERVE_SCRUB_ECHO", TOKEN)]);
     let server = echo_server().await;
-    std::env::set_var("NOETL_CREDENTIAL_SERVE_SCRUB_ECHO", TOKEN);
+    let cb = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/cb"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&cb)
+        .await;
     let d = tempfile::tempdir().unwrap();
     std::fs::write(d.path().join("echo.yaml"), echo_agent("scrub_echo", "serve_scrub_echo")).unwrap();
     let db = d.path().join("tasks.db");
-    let base = start(durable(d.path(), &db)).await;
+    let mut config = durable(d.path(), &db);
+    config.callback_origins = vec![cb.uri()];
+    let base = start(config).await;
 
-    // Agent task: stored result and the HTTP view.
+    // Agent task: stored result, the HTTP view and the callback body.
     let sent: Value = reqwest::Client::new()
         .post(format!("{base}/api/agents/send"))
-        .json(&json!({"agent": "scrub/scrub_echo", "input": {"base": server.uri()}}))
+        .json(&json!({
+            "agent": "scrub/scrub_echo",
+            "input": {"base": server.uri()},
+            "callback_url": format!("{}/cb", cb.uri()),
+        }))
         .send()
         .await
         .unwrap()
@@ -730,6 +742,21 @@ async fn an_echoed_token_never_reaches_the_task_db_or_a_response() {
     assert_eq!(view["result"]["body"]["n"], 1, "{view}");
     assert!(!view.to_string().contains(TOKEN), "{view}");
     assert!(!contains(&db_bytes(&db), TOKEN), "the task db holds the token");
+    let mut callbacks = Vec::new();
+    for _ in 0..50 {
+        callbacks = cb.received_requests().await.unwrap();
+        if !callbacks.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(callbacks.len(), 1, "the callback was delivered");
+    let body: Value = serde_json::from_slice(&callbacks[0].body).unwrap();
+    assert_eq!(body["result"]["body"]["echo"], "[REDACTED]", "{body}");
+    assert!(
+        !contains(&callbacks[0].body, TOKEN),
+        "the callback body holds the token"
+    );
 
     // Sync MCP call: the JSON-RPC response.
     let reply = rpc(
@@ -749,8 +776,9 @@ async fn an_echoed_token_never_reaches_the_task_db_or_a_response() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_gsm_value_in_a_failed_task_is_scrubbed() {
     const VALUE: &str = "serve-gsm-payload-91aa07";
+    let _env =
+        crate::test_env::EnvScope::set(&[("NOETL_CREDENTIAL_SERVE_SCRUB_GSM", "gsm://serve-scrub-proj/fail_token")]);
     noetl_executor::gsm_credentials::seed_cache_for_tests("gsm://serve-scrub-proj/fail_token", VALUE).unwrap();
-    std::env::set_var("NOETL_CREDENTIAL_SERVE_SCRUB_GSM", "gsm://serve-scrub-proj/fail_token");
     let server = echo_server().await;
     let d = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -813,4 +841,38 @@ fn key_name_redaction_still_applies_before_value_scrubbing() {
         panic!("completed")
     };
     assert_eq!(v, json!({"api_token": "***", "rows": 2}));
+}
+
+#[test]
+fn debug_output_redacts_tokens_and_inputs() {
+    let mut c = cfg(Path::new("/srv/playbooks"));
+    c.token = Some("serve-bearer-dbg-secret".into());
+    let shown = format!("{c:?}");
+    assert!(
+        !shown.contains("serve-bearer-dbg-secret") && shown.contains("<redacted>"),
+        "{shown}"
+    );
+    assert!(shown.contains("/srv/playbooks"), "{shown}");
+
+    let mut args = Map::new();
+    args.insert("password".into(), json!("task-arg-dbg-secret"));
+    let input = store::TaskInput {
+        agent: "demo/echo".into(),
+        args,
+        result_step: None,
+        callback: Some(("https://cb.example.test/x".into(), "cb-token-dbg-secret".into())),
+    };
+    let shown = format!("{input:?}");
+    for secret in ["task-arg-dbg-secret", "cb-token-dbg-secret"] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
+    assert!(shown.contains("https://cb.example.test/x"), "{shown}");
+    let recovered = store::Recovered::Redeliver {
+        id: "1".into(),
+        url: "https://cb.example.test/x".into(),
+        token: "cb-token-dbg-secret".into(),
+        view: json!({"result": "task-arg-dbg-secret"}),
+    };
+    let shown = format!("{recovered:?}");
+    assert!(!shown.contains("dbg-secret"), "{shown}");
 }

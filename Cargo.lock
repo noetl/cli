@@ -3343,6 +3343,7 @@ dependencies = [
 name = "noetl-executor"
 version = "0.21.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "async-trait",
  "base64 0.22.1",

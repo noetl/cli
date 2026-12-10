@@ -2555,6 +2555,12 @@ pub async fn dispatch_with_retry(
                 None => None,
             };
             let ctx = to_tools_context(bridge);
+            // Same registration as every other forwarded `auth:` block: inline
+            // tokens / passwords and the resolved credential of a basic pair.
+            if let Some(a) = config.auth.as_ref() {
+                let secret = a.credential.as_deref().and_then(|c| ctx.get_secret(c));
+                register_tools_auth(a, secret);
+            }
             let result = run_registered(ProviderTool::new(), config, retry, &ctx)
                 .await
                 .map_err(|e| anyhow::anyhow!("provider dispatch failed: {}", e))?;

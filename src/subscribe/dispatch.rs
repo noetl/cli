@@ -139,7 +139,13 @@ impl Dispatcher for LocalDispatcher {
                 .run()
         })
         .await
-        .context("local dispatch task panicked")?;
+        // A panic's text can quote a secret: scrub it here, while this
+        // message's values are still registered, not after the guard drops.
+        .map_err(|e| {
+            anyhow::anyhow!(noetl_executor::secret_scrubber::scrub_string(format!(
+                "local dispatch task panicked: {e}"
+            )))
+        })?;
 
         match outcome {
             Ok(run) => Ok(DispatchResult {

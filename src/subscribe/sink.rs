@@ -147,9 +147,13 @@ impl FileEventSink {
 impl EventSink for FileEventSink {
     async fn emit(&self, event: ExecutorEvent) -> Result<()> {
         // A runtime-persisted trail: every registered secret value is
-        // replaced (a no-op unless a run's scrubbing scope is open).
-        let line = serde_json::to_string(&event).context("serialize event")?;
-        let line = noetl_executor::secret_scrubber::scrub_string(line);
+        // replaced, structurally (scrubbing the serialized line as text could
+        // produce invalid JSON).  Defence in depth: the dispatch error is
+        // already scrubbed inside the run's scope; this applies whatever is
+        // registered when the event is written (nothing once every guard has
+        // dropped, except a `--credential` file's pinned values).
+        let value = serde_json::to_value(&event).context("serialize event")?;
+        let line = noetl_executor::secret_scrubber::scrub_json_to_string(&value);
         {
             let mut f = self
                 .file
@@ -161,10 +165,11 @@ impl EventSink for FileEventSink {
                 .context("write event line")?;
         }
         if self.echo {
-            eprintln!(
+            let echo = format!(
                 "  event {:<38} exec={} status={}",
                 event.event_type, event.execution_id, event.status
             );
+            eprintln!("{}", noetl_executor::secret_scrubber::scrub_str(&echo));
         }
         Ok(())
     }
@@ -180,13 +185,14 @@ pub struct StdoutEventSink;
 #[async_trait]
 impl EventSink for StdoutEventSink {
     async fn emit(&self, event: ExecutorEvent) -> Result<()> {
+        let line = format!(
+            "event {:<38} exec={} step={} status={} ",
+            event.event_type, event.execution_id, event.step, event.status,
+        );
         eprintln!(
-            "event {:<38} exec={} step={} status={} {}",
-            event.event_type,
-            event.execution_id,
-            event.step,
-            event.status,
-            noetl_executor::secret_scrubber::scrub_string(serde_json::to_string(&event.context).unwrap_or_default())
+            "{}{}",
+            noetl_executor::secret_scrubber::scrub_str(&line),
+            noetl_executor::secret_scrubber::scrub_json_to_string(&event.context)
         );
         Ok(())
     }

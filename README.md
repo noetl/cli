@@ -466,60 +466,116 @@ that run, and each occurrence is replaced with `[REDACTED]` before the runtime
 persists or prints anything. Key-name redaction stays in place as a second
 layer.
 
-**What is registered** (per run, in memory only, never logged or persisted):
+**What is registered** (in memory only, never logged or persisted):
 
 - every value `local_credentials::resolve` returns (env
   `NOETL_CREDENTIAL_<ALIAS>`, the credentials file, a dereferenced `gsm://`
-  payload);
+  payload), and at the start of every run every `NOETL_CREDENTIAL_*`
+  environment value (shell steps inherit the environment and could echo one);
+  a `gsm://` reference itself is not a secret and is skipped;
 - for a credential that is a JSON document (postgres fields, `{"type": ..,
-  "data": {..}}`, `google_oauth`, ...), every string under a sensitive-looking
-  key (`password`, `passwd`, `secret`, `client_secret`, `token`,
-  `refresh_token`, `key`, `private_key`, `credential`, `authorization`, ...;
-  not `*_uri`, `*_url`, `*_type`, `*_id`). Hosts, users and database names
-  are **not** registered;
-- for a postgres DSN (`postgresql://user:pass@host/db` or libpq
-  `key=value`), the DSN and its password; a step's rendered `password:` and
+  "data": {..}}`, `google_oauth`, ...), every scalar leaf whose **own** key
+  names a secret: `password`, `passwd`, `pass`, `pwd`, `secret`, `token`,
+  `api_key` / `apikey`, `key` as a whole word (`private_key`, `access_key`,
+  `secret_key`; not `monkey`), `credential(s)` when that is the whole key,
+  `authorization`, `bearer`, `session`, `cookie`, `dsn`, `connection_string`,
+  `refresh_token`, `client_secret`, ... (keys are normalized: case,
+  `_` / `-` / `.` and camelCase). Not keys ending in public metadata
+  (`token_uri`, `token_type`, `private_key_id`, `key_file`, ...). A wrapper key
+  (`credentials`, `secrets`, `private`, `data`) does **not** make everything
+  under it sensitive. Hosts, users, database and account names are **not**
+  registered;
+- the password of a postgres DSN (`postgresql://user:pass@host/db` or libpq
+  `key=value`) and of any URL with `user:password@` (any scheme), found as the
+  whole credential or as a string leaf; a step's rendered `password:` and
   `connection_string:`, `PGPASSWORD`, and the final connection string handed
   to the driver;
-- minted tokens: Google ADC access tokens (`kind: auth`, `http` `type: gcp`),
+- minted tokens: Google ADC access tokens (`kind: auth`, `http` `type: gcp`,
+  and the token the CLI uses to read Secret Manager for `gsm://`),
   `google_oauth` access tokens (cached ones included), and the identity
   provider token, client secrets and gateway session token of `noetl auth
   login`;
-- `http` `bearer` / `api_key` values, and agent / mcp `auth:` blocks (inline
-  `token` / `password`; for `type: basic` the base64 `user:password` pair).
+- `http` `bearer` / `api_key` values, and agent / mcp / provider `auth:`
+  blocks (inline `token` / `password`; for `type: basic` the base64
+  `user:password` pair);
+- the content of `noetl subscribe --credential <file>` (whole and its
+  sensitive leaves), for the lifetime of the command.
 
 **Derived forms** registered with each value (when they differ from it): the
-untrimmed value, the JSON-escaped form, the percent-encoded form (and its
-`+`-for-space variant) and the standard base64. Replacement is longest-first.
+untrimmed value, the JSON-escaped form, the percent-encoded form with upper-
+and lower-case hex (and the `+`-for-space variant), and the base64 in the
+standard and URL-safe alphabets, padded and unpadded.
 
-**Where it applies:** the `RunOutcome` (step results, final result, error and
-its whole cause chain), the `--json` envelope, every progress / `--verbose`
-line of the runner, the top-level `Error:` line, `--facts-out` and
-`--event-buffer` records, `noetl serve` results and errors before they enter
-the task state, the `--task-db` SQLite file, MCP / agent HTTP responses and
-callbacks, `noetl subscribe` dispatch errors (and so the spool's dead letters
-and log lines) and the JSONL event trail, and `noetl auth login` output.
+**Matching:** one pass over the original text finds every occurrence of every
+form, overlapping ones included; overlapping matches are merged and replaced
+once, so two secrets that overlap leave a single `[REDACTED]` and no fragment,
+and a marker is never rescanned. JSON is scrubbed structurally (strings,
+numbers or bools whose text is a secret, object keys — kept unique as
+`[REDACTED]`, `[REDACTED]_2`, ...), never as serialized text, so the output
+stays valid JSON.
 
-**Scope:** a run opens a scope; long-lived processes open one per task
-(`noetl serve`) or per dispatched message (`noetl subscribe`), never for the
-whole process. The registry is shared by every run in flight, so concurrent
-`noetl serve` tasks may scrub each other's values as well (over-scrubbing,
-never under-scrubbing); when the last run in flight ends, the registry is
-cleared and its buffers are zeroized. It holds at most 1024 forms per scope.
+**Where it applies:** the `RunOutcome` (playbook name and path, step result
+values, final result, error and its whole cause chain; step **names** are
+never rewritten), the `--json` envelope, every progress / `--verbose` line of
+the runner (a response preview is scrubbed before it is cut at 200
+characters), the top-level `Error:` line, panic messages, every `tracing` log
+line the CLI's log subscriber writes, `sink:` targets (`file`, `duckdb`,
+`gcs`: the written payload and the rendered path / table / bucket names; the
+step data later steps see is unchanged), `--facts-out` and `--event-buffer`
+records, `noetl serve` results and errors before they enter the task state,
+the `--task-db` SQLite file, MCP / agent HTTP responses and callback bodies,
+`noetl subscribe` dispatch errors (and so the spool's dead letters and log
+lines), source build / poll errors, and `noetl auth login` output.
+
+The `noetl subscribe` JSONL event trail: the error of a failed dispatch is
+scrubbed inside the message's scope, before the runtime builds any event from
+it, so the trail never receives it raw. The trail's file sink also scrubs
+every line itself (defence in depth), but only with what is registered when it
+writes: a message's own values are gone once its dispatch finished, and the
+`--credential` file's values stay registered for the whole command.
+
+**Scope and lifetime:** a run opens a scope; long-lived processes open one per
+task (`noetl serve`) or per dispatched message (`noetl subscribe`). A value
+belongs to the scopes open when it was registered and is dropped (its buffer
+zeroized) as soon as all of them have ended, so a busy `noetl serve` never
+accumulates old tokens. Scrubbing applies every registered value, so
+concurrent runs over-scrub each other (never under-scrub).
+
+**Fail closed:** values of up to 1 MiB are registered, up to 4096 stored forms
+and 32 MiB in total. A value that cannot be honoured (too large, or the
+registry is full) does not slip through: while a scope that owns it is open,
+every scrubbed output is replaced entirely by
+`[REDACTED: secret scrubber capacity exceeded]`, and one warning (without the
+value) is logged.
 
 **What it does not cover:**
 
 - data passed **between steps inside a run** is not scrubbed, on purpose: a
   later step may legitimately need a value an earlier one returned. Only the
   persistence and display boundaries above are;
-- files a playbook writes on purpose (`sink:` targets `file`, `duckdb`, `gcs`) are
-  user-directed data and are written as-is; so are the raw inbound messages a
-  `noetl subscribe` spool keeps for replay;
-- values shorter than **6** characters (after trimming), whitespace-only
-  values and values over 64 KiB are not registered: scrubbing very short
-  strings would wreck ordinary output;
-- a secret transformed any other way (hashed, truncated, split, embedded in a
-  larger base64 blob, re-encoded) is not recognised;
+- values the **caller** supplies are inputs, not resolved credentials: the
+  `input` / args of a `noetl serve` task and its callback token are stored raw
+  in `--task-db`, and the inbound messages of `noetl subscribe` are kept raw
+  in the spool (replay needs the original message). Do not pass secrets as
+  task input or in messages; name a credential alias (`credential:` /
+  `gsm://`) in the playbook instead;
+- secrets used only inside the tool library's own internals are not visible
+  to the registry: the `get_gcp_token` rhai function, and the ADC token of the
+  GCS object-store client behind `sink: gcs`;
+- values shorter than **6** characters (after trimming) and whitespace-only
+  values are not registered: scrubbing very short strings would wreck ordinary
+  output. A secret transformed any other way (hashed, truncated, split,
+  embedded in a larger base64 blob, re-encoded) is not recognised;
+- a password that is a common word (`postgres`, `password`) is scrubbed
+  wherever that word appears, so ordinary text (`postgres 16`) shows
+  `[REDACTED]` too. Use strong, random secrets;
+- concurrent runs (`noetl serve` tasks, overlapping messages) scrub each
+  other's values;
+- `--facts-out` is scrubbed: a fact whose value legitimately equals a
+  credential-derived value is written as `[REDACTED]`, and drift detection
+  against that fact may then report a difference;
+- while the registry is over capacity (see "Fail closed"), outputs are
+  replaced entirely, not just their secrets;
 - what a tool sends to its own destination (the request to the endpoint, an
   agent's model calls) is the tool's business, not output.
 

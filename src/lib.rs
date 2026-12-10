@@ -26,8 +26,11 @@ pub mod local_dialect;
 pub mod playbook_compat;
 pub mod playbook_runner;
 mod provider_cli;
+pub mod scrub_log;
 pub mod serve;
 mod subscribe;
+#[cfg(test)]
+mod test_env;
 
 /// The local execution engine and its structured outcome.
 ///
@@ -350,7 +353,9 @@ enum Commands {
 
         /// Keep agent tasks in this SQLite file so they survive a restart
         /// (finished tasks stay readable, working ones rerun, owed callbacks
-        /// are delivered). Default: in memory, lost on restart
+        /// are delivered). Default: in memory, lost on restart. Results and
+        /// errors are value-scrubbed; caller-supplied task input and callback
+        /// tokens are stored as sent (do not pass secrets as input)
         #[arg(long, value_name = "FILE")]
         task_db: Option<PathBuf>,
 
@@ -2893,6 +2898,8 @@ where
     T: Into<std::ffi::OsString> + Clone,
 {
     let argv: Vec<std::ffi::OsString> = argv.into_iter().map(Into::into).collect();
+    // A panic message can quote a secret a run resolved: print it scrubbed.
+    noetl_executor::secret_scrubber::install_panic_hook();
 
     // `noetl` and `ntl` are the same binary; the help header names whichever
     // one was invoked.  An embedder passing its own argv[0] gets the same

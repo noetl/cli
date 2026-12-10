@@ -48,9 +48,15 @@
 //! access tokens, ...) is replaced by `[REDACTED]` in its result and error
 //! **before** they enter the task state, the `--task-db` SQLite file, an HTTP
 //! / MCP response or a callback, whatever key they appear under. The
-//! key-based redaction stays as a second layer. Runs in flight at the same time
-//! share one registry, so they may also scrub each other's values; no value
-//! outlives the last run in flight.
+//! key-based redaction stays as a second layer. A panic inside a run is
+//! scrubbed inside its scope too. Runs in flight at the same time share one
+//! registry, so they may also scrub each other's values; a value is dropped
+//! once every run that was in flight when it was registered has ended.
+//!
+//! NOT scrubbed, by design: what the CALLER sends. A task's `input` and its
+//! callback token are stored raw in `--task-db` (a rerun needs them); they are
+//! inputs, not credentials this process resolved. Do not pass secrets as task
+//! input: name a credential alias (`credential:` / `gsm://`) in the playbook.
 //!
 //! # What this is not
 //!
@@ -98,8 +104,8 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-/// `noetl serve` options.
-#[derive(Debug, Clone)]
+/// `noetl serve` options.  `Debug` redacts the bearer token.
+#[derive(Clone)]
 pub struct ServeConfig {
     pub playbooks: PathBuf,
     pub listen: SocketAddr,
@@ -113,6 +119,22 @@ pub struct ServeConfig {
     pub verbose: bool,
     /// SQLite file for durable agent tasks (`--task-db`); `None` = in memory.
     pub task_db: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for ServeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServeConfig")
+            .field("playbooks", &self.playbooks)
+            .field("listen", &self.listen)
+            .field("mcp", &self.mcp)
+            .field("agents", &self.agents)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("callback_origins", &self.callback_origins)
+            .field("max_concurrent", &self.max_concurrent)
+            .field("verbose", &self.verbose)
+            .field("task_db", &self.task_db)
+            .finish()
+    }
 }
 
 pub mod store;
@@ -625,8 +647,10 @@ async fn run_playbook(file: PathBuf, args: Map<String, Value>, verbose: bool) ->
             .run()
     })
     .await
-    .map_err(|e| format!("run panicked: {e}"))?
-    .map_err(|e| format!("{e:#}"))
+    // Called inside the run's scrubbing scope ([`run_scoped`]): a panic's text
+    // can quote a secret, so it is scrubbed here, before it is stored or logged.
+    .map_err(|e| noetl_executor::secret_scrubber::scrub_string(format!("run panicked: {e}")))?
+    .map_err(|e| noetl_executor::secret_scrubber::scrub_error_text(&e))
 }
 
 /// The task state for a finished run: the selected result, key-redacted
@@ -1109,6 +1133,8 @@ async fn get_task(State(state): State<AppState>, headers: HeaderMap, AxPath(id):
 
 /// Bind and serve until `shutdown` resolves.
 pub async fn serve(cfg: ServeConfig, shutdown: impl std::future::Future<Output = ()> + Send + 'static) -> Result<()> {
+    // A panic message can quote a run's secret: print it scrubbed.
+    noetl_executor::secret_scrubber::install_panic_hook();
     if !cfg.mcp && !cfg.agents {
         anyhow::bail!("nothing to serve: both --no-mcp and --no-agents were given");
     }

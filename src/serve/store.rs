@@ -26,8 +26,9 @@ pub const MAX_ATTEMPTS: i64 = 3;
 /// Finished rows kept in the file; the oldest finished ones are deleted first.
 pub const MAX_DURABLE_TASKS: i64 = 10_000;
 
-/// What a run needs, as persisted.
-#[derive(Debug, Clone, PartialEq)]
+/// What a run needs, as persisted.  `Debug` redacts the caller's args and
+/// the callback token.
+#[derive(Clone, PartialEq)]
 pub struct TaskInput {
     pub agent: String,
     pub args: Map<String, Value>,
@@ -35,8 +36,19 @@ pub struct TaskInput {
     pub callback: Option<(String, String)>,
 }
 
-/// A task to resume after a restart.
-#[derive(Debug, Clone, PartialEq)]
+impl std::fmt::Debug for TaskInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskInput")
+            .field("agent", &self.agent)
+            .field("args", &format_args!("<{} redacted>", self.args.len()))
+            .field("result_step", &self.result_step)
+            .field("callback", &self.callback.as_ref().map(|(url, _)| (url, "<redacted>")))
+            .finish()
+    }
+}
+
+/// A task to resume after a restart.  `Debug` redacts the callback token.
+#[derive(Clone, PartialEq)]
 pub enum Recovered {
     /// It was working: run it again (this is start number `attempt`).
     Rerun { id: String, input: TaskInput, attempt: i64 },
@@ -47,6 +59,26 @@ pub enum Recovered {
         token: String,
         view: Value,
     },
+}
+
+impl std::fmt::Debug for Recovered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Recovered::Rerun { id, input, attempt } => f
+                .debug_struct("Rerun")
+                .field("id", id)
+                .field("input", input)
+                .field("attempt", attempt)
+                .finish(),
+            Recovered::Redeliver { id, url, .. } => f
+                .debug_struct("Redeliver")
+                .field("id", id)
+                .field("url", url)
+                .field("token", &"<redacted>")
+                .field("view", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 pub(crate) enum TaskStore {
