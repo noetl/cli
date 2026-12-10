@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.11.0](https://github.com/noetl/cli/compare/v9.10.1...v9.11.0) (2026-12-10)
+
+### Features
+
+* **serve:** async webhooks, persistence policy and retention ([#157](https://github.com/noetl/cli/issues/157)) ([23214ab](https://github.com/noetl/cli/commit/23214ab5a611448b9f9ed4fc70ef4efb7579ae92))
+
 ## [9.10.1](https://github.com/noetl/cli/compare/v9.10.0...v9.10.1) (2026-12-10)
 
 ### Bug Fixes
