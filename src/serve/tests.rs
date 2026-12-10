@@ -100,6 +100,7 @@ fn cfg(d: &Path) -> ServeConfig {
         strict: false,
         rescan: true,
         webhooks: false,
+        allow_unauthenticated_webhooks: false,
     }
 }
 

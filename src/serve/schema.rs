@@ -8,7 +8,7 @@
 //!
 //! | Keyword | Applies to |
 //! |---|---|
-//! | `type` (a name or a list of names) | any |
+//! | `type` (a name or a list of names; `integer` refuses `2.0`) | any |
 //! | `enum`, `const` | any |
 //! | `properties`, `required`, `additionalProperties` (bool or a schema) | objects |
 //! | `items` (one schema), `minItems`, `maxItems` | arrays |
@@ -182,7 +182,8 @@ fn check_at(schema: &Value, at: &str, depth: usize) -> Result<(), String> {
 /// `Err` holds at most 20 messages.
 pub fn validate(schema: &Value, value: &Value) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
-    walk(schema, value, "$", true, &mut errors);
+    let mut patterns = Patterns::default();
+    walk(schema, value, "$", true, &mut errors, &mut patterns);
     if errors.is_empty() {
         Ok(())
     } else {
@@ -198,12 +199,29 @@ fn type_matches(name: &str, v: &Value) -> bool {
         "boolean" => v.is_boolean(),
         "null" => v.is_null(),
         "number" => v.is_number(),
-        "integer" => v.is_i64() || v.is_u64() || v.as_f64().is_some_and(|f| f.is_finite() && f.fract() == 0.0),
+        // Stricter than JSON Schema (where `2.0` is an integer): the value
+        // reaches the playbook as sent, and `2.0` would render as `2.0`.
+        "integer" => v.is_i64() || v.is_u64(),
         _ => false,
     }
 }
 
-fn walk(schema: &Value, v: &Value, at: &str, root: bool, errors: &mut Vec<String>) {
+/// Patterns compiled once per [`validate`] call (a long array of strings
+/// against one `pattern` compiles it once).
+#[derive(Default)]
+struct Patterns(std::collections::HashMap<String, Option<regex::Regex>>);
+
+impl Patterns {
+    fn matches(&mut self, pattern: &str, text: &str) -> bool {
+        self.0
+            .entry(pattern.to_string())
+            .or_insert_with(|| compile(pattern).ok())
+            .as_ref()
+            .is_some_and(|re| re.is_match(text))
+    }
+}
+
+fn walk(schema: &Value, v: &Value, at: &str, root: bool, errors: &mut Vec<String>, patterns: &mut Patterns) {
     if errors.len() >= MAX_ERRORS {
         return;
     }
@@ -230,7 +248,7 @@ fn walk(schema: &Value, v: &Value, at: &str, root: bool, errors: &mut Vec<String
         }
     }
     match v {
-        Value::String(text) => string_rules(s, text, at, errors),
+        Value::String(text) => string_rules(s, text, at, errors, patterns),
         Value::Number(n) => number_rules(s, n.as_f64().unwrap_or(f64::NAN), at, errors),
         Value::Array(items) => {
             let n = items.len() as u64;
@@ -246,16 +264,16 @@ fn walk(schema: &Value, v: &Value, at: &str, root: bool, errors: &mut Vec<String
             }
             if let Some(item_schema) = s.get("items") {
                 for (i, item) in items.iter().enumerate() {
-                    walk(item_schema, item, &format!("{at}[{i}]"), false, errors);
+                    walk(item_schema, item, &format!("{at}[{i}]"), false, errors, patterns);
                 }
             }
         }
-        Value::Object(map) => object_rules(s, map, at, root, errors),
+        Value::Object(map) => object_rules(s, map, at, root, errors, patterns),
         _ => {}
     }
 }
 
-fn string_rules(s: &Map<String, Value>, text: &str, at: &str, errors: &mut Vec<String>) {
+fn string_rules(s: &Map<String, Value>, text: &str, at: &str, errors: &mut Vec<String>, patterns: &mut Patterns) {
     let len = text.chars().count() as u64;
     if let Some(min) = s.get("minLength").and_then(Value::as_u64) {
         if len < min {
@@ -268,9 +286,8 @@ fn string_rules(s: &Map<String, Value>, text: &str, at: &str, errors: &mut Vec<S
         }
     }
     if let Some(p) = s.get("pattern").and_then(Value::as_str) {
-        match compile(p) {
-            Ok(re) if re.is_match(text) => {}
-            _ => errors.push(format!("{at}: does not match the required pattern")),
+        if !patterns.matches(p, text) {
+            errors.push(format!("{at}: does not match the required pattern"));
         }
     }
 }
@@ -299,7 +316,14 @@ fn number_rules(s: &Map<String, Value>, n: f64, at: &str, errors: &mut Vec<Strin
     }
 }
 
-fn object_rules(s: &Map<String, Value>, map: &Map<String, Value>, at: &str, root: bool, errors: &mut Vec<String>) {
+fn object_rules(
+    s: &Map<String, Value>,
+    map: &Map<String, Value>,
+    at: &str,
+    root: bool,
+    errors: &mut Vec<String>,
+    patterns: &mut Patterns,
+) {
     let props = s.get("properties").and_then(Value::as_object);
     if let Some(required) = s.get("required").and_then(Value::as_array) {
         for k in required.iter().filter_map(Value::as_str) {
@@ -319,11 +343,11 @@ fn object_rules(s: &Map<String, Value>, map: &Map<String, Value>, at: &str, root
             return;
         }
         match props.and_then(|p| p.get(k)) {
-            Some(ps) => walk(ps, v, &child(at, k), false, errors),
+            Some(ps) => walk(ps, v, &child(at, k), false, errors, patterns),
             None if closed => errors.push(format!("{}: is not an allowed property", child(at, k))),
             None => {
                 if let Some(extra_schema @ Value::Object(_)) = extra {
-                    walk(extra_schema, v, &child(at, k), false, errors);
+                    walk(extra_schema, v, &child(at, k), false, errors, patterns);
                 }
             }
         }
@@ -374,9 +398,12 @@ mod tests {
         let body = json!({"order": {"id": "AB-12", "priority": "high",
             "items": [{"sku": "x", "qty": 2}], "meta": {"anything": [1, {"goes": true}]}}, "note": null});
         assert_eq!(validate(&s, &body), Ok(()));
-        // 2.0 is an integer in JSON Schema.
+        // Stricter than JSON Schema: 2.0 is not an integer here.
         let body = json!({"order": {"id": "AB-12", "items": [{"sku": "x", "qty": 2.0}]}});
-        assert_eq!(validate(&s, &body), Ok(()));
+        assert_eq!(
+            validate(&s, &body).unwrap_err(),
+            vec!["$.order.items[0].qty: must be integer"]
+        );
     }
 
     #[test]

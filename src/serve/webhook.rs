@@ -13,7 +13,7 @@
 //!         credential: order_hook      # alias: NOETL_CREDENTIAL_ORDER_HOOK, the credentials file, or a gsm:// reference in either
 //!       input_schema: { ... }         # required, hand-written, enforced at every depth (see `schema`)
 //!       result_step: respond          # optional; else the playbook's final result
-//!       timeout: 25                   # seconds, 1..=120 (default 30)
+//!       timeout: 25                   # whole seconds, 1..=120 (default 30)
 //!       max_body_bytes: 65536         # default 256 KiB, at most 1 MiB
 //!       expose_errors: false          # true: a failed run's (scrubbed) error goes back to the caller
 //! ```
@@ -21,23 +21,31 @@
 //! # A request, in order
 //!
 //! 1. Unknown route `404`; any method but `POST` `405`; shutting down `503`.
-//! 2. Auth, before the body is looked at: `Authorization: Bearer <secret>`,
+//! 2. Auth, before the body is parsed (it has been read, up to the global
+//!    1 MiB cap): `Authorization: Bearer <secret>` (scheme in any case),
 //!    compared in constant time (as SHA-256 digests, so the length does not
-//!    leak either) with the route's credential, resolved on every request
-//!    (rotation needs no restart; `gsm://` values are cached by the Secret
-//!    Manager client). One generic `401` for every failure. A credential that
+//!    leak either) with the route's credential. The credential is resolved
+//!    once and its digest kept for 60 s (a rotated secret is picked up within
+//!    a minute, no restart); a failure is remembered for 5 s, and only one
+//!    resolution runs at a time, so anonymous traffic cannot hammer Secret
+//!    Manager. One generic `401` for every auth failure. A credential that
 //!    does not resolve gives `503` and an error in the log (never the value).
-//!    The global `--token-file` bearer does not apply to `/hooks/*`.
+//!    The global `--token-file` bearer does not apply to `/hooks/*`. Routes
+//!    are matched against a catalog scan reused for 2 s (or the
+//!    `--no-rescan` snapshot).
 //! 3. `Content-Type` must be `application/json` (or `…+json`): else `415`.
 //! 4. Larger than `max_body_bytes`: `413`.
-//! 5. Not JSON `400`; not a JSON object, or against `input_schema`: `422`
-//!    with the locations and rules that failed (never the values).
-//! 6. Every string in the body, and every key, is defanged (`{{` → `{ {`, as
-//!    for MCP arguments), and the body's top-level keys become **typed**
-//!    workload values (`workload.order.items[0].qty` stays a number). Never
-//!    template-rendered. The schema's root is closed unless
-//!    `additionalProperties: true`, so a caller cannot override a workload key
-//!    the author did not list.
+//! 5. Not JSON `400`. Every string in the body, and every key, is defanged
+//!    (`{{` → `{ {`, as for MCP arguments); then not a JSON object, or
+//!    against `input_schema`: `422` with the locations and rules that failed
+//!    (never the values). The schema checks the defanged body, which is what
+//!    the playbook gets.
+//! 6. The body's top-level keys become **typed** workload values
+//!    (`workload.order.items[0].qty` stays a number), never template-rendered.
+//!    The schema's root is always closed (`additionalProperties: true` there
+//!    is refused when the playbook loads), so a caller can set only the keys
+//!    the schema lists: a listed key replaces the playbook's `workload:`
+//!    default of the same name, and nothing else can be overridden.
 //! 7. A free run slot (`--max-concurrent`) or `503`. The slot is held until
 //!    the run really ends, even after a timeout.
 //! 8. `200` with the selected result (key-redacted and value-scrubbed, as
@@ -47,13 +55,23 @@
 //!    `504 {"error":"timed_out","request_id"}` (the run itself cannot be
 //!    cancelled and finishes in the background).
 //!
-//! Nothing is stored: a webhook run never enters the task store, and the
-//! request body is never logged (log lines carry the route, status, latency
-//! and request id).
+//! Nothing is stored: a webhook run never enters the task store. The request
+//! body is not logged; log lines carry the route, status, latency and
+//! request id. A failed run's error is logged only at `debug` level
+//! (`RUST_LOG=noetl=debug`), because a tool's error text (a Postgres type
+//! error, shell stderr) can quote request values; `--verbose` prints rendered
+//! steps, request values included. The statuses tell a caller which routes
+//! exist (`404` vs `401`).
 //!
-//! `auth.kind: none` needs `allow_unauthenticated: true` and is only served
-//! on a loopback listener (local testing); on any other address the route is
-//! refused (`404`, listed at startup, and fatal under `--strict`).
+//! `auth.kind: none` needs `allow_unauthenticated: true` in the playbook,
+//! `--allow-unauthenticated-webhooks` on the command line, and a loopback
+//! listener (local testing; a loopback listener behind a proxy is not
+//! private). Otherwise the route is refused (`404`, listed at startup, and
+//! fatal under `--strict`).
+//!
+//! A `metadata.expose.webhook` block is parsed even without `--webhooks`: a
+//! malformed one makes the whole playbook not served (also for MCP and
+//! agents).
 
 use std::time::{Duration, Instant};
 
@@ -64,7 +82,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Map, Value};
 
-use super::{error, outcome_to_state, run_blocking, schema, text, to_json, AppState, TaskState};
+use super::{error, outcome_to_state, run_blocking, schema, text, to_json, AppState, RunTicket, TaskState};
 use super::{DEFAULT_SYNC_TIMEOUT_SECS, MAX_BODY_BYTES, MAX_SYNC_TIMEOUT_SECS};
 use crate::playbook_runner::{defang_value, PlaybookRunner};
 
@@ -150,6 +168,9 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
         ],
         "expose.webhook",
     )?;
+    if w.get("path").is_some_and(|p| !p.is_string()) {
+        return Err("`expose.webhook.path` must be a string".into());
+    }
     let route = text(w.get("path"))
         .unwrap_or_else(|| path.to_string())
         .trim_matches('/')
@@ -201,11 +222,26 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
     if input_schema.get("type").is_some_and(|t| t.as_str() != Some("object")) {
         return Err("`expose.webhook.input_schema.type` must be object (the body is a JSON object)".into());
     }
-    let timeout = w
-        .get("timeout")
-        .and_then(|t| t.as_u64())
-        .unwrap_or(DEFAULT_SYNC_TIMEOUT_SECS)
-        .clamp(1, MAX_SYNC_TIMEOUT_SECS);
+    if !matches!(
+        input_schema.get("additionalProperties"),
+        None | Some(Value::Bool(false))
+    ) {
+        return Err(
+            "`expose.webhook.input_schema` must be closed at the top level (no `additionalProperties` there): list every key a caller may set, so it cannot override other workload keys"
+                .into(),
+        );
+    }
+    let timeout = match w.get("timeout") {
+        None => DEFAULT_SYNC_TIMEOUT_SECS,
+        Some(t) => match t.as_u64() {
+            Some(n) if (1..=MAX_SYNC_TIMEOUT_SECS).contains(&n) => n,
+            _ => {
+                return Err(format!(
+                    "`expose.webhook.timeout` must be whole seconds, 1..={MAX_SYNC_TIMEOUT_SECS}"
+                ))
+            }
+        },
+    };
     let max_body_bytes = match w.get("max_body_bytes") {
         None => DEFAULT_WEBHOOK_BODY_BYTES,
         Some(v) => match v.as_u64() {
@@ -244,16 +280,59 @@ fn digest(s: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(s).into()
 }
 
-/// Constant-time bearer check: both sides are hashed first, so neither the
-/// content nor the length of the secret shows in the timing.
-pub(super) fn bearer_matches(headers: &HeaderMap, secret: &str) -> bool {
+/// How long a webhook route lookup reuses a catalog scan.
+pub const CATALOG_TTL: Duration = Duration::from_secs(2);
+/// How long a resolved route credential (its digest) is reused.
+const SECRET_TTL: Duration = Duration::from_secs(60);
+/// How long a failed resolution is remembered.
+const SECRET_RETRY: Duration = Duration::from_secs(5);
+
+/// Route credential digests by alias, with when they were resolved (`None`:
+/// the resolution failed). Only the SHA-256 of a secret is kept. The async
+/// mutex makes resolution single-flight: concurrent requests at expiry wait
+/// for one fetch instead of each starting their own.
+#[derive(Default)]
+pub struct SecretCache(tokio::sync::Mutex<std::collections::HashMap<String, (Instant, Option<[u8; 32]>)>>);
+
+impl SecretCache {
+    pub(super) async fn digest(&self, alias: &str, route: &str) -> Option<[u8; 32]> {
+        let mut cache = self.0.lock().await;
+        if let Some((at, d)) = cache.get(alias) {
+            let ttl = if d.is_some() { SECRET_TTL } else { SECRET_RETRY };
+            if at.elapsed() < ttl {
+                return *d;
+            }
+        }
+        let owned = alias.to_string();
+        let resolved = tokio::task::spawn_blocking(move || resolve_secret(&owned)).await;
+        let d = match resolved {
+            Ok(Ok(secret)) => Some(digest(secret.as_bytes())),
+            Ok(Err(e)) => {
+                let detail = noetl_executor::secret_scrubber::scrub_error_text(&e);
+                tracing::error!(route = ?route, error = %detail, "webhook credential does not resolve");
+                None
+            }
+            Err(_) => None,
+        };
+        cache.insert(alias.to_string(), (Instant::now(), d));
+        d
+    }
+}
+
+/// Constant-time bearer check against a secret's digest: the presented token
+/// is hashed first, so neither the content nor the length of the secret shows
+/// in the timing. The scheme is matched in any case (RFC 7235).
+pub(super) fn bearer_matches(headers: &HeaderMap, want: &[u8; 32]) -> bool {
     let got = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(|v| {
+            let (scheme, rest) = v.trim().split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
+        })
         .unwrap_or("");
-    let (a, b) = (digest(got.as_bytes()), digest(secret.as_bytes()));
-    let diff = a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    let a = digest(got.as_bytes());
+    let diff = a.iter().zip(want.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y));
     std::hint::black_box(diff) == 0 && !got.is_empty()
 }
 
@@ -274,9 +353,26 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
-/// `true` when a route may be served on this listener.
-pub(super) fn allowed_on(hook: &WebhookExpose, loopback: bool) -> bool {
-    loopback || hook.auth != WebhookAuth::None
+/// Which webhook routes this server may serve.
+#[derive(Debug, Clone, Copy)]
+pub struct Exposure {
+    pub loopback: bool,
+    pub allow_unauthenticated: bool,
+}
+
+impl Exposure {
+    pub fn of(cfg: &super::ServeConfig) -> Self {
+        Exposure {
+            loopback: cfg.listen.ip().is_loopback(),
+            allow_unauthenticated: cfg.allow_unauthenticated_webhooks,
+        }
+    }
+
+    /// An authenticated route always; `kind: none` only with the flag on a
+    /// loopback listener.
+    pub fn allows(&self, hook: &WebhookExpose) -> bool {
+        hook.auth != WebhookAuth::None || (self.loopback && self.allow_unauthenticated)
+    }
 }
 
 pub(super) async fn hook(
@@ -289,7 +385,7 @@ pub(super) async fn hook(
     let route = route.trim_matches('/').to_string();
     let response = handle(&state, &route, &headers, body).await;
     tracing::info!(
-        route = %route,
+        route = ?route,
         status = response.status().as_u16(),
         latency_ms = started.elapsed().as_millis() as u64,
         "webhook"
@@ -304,24 +400,17 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
             "shutting down; retry on another instance",
         );
     }
-    let cat = state.catalog();
-    let loopback = state.cfg.listen.ip().is_loopback();
-    let Some((p, hook)) = cat.webhook(route).filter(|(_, h)| allowed_on(h, loopback)) else {
+    let cat = state.hook_catalog();
+    let exposure = Exposure::of(&state.cfg);
+    let Some((p, hook)) = cat.webhook(route).filter(|(_, h)| exposure.allows(h)) else {
         return error(StatusCode::NOT_FOUND, "no such webhook");
     };
     if let WebhookAuth::Bearer { credential } = &hook.auth {
-        let alias = credential.clone();
-        let secret = match tokio::task::spawn_blocking(move || resolve_secret(&alias)).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                let detail = noetl_executor::secret_scrubber::scrub_error_text(&e);
-                tracing::error!(route = %route, error = %detail, "webhook credential does not resolve");
-                return error(StatusCode::SERVICE_UNAVAILABLE, "webhook unavailable");
-            }
-            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "webhook unavailable"),
+        let Some(want) = state.hook_secrets.digest(credential, route).await else {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "webhook unavailable");
         };
-        if !bearer_matches(headers, &secret) {
-            tracing::warn!(route = %route, "webhook auth failed");
+        if !bearer_matches(headers, &want) {
+            tracing::debug!(route = ?route, "webhook auth failed");
             return unauthorized();
         }
     }
@@ -342,20 +431,22 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
         Err(_) => return error(StatusCode::BAD_REQUEST, "the body is not valid JSON"),
     };
     drop(body);
-    let Value::Object(_) = parsed else {
+    // Defang first: the schema checks what the playbook will get.
+    let Value::Object(workload) = defang_value(&parsed) else {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "the body must be a JSON object");
     };
-    if let Err(errors) = schema::validate(&hook.input_schema, &parsed) {
+    drop(parsed);
+    let workload = Value::Object(workload);
+    if let Err(errors) = schema::validate(&hook.input_schema, &workload) {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({"error": "the body does not match the input schema", "details": errors})),
         )
             .into_response();
     }
-    let Value::Object(workload) = defang_value(&parsed) else {
-        unreachable!("defang keeps the shape");
+    let Value::Object(workload) = workload else {
+        unreachable!("checked above");
     };
-    drop(parsed);
     let Ok(permit) = state.slots.clone().try_acquire_owned() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "all run slots are busy; retry later");
     };
@@ -365,11 +456,11 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
         workload,
         state.cfg.verbose,
         hook.result_step.clone(),
-        permit,
+        RunTicket::for_request(state, permit),
     );
     match tokio::time::timeout(Duration::from_secs(hook.timeout), run).await {
         Err(_) => {
-            tracing::warn!(route = %route, request_id = %request_id, timeout_secs = hook.timeout, "webhook run timed out");
+            tracing::warn!(route = ?route, request_id = %request_id, timeout_secs = hook.timeout, "webhook run timed out");
             (
                 StatusCode::GATEWAY_TIMEOUT,
                 Json(json!({"error": "timed_out", "request_id": request_id})),
@@ -378,7 +469,9 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
         }
         Ok(TaskState::Completed(v)) => Json(v).into_response(),
         Ok(TaskState::Failed(e)) => {
-            tracing::warn!(route = %route, request_id = %request_id, error = %e, "webhook run failed");
+            // The error can quote request values (a tool's error text): debug only.
+            tracing::warn!(route = ?route, request_id = %request_id, "webhook run failed");
+            tracing::debug!(route = ?route, request_id = %request_id, error = %e, "webhook run failed");
             let mut body = json!({"error": "playbook_failed", "request_id": request_id});
             if hook.expose_errors {
                 body["detail"] = json!(e);
@@ -389,19 +482,19 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
     }
 }
 
-/// Run the playbook with a typed workload inside one scrubbing scope. The run
-/// slot moves into the blocking closure: it is released when the run really
-/// ends, not when the request gives up on it.
+/// Run the playbook with a typed workload inside one scrubbing scope. The
+/// [`RunTicket`] moves into the blocking closure: released when the run
+/// really ends, not when the request gives up on it.
 async fn run_webhook(
     file: std::path::PathBuf,
     workload: Map<String, Value>,
     verbose: bool,
     result_step: Option<String>,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    ticket: RunTicket,
 ) -> TaskState {
     let _scrub = noetl_executor::secret_scrubber::begin_run();
     let outcome = run_blocking(move || {
-        let _slot = permit;
+        let _ticket = ticket;
         PlaybookRunner::new(file)
             .with_workload(workload)
             .with_verbose(verbose)

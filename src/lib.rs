@@ -360,6 +360,11 @@ enum Commands {
         #[arg(long)]
         webhooks: bool,
 
+        /// Also serve webhook routes declared with auth kind none (only on a
+        /// loopback listener; for local testing)
+        #[arg(long)]
+        allow_unauthenticated_webhooks: bool,
+
         /// Bearer token file required on /mcp and /api/agents (not on /healthz,
         /// /readyz or webhook routes, which have their own auth)
         #[arg(long, value_name = "FILE")]
@@ -3129,6 +3134,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     strict: false,
                     rescan: true,
                     webhooks: false,
+                    allow_unauthenticated_webhooks: false,
                 }),
             };
             // Default the server URL (for --dispatch server) to the resolved
@@ -3162,6 +3168,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             strict,
             no_rescan,
             webhooks,
+            allow_unauthenticated_webhooks,
             token_file,
             callback_origins,
             no_mcp,
@@ -3193,6 +3200,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 strict,
                 rescan: !no_rescan,
                 webhooks,
+                allow_unauthenticated_webhooks,
             };
             // The handlers are installed here, before startup (scan, bind, task-db
             // resume), so a SIGTERM that early still drains instead of killing.
