@@ -2523,6 +2523,67 @@ fn single_tool_registry<T: ToolsRegistryTool + 'static>(tool: T) -> (ToolRegistr
     (registry, name)
 }
 
+/// The process's `kind: http` registry for the current tokio runtime.
+///
+/// `HttpTool` holds a reqwest client whose pooled connections are driven by
+/// tasks on the runtime that opened them, so the cache is keyed by runtime
+/// id: each runtime gets its own tool, and a tool is never used from another
+/// runtime.  (tokio documents ids as unique among running runtimes; today
+/// they come from a process-wide counter and are never reused.)  The cache
+/// holds at most
+/// [`HTTP_TOOL_CACHE_MAX`] runtimes and starts over when full (dispatches
+/// already holding a tool keep it).  Outside any runtime nothing is cached.
+///
+/// The tool carries no per-run state: `HttpTool` builds its client without a
+/// cookie store, the bridge resolves auth itself and passes it as headers
+/// (`auth: None` in the config, so the tool's own token cache is never used),
+/// and every request has the client's 30 s timeout, as before.  Idle pooled connections are dropped
+/// after [`HTTP_POOL_IDLE`], shorter than common server keep-alive timeouts,
+/// so a step rarely writes to a connection the server is closing.
+fn shared_http_registry() -> (Arc<ToolRegistry>, &'static str) {
+    type Cache = HashMap<tokio::runtime::Id, (Arc<ToolRegistry>, &'static str)>;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
+    let build = || {
+        let (registry, name) = single_tool_registry(shared_http_tool());
+        (Arc::new(registry), name)
+    };
+    let Some(runtime) = tokio::runtime::Handle::try_current().ok().map(|h| h.id()) else {
+        return build();
+    };
+    let mut cache = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some((registry, name)) = cache.get(&runtime) {
+        return (registry.clone(), name);
+    }
+    if cache.len() >= HTTP_TOOL_CACHE_MAX {
+        cache.clear();
+    }
+    let (registry, name) = build();
+    cache.insert(runtime, (registry.clone(), name));
+    (registry, name)
+}
+
+/// Most runtimes [`shared_http_registry`] keeps a tool for.
+const HTTP_TOOL_CACHE_MAX: usize = 64;
+/// How long an idle pooled HTTP connection is kept (reqwest's default is
+/// 90 s; uvicorn and Node close idle keep-alive connections after 5 s).
+const HTTP_POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// An `HttpTool` with the same 30 s client timeout as `HttpTool::new`, and
+/// [`HTTP_POOL_IDLE`].
+fn shared_http_tool() -> HttpTool {
+    match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .pool_idle_timeout(HTTP_POOL_IDLE)
+        .build()
+    {
+        Ok(client) => HttpTool::with_client(client),
+        Err(_) => HttpTool::new(),
+    }
+}
+
 /// See [`run_registered`].
 async fn run_in_registry(
     registry: &ToolRegistry,
@@ -2666,7 +2727,11 @@ pub async fn dispatch_with_retry(
                 auth_header,
             ));
             let ctx = to_tools_context(bridge);
-            let result = run_registered(HttpTool::new(), config, retry, &ctx)
+            // One HttpTool (one reqwest client and connection pool) per
+            // tokio runtime, not one per step: building it costs about 1 ms,
+            // and a fresh client cannot reuse a kept-alive connection.
+            let (registry, name) = shared_http_registry();
+            let result = run_in_registry(&registry, name, config, retry, &ctx)
                 .await
                 .map_err(|e| anyhow::anyhow!("http dispatch failed: {}", e))?;
             reshape_http_result(result)
@@ -3826,6 +3891,91 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&outcome.result.unwrap()).unwrap();
         assert_eq!(parsed["status"], 200);
         assert_eq!(parsed["body"]["emailAddress"], "me@example.com");
+    }
+
+    /// Steps on one runtime share one HttpTool, so a kept-alive connection
+    /// is reused: three requests, one TCP connection.
+    #[tokio::test]
+    async fn http_steps_reuse_one_client_and_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let counter = accepts.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut pending: Vec<u8> = Vec::new();
+                    loop {
+                        // Requests here are bodiless GETs: one request ends
+                        // at the blank line after its headers.
+                        while !pending.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match sock.read(&mut buf).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => pending.extend_from_slice(&buf[..n]),
+                            }
+                        }
+                        let end = pending.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                        pending.drain(..end);
+                        let body = "{\"ok\":true}";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let vars = empty_vars();
+        for _ in 0..3 {
+            let tool = Tool::Http {
+                method: "GET".into(),
+                url: format!("http://{addr}/ping"),
+                headers: HashMap::new(),
+                params: HashMap::new(),
+                body: None,
+                auth: None,
+            };
+            let outcome = dispatch_via_registry(&tool, &bridge_ctx(&vars)).await.unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&outcome.result.unwrap()).unwrap();
+            assert_eq!(parsed["status"], 200);
+            // Let hyper return the connection to the idle pool first.
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "one kept-alive connection for three steps"
+        );
+    }
+
+    /// The cached tool is per runtime: the same runtime gets the same tool,
+    /// another runtime a fresh one (its connections must not cross runtimes).
+    #[test]
+    fn http_registry_is_cached_per_runtime() {
+        let rt_a = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let rt_b = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let a1 = rt_a.block_on(async { shared_http_registry().0 });
+        let a2 = rt_a.block_on(async { shared_http_registry().0 });
+        assert!(Arc::ptr_eq(&a1, &a2), "same runtime, same tool");
+        let b = rt_b.block_on(async { shared_http_registry().0 });
+        assert!(!Arc::ptr_eq(&a1, &b), "another runtime, a fresh tool");
     }
 
     // ---- PR-2c-6 — Tool::DuckDb bridge integration -------------------

@@ -1,5 +1,9 @@
 [package]
 name = "noetl-executor"
+# 0.23.2 — perf only (a PATCH): `kind: http` steps share one noetl-tools
+# `HttpTool` (one reqwest client and connection pool) per tokio runtime
+# instead of building one per step (about 1 ms each) and reconnecting.
+# Idle pooled connections are kept 4 s (reqwest's default is 90 s).
 # 0.23.1 — perf only (a PATCH): the template token regexes are compiled once
 # per process (`LazyLock`) instead of on every render.  Same patterns, same
 # output; a local run without I/O takes about 40 % of the time it did.
@@ -231,7 +235,7 @@ name = "noetl-executor"
 # replaces _prev/_results injection with explicit set:/input: forward-
 # only data binding.  Bumped from noetl-tools "2.21" → "3" so both the
 # CLI and noetl-worker resolve to the same major version.
-version = "0.23.1"
+version = "0.23.2"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
