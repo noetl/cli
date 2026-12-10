@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.15.4](https://github.com/noetl/cli/compare/v9.15.3...v9.15.4) (2026-12-10)
+
+### Performance Improvements
+
+* **run:** cache the local preflight per playbook path and content ([#165](https://github.com/noetl/cli/issues/165)) ([7766f22](https://github.com/noetl/cli/commit/7766f2250f3e4da6cd4dc2e9411d1a0b409a7f07))
+
+## [9.15.3](https://github.com/noetl/cli/compare/v9.15.2...v9.15.3) (2026-12-10)
+
+### Performance Improvements
+
+* **condition:** build the rhai condition engine once per process ([#164](https://github.com/noetl/cli/issues/164)) ([4698993](https://github.com/noetl/cli/commit/4698993fdb037d2808660ab28d26e5f798b69c26))
+
 ## [9.15.2](https://github.com/noetl/cli/compare/v9.15.1...v9.15.2) (2026-12-10)
 
 ### Performance Improvements

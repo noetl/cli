@@ -1,5 +1,9 @@
 [package]
 name = "noetl-executor"
+# 0.23.3 — perf only (a PATCH): rhai `when:` conditions share one engine,
+# built once with its `eq` / `ne` / `contains` helpers (module file cache
+# off, as with an engine per call), instead of building a rhai `Engine` per
+# evaluation.  Same helpers, a fresh scope per call.
 # 0.23.2 — perf only (a PATCH): `kind: http` steps share one noetl-tools
 # `HttpTool` (one reqwest client and connection pool) per tokio runtime
 # instead of building one per step (about 1 ms each) and reconnecting.
@@ -235,7 +239,7 @@ name = "noetl-executor"
 # replaces _prev/_results injection with explicit set:/input: forward-
 # only data binding.  Bumped from noetl-tools "2.21" → "3" so both the
 # CLI and noetl-worker resolve to the same major version.
-version = "0.23.2"
+version = "0.23.3"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
