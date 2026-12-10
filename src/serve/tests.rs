@@ -2989,3 +2989,25 @@ fn a_9x_task_db_is_migrated_and_a_newer_one_refused() {
         .to_string();
     assert!(err.contains("newer than this noetl understands"), "{err}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_without_webhooks_does_not_rerun_webhook_tasks() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
+    let d = async_dir();
+    let db_dir = tempfile::tempdir().unwrap();
+    let db = db_dir.path().join("tasks.db");
+    store::TaskStore::open_sqlite(&db)
+        .unwrap()
+        .insert("1", &hook_input("a/input", store::Persist::InputAndResult, "kept"))
+        .unwrap();
+    let state = AppState::new(ServeConfig {
+        task_db: Some(db.clone()),
+        webhooks: false,
+        ..hook_cfg(d.path())
+    });
+    state.resume().unwrap();
+    let t = state.tasks.get("1").unwrap().expect("the row stays, failed");
+    let view = task_view("1", &t);
+    assert_eq!(view["status"], "failed", "{view}");
+    assert!(view["error"].as_str().unwrap().contains("without --webhooks"), "{view}");
+}

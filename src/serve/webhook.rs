@@ -1263,6 +1263,10 @@ pub(super) fn resume_task(state: &AppState, id: String, input: TaskInput, attemp
                 "the body of this task no longer matches the input_schema of webhook route {}; not rerun after restart",
                 input.agent
             ),
+            None if !state.cfg.webhooks => format!(
+                "webhook route {}: the server restarted without --webhooks; not rerun after restart",
+                input.agent
+            ),
             None => format!(
                 "webhook route {} is no longer served as mode: async with persist: input_and_result; not rerun after restart",
                 input.agent
