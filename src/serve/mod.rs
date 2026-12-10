@@ -1062,6 +1062,12 @@ async fn handle_rpc_inner(state: &AppState, msg: &Value) -> Option<Value> {
                 Err(e) => return Some(rpc_result(&id, tool_result(&json!(e), true, json!({})))),
             };
             let meta = |eid: &str| json!({"noetl/execution_id": eid, "noetl/playbook": p.path});
+            if state.is_draining() {
+                return Some(rpc_result(
+                    &id,
+                    tool_result(&json!("shutting down; retry on another instance"), true, json!({})),
+                ));
+            }
             match m.mode {
                 Mode::Async => {
                     match start_task(state, p.path.clone(), p.file.clone(), args, m.result_step.clone(), None) {

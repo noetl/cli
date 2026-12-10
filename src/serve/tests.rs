@@ -1141,7 +1141,7 @@ async fn a_failed_callback_never_logs_the_url() {
     let sink = Captured::default();
     let _logs = capture_logs(&sink);
     let delivered = deliver_callback_with(
-        &reqwest::Client::new(),
+        &reqwest::Client::builder().no_proxy().build().unwrap(),
         "http://127.0.0.1:1/hook/PATHMARKER?sig=QUERYMARKER",
         "tok",
         &json!({"ok": true}),
@@ -1162,7 +1162,7 @@ async fn callback_retries_stop_when_draining() {
     let sink = Captured::default();
     let _logs = capture_logs(&sink);
     let delivered = deliver_callback_with(
-        &reqwest::Client::new(),
+        &reqwest::Client::builder().no_proxy().build().unwrap(),
         "http://127.0.0.1:1/hook",
         "tok",
         &json!({"ok": true}),
@@ -1184,4 +1184,30 @@ async fn new_tasks_are_refused_while_draining() {
         .expect_err("a draining server starts nothing");
     assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(state.inflight.count.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// A draining server starts no MCP run, sync or async, and says why.
+#[tokio::test]
+async fn mcp_calls_are_refused_while_draining() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("a.yaml"), sleepy("asynctool", "async", 1)).unwrap();
+    std::fs::write(d.path().join("s.yaml"), sleepy("synctool", "sync", 1)).unwrap();
+    let state = AppState::new(cfg(d.path()));
+    state.draining.send_replace(true);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, router(state)).await.unwrap();
+    });
+    for tool in ["asynctool", "synctool"] {
+        let r = rpc(&base, "tools/call", json!({"name": tool, "arguments": {}})).await;
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert!(
+            r["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("shutting down"),
+            "{r}"
+        );
+    }
 }
