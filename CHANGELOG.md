@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.5.0](https://github.com/noetl/cli/compare/v9.4.0...v9.5.0) (2026-12-10)
+
+### Features
+
+* scrub resolved secret values from persisted and printed output ([#148](https://github.com/noetl/cli/issues/148)) ([98e4a44](https://github.com/noetl/cli/commit/98e4a4466848e38082f21dbc559b83ae9b9c4e76))
+
 ## [9.4.0](https://github.com/noetl/cli/compare/v9.3.0...v9.4.0) (2026-12-09)
 
 ### Features
