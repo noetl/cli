@@ -251,12 +251,14 @@ CLI resolves only the connection:
    set <alias>`). The value is one of:
    - a JSON object with the worker's field names: `db_host`/`host`,
      `db_port`/`port` (a number or a string), `db_user`/`user`,
-     `db_password`/`password`, `db_name`/`database`/`dbname`, and `sslmode`;
+     `db_password`/`password`, `db_name`/`database`/`dbname`, and the TLS
+     keys `sslmode`, `sslrootcert`, `sslcert`, `sslkey`;
      flat, or nested as the server keychain stores it,
      `{"type": "postgres", "data": {"db_host": ...}}` (a `type` other than
      `postgres` / `postgresql` is refused);
    - a JSON object holding a whole DSN under `connection_string`, `dsn` or
-     `url` (flat or under `data`; not mixed with separate fields);
+     `url` (flat or under `data`; not mixed with separate connection fields,
+     but TLS keys beside it override the DSN's own);
    - a DSN string (`postgresql://...`, `postgres://...` or libpq
      `host=... user=...`).
 
@@ -264,7 +266,8 @@ CLI resolves only the connection:
    expected keys; it never falls back to `postgres@localhost`.
 3. Only when the step has neither `connection_string:` nor an alias, the libpq
    environment: `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`,
-   `PGSSLMODE` (a blank variable counts as unset). The `PG*` variables are not
+   `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY` (a blank variable
+   counts as unset). The `PG*` variables are not
    read at all in cases 1 and 2.
 
 In cases 2 and 3, `host`, `port`, `user`, `password` and `database` set on the
@@ -273,7 +276,7 @@ presence, so a set-but-empty value counts (`password: ""` drops the
 credential's password). A DSN credential (a CLI-only shape; the worker's
 keychain record is always the JSON fields) follows the same rule: it is the
 base, and step fields override its parts (it is then rebuilt as key=value,
-keeping only host, port, user, password, dbname and sslmode). Anything still
+keeping only host, port, user, password, dbname and the TLS keys). Anything still
 unset uses the tool's defaults: `localhost:5432`, user and database
 `postgres`. The CLI passes the tool a quoted libpq key=value string, so a
 password may contain any character. A DSN with no step overrides is passed
@@ -294,12 +297,40 @@ dispatch) without showing the value. `as_objects:` is a boolean or a template
 (`as_objects: "{{ workload.objects }}"`, as the server accepts); a template
 must render to `true` / `True` / `false` / `False`.
 
-TLS: the local runtime has no TLS for postgres yet, so `sslmode=require`,
-`verify-ca` and `verify-full` are refused before connecting. Inside a DSN use
-`sslmode=disable` or `prefer` (the driver does not parse `allow`, and a DSN
-with `sslmode=allow` is refused with that hint). As a separate field, in a
-JSON credential's `sslmode` or in `PGSSLMODE`, `disable`, `prefer` and `allow`
-are accepted; `allow` is handled as `disable`. Passwords, DSNs and alias values
+TLS follows libpq's `sslmode` (noetl-tools' rustls connector, the same code
+the worker runs). Give it in a DSN (`?sslmode=...&sslrootcert=...` or
+`sslmode=... sslrootcert=...`), as JSON credential fields, or in `PGSSLMODE` /
+`PGSSLROOTCERT` / `PGSSLCERT` / `PGSSLKEY`:
+
+| `sslmode`     | connection                    | server certificate                         |
+|---------------|-------------------------------|--------------------------------------------|
+| *(none)*      | plaintext (unchanged default) | -                                          |
+| `disable`     | plaintext                     | -                                          |
+| `allow`, `prefer` | TLS if the server offers it | not checked                              |
+| `require`     | TLS                           | not checked (`verify-ca` if `sslrootcert` is a file) |
+| `verify-ca`   | TLS                           | chain to `sslrootcert`, any hostname       |
+| `verify-full` | TLS                           | chain to `sslrootcert` + hostname          |
+
+`sslrootcert` is a PEM file of trusted roots (or `system`: the bundled and OS
+roots, the default for `verify-*` without it); `sslcert` + `sslkey` (PEM, both
+or neither) add a client certificate. With no `sslmode` anywhere the
+connection stays plaintext, as before. An unknown `sslmode`, or `sslcert`
+without `sslkey`, is refused before connecting. For example:
+
+```bash
+# verify the server against your CA and its hostname
+export NOETL_CREDENTIAL_APP_DB='postgresql://app:...@db.example.internal:5432/app?sslmode=verify-full&sslrootcert=/etc/noetl/pg-ca.pem'
+# or as JSON fields
+echo '{"db_host":"db.example.internal","db_user":"app","db_password":"...","db_name":"app","sslmode":"verify-full","sslrootcert":"/etc/noetl/pg-ca.pem"}' \
+  | noetl credential set app_db
+# encrypt without verifying the server (no CA at hand)
+export NOETL_CREDENTIAL_APP_DB='host=db.example.internal user=app password=... dbname=app sslmode=require'
+```
+
+A Cloud SQL instance can also still be reached through the Cloud SQL Auth
+Proxy (a plaintext `localhost` connection to the proxy, which does the TLS).
+File paths (`sslrootcert` and friends) are not secrets and are shown in TLS
+setup errors; passwords, DSNs and alias values
 that are not valid aliases never appear in errors or output. Verbose output names
 only the source: `connection_string`, the credential alias (after it validated
 as an alias), or `step fields / PG* environment`.

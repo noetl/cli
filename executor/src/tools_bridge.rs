@@ -886,9 +886,17 @@ pub struct PgConnFields {
     pub user: Option<String>,
     pub password: Option<String>,
     pub database: Option<String>,
-    /// libpq `sslmode`.  Only `disable` / `allow` / `prefer` are accepted:
-    /// noetl-tools connects without TLS (`NoTls`).
+    /// libpq `sslmode`: `disable`, `allow`, `prefer`, `require`,
+    /// `verify-ca` or `verify-full` (noetl-tools' rustls connector).  Unset
+    /// means plaintext, as before TLS support.
     pub sslmode: Option<String>,
+    /// libpq `sslrootcert`: PEM file of trusted roots (or `system`).  A path,
+    /// not a secret.
+    pub sslrootcert: Option<String>,
+    /// libpq `sslcert`: PEM client certificate (with `sslkey`).  A path.
+    pub sslcert: Option<String>,
+    /// libpq `sslkey`: PEM client key file.  A path, not the key itself.
+    pub sslkey: Option<String>,
 }
 
 impl std::fmt::Debug for PgConnFields {
@@ -900,6 +908,9 @@ impl std::fmt::Debug for PgConnFields {
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("database", &self.database)
             .field("sslmode", &self.sslmode)
+            .field("sslrootcert", &self.sslrootcert)
+            .field("sslcert", &self.sslcert)
+            .field("sslkey", &self.sslkey)
             .finish()
     }
 }
@@ -919,14 +930,71 @@ impl PgConnFields {
             password: self.password.clone().or(base.password),
             database: self.database.clone().or(base.database),
             sslmode: self.sslmode.clone().or(base.sslmode),
+            sslrootcert: self.sslrootcert.clone().or(base.sslrootcert),
+            sslcert: self.sslcert.clone().or(base.sslcert),
+            sslkey: self.sslkey.clone().or(base.sslkey),
         }
+    }
+
+    /// Whether any of host, port, user, password or database is set (the
+    /// TLS fields aside).
+    fn has_connection_fields(&self) -> bool {
+        self.host.is_some()
+            || self.port.is_some()
+            || self.user.is_some()
+            || self.password.is_some()
+            || self.database.is_some()
+    }
+
+    /// Only the TLS fields of `self`.
+    fn tls(&self) -> PgConnFields {
+        PgConnFields {
+            sslmode: self.sslmode.clone(),
+            sslrootcert: self.sslrootcert.clone(),
+            sslcert: self.sslcert.clone(),
+            sslkey: self.sslkey.clone(),
+            ..PgConnFields::default()
+        }
+    }
+
+    /// The field for libpq TLS key `key` ([`PG_TLS_KEYS`]).
+    fn tls_slot(&mut self, key: &str) -> Option<&mut Option<String>> {
+        match key {
+            "sslmode" => Some(&mut self.sslmode),
+            "sslrootcert" => Some(&mut self.sslrootcert),
+            "sslcert" => Some(&mut self.sslcert),
+            "sslkey" => Some(&mut self.sslkey),
+            _ => None,
+        }
+    }
+
+    /// The TLS fields as libpq `(key, value)` pairs, set ones only, in
+    /// [`PG_TLS_KEYS`] order.
+    fn tls_pairs(&self) -> Vec<(&'static str, &str)> {
+        [
+            ("sslmode", &self.sslmode),
+            ("sslrootcert", &self.sslrootcert),
+            ("sslcert", &self.sslcert),
+            ("sslkey", &self.sslkey),
+        ]
+        .into_iter()
+        .filter_map(|(k, v)| v.as_deref().map(|v| (k, v)))
+        .collect()
     }
 }
 
+/// The libpq TLS parameters the local runtime understands (noetl-tools'
+/// `postgres_tls`).  In a DSN they are read here and stripped before
+/// tokio-postgres parses it (it refuses `verify-ca` / `verify-full` and does
+/// not know the file keys); noetl-tools strips them again before connecting.
+/// File paths are not secrets and are never registered with the scrubber.
+const PG_TLS_KEYS: &[&str] = &["sslmode", "sslrootcert", "sslcert", "sslkey"];
+
 /// JSON credential field → connection field.  The worker's
 /// `POSTGRES_FIELD_MAP` (noetl/worker `executor/auth_alias.rs`: prefixed
-/// `db_*` names, then the unprefixed ones), plus libpq's `dbname` and
-/// `sslmode`.  The first entry present wins, as on the worker.
+/// `db_*` names, then the unprefixed ones), plus libpq's `dbname` and the
+/// TLS keys `sslmode`, `sslrootcert`, `sslcert`, `sslkey`.  The first entry
+/// present wins, as on the worker.
 const PG_CREDENTIAL_FIELDS: &[(&str, &str)] = &[
     ("db_host", "host"),
     ("db_port", "port"),
@@ -940,6 +1008,9 @@ const PG_CREDENTIAL_FIELDS: &[(&str, &str)] = &[
     ("database", "database"),
     ("dbname", "database"),
     ("sslmode", "sslmode"),
+    ("sslrootcert", "sslrootcert"),
+    ("sslcert", "sslcert"),
+    ("sslkey", "sslkey"),
 ];
 
 /// A port given as a number or a string holding one.  `what` names the
@@ -965,7 +1036,9 @@ const PG_CREDENTIAL_DSN_KEYS: &[&str] = &["connection_string", "dsn", "url"];
 /// one of [`PG_CREDENTIAL_DSN_KEYS`].
 enum PgJsonCredential {
     Fields(PgConnFields),
-    Dsn(String),
+    /// A DSN plus the object's TLS fields (`sslmode`, `sslrootcert`,
+    /// `sslcert`, `sslkey`), which override the DSN's own.
+    Dsn(String, PgConnFields),
 }
 
 /// Read a JSON credential object.  Two shapes: the flat object
@@ -975,7 +1048,9 @@ enum PgJsonCredential {
 /// must be `postgres` / `postgresql`.  Inside, either one DSN key
 /// (`connection_string` / `dsn` / `url`, a string) or some of the
 /// [`PG_CREDENTIAL_FIELDS`]; an object with neither is refused (never a
-/// silent `postgres@localhost`), and so is one with both.  Errors name the
+/// silent `postgres@localhost`), and so is one with both.  The TLS keys
+/// ([`PG_TLS_KEYS`]) are not connection fields: they may sit next to a DSN
+/// key and then override its TLS options.  Errors name the
 /// (validated) alias and keys, never a value.
 fn pg_json_credential(alias: &str, obj: &serde_json::Map<String, serde_json::Value>) -> Result<PgJsonCredential> {
     let check_type = |o: &serde_json::Map<String, serde_json::Value>| -> Result<()> {
@@ -1004,7 +1079,7 @@ fn pg_json_credential(alias: &str, obj: &serde_json::Map<String, serde_json::Val
     let dsn_keys: Vec<&str> = PG_CREDENTIAL_DSN_KEYS.iter().copied().filter(|k| set(k)).collect();
     let has_fields = PG_CREDENTIAL_FIELDS
         .iter()
-        .any(|(src, _)| *src != "sslmode" && set(src));
+        .any(|(src, _)| !PG_TLS_KEYS.contains(src) && set(src));
     match dsn_keys.as_slice() {
         [] if !has_fields => anyhow::bail!(
             "postgres: credential `{alias}` is a JSON object with no postgres connection field; expected \
@@ -1014,7 +1089,10 @@ fn pg_json_credential(alias: &str, obj: &serde_json::Map<String, serde_json::Val
         ),
         [] => Ok(PgJsonCredential::Fields(pg_fields_from_json(alias, obj)?)),
         [key] if !has_fields => match &obj[*key] {
-            serde_json::Value::String(dsn) => Ok(PgJsonCredential::Dsn(dsn.clone())),
+            serde_json::Value::String(dsn) => Ok(PgJsonCredential::Dsn(
+                dsn.clone(),
+                pg_fields_from_json(alias, obj)?.tls(),
+            )),
             _ => anyhow::bail!("postgres: credential `{alias}` field `{key}` must be a string"),
         },
         _ => anyhow::bail!(
@@ -1044,12 +1122,16 @@ fn pg_fields_from_json(alias: &str, obj: &serde_json::Map<String, serde_json::Va
             serde_json::Value::Number(n) => n.to_string(),
             _ => anyhow::bail!("postgres: credential `{alias}` field `{src}` must be a string"),
         };
+        // A blank TLS field counts as unset (as in noetl-tools).
+        if PG_TLS_KEYS.contains(dst) && text.trim().is_empty() {
+            continue;
+        }
         let slot = match *dst {
             "host" => &mut out.host,
             "user" => &mut out.user,
             "password" => &mut out.password,
             "database" => &mut out.database,
-            _ => &mut out.sslmode,
+            tls => out.tls_slot(tls).expect("PG_CREDENTIAL_FIELDS maps only known keys"),
         };
         if slot.is_none() {
             *slot = Some(text);
@@ -1059,7 +1141,8 @@ fn pg_fields_from_json(alias: &str, obj: &serde_json::Map<String, serde_json::Va
 }
 
 /// Connection fields from the libpq environment (`PGHOST`, `PGPORT`,
-/// `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`); blank counts as unset.
+/// `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`,
+/// `PGSSLCERT`, `PGSSLKEY`); blank counts as unset.
 /// Read only when the step names neither a credential alias nor a
 /// `connection_string:`.
 fn pg_fields_from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<PgConnFields> {
@@ -1077,30 +1160,41 @@ fn pg_fields_from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<PgConnFiel
         password,
         database: get("PGDATABASE"),
         sslmode: get("PGSSLMODE"),
+        sslrootcert: get("PGSSLROOTCERT"),
+        sslcert: get("PGSSLCERT"),
+        sslkey: get("PGSSLKEY"),
     })
 }
 
-/// The error for an `sslmode` that asks for TLS.
-fn pg_tls_refused(what: &str, mode: &str) -> anyhow::Error {
-    anyhow::anyhow!(
-        "postgres: {what} sets sslmode={mode}, but the local runtime has no TLS support for postgres yet \
-         (noetl-tools connects without TLS); use sslmode=disable or prefer, or run the step on a cluster"
-    )
+/// A libpq `sslmode` in its canonical spelling: `disable`, `allow`, `prefer`,
+/// `require`, `verify-ca` or `verify-full` (case-insensitive, surrounding
+/// whitespace ignored, as in noetl-tools).  Anything else is refused without
+/// echoing the value (it may come from a credential).
+fn pg_sslmode(mode: &str, what: &str) -> Result<&'static str> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "disable" => Ok("disable"),
+        "allow" => Ok("allow"),
+        "prefer" => Ok("prefer"),
+        "require" => Ok("require"),
+        "verify-ca" => Ok("verify-ca"),
+        "verify-full" => Ok("verify-full"),
+        _ => anyhow::bail!(
+            "postgres: {what} has an unknown sslmode (use disable, allow, prefer, require, verify-ca or \
+             verify-full; the value is not shown)"
+        ),
+    }
 }
 
-/// The `sslmode` to hand tokio-postgres for a libpq `sslmode` given as a
-/// separate field (a JSON credential's `sslmode` or `PGSSLMODE`).
-/// noetl-tools connects with `NoTls`, so a mode that demands TLS is refused
-/// before any connection is attempted; `allow` (TLS only if the server
-/// insists) is written as `disable`, the same thing without TLS support.  An
-/// unknown mode is refused without echoing it.
-fn pg_sslmode(mode: &str, what: &str) -> Result<&'static str> {
-    match mode.trim() {
-        "disable" | "allow" => Ok("disable"),
-        "prefer" => Ok("prefer"),
-        m @ ("require" | "verify-ca" | "verify-full") => Err(pg_tls_refused(what, m)),
-        _ => anyhow::bail!("postgres: {what} has an unknown sslmode (use disable, allow or prefer)"),
+/// Check the TLS fields of `f` before connecting: a known `sslmode`, and
+/// `sslcert` / `sslkey` both or neither.  Errors name the parameters only.
+fn pg_check_tls(f: &PgConnFields, what: &str) -> Result<()> {
+    if let Some(mode) = f.sslmode.as_deref() {
+        pg_sslmode(mode, what)?;
     }
+    if f.sslcert.is_some() != f.sslkey.is_some() {
+        anyhow::bail!("postgres: {what} sets only one of sslcert / sslkey; give both (a client certificate and its key) or neither");
+    }
+    Ok(())
 }
 
 /// `s` as a single-quoted libpq key=value value: `\` and `'` are
@@ -1121,9 +1215,11 @@ fn pg_kv_quote(s: &str) -> String {
 /// Render `f` as a libpq key=value connection string, filling the
 /// noetl-tools defaults (`localhost`, `5432`, user and database `postgres`)
 /// for anything unset.  Every text value is quoted, so a password with
-/// `@ / : ? # ' \` or spaces needs no URL encoding (noetl-tools'
-/// `build_connection_string` does not encode).
+/// `@ / : ? # ' \` or spaces needs no URL encoding.  The TLS fields follow
+/// (`sslmode` canonical, file paths quoted); noetl-tools strips them before
+/// tokio-postgres parses the rest.
 fn pg_key_value(f: &PgConnFields, what: &str) -> Result<String> {
+    pg_check_tls(f, what)?;
     let mut parts = vec![
         format!("host={}", pg_kv_quote(f.host.as_deref().unwrap_or("localhost"))),
         format!("port={}", f.port.unwrap_or(5432)),
@@ -1136,8 +1232,8 @@ fn pg_key_value(f: &PgConnFields, what: &str) -> Result<String> {
         "dbname={}",
         pg_kv_quote(f.database.as_deref().unwrap_or("postgres"))
     ));
-    if let Some(mode) = f.sslmode.as_deref() {
-        parts.push(format!("sslmode={}", pg_sslmode(mode, what)?));
+    for (key, value) in f.tls_pairs() {
+        parts.push(pg_tls_word(key, value, what)?);
     }
     Ok(parts.join(" "))
 }
@@ -1158,7 +1254,9 @@ pub(crate) fn pg_dsn_password(s: &str) -> Option<zeroize::Zeroizing<String>> {
     if pg_url_rest(s).is_none() && !(s.contains("password") && s.contains('=')) {
         return None;
     }
-    let cfg = <tokio_postgres::Config as std::str::FromStr>::from_str(s).ok()?;
+    // The TLS keys go first: tokio-postgres refuses `verify-*` and the file keys.
+    let stripped = zeroize::Zeroizing::new(pg_strip_tls(s)?);
+    let cfg = <tokio_postgres::Config as std::str::FromStr>::from_str(&stripped).ok()?;
     let password = cfg.get_password()?;
     std::str::from_utf8(password)
         .ok()
@@ -1285,45 +1383,138 @@ fn pg_dsn_options(dsn: &str) -> Option<Vec<(String, String)>> {
 fn pg_malformed(what: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "postgres: {what} is a malformed key=value or URL connection string \
-         (expected postgresql://user:pass@host:5432/db or libpq `host=... user=...`; \
-         the local runtime accepts only sslmode=disable or prefer in a connection string)"
+         (expected postgresql://user:pass@host:5432/db?sslmode=verify-full&sslrootcert=/ca.pem or libpq \
+         `host=... user=... sslmode=...`)"
     )
+}
+
+/// The query of a `postgres://` URL DSN: `(byte index of '?', query)`, found
+/// after the credentials (up to the first `@`) as in [`pg_dsn_options`].
+fn pg_url_query(dsn: &str) -> Option<(usize, &str)> {
+    let rest = pg_url_rest(dsn)?;
+    let prefix = dsn.len() - rest.len();
+    let after_creds = rest.find('@').map(|i| i + 1).unwrap_or(0);
+    let q = prefix + after_creds + rest[after_creds..].find('?')?;
+    Some((q, &dsn[q + 1..]))
+}
+
+/// `dsn` without its [`PG_TLS_KEYS`] options, for tokio-postgres' parser.  A
+/// URL keeps its other query pairs as written; a key=value DSN is rebuilt
+/// with every value quoted (same meaning).  `None` for a DSN
+/// [`pg_dsn_options`] cannot tokenize.
+fn pg_strip_tls(dsn: &str) -> Option<String> {
+    if pg_url_rest(dsn).is_some() {
+        let Some((q, query)) = pg_url_query(dsn) else {
+            return Some(dsn.to_string());
+        };
+        let mut kept = Vec::new();
+        for pair in query.split('&') {
+            let (k, _) = pair.split_once('=')?;
+            if !PG_TLS_KEYS.contains(&pg_percent_decode(k)?.as_str()) {
+                kept.push(pair);
+            }
+        }
+        let mut out = dsn[..q].to_string();
+        if !kept.is_empty() {
+            out.push('?');
+            out.push_str(&kept.join("&"));
+        }
+        return Some(out);
+    }
+    let words: Vec<String> = pg_dsn_options(dsn)?
+        .into_iter()
+        .filter(|(k, _)| !PG_TLS_KEYS.contains(&k.as_str()))
+        .map(|(k, v)| format!("{k}={}", pg_kv_quote(&v)))
+        .collect();
+    Some(words.join(" "))
+}
+
+/// `%XX`-encode a URL query value (RFC 3986 unreserved characters kept).
+fn pg_url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// One libpq key=value word for a TLS option: `sslmode` bare and canonical,
+/// a file path quoted.
+fn pg_tls_word(key: &str, value: &str, what: &str) -> Result<String> {
+    Ok(if key == "sslmode" {
+        format!("sslmode={}", pg_sslmode(value, what)?)
+    } else {
+        format!("{key}={}", pg_kv_quote(value))
+    })
+}
+
+/// `dsn` with the TLS fields of `tls` appended (URL query pairs or quoted
+/// key=value words).  noetl-tools reads a later occurrence of a key over an
+/// earlier one, so these override the DSN's own.  `sslmode` must already be
+/// checked ([`pg_check_tls`]).
+fn pg_append_tls(dsn: &str, tls: &PgConnFields, what: &str) -> Result<String> {
+    let mut out = dsn.to_string();
+    let url = pg_url_rest(dsn).is_some();
+    let mut has_query = url && pg_url_query(dsn).is_some();
+    for (key, value) in tls.tls_pairs() {
+        let value = if key == "sslmode" {
+            pg_sslmode(value, what)?
+        } else {
+            value
+        };
+        if url {
+            out.push(if has_query { '&' } else { '?' });
+            has_query = true;
+            out.push_str(&format!("{key}={}", pg_url_encode(value)));
+        } else {
+            if !out.trim().is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&pg_tls_word(key, value, what)?);
+        }
+    }
+    Ok(out)
 }
 
 /// A DSN (credential or `connection_string:`) as the connection string.
 ///
-/// Its `sslmode` option is found key-aware ([`pg_dsn_options`]) and checked
-/// first: `require` / `verify-ca` / `verify-full` are refused (no TLS
-/// locally), `allow` is refused with a hint (tokio-postgres does not parse
-/// it; write `disable`), anything else but `disable` / `prefer` is refused
-/// without echoing it.  Then the DSN is parsed the way the tool will parse
-/// it (`tokio_postgres::Config`), and a parsed `Require` is refused again
-/// before anything is rebuilt.  A malformed DSN fails with a fixed message
-/// naming only `what`.  With no explicit fields the DSN is passed through as
-/// written (keeping any other libpq options); otherwise it is decomposed, the
-/// explicit fields win, and the result is rebuilt as key=value (only host,
-/// port, user, password, dbname and sslmode survive).
+/// Its options are read key-aware ([`pg_dsn_options`]), so a quoted value
+/// such as `password='sslmode=disable'` never counts as an option.  The TLS
+/// options ([`PG_TLS_KEYS`], a later occurrence winning) are overridden by
+/// the TLS fields of `explicit` and checked ([`pg_check_tls`]: an unknown
+/// `sslmode` is refused without echoing it).  The rest is parsed the way the
+/// tool will parse it (`tokio_postgres::Config`, TLS keys stripped first:
+/// the driver itself refuses `verify-ca` / `verify-full`).  A malformed DSN
+/// fails with a fixed message naming only `what`.
+///
+/// With no explicit connection field (host, port, user, password, database)
+/// the DSN is passed through as written, keeping any other libpq options,
+/// with `explicit`'s TLS fields appended when there are any; otherwise it is
+/// decomposed, the explicit fields win, and the result is rebuilt as
+/// key=value (only host, port, user, password, dbname and the TLS keys
+/// survive).
 fn pg_dsn_connection(dsn: &str, what: &str, explicit: &PgConnFields) -> Result<String> {
     let options = pg_dsn_options(dsn).ok_or_else(|| pg_malformed(what))?;
-    if let Some((_, mode)) = options.iter().rev().find(|(k, _)| k == "sslmode") {
-        match mode.as_str() {
-            "disable" | "prefer" => {}
-            "allow" => anyhow::bail!(
-                "postgres: {what} sets sslmode=allow, which the local runtime's postgres driver does not parse; \
-                 use sslmode=disable (the same thing without TLS support)"
-            ),
-            m @ ("require" | "verify-ca" | "verify-full") => return Err(pg_tls_refused(what, m)),
-            _ => anyhow::bail!("postgres: {what} has an unknown sslmode (use disable or prefer)"),
+    let mut dsn_tls = PgConnFields::default();
+    for (k, v) in options {
+        if let Some(slot) = dsn_tls.tls_slot(&k) {
+            *slot = Some(v);
         }
     }
-    let cfg = <tokio_postgres::Config as std::str::FromStr>::from_str(dsn).map_err(|_| pg_malformed(what))?;
-    let sslmode = match cfg.get_ssl_mode() {
-        tokio_postgres::config::SslMode::Disable => "disable",
-        tokio_postgres::config::SslMode::Prefer => "prefer",
-        _ => return Err(pg_tls_refused(what, "require")),
-    };
-    if explicit.is_empty() {
-        return Ok(dsn.to_string());
+    let tls = explicit.tls().over(dsn_tls);
+    pg_check_tls(&tls, what)?;
+    let stripped = zeroize::Zeroizing::new(pg_strip_tls(dsn).ok_or_else(|| pg_malformed(what))?);
+    let cfg = <tokio_postgres::Config as std::str::FromStr>::from_str(&stripped).map_err(|_| pg_malformed(what))?;
+    if !explicit.has_connection_fields() {
+        let explicit_tls = explicit.tls();
+        if explicit_tls.tls_pairs().is_empty() {
+            return Ok(dsn.to_string());
+        }
+        return pg_append_tls(dsn, &explicit_tls, what);
     }
     let hosts: Vec<String> = cfg
         .get_hosts()
@@ -1353,8 +1544,8 @@ fn pg_dsn_connection(dsn: &str, what: &str, explicit: &PgConnFields) -> Result<S
         user: cfg.get_user().map(str::to_string),
         password,
         database: cfg.get_dbname().map(str::to_string),
-        // The parsed mode, never dropped: a rebuilt string keeps it.
-        sslmode: Some(sslmode.to_string()),
+        // The TLS options, never dropped: a rebuilt string keeps them.
+        ..tls
     };
     pg_key_value(&explicit.over(base), what)
 }
@@ -1393,9 +1584,13 @@ fn pg_dsn_connection(dsn: &str, what: &str, explicit: &PgConnFields) -> Result<S
 /// Anything still unset takes noetl-tools' defaults (`localhost:5432`, user
 /// and database `postgres`), so a step with no connection settings at all
 /// behaves as on the worker.  Built strings are libpq key=value with every
-/// value quoted.  `sslmode` `require` / `verify-ca` / `verify-full` is refused
-/// before connecting: noetl-tools has no TLS for postgres.  No error message
-/// contains a password, a DSN or any other credential text.
+/// value quoted.  TLS (`sslmode`, `sslrootcert`, `sslcert`, `sslkey`) comes
+/// from the same source as the rest: DSN options, JSON credential fields
+/// (which also override a DSN held under `connection_string` / `dsn` /
+/// `url`) or `PGSSLMODE` / `PGSSLROOTCERT` / `PGSSLCERT` / `PGSSLKEY`; it is
+/// checked here (an unknown `sslmode` is refused) and enforced by
+/// noetl-tools.  No `sslmode` anywhere = plaintext, as before.  No error
+/// message contains a password, a DSN or any other credential text.
 pub fn postgres_connection_string(
     explicit: &PgConnFields,
     connection_string: Option<&str>,
@@ -1416,11 +1611,11 @@ pub fn postgres_connection_string(
                 match serde_json::from_str::<serde_json::Value>(raw) {
                     Ok(serde_json::Value::Object(m)) => match pg_json_credential(alias, &m)? {
                         PgJsonCredential::Fields(f) => (f, what),
-                        PgJsonCredential::Dsn(dsn) => {
+                        PgJsonCredential::Dsn(dsn, tls) => {
                             if dsn.trim().is_empty() {
                                 anyhow::bail!("postgres: {what} holds an empty connection string");
                             }
-                            return pg_dsn_connection(dsn.trim(), &what, explicit);
+                            return pg_dsn_connection(dsn.trim(), &what, &explicit.over(tls));
                         }
                     },
                     _ => anyhow::bail!("postgres: {what} starts with `{{` but is not a JSON object"),
@@ -1705,7 +1900,7 @@ pub fn postgres_tool_config_with(
         user: user.clone(),
         password: password.as_ref().map(|p| p.expose().to_string()),
         database: database.clone(),
-        sslmode: None,
+        ..PgConnFields::default()
     };
     // Step-level secrets (already rendered): scrubbed from this run's output.
     if let Some(p) = &explicit.password {
@@ -4743,42 +4938,227 @@ params: ["{{ tenant_id }}", "{{ fetch.body }}"]
         assert_conn(&cs, "h", 5432, "u", Some(TRICKY_PW), "d");
     }
 
-    #[test]
-    fn tls_modes_are_refused_before_connecting() {
-        let json = serde_json::json!({"host": "h", "password": TRICKY_PW, "sslmode": "require"}).to_string();
-        let err = postgres_connection_string(&PgConnFields::default(), None, Some(("c", &json)), &no_env)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("sslmode=require") && err.contains("no TLS"), "{err}");
-        assert!(!err.contains(TRICKY_PW), "password leaked: {err}");
-
-        for dsn in [
-            "postgresql://u:hunter2@h/d?sslmode=verify-full",
-            "host=h user=u password=hunter2 sslmode = 'verify-ca'",
-            "postgresql://u:hunter2@h/d?sslmode=require",
-        ] {
-            let err = postgres_connection_string(&PgConnFields::default(), None, Some(("c", dsn)), &no_env)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("no TLS"), "{err}");
-            assert!(!err.contains("hunter2"), "password leaked: {err}");
+    /// The TLS options of a connection string, as noetl-tools will read them
+    /// (a later occurrence wins).
+    fn tls_of(cs: &str) -> PgConnFields {
+        let mut out = PgConnFields::default();
+        for (k, v) in pg_dsn_options(cs).unwrap_or_else(|| panic!("untokenizable: {cs}")) {
+            if let Some(slot) = out.tls_slot(&k) {
+                *slot = Some(v);
+            }
         }
-        let env = |k: &str| (k == "PGSSLMODE").then(|| "verify-full".to_string());
-        assert!(postgres_connection_string(&PgConnFields::default(), None, None, &env).is_err());
+        out
+    }
 
-        // allow: fine as a field (no TLS), refused in a DSN with a hint.
-        let json = r#"{"host": "h", "sslmode": "allow"}"#;
+    fn tls(mode: Option<&str>, root: Option<&str>, cert: Option<&str>, key: Option<&str>) -> PgConnFields {
+        PgConnFields {
+            sslmode: mode.map(str::to_string),
+            sslrootcert: root.map(str::to_string),
+            sslcert: cert.map(str::to_string),
+            sslkey: key.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn every_libpq_sslmode_is_accepted_from_a_json_credential() {
+        for (given, canonical) in [
+            ("disable", "disable"),
+            ("allow", "allow"),
+            ("prefer", "prefer"),
+            ("require", "require"),
+            ("verify-ca", "verify-ca"),
+            ("verify-full", "verify-full"),
+            (" Verify-Full ", "verify-full"),
+        ] {
+            let json = serde_json::json!({
+                "host": "h", "user": "u", "password": TRICKY_PW, "database": "d",
+                "sslmode": given, "sslrootcert": "/etc/pg ca/root.pem",
+            })
+            .to_string();
+            let cs = postgres_connection_string(&PgConnFields::default(), None, Some(("c", &json)), &no_env).unwrap();
+            assert_eq!(
+                tls_of(&cs),
+                tls(Some(canonical), Some("/etc/pg ca/root.pem"), None, None),
+                "{cs}"
+            );
+            // The rest still parses as tokio-postgres will see it.
+            assert_conn(&pg_strip_tls(&cs).unwrap(), "h", 5432, "u", Some(TRICKY_PW), "d");
+        }
+        // Client certificate + key, and the `data` keychain shape.
+        let json = r#"{"type": "postgres", "data": {"db_host": "h", "sslmode": "verify-full",
+                       "sslrootcert": "/ca.pem", "sslcert": "/client.pem", "sslkey": "/client.key"}}"#;
         let cs = postgres_connection_string(&PgConnFields::default(), None, Some(("c", json)), &no_env).unwrap();
-        assert!(cs.ends_with("sslmode=disable"), "{cs}");
+        assert_eq!(
+            tls_of(&cs),
+            tls(
+                Some("verify-full"),
+                Some("/ca.pem"),
+                Some("/client.pem"),
+                Some("/client.key")
+            )
+        );
+        // A blank TLS field counts as unset (plaintext, as before).
+        let json = r#"{"host": "h", "sslmode": "", "sslrootcert": " "}"#;
+        let cs = postgres_connection_string(&PgConnFields::default(), None, Some(("c", json)), &no_env).unwrap();
+        assert_eq!(tls_of(&cs), PgConnFields::default(), "{cs}");
+        // TLS keys alone are not a connection.
         let err = postgres_connection_string(
             &PgConnFields::default(),
             None,
-            Some(("c", "host=h sslmode=allow")),
+            Some(("c", r#"{"sslmode": "require"}"#)),
             &no_env,
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("sslmode=disable"), "{err}");
+        assert!(err.contains("no postgres connection field"), "{err}");
+    }
+
+    #[test]
+    fn tls_dsns_pass_through_as_written() {
+        for dsn in [
+            "postgresql://u:hunter2@h:5433/d?sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem",
+            "postgresql://u:hunter2@h/d?application_name=x&sslmode=require",
+            "postgres://u@h/d?sslmode=allow",
+            "host=h user=u password=hunter2 sslmode = 'verify-ca' sslrootcert=/ca.pem",
+            "host=h sslmode=verify-full sslrootcert=system sslcert=/c.pem sslkey=/c.key",
+        ] {
+            let got = postgres_connection_string(&PgConnFields::default(), Some(dsn), None, &no_env).unwrap();
+            assert_eq!(got, dsn);
+            let got = postgres_connection_string(&PgConnFields::default(), None, Some(("c", dsn)), &no_env).unwrap();
+            assert_eq!(got, dsn);
+        }
+        let cs = "postgresql://u:hunter2@h:5433/d?sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem";
+        assert_eq!(tls_of(cs), tls(Some("verify-full"), Some("/etc/ca.pem"), None, None));
+        assert_eq!(pg_strip_tls(cs).unwrap(), "postgresql://u:hunter2@h:5433/d");
+        assert_eq!(
+            pg_strip_tls("postgresql://u:p@h/d?application_name=x&sslmode=require").unwrap(),
+            "postgresql://u:p@h/d?application_name=x"
+        );
+    }
+
+    #[test]
+    fn tls_from_the_pg_environment() {
+        let env: HashMap<&str, &str> = [
+            ("PGHOST", "envhost"),
+            ("PGPASSWORD", "envpw"),
+            ("PGSSLMODE", "verify-full"),
+            ("PGSSLROOTCERT", "/ca.pem"),
+            ("PGSSLCERT", "/client.pem"),
+            ("PGSSLKEY", "/client.key"),
+        ]
+        .into_iter()
+        .collect();
+        let env = |k: &str| env.get(k).map(|v| v.to_string());
+        let cs = postgres_connection_string(&PgConnFields::default(), None, None, &env).unwrap();
+        assert_conn(
+            &pg_strip_tls(&cs).unwrap(),
+            "envhost",
+            5432,
+            "postgres",
+            Some("envpw"),
+            "postgres",
+        );
+        assert_eq!(
+            tls_of(&cs),
+            tls(
+                Some("verify-full"),
+                Some("/ca.pem"),
+                Some("/client.pem"),
+                Some("/client.key")
+            )
+        );
+        // PG* TLS is not read when a credential is the source.
+        let env = |k: &str| (k == "PGSSLMODE").then(|| "verify-full".to_string());
+        let cs = postgres_connection_string(&PgConnFields::default(), None, Some(("c", "host=h")), &env).unwrap();
+        assert_eq!(cs, "host=h");
+    }
+
+    #[test]
+    fn json_tls_fields_override_a_dsn_held_in_the_credential() {
+        let json = r#"{"url": "postgresql://u:p@h/d?sslmode=require", "sslmode": "verify-full", "sslrootcert": "/ca dir/ca.pem"}"#;
+        let cs = postgres_connection_string(&PgConnFields::default(), None, Some(("c", json)), &no_env).unwrap();
+        assert_eq!(
+            cs,
+            "postgresql://u:p@h/d?sslmode=require&sslmode=verify-full&sslrootcert=%2Fca%20dir%2Fca.pem"
+        );
+        assert_eq!(
+            tls_of(&cs),
+            tls(Some("verify-full"), Some("/ca dir/ca.pem"), None, None)
+        );
+
+        let json = r#"{"dsn": "host=h password=p", "sslmode": "require"}"#;
+        let cs = postgres_connection_string(&PgConnFields::default(), None, Some(("c", json)), &no_env).unwrap();
+        assert_eq!(cs, "host=h password=p sslmode=require");
+
+        // With explicit step fields the DSN is rebuilt and keeps its TLS.
+        let explicit = PgConnFields {
+            port: Some(6543),
+            ..Default::default()
+        };
+        let json = r#"{"url": "postgresql://u:p@h/d?sslrootcert=%2Fca.pem", "sslmode": "verify-full"}"#;
+        let cs = postgres_connection_string(&explicit, None, Some(("c", json)), &no_env).unwrap();
+        assert_conn(&pg_strip_tls(&cs).unwrap(), "h", 6543, "u", Some("p"), "d");
+        assert_eq!(tls_of(&cs), tls(Some("verify-full"), Some("/ca.pem"), None, None));
+    }
+
+    #[test]
+    fn bad_tls_settings_are_refused_without_secrets() {
+        let json = serde_json::json!({"host": "h", "password": TRICKY_PW, "sslmode": "hunter2"}).to_string();
+        let err = postgres_connection_string(&PgConnFields::default(), None, Some(("c", &json)), &no_env)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown sslmode") && err.contains("verify-full"), "{err}");
+        assert!(!err.contains(TRICKY_PW) && !err.contains("hunter2"), "leaked: {err}");
+
+        for dsn in [
+            "postgresql://u:hunter2@h/d?sslmode=hunter2",
+            "host=h user=u password=hunter2 sslmode='hunter2'",
+            "postgresql://u:hunter2@h/d?sslmode=",
+        ] {
+            for (cs, cred) in [(Some(dsn), None), (None, Some(("c", dsn)))] {
+                let err = postgres_connection_string(&PgConnFields::default(), cs, cred, &no_env)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("unknown sslmode"), "{dsn}: {err}");
+                assert!(!err.contains("hunter2"), "password leaked: {err}");
+            }
+        }
+        let env = |k: &str| (k == "PGSSLMODE").then(|| "hunter2".to_string());
+        let err = postgres_connection_string(&PgConnFields::default(), None, None, &env)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("the PG* environment") && !err.contains("hunter2"), "{err}");
+
+        // sslcert without sslkey (and the other way round).
+        for dsn in [
+            "host=h password=hunter2 sslmode=verify-full sslcert=/c.pem",
+            "postgresql://u:hunter2@h/d?sslkey=%2Fc.key",
+        ] {
+            let err = postgres_connection_string(&PgConnFields::default(), Some(dsn), None, &no_env)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("sslcert / sslkey") && !err.contains("hunter2"), "{err}");
+        }
+    }
+
+    #[test]
+    fn tls_dsn_passwords_are_still_found_for_the_scrubber() {
+        for dsn in [
+            "postgresql://u:hunter2@h/d?sslmode=verify-full&sslrootcert=%2Fca.pem",
+            "host=h user=u password=hunter2 sslmode=verify-ca sslrootcert='/ca.pem'",
+            "host=h password='hunter2' sslmode=allow",
+        ] {
+            assert_eq!(
+                pg_dsn_password(dsn).as_deref().map(String::as_str),
+                Some("hunter2"),
+                "{dsn}"
+            );
+        }
+        // File paths are not secrets.
+        for key in ["sslmode", "sslrootcert", "sslcert", "sslkey", "ssl_key"] {
+            assert!(!crate::local_credentials::is_sensitive_key(key), "{key}");
+        }
     }
 
     #[test]
@@ -4822,7 +5202,7 @@ params: ["{{ tenant_id }}", "{{ fetch.body }}"]
     }
 
     #[tokio::test]
-    async fn missing_alias_names_the_variable_and_tls_fails_before_connecting() {
+    async fn missing_alias_names_the_variable_and_tls_setup_errors_name_the_file() {
         let vars = HashMap::new();
         let mut tool = pg_tool(vec![], "");
         if let Tool::Postgres {
@@ -4840,12 +5220,17 @@ params: ["{{ tenant_id }}", "{{ fetch.body }}"]
             .to_string();
         assert!(err.contains("NOETL_CREDENTIAL_PG_TEST_145_MISSING_ALIAS"), "{err}");
 
-        let tool = pg_tool(vec![], "postgresql://u:hunter2@127.0.0.1:1/d?sslmode=require");
+        // TLS modes now reach the tool; a TLS setup error names the file,
+        // never the password.
+        let tool = pg_tool(
+            vec![],
+            "postgresql://u:hunter2@127.0.0.1:1/d?sslmode=verify-full&sslrootcert=%2Fno%2Fsuch%2Fca.pem",
+        );
         let err = dispatch_via_registry(&tool, &bridge(&vars))
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("no TLS") && !err.contains("hunter2"), "{err}");
+        assert!(err.contains("/no/such/ca.pem") && !err.contains("hunter2"), "{err}");
     }
 
     #[test]
@@ -5021,25 +5406,18 @@ params: ["{{ tenant_id }}", "{{ fetch.body }}"]
             ..Default::default()
         };
         // A quoted password that *contains* `sslmode=disable` does not hide
-        // the real `require`, with or without explicit overrides.
-        for explicit in [PgConnFields::default(), override_port.clone()] {
-            for dsn in [
-                "host=h sslmode=require password='sslmode=disable'",
-                "host=h password='sslmode=disable' sslmode=require",
-                "host=h password=x\\ sslmode=disable sslmode=require",
-                "postgresql://u:sslmode%3Ddisable@h/d?sslmode=require",
-                "postgresql://u:p@h/d?application_name=sslmode%3Ddisable&sslmode=require",
-            ] {
-                for (cs, cred) in [(Some(dsn), None), (None, Some(("c", dsn)))] {
-                    let err = postgres_connection_string(&explicit, cs, cred, &no_env)
-                        .unwrap_err()
-                        .to_string();
-                    assert!(
-                        err.contains("sslmode=require") && err.contains("no TLS"),
-                        "{dsn}: {err}"
-                    );
-                }
-            }
+        // the real `verify-full`, and the rebuilt string keeps it.
+        for dsn in [
+            "host=h sslmode=verify-full password='sslmode=disable'",
+            "host=h password='sslmode=disable' sslmode=verify-full",
+            "host=h password=x\\ sslmode=disable sslmode=verify-full",
+            "postgresql://u:sslmode%3Ddisable@h/d?sslmode=verify-full",
+            "postgresql://u:p@h/d?application_name=sslmode%3Ddisable&sslmode=verify-full",
+        ] {
+            assert_eq!(tls_of(dsn).sslmode.as_deref(), Some("verify-full"), "{dsn}");
+            let cs = postgres_connection_string(&override_port, None, Some(("c", dsn)), &no_env).unwrap();
+            assert_eq!(tls_of(&cs).sslmode.as_deref(), Some("verify-full"), "{dsn} -> {cs}");
+            assert_eq!(parse(&pg_strip_tls(&cs).unwrap()).get_ports(), &[6543], "{cs}");
         }
         // And a password that mentions `sslmode=require` does not trip it.
         let dsn = "host=h user=u password='sslmode=require' sslmode=disable";
@@ -5051,23 +5429,10 @@ params: ["{{ tenant_id }}", "{{ fetch.body }}"]
         assert_eq!(cfg.get_ports(), &[6543]);
         assert_eq!(cfg.get_ssl_mode(), tokio_postgres::config::SslMode::Disable, "{cs}");
 
-        // The rebuild keeps the parsed mode (prefer stays prefer).
+        // The rebuild keeps the mode (prefer stays prefer).
         let cs =
             postgres_connection_string(&override_port, None, Some(("c", "host=h sslmode=prefer")), &no_env).unwrap();
         assert!(cs.ends_with("sslmode=prefer"), "{cs}");
-
-        // An unknown mode is refused without echoing it.
-        for dsn in ["host=h sslmode=hunter2", "postgresql://h/d?sslmode=hunter2"] {
-            let err = postgres_connection_string(&PgConnFields::default(), Some(dsn), None, &no_env)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("unknown sslmode") && !err.contains("hunter2"), "{err}");
-        }
-        let json = r#"{"host": "h", "sslmode": "hunter2"}"#;
-        let err = postgres_connection_string(&PgConnFields::default(), None, Some(("c", json)), &no_env)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("unknown sslmode") && !err.contains("hunter2"), "{err}");
     }
 
     #[test]

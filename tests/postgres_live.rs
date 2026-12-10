@@ -9,8 +9,9 @@
 //! ```
 //!
 //! The DSN reaches the playbooks the way a user's would: as the local
-//! credential `pg_live_145` (`NOETL_CREDENTIAL_PG_LIVE_145`).  It must not ask
-//! for TLS (`sslmode=require` is refused locally).  Each run creates and drops
+//! credential `pg_live_145` (`NOETL_CREDENTIAL_PG_LIVE_145`).  It may ask for
+//! TLS (`sslmode=...`); `tests/postgres_tls_live.rs` covers TLS itself.  Each
+//! run creates and drops
 //! its own table, `noetl_pg145_<pid>`; a guard drops it, unsets the credential
 //! variable and removes the temp dir even when an assertion fails.
 
@@ -52,7 +53,7 @@ fn dsn() -> String {
         .unwrap_or_else(|| {
             panic!(
                 "postgres_live was selected (--ignored) but NOETL_TEST_PG_DSN is not set. Point it at a \
-                 disposable database without TLS, e.g.\n  NOETL_TEST_PG_DSN='postgresql://postgres:postgres@\
+                 disposable database, e.g.\n  NOETL_TEST_PG_DSN='postgresql://postgres:postgres@\
                  localhost:5432/postgres?sslmode=disable' cargo test -p noetl --test postgres_live -- --ignored\n\
                  or skip this test by not passing --ignored"
             )
