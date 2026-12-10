@@ -1898,6 +1898,6 @@ pub fn read_token_file(path: &Path) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod pubsub_tests;
+#[cfg(test)]
+mod tests;

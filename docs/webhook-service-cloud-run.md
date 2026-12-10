@@ -203,6 +203,9 @@ Settings that matter:
 - **Idempotency keys** (`expose.webhook.idempotency`) are remembered per
   instance (memory, or a `--task-db` under `/tmp`), so on several instances a
   retry can still run twice: keep the upsert keyed by the event id.
+- **Pub/Sub push.** To receive Pub/Sub messages instead of third-party
+  webhooks, see `docs/pubsub-push-cloud-run.md` (`format: pubsub_push`,
+  `auth.kind: google_oidc`).
 - **Not supported yet:**
   - rate limits
   - structured (`--log-format json`) logs

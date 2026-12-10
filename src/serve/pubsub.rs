@@ -144,11 +144,10 @@ pub fn parse(v: Option<&serde_yaml::Value>) -> Result<PubsubPush, String> {
                 .map(|h| h.trim().to_ascii_lowercase())
                 .filter(|h| axum::http::HeaderName::from_bytes(h.as_bytes()).is_ok())
                 .ok_or("`expose.webhook.pubsub.attribute_headers` entries must be HTTP header names")?;
-            if ["authorization", "proxy-authorization", "cookie"].contains(&h.as_str()) || h.starts_with("x-goog-pubsub-")
+            if ["authorization", "proxy-authorization", "cookie"].contains(&h.as_str())
+                || h.starts_with("x-goog-pubsub-")
             {
-                return Err(format!(
-                    "`expose.webhook.pubsub.attribute_headers` cannot list `{h}`"
-                ));
+                return Err(format!("`expose.webhook.pubsub.attribute_headers` cannot list `{h}`"));
             }
             if !attribute_headers.contains(&h) {
                 attribute_headers.push(h);

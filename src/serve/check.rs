@@ -45,7 +45,11 @@ pub async fn report(cfg: &ServeConfig, offline: bool, out: &mut dyn std::io::Wri
             cfg.listen
         ));
     }
-    if let Some(e) = cfg.public_url.as_deref().and_then(|u| super::google_oidc::check_public_url(u).err()) {
+    if let Some(e) = cfg
+        .public_url
+        .as_deref()
+        .and_then(|u| super::google_oidc::check_public_url(u).err())
+    {
         problems.push(e);
     }
     if let Some(e) = cfg

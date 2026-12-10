@@ -10,7 +10,7 @@
 //!     webhook:
 //!       path: order-status            # route: POST /hooks/order-status (default: metadata.path)
 //!       auth:
-//!         kind: bearer                # bearer | hmac | none
+//!         kind: bearer                # bearer | hmac | google_oidc | none
 //!         credential: order_hook      # alias: NOETL_CREDENTIAL_ORDER_HOOK, the credentials file, or a gsm:// reference in either
 //!       input_schema: { ... }         # required, hand-written, enforced at every depth (see `schema`)
 //!       result_step: respond          # optional; else the playbook's final result
@@ -20,7 +20,14 @@
 //!       mode: sync                    # sync (default) | async
 //!       persist: none                 # none (default) | result | input_and_result
 //!       retention_secs: 86400         # how long a finished task is kept, 60..=2592000 (default 24 h)
+//!       format: json                  # json (default) | pubsub_push (see `pubsub`)
 //! ```
+//!
+//! `auth.kind: google_oidc` accepts a Google-signed OIDC ID token instead
+//! (Pub/Sub push, Cloud Scheduler, Cloud Tasks): see [`super::google_oidc`].
+//! `format: pubsub_push` takes Pub/Sub push deliveries: see [`super::pubsub`]
+//! for the envelope, the workload it becomes and how outcomes map to
+//! ack / nack.
 //!
 //! `auth.kind: hmac` checks a signature of the raw request bytes instead:
 //!
@@ -96,9 +103,12 @@
 //!    The global `--token-file` bearer does not apply to `/hooks/*`. Routes
 //!    are matched against a catalog scan reused for 2 s (or the
 //!    `--no-rescan` snapshot).
-//! 3. `Content-Type` must be `application/json` (or `…+json`): else `415`.
+//! 3. `Content-Type` must be `application/json` (or `…+json`): else `415`
+//!    (except an unwrapped Pub/Sub push, whose body is the raw data).
 //! 4. Larger than `max_body_bytes`: `413`.
-//! 5. Not JSON `400`. Every string in the body, and every key, is defanged
+//! 5. (`format: pubsub_push`: the delivery is decoded instead, `400` when it
+//!    is malformed, and `input_schema` checks the message data; see
+//!    [`super::pubsub`].) Not JSON `400`. Every string in the body, and every key, is defanged
 //!    (`{{` → `{ {`, as for MCP arguments); then not a JSON object, or
 //!    against `input_schema`: `422` with the locations and rules that failed
 //!    (never the values). The schema checks the defanged body, which is what
@@ -428,7 +438,10 @@ fn parse_idempotency(v: &serde_yaml::Value, pubsub: bool) -> Result<Idempotency,
     keys_of(v, &["header", "ttl_secs", "on_conflict"], "expose.webhook.idempotency")?;
     let header = if pubsub {
         if v.get("header").is_some() {
-            return Err("`expose.webhook.idempotency.header` does not apply to format: pubsub_push (the key is the message id)".into());
+            return Err(
+                "`expose.webhook.idempotency.header` does not apply to format: pubsub_push (the key is the message id)"
+                    .into(),
+            );
         }
         None
     } else {
@@ -759,9 +772,10 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
     }
     if !is_pubsub
         && !matches!(
-        input_schema.get("additionalProperties"),
-        None | Some(Value::Bool(false))
-    ) {
+            input_schema.get("additionalProperties"),
+            None | Some(Value::Bool(false))
+        )
+    {
         return Err(
             "`expose.webhook.input_schema` must be closed at the top level (no `additionalProperties` there): list every key a caller may set, so it cannot override other workload keys"
                 .into(),
@@ -1228,12 +1242,12 @@ impl Exposure {
     /// Why a route is not served, if it is not.
     pub fn refusal(&self, hook: &WebhookExpose) -> Option<&'static str> {
         match &hook.auth {
-            WebhookAuth::None if !(self.loopback && self.allow_unauthenticated) => Some(
-                "auth kind none is only served with --allow-unauthenticated-webhooks on a loopback listener",
-            ),
-            WebhookAuth::GoogleOidc(g) if g.audience.is_none() && !self.has_public_url => Some(
-                "auth kind google_oidc needs `audience`, or --public-url to default it to the route's URL",
-            ),
+            WebhookAuth::None if !(self.loopback && self.allow_unauthenticated) => {
+                Some("auth kind none is only served with --allow-unauthenticated-webhooks on a loopback listener")
+            }
+            WebhookAuth::GoogleOidc(g) if g.audience.is_none() && !self.has_public_url => {
+                Some("auth kind google_oidc needs `audience`, or --public-url to default it to the route's URL")
+            }
             _ => None,
         }
     }
@@ -1486,7 +1500,10 @@ fn json_workload(hook: &WebhookExpose, headers: &HeaderMap, body: Bytes) -> Resu
     drop(body);
     // Defang first: the schema checks what the playbook will get.
     let Value::Object(workload) = defang_value(&parsed) else {
-        return Err(error(StatusCode::UNPROCESSABLE_ENTITY, "the body must be a JSON object"));
+        return Err(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the body must be a JSON object",
+        ));
     };
     drop(parsed);
     let workload = Value::Object(workload);
@@ -1503,7 +1520,12 @@ fn json_workload(hook: &WebhookExpose, headers: &HeaderMap, body: Bytes) -> Resu
 /// `format: pubsub_push`: the decoded message (`400` when the delivery is
 /// malformed), defanged, its data checked against the schema; the key is
 /// the message id.
-fn pubsub_workload(hook: &WebhookExpose, p: &PubsubPush, headers: &HeaderMap, body: Bytes) -> Result<Prepared, Response> {
+fn pubsub_workload(
+    hook: &WebhookExpose,
+    p: &PubsubPush,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<Prepared, Response> {
     let mut delivery = match p.wrapper {
         Wrapper::Envelope => pubsub::from_envelope(&body),
         Wrapper::None => pubsub::from_unwrapped(&body, headers, p),

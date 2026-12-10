@@ -103,14 +103,20 @@ fn a_google_token_is_checked_claim_by_claim() {
     assert!(check(&with("email", json!(SA.to_uppercase()))).is_ok());
     assert!(check(&with("email_verified", json!("true"))).is_ok());
     assert_eq!(check(&with("iss", json!("https://evil.example"))), Err("bad_iss"));
-    assert_eq!(check(&with("aud", json!("https://svc.example/hooks/other"))), Err("bad_aud"));
+    assert_eq!(
+        check(&with("aud", json!("https://svc.example/hooks/other"))),
+        Err("bad_aud")
+    );
     assert_eq!(check(&with("exp", json!(now() - 120))), Err("expired"));
     assert!(check(&with("exp", json!(now() - 30))).is_ok(), "within the clock skew");
     assert_eq!(check(&with("iat", json!(now() + 300))), Err("future_iat"));
     assert!(check(&with("iat", json!(now() + 30))).is_ok(), "within the clock skew");
     assert_eq!(check(&with("nbf", json!(now() + 300))), Err("not_yet_valid"));
     assert_eq!(check(&with("email_verified", json!(false))), Err("email_unverified"));
-    assert_eq!(check(&with("email", json!("other@proj.iam.gserviceaccount.com"))), Err("email_not_allowed"));
+    assert_eq!(
+        check(&with("email", json!("other@proj.iam.gserviceaccount.com"))),
+        Err("email_not_allowed")
+    );
     let mut c = claims(aud);
     c.as_object_mut().unwrap().remove("email_verified");
     assert_eq!(check(&c), Err("email_unverified"));
@@ -129,7 +135,10 @@ fn a_google_token_is_checked_claim_by_claim() {
         h.kid = Some(a.kid.clone());
         jsonwebtoken::encode(&h, &claims(aud), &b.enc).unwrap()
     };
-    assert_eq!(google_oidc::verify(&forged, &key, &auth, aud, now()), Err("bad_signature"));
+    assert_eq!(
+        google_oidc::verify(&forged, &key, &auth, aud, now()),
+        Err("bad_signature")
+    );
 }
 
 async fn keys_server(body: Value) -> MockServer {
@@ -148,7 +157,10 @@ async fn keys_server(body: Value) -> MockServer {
 
 fn bearer(token: &str) -> axum::http::HeaderMap {
     let mut h = axum::http::HeaderMap::new();
-    h.insert(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+    h.insert(
+        axum::http::header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+    );
     h
 }
 
@@ -163,7 +175,10 @@ async fn the_header_is_checked_before_any_key_is_fetched() {
         let (gk, auth) = (&gk, &auth);
         async move { google_oidc::authenticate(gk, &h, auth, aud).await.unwrap_err() }
     };
-    assert_eq!(refused(axum::http::HeaderMap::new()).await, Refused::Unauthorized("no_token"));
+    assert_eq!(
+        refused(axum::http::HeaderMap::new()).await,
+        Refused::Unauthorized("no_token")
+    );
     assert_eq!(refused(bearer("not-a-jwt")).await, Refused::Unauthorized("malformed"));
     let hs = jsonwebtoken::encode(
         &Header::new(Algorithm::HS256),
@@ -239,7 +254,12 @@ fn a_jwks_keeps_only_rs256_signing_keys() {
 fn public_and_jwks_urls_are_checked() {
     assert!(google_oidc::check_public_url("https://svc-abc-uc.a.run.app").is_ok());
     assert!(google_oidc::check_public_url("http://127.0.0.1:8080/").is_ok());
-    for bad in ["svc.example", "ftp://x.example", "https://x.example/?a=1", "https://u:p@x.example"] {
+    for bad in [
+        "svc.example",
+        "ftp://x.example",
+        "https://x.example/?a=1",
+        "https://u:p@x.example",
+    ] {
         assert!(google_oidc::check_public_url(bad).is_err(), "{bad}");
     }
     assert!(google_oidc::check_jwks_url("https://keys.example/certs").is_ok());
@@ -270,7 +290,10 @@ fn parse_hook(w: &str) -> Result<webhook::WebhookExpose, String> {
 #[test]
 fn pubsub_and_google_oidc_declarations_are_checked_when_loaded() {
     let auth = format!("auth: {{kind: google_oidc, service_accounts: [{SA}]}}");
-    let ok = parse_hook(&format!("{{format: pubsub_push, {auth}, input_schema: {{type: string}}}}")).unwrap();
+    let ok = parse_hook(&format!(
+        "{{format: pubsub_push, {auth}, input_schema: {{type: string}}}}"
+    ))
+    .unwrap();
     assert!(ok.is_pubsub());
     assert_eq!(ok.auth_kind(), "google_oidc");
     let i = ok.idempotency.expect("a pubsub route dedupes by default");
@@ -370,7 +393,12 @@ fn envelope(id: &str, data: &[u8], attempt: Option<u64>) -> Value {
 
 #[test]
 fn an_envelope_is_decoded_into_typed_fields() {
-    let d = pubsub::from_envelope(envelope("42", br#"{"order_id": "AB-1"}"#, Some(2)).to_string().as_bytes()).unwrap();
+    let d = pubsub::from_envelope(
+        envelope("42", br#"{"order_id": "AB-1"}"#, Some(2))
+            .to_string()
+            .as_bytes(),
+    )
+    .unwrap();
     let key = d.key().unwrap();
     assert_eq!(key, "projects/p/subscriptions/orders-push\n42");
     let digest = d.digest_input().to_vec();
@@ -383,7 +411,12 @@ fn an_envelope_is_decoded_into_typed_fields() {
     assert_eq!(w["message"]["delivery_attempt"], 2);
     assert_eq!(w["subscription"], "projects/p/subscriptions/orders-push");
     // A redelivery (another deliveryAttempt) digests the same.
-    let again = pubsub::from_envelope(envelope("42", br#"{"order_id": "AB-1"}"#, Some(3)).to_string().as_bytes()).unwrap();
+    let again = pubsub::from_envelope(
+        envelope("42", br#"{"order_id": "AB-1"}"#, Some(3))
+            .to_string()
+            .as_bytes(),
+    )
+    .unwrap();
     assert_eq!(again.digest_input(), &digest[..]);
     // Text data stays a string; no data is null; snake_case alone is enough.
     let text = pubsub::from_envelope(envelope("1", b"hello there", None).to_string().as_bytes()).unwrap();
@@ -523,7 +556,13 @@ async fn serve_on(cfg_of: impl FnOnce(String) -> ServeConfig) -> String {
     base
 }
 
-async fn push(base: &str, route: &str, token: Option<&str>, headers: &[(&str, &str)], body: String) -> (StatusCode, String) {
+async fn push(
+    base: &str,
+    route: &str,
+    token: Option<&str>,
+    headers: &[(&str, &str)],
+    body: String,
+) -> (StatusCode, String) {
     let mut req = reqwest::Client::new().post(format!("{base}/hooks/{route}")).body(body);
     if let Some(t) = token {
         req = req.bearer_auth(t);
@@ -542,7 +581,11 @@ async fn a_pubsub_push_runs_once_per_message_and_maps_outcomes_to_ack_or_nack() 
     let (a, b) = keys();
     let jwks = keys_server(jwks(&[a])).await;
     let d = tempfile::tempdir().unwrap();
-    std::fs::write(d.path().join("orders.yaml"), push_playbook("orders", "push/orders", d.path(), "")).unwrap();
+    std::fs::write(
+        d.path().join("orders.yaml"),
+        push_playbook("orders", "push/orders", d.path(), ""),
+    )
+    .unwrap();
     std::fs::write(d.path().join("raw.yaml"), unwrapped_playbook(d.path())).unwrap();
     let jwks_url = format!("{}/certs", jwks.uri());
     let base = serve_on(|base| push_cfg(d.path(), jwks_url, Some(base))).await;
@@ -551,14 +594,36 @@ async fn a_pubsub_push_runs_once_per_message_and_maps_outcomes_to_ack_or_nack() 
     let msg = |id: &str, data: &str, attempt| envelope(id, data.as_bytes(), attempt).to_string();
 
     // Delivered: 204 (an ack), the run got typed, defanged fields.
-    let (s, body) = push(&base, "push/orders", Some(&token), &JSON, msg("m-1", r#"{"order_id": "AB-1", "note": "{{ workload.secret }}", "fail": false}"#, None)).await;
+    let (s, body) = push(
+        &base,
+        "push/orders",
+        Some(&token),
+        &JSON,
+        msg(
+            "m-1",
+            r#"{"order_id": "AB-1", "note": "{{ workload.secret }}", "fail": false}"#,
+            None,
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
     assert_eq!(
         lines(d.path(), "orders"),
         ["AB-1|{ { workload.secret }}|order|m-1|projects/p/subscriptions/orders-push"]
     );
     // Redelivered (another attempt): acked again (200, replayed), no second run.
-    let (s, body) = push(&base, "push/orders", Some(&token), &JSON, msg("m-1", r#"{"order_id": "AB-1", "note": "{{ workload.secret }}", "fail": false}"#, Some(2))).await;
+    let (s, body) = push(
+        &base,
+        "push/orders",
+        Some(&token),
+        &JSON,
+        msg(
+            "m-1",
+            r#"{"order_id": "AB-1", "note": "{{ workload.secret }}", "fail": false}"#,
+            Some(2),
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(lines(d.path(), "orders").len(), 1);
     // A failed run: 500 (a nack); its redelivery runs again.
@@ -573,10 +638,27 @@ async fn a_pubsub_push_runs_once_per_message_and_maps_outcomes_to_ack_or_nack() 
     assert_eq!(s, StatusCode::BAD_REQUEST);
     let (s, _) = push(&base, "push/orders", Some(&token), &JSON, "{".into()).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    let (s, body) = push(&base, "push/orders", Some(&token), &JSON, msg("m-3", r#"{"note": "no id"}"#, None)).await;
+    let (s, body) = push(
+        &base,
+        "push/orders",
+        Some(&token),
+        &JSON,
+        msg("m-3", r#"{"note": "no id"}"#, None),
+    )
+    .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert!(body.contains("$: missing required key `order_id`") || body.contains("order_id"), "{body}");
-    let (s, _) = push(&base, "push/orders", Some(&token), &[("content-type", "text/plain")], msg("m-4", r#"{"order_id": "x"}"#, None)).await;
+    assert!(
+        body.contains("$: missing required key `order_id`") || body.contains("order_id"),
+        "{body}"
+    );
+    let (s, _) = push(
+        &base,
+        "push/orders",
+        Some(&token),
+        &[("content-type", "text/plain")],
+        msg("m-4", r#"{"order_id": "x"}"#, None),
+    )
+    .await;
     assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     assert_eq!(lines(d.path(), "orders").len(), 3);
 
@@ -607,11 +689,21 @@ async fn a_pubsub_push_runs_once_per_message_and_maps_outcomes_to_ack_or_nack() 
     ];
     let (s, body) = push(&base, "push/raw", Some(&raw_token), &headers, "plain {{ text }}".into()).await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
-    assert_eq!(lines(d.path(), "raw"), ["plain { { text }}|created|r-1|projects/p/subscriptions/raw"]);
+    assert_eq!(
+        lines(d.path(), "raw"),
+        ["plain { { text }}|created|r-1|projects/p/subscriptions/raw"]
+    );
     let (s, _) = push(&base, "push/raw", Some(&raw_token), &headers, "plain {{ text }}".into()).await;
     assert_eq!(s, StatusCode::OK, "a redelivery is replayed");
     assert_eq!(lines(d.path(), "raw").len(), 1);
-    let (s, _) = push(&base, "push/raw", Some(&raw_token), &[("x-goog-pubsub-publish-time", "soon")], "x".into()).await;
+    let (s, _) = push(
+        &base,
+        "push/raw",
+        Some(&raw_token),
+        &[("x-goog-pubsub-publish-time", "soon")],
+        "x".into(),
+    )
+    .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
@@ -620,7 +712,11 @@ async fn a_google_oidc_route_without_an_audience_needs_public_url() {
     let (a, _) = keys();
     let jwks = keys_server(jwks(&[a])).await;
     let d = tempfile::tempdir().unwrap();
-    std::fs::write(d.path().join("orders.yaml"), push_playbook("orders", "push/orders", d.path(), "")).unwrap();
+    std::fs::write(
+        d.path().join("orders.yaml"),
+        push_playbook("orders", "push/orders", d.path(), ""),
+    )
+    .unwrap();
     let cat = scan(d.path());
     let (_, w) = cat.webhook("push/orders").unwrap();
     let ex = webhook::Exposure {
@@ -634,7 +730,14 @@ async fn a_google_oidc_route_without_an_audience_needs_public_url() {
     let jwks_url = format!("{}/certs", jwks.uri());
     let base = serve_on(|_| push_cfg(d.path(), jwks_url, None)).await;
     let token = a.sign(&claims(&format!("{base}/hooks/push/orders")));
-    let (s, _) = push(&base, "push/orders", Some(&token), &JSON, envelope("1", br#"{"order_id": "x"}"#, None).to_string()).await;
+    let (s, _) = push(
+        &base,
+        "push/orders",
+        Some(&token),
+        &JSON,
+        envelope("1", br#"{"order_id": "x"}"#, None).to_string(),
+    )
+    .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
@@ -648,11 +751,32 @@ async fn google_oidc_answers_503_while_the_keys_cannot_be_fetched() {
         .mount(&server)
         .await;
     let d = tempfile::tempdir().unwrap();
-    std::fs::write(d.path().join("orders.yaml"), push_playbook("orders", "push/orders", d.path(), "")).unwrap();
+    std::fs::write(
+        d.path().join("orders.yaml"),
+        push_playbook("orders", "push/orders", d.path(), ""),
+    )
+    .unwrap();
     let jwks_url = format!("{}/certs", server.uri());
     let base = serve_on(|base| push_cfg(d.path(), jwks_url, Some(base))).await;
     let token = a.sign(&claims(&format!("{base}/hooks/push/orders")));
-    let (s, _) = push(&base, "push/orders", Some(&token), &JSON, envelope("1", br#"{"order_id": "x"}"#, None).to_string()).await;
+    let (s, _) = push(
+        &base,
+        "push/orders",
+        Some(&token),
+        &JSON,
+        envelope("1", br#"{"order_id": "x"}"#, None).to_string(),
+    )
+    .await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     assert!(lines(d.path(), "orders").is_empty());
+}
+
+#[test]
+fn the_pubsub_example_loads() {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/pubsub");
+    let cat = scan(&dir);
+    assert!(cat.problems.is_empty(), "{} problem(s)", cat.problems.len());
+    let (_, w) = cat.webhook("orders/events").expect("the example route");
+    assert!(w.is_pubsub());
+    assert_eq!(w.auth_kind(), "google_oidc");
 }

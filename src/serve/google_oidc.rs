@@ -481,7 +481,9 @@ pub fn parse_jwks(body: &[u8]) -> Result<HashMap<String, Arc<DecodingKey>>, Stri
     let mut keys = HashMap::new();
     for k in doc.keys.iter().take(MAX_KEYS) {
         let s = |f: &str| k.get(f).and_then(|v| v.as_str());
-        if s("kty") != Some("RSA") || !matches!(s("alg"), None | Some("RS256")) || !matches!(s("use"), None | Some("sig"))
+        if s("kty") != Some("RSA")
+            || !matches!(s("alg"), None | Some("RS256"))
+            || !matches!(s("use"), None | Some("sig"))
         {
             continue;
         }
