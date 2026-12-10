@@ -3160,7 +3160,7 @@ async fn a_key_is_in_progress_while_running_and_released_when_the_run_fails() {
     let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
     let d = IdemDir::new();
     let base = start_state(AppState::new(hook_cfg(d.dir.path()))).await;
-    let slow = json!({"item": "s", "nap": 2}).to_string();
+    let slow = json!({"item": "s", "nap": 4}).to_string();
     let first = {
         let (base, slow) = (base.clone(), slow.clone());
         tokio::spawn(async move { post_keyed(&base, "i/result", Some("evt-slow"), &slow).await })
@@ -3291,6 +3291,10 @@ fn idempotency_blocks_are_checked_when_loaded() {
             "must be replay or reject",
         ),
         ("idempotency: {header: x, store: db}", "is not supported"),
+        (
+            "timeout: 100, idempotency: {header: x, ttl_secs: 60}",
+            "must be at least the route's timeout",
+        ),
     ] {
         let err = parse(&format!("{{{base}, {w}}}")).unwrap_err();
         assert!(err.contains(want), "{w}: {err}");

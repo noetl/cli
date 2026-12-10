@@ -142,9 +142,13 @@
 //!   `409 {"error": "in_progress", "task_id"}` with `Retry-After: 1`.
 //!
 //! A sync run that fails releases its key, so the sender's retry runs again
-//! (an async task keeps its key whatever its outcome: poll it). Only
+//! (an async task keeps its key whatever its outcome, also when a restart
+//! fails it: poll it). When the route keeps results, a replayed result is
+//! kept for `min(ttl_secs, retention_secs)`; `ttl_secs` must be at least a
+//! sync route's `timeout`. A repeat needs a free run slot like any request
+//! (`503` otherwise) before it is answered. Only
 //! digests of the key and the body are stored, in the memory store (at most
-//! 10 000 keys, oldest dropped first) or in `--task-db` (table
+//! 10 000 keys, oldest dropped first, pending or not) or in `--task-db` (table
 //! `webhook_delivery`, which survives a restart; a key whose run was still
 //! going when the process stopped is forgotten, so the retry runs). Keys are
 //! per instance: senders reaching several instances can still run twice, so
@@ -624,7 +628,15 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
         mode,
         persist,
         retention_secs,
-        idempotency: w.get("idempotency").map(parse_idempotency).transpose()?,
+        idempotency: match w.get("idempotency").map(parse_idempotency).transpose()? {
+            Some(i) if mode == HookMode::Sync && i.ttl_secs < timeout => {
+                return Err(format!(
+                    "`expose.webhook.idempotency.ttl_secs` ({}) must be at least the route's timeout ({timeout}), or a key could expire while its run is going",
+                    i.ttl_secs
+                ))
+            }
+            other => other,
+        },
     })
 }
 
@@ -1168,9 +1180,11 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
         Err(_) => {
             tracing::warn!(route = ?route, request_id = %request_id, timeout_secs = hook.timeout, "webhook run timed out");
             if let Some(d) = delivery {
-                // The key stays pending until the run really ends.
-                let (st, persist) = (state.clone(), hook.persist);
+                // The key stays pending until the run really ends; shutdown
+                // waits for it to be settled.
+                let (st, persist, guard) = (state.clone(), hook.persist, state.inflight.enter());
                 tokio::spawn(async move {
+                    let _guard = guard;
                     let done = run
                         .await
                         .unwrap_or_else(|e| TaskState::Failed(format!("run task failed: {e}")));
@@ -1281,7 +1295,12 @@ fn claim(
             &key_sha256,
             body_sha256,
             task_id,
-            idem.ttl_secs,
+            // A replayed result is kept no longer than the route's retention.
+            if hook.persist == Persist::None {
+                idem.ttl_secs
+            } else {
+                idem.ttl_secs.min(hook.retention_secs)
+            },
             super::store::now(),
         )
         .map_err(|e| {
@@ -1406,6 +1425,15 @@ async fn start_task(
         }
         return error(StatusCode::INTERNAL_SERVER_ERROR, "could not record the task");
     }
+    let status_url = format!("/hooks/tasks/{id}");
+    let answer = json!({"task_id": id, "status": "submitted", "status_url": status_url});
+    // An async key is done once its task is recorded: a repeat gets this
+    // same 202 (the task is the outcome to poll).
+    if hook.mode == HookMode::Async {
+        if let Some(d) = &delivery {
+            d.accepted(state, &answer);
+        }
+    }
     let guard = state.inflight.enter();
     let mut done = spawn_task(
         state,
@@ -1415,20 +1443,15 @@ async fn start_task(
         permit,
         guard,
     );
-    let status_url = format!("/hooks/tasks/{id}");
     if hook.mode == HookMode::Async {
-        let answer = json!({"task_id": id, "status": "submitted", "status_url": status_url});
-        // A repeat gets this same 202: the task is the outcome to poll.
-        if let Some(d) = &delivery {
-            d.accepted(state, &answer);
-        }
         return (StatusCode::ACCEPTED, Json(answer)).into_response();
     }
     match tokio::time::timeout(Duration::from_secs(hook.timeout), &mut done).await {
         Err(_) => {
             if let Some(d) = delivery {
-                let (st, persist) = (state.clone(), hook.persist);
+                let (st, persist, guard) = (state.clone(), hook.persist, state.inflight.enter());
                 tokio::spawn(async move {
+                    let _guard = guard;
                     let finished = done
                         .await
                         .unwrap_or_else(|_| TaskState::Failed("the run ended without a result".into()));
