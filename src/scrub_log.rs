@@ -10,6 +10,7 @@
 use std::io::{self, Write};
 
 use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::util::SubscriberInitExt;
 
 /// Wraps a [`MakeWriter`]; see the module docs.
 #[derive(Debug, Clone)]
@@ -56,6 +57,30 @@ impl<'a, M: MakeWriter<'a>> MakeWriter<'a> for ScrubbingMakeWriter<M> {
     }
 }
 
+/// The subscriber the long-running commands install: `RUST_LOG` filtering
+/// (default `info`) and `make_writer` wrapped in [`ScrubbingMakeWriter`];
+/// `ansi` turns colour codes on or off.
+pub fn subscriber<M>(make_writer: M, ansi: bool) -> impl tracing::Subscriber + Send + Sync + 'static
+where
+    M: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(ScrubbingMakeWriter::new(make_writer))
+        .with_ansi(ansi)
+        .finish()
+}
+
+/// Install [`subscriber`] on stderr as the process-wide default (colours only
+/// when stderr is a terminal).  A no-op if the process already installed one.
+pub fn init_stderr() {
+    use std::io::IsTerminal;
+    let _ = subscriber(std::io::stderr, std::io::stderr().is_terminal()).try_init();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +119,23 @@ mod tests {
         assert!(out.contains("plain-text"), "{out}");
         assert!(out.contains("call failed with [REDACTED]"), "{out}");
         assert!(out.contains("upstream said [REDACTED]"), "{out}");
+        assert!(!out.contains(TOKEN), "{out}");
+    }
+
+    /// The subscriber `noetl serve` / `noetl subscribe` install scrubs too.
+    #[test]
+    fn the_installed_subscriber_scrubs() {
+        const TOKEN: &str = "installed-subscriber-secret-81c2";
+        let _l = noetl_executor::secret_scrubber::test_lock();
+        let capture = Capture::default();
+        let sink = capture.clone();
+        tracing::subscriber::with_default(subscriber(move || sink.clone(), false), || {
+            let _g = noetl_executor::secret_scrubber::begin_run();
+            noetl_executor::secret_scrubber::register(TOKEN);
+            tracing::warn!(error = %format!("upstream said {TOKEN}"), "task failed: {TOKEN}");
+        });
+        let out = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("task failed: [REDACTED]"), "{out}");
         assert!(!out.contains(TOKEN), "{out}");
     }
 }

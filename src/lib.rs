@@ -28,6 +28,7 @@ pub mod playbook_runner;
 mod provider_cli;
 pub mod scrub_log;
 pub mod serve;
+pub mod signals;
 mod subscribe;
 #[cfg(test)]
 mod test_env;
@@ -303,7 +304,8 @@ enum Commands {
 
         /// Also serve the playbooks under --serve-playbooks as an MCP server
         /// (POST /mcp) and as agents (/api/agents/*) on this address, for as
-        /// long as the daemon runs (same surface as `noetl serve`)
+        /// long as the daemon runs (same surface as `noetl serve`; on shutdown
+        /// it drains for up to 8 s)
         #[arg(long, value_name = "ADDR")]
         serve: Option<std::net::SocketAddr>,
 
@@ -358,6 +360,13 @@ enum Commands {
         /// tokens are stored as sent (do not pass secrets as input)
         #[arg(long, value_name = "FILE")]
         task_db: Option<PathBuf>,
+
+        /// On SIGTERM or Ctrl-C, stop accepting connections and wait at most
+        /// this many seconds for requests and running tasks to finish, then
+        /// exit (up to 0.5 s later when work is abandoned; 0 = do not wait).
+        /// Keep it under the platform's stop timeout (Cloud Run gives 10 s)
+        #[arg(long, value_name = "SECS", default_value_t = serve::DEFAULT_SHUTDOWN_GRACE_SECS)]
+        shutdown_grace: u64,
 
         /// Verbose playbook output
         #[arg(short, long)]
@@ -2933,7 +2942,18 @@ where
         }
     };
 
-    match runtime.block_on(dispatch(cli)) {
+    let result = runtime.block_on(dispatch(cli));
+    // Dropping a runtime waits for every `spawn_blocking` task.  A playbook run
+    // that `noetl serve` abandoned at the end of its shutdown grace is such a
+    // task, and would hold the process past the cap it just enforced: give the
+    // stragglers half a second, then leave.  Every other command keeps the
+    // plain drop (embedders included).
+    if serve::abandoned_work() {
+        runtime.shutdown_timeout(std::time::Duration::from_millis(500));
+    } else {
+        drop(runtime);
+    }
+    match result {
         Ok(()) => 0,
         Err(err) => {
             // Defence in depth only: errors that can carry a secret are
@@ -3077,6 +3097,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     max_concurrent: 4,
                     verbose,
                     task_db: None,
+                    shutdown_grace: std::time::Duration::from_secs(serve::DEFAULT_SHUTDOWN_GRACE_SECS),
                 }),
             };
             // Default the server URL (for --dispatch server) to the resolved
@@ -3111,9 +3132,13 @@ async fn dispatch(cli: Cli) -> Result<()> {
             no_mcp,
             no_agents,
             max_concurrent,
+            shutdown_grace,
             verbose,
             task_db,
         }) => {
+            // Log lines (task results, refused callbacks, store errors) go
+            // through the secret scrubber like `noetl subscribe`'s.
+            scrub_log::init_stderr();
             let cfg = serve::ServeConfig {
                 playbooks,
                 listen,
@@ -3124,11 +3149,11 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 max_concurrent,
                 verbose,
                 task_db,
+                shutdown_grace: std::time::Duration::from_secs(shutdown_grace),
             };
-            serve::serve(cfg, async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
-            .await?;
+            // The handlers are installed here, before startup (scan, bind, task-db
+            // resume), so a SIGTERM that early still drains instead of killing.
+            serve::serve(cfg, signals::shutdown_signal()).await?;
         }
         Some(Commands::RunLegacy {
             reference,

@@ -1,6 +1,18 @@
+// The tests hold the scrubber lock across awaits on purpose: the registry is
+// process-wide and other tests (which open a scope and fill it) must not run
+// while a server run is scrubbing.
+#![allow(clippy::await_holding_lock)]
+
 use super::*;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// Serialize with every other test that uses the process-wide secret scrubber
+/// (a run's result is scrubbed against the registry, which a test that fills
+/// it to capacity turns into `[REDACTED: secret scrubber capacity exceeded]`).
+fn scrub_lock() -> std::sync::MutexGuard<'static, ()> {
+    noetl_executor::secret_scrubber::test_lock()
+}
 
 const ECHO: &str = r#"
 apiVersion: noetl.io/v2
@@ -84,6 +96,7 @@ fn cfg(d: &Path) -> ServeConfig {
         max_concurrent: 4,
         verbose: false,
         task_db: None,
+        shutdown_grace: Duration::from_secs(DEFAULT_SHUTDOWN_GRACE_SECS),
     }
 }
 
@@ -349,6 +362,7 @@ async fn agent_card_send_poll_and_callback() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_token_guards_every_route_but_healthz() {
+    let _scrub = scrub_lock();
     let d = dir();
     let mut c = cfg(d.path());
     c.token = Some("0123456789abcdef-token".into());
@@ -378,6 +392,7 @@ async fn a_token_guards_every_route_but_healthz() {
 
 #[tokio::test]
 async fn a_non_loopback_listener_needs_a_token() {
+    let _scrub = scrub_lock();
     let d = dir();
     let mut c = cfg(d.path());
     c.listen = "0.0.0.0:0".parse().unwrap();
@@ -850,6 +865,7 @@ workflow:
 
 #[test]
 fn key_name_redaction_still_applies_before_value_scrubbing() {
+    let _scrub = scrub_lock();
     let state = outcome_to_state(
         Ok(RunOutcome {
             status: "ok".into(),
@@ -922,4 +938,277 @@ async fn a_panic_inside_a_run_is_scrubbed_before_it_is_stored() {
     );
     assert_eq!(view["status"], "failed");
     assert!(!view.to_string().contains(TOKEN), "{view}");
+}
+
+// ---------------------------------------------------------------------------
+// Shutdown: drain, capped
+// ---------------------------------------------------------------------------
+
+fn sleepy(tool: &str, mode: &str, seconds: u32) -> String {
+    format!(
+        r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: {tool}
+  expose:
+    mcp:
+      tool: {tool}
+      description: Sleeps, then answers.
+      mode: {mode}
+      input_schema: {{ type: object, properties: {{}} }}
+workflow:
+  - step: start
+    next: [ {{ step: work }} ]
+  - step: work
+    tool: {{ kind: shell, cmds: [ "sleep {seconds}", "echo finished" ] }}
+"#
+    )
+}
+
+struct Draining {
+    base: String,
+    state: AppState,
+    stop: tokio::sync::oneshot::Sender<()>,
+    server: tokio::task::JoinHandle<Result<()>>,
+}
+
+async fn start_draining(tool: &str, mode: &str, seconds: u32, grace: Duration) -> (Draining, tempfile::TempDir) {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("sleepy.yaml"), sleepy(tool, mode, seconds)).unwrap();
+    let mut c = cfg(d.path());
+    c.shutdown_grace = grace;
+    let state = AppState::new(c);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(run_until_drained(listener, state.clone(), async move {
+        let _ = stopped.await;
+    }));
+    (
+        Draining {
+            base,
+            state,
+            stop,
+            server,
+        },
+        d,
+    )
+}
+
+/// Wait until a playbook holds a run slot (the request reached the server).
+async fn wait_until_running(state: &AppState) {
+    let started = std::time::Instant::now();
+    while state.slots.available_permits() == state.cfg.max_concurrent {
+        assert!(started.elapsed() < Duration::from_secs(10), "no run started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A request in flight when the signal arrives is answered; `serve` returns
+/// once it is, well before the cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_lets_an_in_flight_request_finish() {
+    let _scrub = scrub_lock();
+    let (s, _d) = start_draining("nap", "sync", 1, Duration::from_secs(20)).await;
+    let base = s.base.clone();
+    let call = tokio::spawn(async move { rpc(&base, "tools/call", json!({"name": "nap", "arguments": {}})).await });
+    wait_until_running(&s.state).await;
+    let signalled = std::time::Instant::now();
+    s.stop.send(()).unwrap();
+
+    let reply = call.await.unwrap();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert!(reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("finished"));
+    tokio::time::timeout(Duration::from_secs(10), s.server)
+        .await
+        .expect("serve did not return after draining")
+        .unwrap()
+        .unwrap();
+    assert!(signalled.elapsed() < Duration::from_secs(10));
+}
+
+/// A request that outlives the grace is abandoned: `serve` returns at the cap
+/// instead of waiting for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_is_capped_when_a_request_outlives_the_grace() {
+    let _scrub = scrub_lock();
+    let (s, _d) = start_draining("stuck", "sync", 3, Duration::from_millis(500)).await;
+    let base = s.base.clone();
+    let call = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!("{base}/mcp"))
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "stuck", "arguments": {}}}))
+            .send()
+            .await
+    });
+    wait_until_running(&s.state).await;
+    let signalled = std::time::Instant::now();
+    s.stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), s.server)
+        .await
+        .expect("serve waited past its grace for a request in flight")
+        .unwrap()
+        .unwrap();
+    assert!(
+        signalled.elapsed() >= Duration::from_millis(450),
+        "{:?}",
+        signalled.elapsed()
+    );
+    call.abort();
+}
+
+/// An agent task has no request to wait on, but `serve` still waits for it
+/// (within the grace) and its result is in the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_waits_for_a_running_task() {
+    let _scrub = scrub_lock();
+    let (s, _d) = start_draining("bgnap", "async", 1, Duration::from_secs(20)).await;
+    let started = rpc(&s.base, "tools/call", json!({"name": "bgnap", "arguments": {}})).await;
+    let id = started["result"]["structuredContent"]["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_until_running(&s.state).await;
+    s.stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), s.server)
+        .await
+        .expect("serve did not return after the task finished")
+        .unwrap()
+        .unwrap();
+    let task = s.state.tasks.get(&id).unwrap().expect("task recorded");
+    assert!(matches!(task.state, TaskState::Completed(_)), "{:?}", task.state);
+}
+
+/// With a task still running at the cap, `serve` returns at the cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_is_capped_when_a_task_outlives_the_grace() {
+    let _scrub = scrub_lock();
+    let (s, _d) = start_draining("bgstuck", "async", 3, Duration::from_millis(500)).await;
+    let started = rpc(&s.base, "tools/call", json!({"name": "bgstuck", "arguments": {}})).await;
+    assert!(started["result"]["structuredContent"]["execution_id"].is_string());
+    wait_until_running(&s.state).await;
+    let signalled = std::time::Instant::now();
+    s.stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), s.server)
+        .await
+        .expect("serve waited past its grace for a running task")
+        .unwrap()
+        .unwrap();
+    assert!(
+        signalled.elapsed() >= Duration::from_millis(450),
+        "{:?}",
+        signalled.elapsed()
+    );
+}
+
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Captured {
+        self.clone()
+    }
+}
+
+fn capture_logs(sink: &Captured) -> tracing::subscriber::DefaultGuard {
+    tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .finish(),
+    )
+}
+
+/// The callback URL is chosen by the client; its path and query may hold a
+/// signature, so a failed delivery must not log it.
+#[tokio::test]
+async fn a_failed_callback_never_logs_the_url() {
+    let sink = Captured::default();
+    let _logs = capture_logs(&sink);
+    let delivered = deliver_callback_with(
+        &reqwest::Client::builder().no_proxy().build().unwrap(),
+        "http://127.0.0.1:1/hook/PATHMARKER?sig=QUERYMARKER",
+        "tok",
+        &json!({"ok": true}),
+        || false,
+        Duration::from_millis(1),
+    )
+    .await;
+    assert!(!delivered);
+    let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(log.matches("callback failed").count(), 4, "{log}");
+    assert!(!log.contains("QUERYMARKER") && !log.contains("PATHMARKER"), "{log}");
+}
+
+/// Once the server drains, a failing callback is not retried (the sleeps
+/// would outlast the grace); without a stop it makes all four attempts.
+#[tokio::test]
+async fn callback_retries_stop_when_draining() {
+    let sink = Captured::default();
+    let _logs = capture_logs(&sink);
+    let delivered = deliver_callback_with(
+        &reqwest::Client::builder().no_proxy().build().unwrap(),
+        "http://127.0.0.1:1/hook",
+        "tok",
+        &json!({"ok": true}),
+        || true,
+        Duration::from_secs(30),
+    )
+    .await;
+    assert!(!delivered);
+    let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(log.matches("callback failed").count(), 1, "{log}");
+}
+
+#[tokio::test]
+async fn new_tasks_are_refused_while_draining() {
+    let d = dir();
+    let state = AppState::new(cfg(d.path()));
+    state.draining.send_replace(true);
+    let refused = start_task(&state, "demo/echo".into(), PathBuf::new(), Map::new(), None, None)
+        .expect_err("a draining server starts nothing");
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(state.inflight.count.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// A draining server starts no MCP run, sync or async, and says why.
+#[tokio::test]
+async fn mcp_calls_are_refused_while_draining() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("a.yaml"), sleepy("asynctool", "async", 1)).unwrap();
+    std::fs::write(d.path().join("s.yaml"), sleepy("synctool", "sync", 1)).unwrap();
+    let state = AppState::new(cfg(d.path()));
+    state.draining.send_replace(true);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, router(state)).await.unwrap();
+    });
+    for tool in ["asynctool", "synctool"] {
+        let r = rpc(&base, "tools/call", json!({"name": tool, "arguments": {}})).await;
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert!(
+            r["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("shutting down"),
+            "{r}"
+        );
+    }
 }
