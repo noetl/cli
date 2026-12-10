@@ -918,7 +918,7 @@ async fn a_server_that_cannot_start_stops_the_subscription_and_fails_the_command
         verbose: false,
         serve: Some(serve),
     };
-    let err = tokio::time::timeout(std::time::Duration::from_secs(20), super::run(args))
+    let err = tokio::time::timeout(std::time::Duration::from_secs(20), super::run(args.clone()))
         .await
         .expect("the daemon must stop when its server does")
         .expect_err("and the command must fail");
@@ -926,5 +926,44 @@ async fn a_server_that_cannot_start_stops_the_subscription_and_fails_the_command
     assert!(
         msg.contains("serve stopped with an error") && msg.contains("does not exist"),
         "{msg}"
+    );
+
+    // --serve-strict refuses a playbook before the subscription takes a
+    // message: an immediate tick would have run p.yaml.
+    let pbs = d.path().join("pbs");
+    std::fs::create_dir(&pbs).unwrap();
+    std::fs::write(
+        pbs.join("bad.yaml"),
+        "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata:\n  name: bad\n  expose:\n    webhook: { bogus: 1 }\nworkflow:\n  - step: start\n    tool: { kind: shell, cmds: [ \"true\" ] }\n",
+    )
+    .unwrap();
+    let marker = d.path().join("ran");
+    std::fs::write(
+        d.path().join("p.yaml"),
+        format!(
+            "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: {{ name: p }}\nworkflow:\n  - step: start\n    tool: {{ kind: shell, cmds: [ \"touch {}\" ] }}\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &spec,
+        "apiVersion: noetl.io/v2\nkind: Subscription\nmetadata: { name: tick }\nspec:\n  source: timer\n  every: 60s\n  immediate: true\n  dispatch: { playbook: ./p.yaml }\n",
+    )
+    .unwrap();
+    let mut strict = args;
+    if let Some(s) = strict.serve.as_mut() {
+        s.playbooks = pbs;
+    }
+    let err = tokio::time::timeout(std::time::Duration::from_secs(20), super::run(strict))
+        .await
+        .expect("strict refuses at startup")
+        .expect_err("and the command must fail");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("--strict"), "{msg}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !marker.exists(),
+        "no message may be dispatched before the server is ready"
     );
 }
