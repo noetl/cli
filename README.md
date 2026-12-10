@@ -913,7 +913,7 @@ metadata:
 - **Statuses**: `200` result, `401` auth (one generic answer), `404` unknown
   route, `405` not POST, `413` too large, `415` not JSON, `400` invalid JSON,
   `422` schema (the locations and rules that failed, never the values),
-  `503` no free slot, shutting down or a credential that does not resolve,
+  `503` no free slot, shutting down, the route catalog still loading at startup, or a credential that does not resolve,
   `504` timeout, `500 {"error": "playbook_failed", "request_id"}` (the scrubbed
   detail only with `expose_errors: true`; the log has it under the same id).
 - **Nothing is stored**: webhook runs never enter the task store, and request

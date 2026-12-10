@@ -20,7 +20,8 @@
 //!
 //! # A request, in order
 //!
-//! 1. Unknown route `404`; any method but `POST` `405`; shutting down `503`.
+//! 1. Unknown route `404`; any method but `POST` `405`; shutting down, or the route
+//!    catalog still loading at startup, `503`.
 //! 2. Auth, before the body is parsed (it has been read, up to the global
 //!    1 MiB cap): `Authorization: Bearer <secret>` (scheme in any case),
 //!    compared in constant time (as SHA-256 digests, so the length does not
