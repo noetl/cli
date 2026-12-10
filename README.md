@@ -306,7 +306,8 @@ the worker runs). Give it in a DSN (`?sslmode=...&sslrootcert=...` or
 |---------------|-------------------------------|--------------------------------------------|
 | *(none)*      | plaintext (unchanged default) | -                                          |
 | `disable`     | plaintext                     | -                                          |
-| `allow`, `prefer` | TLS if the server offers it | not checked                              |
+| `prefer`      | TLS if the server offers it, else plaintext | not checked                  |
+| `allow`       | treated as `prefer`           | not checked                                |
 | `require`     | TLS                           | not checked (`verify-ca` if `sslrootcert` is a file) |
 | `verify-ca`   | TLS                           | chain to `sslrootcert`, any hostname       |
 | `verify-full` | TLS                           | chain to `sslrootcert` + hostname          |
@@ -315,7 +316,15 @@ the worker runs). Give it in a DSN (`?sslmode=...&sslrootcert=...` or
 roots, the default for `verify-*` without it); `sslcert` + `sslkey` (PEM, both
 or neither) add a client certificate. With no `sslmode` anywhere the
 connection stays plaintext, as before. An unknown `sslmode`, or `sslcert`
-without `sslkey`, is refused before connecting. For example:
+without `sslkey`, is refused before connecting.
+
+Behaviour change: `prefer` and `allow` used to connect in plaintext; they now
+negotiate TLS whenever the server offers it. A failed TLS handshake (for
+example a server certificate the client cannot parse) fails the step; it
+does not fall back to plaintext. `allow` is treated as `prefer` (TLS first,
+not plaintext first as in libpq).
+
+For example:
 
 ```bash
 # verify the server against your CA and its hostname
@@ -339,17 +348,30 @@ Connection pools are reused across steps. All `kind: postgres` steps in the
 process share one pool cache, keyed by a SHA-256 hash of the resolved
 connection parameters (password and TLS options included, so two credentials
 never share a pool; nothing is keyed or logged by the raw DSN). `noetl run`
-closes its pools when the run ends (also on an error). `noetl serve` and
+drops its pools when the run ends (also on an error): idle connections
+close, checked-out ones close when returned. `noetl serve` and
 `noetl subscribe` keep them from run to run while they are up. The cache is
 bounded by two environment variables, read once when the first postgres
 step runs:
 
 | variable                  | default | meaning                                                     |
 |---------------------------|---------|-------------------------------------------------------------|
-| `NOETL_PG_POOL_MAX`       | `16`    | most pools kept (least recently used closed first; >= 1)    |
-| `NOETL_PG_POOL_IDLE_SECS` | `300`   | close a pool unused for this many seconds (`0`: never)      |
+| `NOETL_PG_POOL_MAX`       | `16`    | most pools kept (least recently used dropped first; >= 1)   |
+| `NOETL_PG_POOL_IDLE_SECS` | `300`   | drop a pool unused for this many seconds (`0`: never)       |
 
 An invalid value falls back to the default with a warning on stderr.
+
+Idle expiry is lazy, not a timer: a pool idle past `NOETL_PG_POOL_IDLE_SECS`
+is dropped the next time the cache is used, i.e. by the next postgres step in
+the same process. Long-running `noetl serve` and `noetl subscribe` also sweep
+the cache in the background about once a minute (every
+`NOETL_PG_POOL_IDLE_SECS` if that is shorter), so idle pools are dropped
+there even when no postgres step runs.
+
+With noetl-tools 6.2.1 or later a reused connection starts with a clean
+session: settings made on it (such as the `search_path` set from `schema:`),
+temporary tables and open transactions do not carry over from an earlier step
+or run.
 
 - `params:` are bound positionally (`$1`, `$2`, ...), never spliced into the
   SQL. A YAML string param is rendered once (its `{{ }}` tokens substituted)

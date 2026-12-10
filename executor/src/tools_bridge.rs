@@ -914,10 +914,6 @@ impl std::fmt::Debug for PgConnFields {
 }
 
 impl PgConnFields {
-    fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-
     /// `self` over `base`: a field set here wins.  This is the worker's
     /// don't-clobber rule (explicit playbook fields beat the credential's).
     fn over(&self, base: PgConnFields) -> PgConnFields {
@@ -1309,7 +1305,8 @@ fn pg_dsn_options(dsn: &str) -> Option<Vec<(String, String)>> {
             return Some(Vec::new());
         };
         let mut out = Vec::new();
-        for pair in after_creds[q + 1..].split('&') {
+        // Empty pairs (`?a=b&`, `&&`) carry nothing and are skipped.
+        for pair in after_creds[q + 1..].split('&').filter(|p| !p.is_empty()) {
             let (k, v) = pair.split_once('=')?;
             out.push((pg_percent_decode(k)?, pg_percent_decode(v)?));
         }
@@ -1406,7 +1403,8 @@ fn pg_strip_tls(dsn: &str) -> Option<String> {
             return Some(dsn.to_string());
         };
         let mut kept = Vec::new();
-        for pair in query.split('&') {
+        // Empty pairs (a trailing `&`, `&&`) are dropped, not malformed.
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
             let (k, _) = pair.split_once('=')?;
             if !PG_TLS_KEYS.contains(&pg_percent_decode(k)?.as_str()) {
                 kept.push(pair);
@@ -1425,6 +1423,22 @@ fn pg_strip_tls(dsn: &str) -> Option<String> {
         .map(|(k, v)| format!("{k}={}", pg_kv_quote(&v)))
         .collect();
     Some(words.join(" "))
+}
+
+/// A URL DSN without its empty query pairs (a trailing `&`, `&&`, a bare
+/// `?`); `None` when it is not a URL or has none to drop.
+fn pg_url_without_empty_pairs(dsn: &str) -> Option<zeroize::Zeroizing<String>> {
+    let (q, query) = pg_url_query(dsn)?;
+    if !query.split('&').any(str::is_empty) {
+        return None;
+    }
+    let kept: Vec<&str> = query.split('&').filter(|p| !p.is_empty()).collect();
+    let mut out = zeroize::Zeroizing::new(dsn[..q].to_string());
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    Some(out)
 }
 
 /// `%XX`-encode a URL query value (RFC 3986 unreserved characters kept).
@@ -1496,6 +1510,10 @@ fn pg_append_tls(dsn: &str, tls: &PgConnFields, what: &str) -> Result<String> {
 /// key=value (only host, port, user, password, dbname and the TLS keys
 /// survive).
 fn pg_dsn_connection(dsn: &str, what: &str, explicit: &PgConnFields) -> Result<String> {
+    // Empty URL query pairs (a trailing `&`) are dropped up front, so the
+    // pass-through below never hands them on.
+    let normalized = pg_url_without_empty_pairs(dsn);
+    let dsn = normalized.as_deref().map(String::as_str).unwrap_or(dsn);
     let options = pg_dsn_options(dsn).ok_or_else(|| pg_malformed(what))?;
     let mut dsn_tls = PgConnFields::default();
     for (k, v) in options {
@@ -5038,6 +5056,25 @@ params: ["{{ tenant_id }}", "{{ fetch.body }}"]
             pg_strip_tls("postgresql://u:p@h/d?application_name=x&sslmode=require").unwrap(),
             "postgresql://u:p@h/d?application_name=x"
         );
+        // Empty query pairs (a trailing `&`, `&&`) are skipped, not malformed.
+        assert_eq!(
+            pg_strip_tls("postgresql://u:p@h/d?application_name=x&&sslmode=require&").unwrap(),
+            "postgresql://u:p@h/d?application_name=x"
+        );
+        assert_eq!(
+            pg_dsn_password("postgresql://u:hunter2@h/d?sslmode=require&")
+                .as_deref()
+                .map(String::as_str),
+            Some("hunter2")
+        );
+        let got = postgres_connection_string(
+            &PgConnFields::default(),
+            Some("postgresql://u:p@h/d?sslmode=require&"),
+            None,
+            &no_env,
+        )
+        .unwrap();
+        assert_eq!(got, "postgresql://u:p@h/d?sslmode=require");
     }
 
     #[test]
@@ -5203,7 +5240,8 @@ params: ["{{ tenant_id }}", "{{ fetch.body }}"]
         assert_eq!(pools.pool_count(), 2);
         dispatch("postgresql://u:hunter1@127.0.0.1:1/d?sslmode=prefer").await;
         assert_eq!(pools.pool_count(), 3);
-        // Run end (the last guard): every pool is closed.
+        // Run end (the last guard): every pool is dropped (idle connections
+        // close; checked-out ones close when returned).
         drop(run);
         assert_eq!(pools.pool_count(), 0);
 

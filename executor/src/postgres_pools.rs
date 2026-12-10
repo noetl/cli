@@ -19,18 +19,45 @@
 //! `NOETL_PG_POOL_IDLE_SECS` seconds (default [`DEFAULT_IDLE_SECS`]; `0` = no
 //! idle expiry).  Both are read once, when the first postgres step runs; an
 //! invalid value falls back to the default with a warning on stderr.
-//! Expiry is checked whenever a pool is looked up.
+//!
+//! Idle expiry is lazy, not a timer: noetl-tools drops expired pools whenever
+//! the cache is next used (a lookup by the next postgres step in this
+//! process, or [`pool_count`]).  A long-lived command also runs
+//! [`spawn_idle_sweeper`], which touches the cache every
+//! `min(NOETL_PG_POOL_IDLE_SECS, 60)` seconds so idle pools are dropped even
+//! when no postgres step runs.
+//!
+//! "Dropped" means removed from the cache: its idle connections close at
+//! once, connections checked out by a running step close when returned.
+//!
+//! # Session state
+//!
+//! A connection taken from a reused pool may have served an earlier step.
+//! From noetl-tools 6.2.1 on, the tool resets its session on recycle, so
+//! settings (the `search_path` set from `schema:`), temporary tables and
+//! open transactions do not carry over.
 //!
 //! # Lifetime
 //!
 //! Every run holds a [`RunGuard`] ([`begin_run`]).  When the last guard in
 //! the process drops (also on an error or a panic unwinding through the run)
-//! every pool is closed: a `noetl run` keeps its pools for exactly as long as
-//! it runs.  A long-lived command (`noetl serve`, `noetl subscribe`) holds a
-//! guard of its own for its lifetime, so its pools survive from run to run,
+//! every pool is dropped: a `noetl run` keeps its pools for exactly as long
+//! as it runs.  A long-lived command (`noetl serve`, `noetl subscribe`) holds
+//! a guard of its own for its lifetime, so its pools survive from run to run,
 //! bounded only by the size limit and the idle TTL.
+//!
+//! # Runtimes
+//!
+//! A pool's connections are driven by tasks on the tokio runtime that opened
+//! them, so a pool must not outlive that runtime or be used from another.
+//! [`PgPools::begin_run`] records the current runtime (if any) when an active
+//! period starts; a guard begun on a different runtime while guards are
+//! active first drops every pool (dropped, not closed: a step still holding
+//! a connection keeps it until it returns it) and records the new runtime.
+//! Embedders should still not overlap runs on different runtimes: each
+//! switch empties the cache, so the overlapping runs keep reopening pools.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use noetl_tools::tools::PostgresTool;
@@ -43,7 +70,20 @@ pub const DEFAULT_IDLE_SECS: u64 = 300;
 /// A pool cache plus the count of runs using it.
 pub struct PgPools {
     tool: PostgresTool,
-    active_runs: Mutex<usize>,
+    idle_ttl: Option<Duration>,
+    state: Mutex<RunState>,
+}
+
+/// The runs holding a guard, and the runtime of the current active period.
+#[derive(Default)]
+struct RunState {
+    active_runs: usize,
+    runtime: Option<tokio::runtime::Id>,
+}
+
+/// The id of the tokio runtime this thread is in, if any.
+fn current_runtime() -> Option<tokio::runtime::Id> {
+    tokio::runtime::Handle::try_current().ok().map(|h| h.id())
 }
 
 impl PgPools {
@@ -52,7 +92,8 @@ impl PgPools {
     pub fn new(max_pools: usize, idle_ttl: Option<Duration>) -> Self {
         PgPools {
             tool: PostgresTool::with_pool_cache(max_pools, idle_ttl),
-            active_runs: Mutex::new(0),
+            idle_ttl,
+            state: Mutex::new(RunState::default()),
         }
     }
 
@@ -61,31 +102,45 @@ impl PgPools {
         self.tool.clone()
     }
 
-    /// Number of cached pools.
+    /// The idle TTL this cache was built with (`None`: no idle expiry).
+    pub fn idle_ttl(&self) -> Option<Duration> {
+        self.idle_ttl
+    }
+
+    /// Number of cached pools (noetl-tools drops expired ones first).
     pub fn pool_count(&self) -> usize {
         self.tool.pool_count()
     }
 
-    /// Close and forget every pool.
+    /// Drop every pool (idle connections close; checked-out ones close when
+    /// returned).
     pub fn clear(&self) {
         self.tool.clear_pools();
     }
 
     /// Start a run (see the module docs): the pools are cleared when the
-    /// last guard of this cache drops.
+    /// last guard of this cache drops, and when this guard is begun on
+    /// another tokio runtime than the active period's.
     pub fn begin_run(&self) -> RunGuard<'_> {
-        *self.runs() += 1;
+        let current = current_runtime();
+        let mut st = self.state();
+        if st.active_runs > 0 && st.runtime != current {
+            // Pools opened on another runtime must not be used from this one.
+            self.clear();
+        }
+        st.runtime = current;
+        st.active_runs += 1;
         RunGuard { pools: self }
     }
 
     /// Runs currently holding a guard.
     pub fn active_runs(&self) -> usize {
-        *self.runs()
+        self.state().active_runs
     }
 
-    fn runs(&self) -> std::sync::MutexGuard<'_, usize> {
-        // Nothing panics while holding the lock; a poisoned count is still valid.
-        self.active_runs.lock().unwrap_or_else(|e| e.into_inner())
+    fn state(&self) -> MutexGuard<'_, RunState> {
+        // Nothing panics while holding the lock; a poisoned state is still valid.
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -103,11 +158,12 @@ impl std::fmt::Debug for RunGuard<'_> {
 
 impl Drop for RunGuard<'_> {
     fn drop(&mut self) {
-        let mut runs = self.pools.runs();
-        *runs = runs.saturating_sub(1);
+        let mut st = self.pools.state();
+        st.active_runs = st.active_runs.saturating_sub(1);
         // Cleared under the lock, so a run starting now cannot pick up a pool
-        // that is being closed.
-        if *runs == 0 {
+        // that is being dropped.
+        if st.active_runs == 0 {
+            st.runtime = None;
             self.pools.clear();
         }
     }
@@ -172,6 +228,48 @@ pub fn pool_count() -> usize {
     shared().pool_count()
 }
 
+/// Longest interval between two background sweeps.
+const MAX_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Stops the background sweep when dropped; see [`spawn_idle_sweeper`].
+#[must_use = "the sweep stops when the guard drops"]
+#[derive(Debug)]
+pub struct SweeperGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for SweeperGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+/// For long-lived commands (`noetl serve`, `noetl subscribe`): a background
+/// task on the current tokio runtime that touches the process-wide cache
+/// every `min(idle TTL, 60 s)`, so pools idle past `NOETL_PG_POOL_IDLE_SECS`
+/// are dropped even when no postgres step runs (expiry is otherwise lazy).
+/// Does nothing when idle expiry is off or outside a runtime.  The task stops
+/// when the returned guard drops.
+pub fn spawn_idle_sweeper() -> SweeperGuard {
+    let Some(ttl) = shared().idle_ttl() else {
+        return SweeperGuard(None);
+    };
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return SweeperGuard(None);
+    };
+    let every = ttl.min(MAX_SWEEP_INTERVAL);
+    SweeperGuard(Some(rt.spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await; // the first tick completes at once
+        loop {
+            tick.tick().await;
+            // noetl-tools drops expired pools before counting.
+            let _ = pool_count();
+        }
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +321,23 @@ mod tests {
         drop(outer);
         assert_eq!(pools.active_runs(), 0);
         assert_eq!(pools.pool_count(), 0);
+    }
+
+    #[test]
+    fn a_guard_from_another_runtime_starts_a_new_period() {
+        let pools = PgPools::new(4, None);
+        let rt_a = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let rt_b = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let outer = rt_a.block_on(async { pools.begin_run() });
+        assert_eq!(pools.state().runtime, Some(rt_a.handle().id()));
+        let inner = rt_a.block_on(async { pools.begin_run() });
+        assert_eq!(pools.state().runtime, Some(rt_a.handle().id()));
+        let other = rt_b.block_on(async { pools.begin_run() });
+        assert_eq!(pools.state().runtime, Some(rt_b.handle().id()));
+        assert_eq!(pools.active_runs(), 3);
+        drop((outer, inner, other));
+        assert_eq!(pools.active_runs(), 0);
+        assert_eq!(pools.state().runtime, None);
     }
 
     #[test]

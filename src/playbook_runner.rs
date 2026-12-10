@@ -830,10 +830,10 @@ impl PlaybookRunner {
     ///
     /// Also holds a [`noetl_executor::postgres_pools`] run guard: the
     /// connection pools of `kind: postgres` steps are reused across the run's
-    /// steps and closed when the last concurrent run in the process ends.
+    /// steps and dropped when the last concurrent run in the process ends.
     pub fn run(&self) -> Result<RunOutcome> {
         let _scrub = noetl_executor::secret_scrubber::begin_run();
-        // Postgres pools are shared by the steps of this run and closed when
+        // Postgres pools are shared by the steps of this run and dropped when
         // the last run in the process ends (also on an error or a panic);
         // `noetl serve` holds its own guard, so there they outlive the run.
         let _pg_pools = noetl_executor::postgres_pools::begin_run();

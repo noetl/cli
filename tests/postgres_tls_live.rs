@@ -8,6 +8,9 @@
 //! NOETL_PG_TLS_TEST_HOST / _PORT / _USER / _PASSWORD / _DB / _CA
 //! NOETL_PG_TLS_TEST_WRONG_HOST   another name for the same server that the
 //!                                certificate does NOT cover (e.g. 127.0.0.1)
+//! NOETL_PG_TLS_TEST_OTHER_CA     optional: a CA that did NOT issue the server
+//!                                certificate (the test using it is skipped
+//!                                without it)
 //! ```
 //!
 //! `tests/fixtures/pg-tls/run-live.sh` sets all of this up with docker (or
@@ -30,6 +33,7 @@ struct Env {
     db: String,
     ca: String,
     wrong_host: String,
+    other_ca: Option<String>,
 }
 
 fn env() -> Option<Env> {
@@ -46,6 +50,7 @@ fn env() -> Option<Env> {
         db: get("DB")?,
         ca: get("CA")?,
         wrong_host: get("WRONG_HOST")?,
+        other_ca: get("OTHER_CA"),
     })
 }
 
@@ -111,9 +116,40 @@ impl Drop for Credential {
     }
 }
 
-/// Run a one-step playbook asking the server whether this session uses TLS.
-fn run_ssl_probe(cred: &Credential, alias: &str) -> anyhow::Result<noetl::playbook_runner::RunOutcome> {
-    let path = cred.dir.join("probe.yaml");
+/// Sets process environment variables and restores their previous values
+/// (or removes them) on drop, even when an assertion fails.
+struct EnvVars {
+    saved: Vec<(String, Option<std::ffi::OsString>)>,
+}
+
+impl EnvVars {
+    fn set(vars: &[(&str, &str)]) -> Self {
+        let mut saved = Vec::new();
+        for (k, v) in vars {
+            saved.push((k.to_string(), std::env::var_os(k)));
+            std::env::set_var(k, v);
+        }
+        EnvVars { saved }
+    }
+}
+
+impl Drop for EnvVars {
+    fn drop(&mut self) {
+        for (k, old) in self.saved.drain(..).rev() {
+            match old {
+                Some(v) => std::env::set_var(&k, v),
+                None => std::env::remove_var(&k),
+            }
+        }
+    }
+}
+
+/// Run a one-step playbook asking the server whether this session uses TLS,
+/// with the connection from credential `auth` (or, `None`, from the `PG*`
+/// environment).  The caller holds the scrubber test lock.
+fn run_probe(dir: &std::path::Path, auth: Option<&str>) -> anyhow::Result<noetl::playbook_runner::RunOutcome> {
+    let path = dir.join("probe.yaml");
+    let auth = auth.map(|a| format!("      auth: {a}\n")).unwrap_or_default();
     std::fs::write(
         &path,
         format!(
@@ -124,17 +160,33 @@ workflow:
   - step: start
     tool:
       kind: postgres
-      auth: {alias}
-      query: "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
+{auth}      query: "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
 "#
         ),
     )
     .unwrap();
-    let _scrub = noetl_executor::secret_scrubber::test_lock();
     PlaybookRunner::new(path)
         .with_variables(HashMap::new())
         .with_quiet(true)
         .run()
+}
+
+/// [`run_probe`] with credential `alias`.
+fn run_ssl_probe(cred: &Credential, alias: &str) -> anyhow::Result<noetl::playbook_runner::RunOutcome> {
+    let _scrub = noetl_executor::secret_scrubber::test_lock();
+    run_probe(&cred.dir, Some(alias))
+}
+
+/// No secret material in `err`.
+fn assert_no_leak(e: &Env, err: &str, dsn: &str) {
+    assert!(!err.contains(dsn), "the DSN leaked into the error: {err}");
+    if !e.password.is_empty() {
+        assert!(!err.contains(&e.password), "the password leaked into the error: {err}");
+        assert!(
+            !err.contains(&enc(&e.password)),
+            "the password leaked into the error: {err}"
+        );
+    }
 }
 
 fn assert_ssl(outcome: &noetl::playbook_runner::RunOutcome) {
@@ -217,10 +269,66 @@ async fn no_sslmode_stays_plaintext_and_a_hostssl_server_refuses_it() {
     );
     let cred = Credential::new(alias, &dsn);
     let err = format!("{:#}", run_ssl_probe(&cred, alias).unwrap_err());
-    assert!(!err.contains(&dsn), "the DSN leaked into the error: {err}");
-    if !e.password.is_empty() {
-        assert!(!err.contains(&e.password), "the password leaked into the error: {err}");
-    }
+    // The server's refusal of a plaintext session, not some other failure.
+    assert!(err.contains("no pg_hba.conf entry"), "{err}");
+    assert!(err.contains("no encryption"), "{err}");
+    assert_no_leak(&e, &err, &dsn);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a TLS postgres: see tests/fixtures/pg-tls/run-live.sh"]
+async fn verify_ca_with_the_ca_connects_under_any_name() {
+    let e = env_or_skip!();
+    // verify-ca checks the chain only, so the name the certificate does not
+    // cover is fine.
+    let alias = "pg_tls_vca";
+    let cred = Credential::new(alias, &e.url(&e.wrong_host, &format!("sslmode=verify-ca&{}", e.ca_param())));
+    assert_ssl(&run_ssl_probe(&cred, alias).expect("verify-ca with the right CA"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a TLS postgres: see tests/fixtures/pg-tls/run-live.sh"]
+async fn verify_full_with_another_ca_fails_readably() {
+    let e = env_or_skip!();
+    let Some(other_ca) = e.other_ca.clone() else {
+        eprintln!("skipping: NOETL_PG_TLS_TEST_OTHER_CA is not set");
+        return;
+    };
+    let alias = "pg_tls_other_ca";
+    let dsn = e.url(
+        &e.host,
+        &format!("sslmode=verify-full&sslrootcert={}", enc(&other_ca)),
+    );
+    let cred = Credential::new(alias, &dsn);
+    let err = format!("{:#}", run_ssl_probe(&cred, alias).unwrap_err());
+    assert!(err.to_lowercase().contains("certificate"), "{err}");
+    assert_no_leak(&e, &err, &dsn);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a TLS postgres: see tests/fixtures/pg-tls/run-live.sh"]
+async fn pgsslmode_and_pgsslrootcert_from_the_environment_connect() {
+    let e = env_or_skip!();
+    // No credential and no connection_string: the step reads the PG*
+    // environment.  The lock is taken first so no other run in this binary
+    // sees the variables, and they are restored before it is released.
+    let dir = std::env::temp_dir().join(format!("noetl-pg-tls-live-pgenv-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let outcome = {
+        let _scrub = noetl_executor::secret_scrubber::test_lock();
+        let _env = EnvVars::set(&[
+            ("PGHOST", e.host.as_str()),
+            ("PGPORT", e.port.as_str()),
+            ("PGUSER", e.user.as_str()),
+            ("PGPASSWORD", e.password.as_str()),
+            ("PGDATABASE", e.db.as_str()),
+            ("PGSSLMODE", "verify-full"),
+            ("PGSSLROOTCERT", e.ca.as_str()),
+        ]);
+        run_probe(&dir, None)
+    };
+    std::fs::remove_dir_all(&dir).ok();
+    assert_ssl(&outcome.expect("verify-full from PGSSLMODE / PGSSLROOTCERT"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

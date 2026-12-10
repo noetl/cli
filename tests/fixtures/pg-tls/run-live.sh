@@ -88,6 +88,7 @@ export NOETL_PG_TLS_TEST_USER=noetl
 export NOETL_PG_TLS_TEST_PASSWORD="$password"
 export NOETL_PG_TLS_TEST_DB=noetl
 export NOETL_PG_TLS_TEST_CA="$work/ca.pem"
+export NOETL_PG_TLS_TEST_OTHER_CA="$work/other-ca.pem"
 
 cd "$repo"
 cargo test -p noetl --test postgres_tls_live -- --include-ignored --nocapture "$@"

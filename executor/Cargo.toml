@@ -9,7 +9,10 @@ name = "noetl-executor"
 # `postgres_pools`: one process-wide `PostgresTool::with_pool_cache` (bounded
 # by `NOETL_PG_POOL_MAX`, default 16, and `NOETL_PG_POOL_IDLE_SECS`, default
 # 300) shared by every postgres dispatch; `begin_run()` returns a guard and
-# the pools are closed when the last guard in the process drops.
+# the pools are dropped (idle connections close; checked-out ones close when
+# returned) when the last guard in the process drops, or when a guard begins
+# on another tokio runtime.  `spawn_idle_sweeper()` sweeps idle pools in the
+# background for long-lived commands.
 # 0.21.0 — run-level secret VALUE scrubber (additive: a new public module, a
 # 0.x MINOR).  New `secret_scrubber`: a process-wide registry of the secret
 # values resolved or minted during the active runs.  `begin_run()` returns an

@@ -43,7 +43,7 @@ async fn run_mode_clears_pools_and_a_long_lived_holder_keeps_them() {
     let dir = std::env::temp_dir().join(format!("noetl-pg-pool-reuse-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
-    // `noetl run`: the run's pools are closed when it ends (here: with an error).
+    // `noetl run`: the run's pools are dropped when it ends (here: with an error).
     assert_eq!(postgres_pools::pool_count(), 0);
     run(&dir, "pw-one-7f3a");
     assert_eq!(postgres_pools::pool_count(), 0, "run end must clear the pools");
