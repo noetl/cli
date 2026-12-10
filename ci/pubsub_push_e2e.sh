@@ -57,6 +57,10 @@ print(json.dumps({"keys": [{"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "
 PY
 (cd "$W/jwks" && exec python3 -m http.server "$JWKS_PORT" --bind 127.0.0.1 >/dev/null 2>&1) &
 JWKS_PID=$!
+for _ in $(seq 1 50); do
+  curl -fsS "http://127.0.0.1:$JWKS_PORT/certs" >/dev/null 2>&1 && break
+  sleep 0.1
+done
 # Fixtures only: they splice message values into a shell command, which
 # defanging does not make safe (a `'` breaks out). Real playbooks bind values
 # as parameters (see examples/pubsub/order_events_pubsub.yaml).

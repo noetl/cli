@@ -130,9 +130,15 @@ fn a_google_token_is_checked_claim_by_claim() {
     c.as_object_mut().unwrap().remove("aud");
     assert_eq!(check(&c), Err("bad_aud"));
     // Arrays are refused even when they hold the right value.
-    assert!(check(&with("aud", json!([aud, "https://other.example"]))).is_err());
-    assert!(check(&with("aud", json!([aud]))).is_err());
-    assert!(check(&with("iss", json!(["https://accounts.google.com"]))).is_err());
+    assert_eq!(
+        check(&with("aud", json!([aud, "https://other.example"]))),
+        Err("malformed")
+    );
+    assert_eq!(check(&with("aud", json!([aud]))), Err("malformed"));
+    assert_eq!(
+        check(&with("iss", json!(["https://accounts.google.com"]))),
+        Err("malformed")
+    );
     // Only `true` and "true" count as verified.
     for v in [json!("True"), json!(1), json!("yes"), Value::Null] {
         assert_eq!(

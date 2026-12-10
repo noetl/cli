@@ -243,12 +243,13 @@ fn unix_now() -> u64 {
 #[derive(Deserialize)]
 struct Claims {
     iat: u64,
-    /// Strings only: `jsonwebtoken` accepts an array holding the audience
-    /// (or issuer); Google signs single values, so an array is refused.
-    #[allow(dead_code)]
-    iss: String,
-    #[allow(dead_code)]
-    aud: String,
+    /// Strings only (checked after `jsonwebtoken`, which reports a missing
+    /// claim and accepts an array holding the audience or issuer); Google
+    /// signs single values, so an array is refused.
+    #[serde(default)]
+    iss: serde_json::Value,
+    #[serde(default)]
+    aud: serde_json::Value,
     #[serde(default)]
     email: Option<String>,
     #[serde(default)]
@@ -288,6 +289,9 @@ pub fn verify(
         _ => "malformed",
     })?;
     let c = data.claims;
+    if !c.iss.is_string() || !c.aud.is_string() {
+        return Err("malformed");
+    }
     if c.iat > now.saturating_add(LEEWAY_SECS) {
         return Err("future_iat");
     }
