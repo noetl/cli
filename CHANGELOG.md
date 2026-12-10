@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.6.1](https://github.com/noetl/cli/compare/v9.6.0...v9.6.1) (2026-12-10)
+
+### Bug Fixes
+
+* **subscribe:** defang template markers in message-derived workload ([#150](https://github.com/noetl/cli/issues/150)) ([9931afa](https://github.com/noetl/cli/commit/9931afa4baed2932ccdd9bd74946df2a6ae52a08))
+
 ## [9.6.0](https://github.com/noetl/cli/compare/v9.5.0...v9.6.0) (2026-12-10)
 
 ### Features
