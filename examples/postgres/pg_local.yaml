@@ -6,7 +6,8 @@
 #   export NOETL_CREDENTIAL_APP_DB='postgresql://postgres:postgres@localhost:5432/postgres'
 #   # or store it (a DSN, or a JSON object with the worker's field names,
 #   # `db_host`/`host`, `db_port`/`port`, `db_user`/`user`,
-#   # `db_password`/`password`, `db_name`/`database`/`dbname`, `sslmode`):
+#   # `db_password`/`password`, `db_name`/`database`/`dbname`, and TLS:
+#   # `sslmode`, `sslrootcert`, `sslcert`, `sslkey`):
 #   #   echo '{"db_host":"localhost","db_port":"5432","db_user":"postgres","db_password":"...","db_name":"postgres"}' \
 #   #     | noetl credential set app_db
 #   noetl dsl validate --strict examples/postgres/pg_local.yaml
@@ -20,10 +21,18 @@
 #      (flat, or {"type": "postgres", "data": {...}} as the server stores it).
 #      host/port/user/password/database set on the step override its fields.
 #   3. neither: the libpq environment PGHOST, PGPORT, PGUSER, PGPASSWORD,
-#      PGDATABASE, PGSSLMODE, with fields set on the step overriding it.
-#      PG* is never read in cases 1 and 2.
-# sslmode require / verify-* is refused: the local runtime has no TLS for
-# postgres yet.  In a DSN use sslmode=disable or prefer.
+#      PGDATABASE, PGSSLMODE, PGSSLROOTCERT, PGSSLCERT, PGSSLKEY, with fields
+#      set on the step overriding it.  PG* is never read in cases 1 and 2.
+#
+# TLS (libpq sslmode; no sslmode anywhere = plaintext, as before):
+#   # verify the server certificate against your CA and its hostname
+#   export NOETL_CREDENTIAL_APP_DB='postgresql://app:...@db.example.internal:5432/app?sslmode=verify-full&sslrootcert=/etc/noetl/pg-ca.pem'
+#   # encrypt, but do not verify the server
+#   export NOETL_CREDENTIAL_APP_DB='host=db.example.internal user=app password=... dbname=app sslmode=require'
+#   # or as JSON fields: {"db_host": ..., "sslmode": "verify-full", "sslrootcert": "/etc/noetl/pg-ca.pem"}
+# disable | allow | prefer | require | verify-ca | verify-full are accepted;
+# sslcert + sslkey add a client certificate.  A Cloud SQL instance can also
+# still be reached through the Cloud SQL Auth Proxy (plaintext to localhost).
 #
 # Params are bound positionally ($1, $2, ...), never spliced into the SQL.
 # A string param is rendered once and bound as text, byte for byte (never

@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.6.0](https://github.com/noetl/cli/compare/v9.5.0...v9.6.0) (2026-12-10)
+
+### Features
+
+* postgres TLS (sslmode) and connection pool reuse in the local runtime ([#149](https://github.com/noetl/cli/issues/149)) ([da8b8b5](https://github.com/noetl/cli/commit/da8b8b55f679c19dfe8559d3ed66356ae1ea12b5))
+
 ## [9.5.0](https://github.com/noetl/cli/compare/v9.4.0...v9.5.0) (2026-12-10)
 
 ### Features

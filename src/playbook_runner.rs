@@ -827,8 +827,16 @@ impl PlaybookRunner {
     /// registered value replaced by `[REDACTED]`.  The `--json` envelope is
     /// printed from the scrubbed outcome.  Data handed from step to step inside
     /// the run is not scrubbed.
+    ///
+    /// Also holds a [`noetl_executor::postgres_pools`] run guard: the
+    /// connection pools of `kind: postgres` steps are reused across the run's
+    /// steps and dropped when the last concurrent run in the process ends.
     pub fn run(&self) -> Result<RunOutcome> {
         let _scrub = noetl_executor::secret_scrubber::begin_run();
+        // Postgres pools are shared by the steps of this run and dropped when
+        // the last run in the process ends (also on an error or a panic);
+        // `noetl serve` holds its own guard, so there they outlive the run.
+        let _pg_pools = noetl_executor::postgres_pools::begin_run();
         register_credential_env();
         let outcome = match self.run_unscrubbed() {
             Ok(outcome) => scrub_outcome(outcome),
@@ -2857,8 +2865,9 @@ impl PlaybookRunner {
     /// template-rendered: they are model output, which can carry text from
     /// untrusted sources (an email body, a web page), and rendering it would
     /// let that text evaluate expressions against this runner's variables.
-    /// They are also passed through [`defang_template_markers`], because the
-    /// sub-playbook's own renderer would otherwise re-expand them.
+    /// They are also passed through [`defang_template_markers`], a second
+    /// layer in case any renderer reads the text again (the executor's own is
+    /// single-pass).
     ///
     /// Failures become `is_error` tool results for the model to react to,
     /// rather than failing the step — the step fails only through the model
@@ -3318,16 +3327,53 @@ fn json_to_text(value: &serde_json::Value) -> String {
     }
 }
 
-/// Break `{{` in a value that came from model output so the sub-playbook's
-/// renderer cannot treat it as a template reference.
+/// Break the template openers `{{`, `{%` and `{#` in a value that came from
+/// outside the playbook (model output, an HTTP caller, a queue message), so
+/// that a renderer reading the value as text does not see a reference,
+/// statement or comment.
 ///
-/// Needed because `noetl_executor::template::render_template` substitutes
-/// variables with successive `str::replace` passes: a value inserted by one
-/// pass is re-scanned by the later ones, so `{{ workload.secret }}` inside an
-/// email the model quotes back would be expanded.  `{{` becomes `{ {`, which
-/// no pass matches.  Remove once the renderer substitutes in a single pass.
+/// `noetl_executor::template::render_template` now substitutes in a single
+/// pass, so a substituted value is not re-scanned (executor 0.13.1), and tool
+/// configs are escaped before noetl-tools' own pass (0.13.2, the same three
+/// openers).  The defang stays as a second layer for any renderer that may
+/// read the value again (a tool's own template engine, a future code path),
+/// and every ingress (`noetl serve`, agent tool calls, `noetl subscribe`)
+/// treats untrusted text the same way.  A space goes after each `{` that is
+/// followed by `{`, `%` or `#` (`{{` becomes `{ {`), so `{{{{` leaves no `{{`
+/// behind.  It holds within one value: two defanged values concatenated by a
+/// template (`...{` then `{...`) can meet again, which is why substitution
+/// must stay single-pass.
 pub(crate) fn defang_template_markers(value: &str) -> String {
-    value.replace("{{", "{ {")
+    // A plain `replace("{{", "{ {")` is not enough: `{{{{` becomes `{ {{ {`,
+    // which still holds a `{{`.
+    let mut out = String::with_capacity(value.len() + 8);
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c == '{' && matches!(chars.peek(), Some('{' | '%' | '#')) {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+/// [`defang_template_markers`] applied to every string in a JSON value,
+/// recursively: string values at any depth and object keys.  Numbers, booleans
+/// and nulls are returned unchanged, and so is the shape of the value.
+///
+/// Two keys that differ only in `{{` / `{ {` collapse to one (the later one
+/// wins); such a key is not a template reference either way.
+pub(crate) fn defang_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(s) => serde_json::Value::String(defang_template_markers(s)),
+        serde_json::Value::Array(items) => serde_json::Value::Array(items.iter().map(defang_value).collect()),
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(k, v)| (defang_template_markers(k), defang_value(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 /// The result a `kind: playbook` step with `return_result: true` hands its
@@ -4339,6 +4385,54 @@ impl ExecutionContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn defang_template_markers_table() {
+        for (input, want) in [
+            ("", ""),
+            ("{", "{"),
+            ("{{", "{ {"),
+            ("{{{", "{ { {"),
+            ("{{{{", "{ { { {"),
+            ("{ {", "{ {"),
+            ("{%", "{ %"),
+            ("{#", "{ #"),
+            ("{{%", "{ { %"),
+            ("}}", "}}"),
+            ("%{ #", "%{ #"),
+            ("é{{ü{%ß", "é{ {ü{ %ß"),
+            ("x {{ workload.secret }} y", "x { { workload.secret }} y"),
+        ] {
+            assert_eq!(defang_template_markers(input), want, "input {input:?}");
+            assert_eq!(defang_template_markers(want), want, "not idempotent on {want:?}");
+        }
+    }
+
+    #[test]
+    fn defang_value_breaks_template_openers_at_every_depth_and_in_keys() {
+        let v = serde_json::json!({
+            "a": "x {{ workload.secret }} y",
+            "{{ k }}": [ "{{{{", { "n": "{{" }, 1, true, null, 1.5 ],
+            "tags": "{% raw %} and {# note #}",
+            "plain": "no markers { here } and } }",
+        });
+        let d = defang_value(&v);
+        assert_eq!(d["a"], "x { { workload.secret }} y");
+        assert_eq!(d["{ { k }}"][0], "{ { { {");
+        assert_eq!(d["{ { k }}"][1]["n"], "{ {");
+        assert_eq!(d["{ { k }}"][2], 1);
+        assert_eq!(d["{ { k }}"][3], true);
+        assert!(d["{ { k }}"][4].is_null());
+        assert_eq!(d["{ { k }}"][5], 1.5);
+        assert_eq!(d["tags"], "{ % raw %} and { # note #}");
+        assert_eq!(d["plain"], v["plain"]);
+        let text = d.to_string();
+        assert!(
+            !text.contains("{{") && !text.contains("{%") && !text.contains("{#"),
+            "{d}"
+        );
+        assert_eq!(defang_value(&d), d);
+    }
 
     fn loop_joins_of(steps: &str) -> Vec<String> {
         let yaml = format!(
