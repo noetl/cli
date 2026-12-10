@@ -7,6 +7,16 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// Kills the server when the test ends, also when an assert fails first.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn examples() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/webhook")
 }
@@ -49,18 +59,20 @@ async fn the_order_status_example_answers() {
         .local_addr()
         .unwrap()
         .port();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_noetl"))
-        .args(["serve", "--webhooks", "--no-mcp", "--no-agents", "--playbooks"])
-        .arg(examples())
-        .args(["--listen", &format!("127.0.0.1:{port}")])
-        .env("NOETL_CREDENTIAL_ORDER_STATUS_HOOK", secret)
-        .env_remove("NOETL_CREDENTIAL_RECORD_LOOKUP_HOOK")
-        .env("NOETL_CREDENTIALS_DIR", "/nonexistent-noetl-creds")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn noetl serve");
+    let _child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_noetl"))
+            .args(["serve", "--webhooks", "--no-mcp", "--no-agents", "--playbooks"])
+            .arg(examples())
+            .args(["--listen", &format!("127.0.0.1:{port}")])
+            .env("NOETL_CREDENTIAL_ORDER_STATUS_HOOK", secret)
+            .env_remove("NOETL_CREDENTIAL_RECORD_LOOKUP_HOOK")
+            .env("NOETL_CREDENTIALS_DIR", "/nonexistent-noetl-creds")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn noetl serve"),
+    );
     let base = format!("http://127.0.0.1:{port}");
     let started = Instant::now();
     while reqwest::get(format!("{base}/readyz")).await.is_err() {
@@ -91,6 +103,4 @@ async fn the_order_status_example_answers() {
         .await
         .unwrap();
     assert_eq!(r.status(), 503);
-    let _ = child.kill();
-    let _ = child.wait();
 }
