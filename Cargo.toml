@@ -166,6 +166,10 @@ hmac = "0.12"
 sha2 = "0.10"
 # Wipes the resolved route-secret string after use (src/serve/webhook.rs).
 zeroize = "1"
+# `noetl serve` webhook auth kind google_oidc (src/serve/google_oidc.rs):
+# RS256 ID tokens checked against Google's JWKS. Already in the tree through
+# noetl-tools (gcp_auth), same version and backend.
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 # `noetl instance` identity (src/instance/identity.rs, noetl/ai-meta#544 item 9):
 # ML-DSA-87 (FIPS 204), RustCrypto's pure-Rust implementation. The same pin as
 # noetl/server, which verifies what this side signs; the two share a test vector.
@@ -188,3 +192,6 @@ wiremock = "0.6"
 # against the executor `Tool` model's schema (test builds only).
 noetl-executor = { path = "executor", version = "0.22.1", features = ["json-schema", "test-util"] }
 schemars = "1"
+# Test-only RSA keys that sign google_oidc tokens (src/serve/pubsub_tests.rs);
+# already in the tree through jsonwebtoken.
+rsa = "0.9"

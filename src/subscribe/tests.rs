@@ -904,6 +904,8 @@ async fn a_server_that_cannot_start_stops_the_subscription_and_fails_the_command
         webhooks: true,
         allow_unauthenticated_webhooks: false,
         trust_proxy: 0,
+        public_url: None,
+        google_jwks_url: None,
     };
     let args = super::SubscribeArgs {
         reference: spec.display().to_string(),

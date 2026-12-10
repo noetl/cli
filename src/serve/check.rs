@@ -45,6 +45,16 @@ pub async fn report(cfg: &ServeConfig, offline: bool, out: &mut dyn std::io::Wri
             cfg.listen
         ));
     }
+    if let Some(e) = cfg.public_url.as_deref().and_then(|u| super::google_oidc::check_public_url(u).err()) {
+        problems.push(e);
+    }
+    if let Some(e) = cfg
+        .google_jwks_url
+        .as_deref()
+        .and_then(|u| super::google_oidc::check_jwks_url(u).err())
+    {
+        problems.push(e);
+    }
     if !cfg.playbooks.is_dir() {
         problems.push(format!("playbook directory {} does not exist", cfg.playbooks.display()));
         return finish(out, &problems);
@@ -92,11 +102,8 @@ pub async fn report(cfg: &ServeConfig, offline: bool, out: &mut dyn std::io::Wri
         let exposure = webhook::Exposure::of(cfg);
         for p in &cat.playbooks {
             let Some(w) = &p.webhook else { continue };
-            if !exposure.allows(w) {
-                problems.push(format!(
-                    "/hooks/{} ({}): auth kind none is only served with --allow-unauthenticated-webhooks on a loopback listener",
-                    w.route, p.path
-                ));
+            if let Some(reason) = exposure.refusal(w) {
+                problems.push(format!("/hooks/{} ({}): {reason}", w.route, p.path));
                 continue;
             }
             let aliases = w.auth.credentials();
@@ -126,6 +133,17 @@ pub async fn report(cfg: &ServeConfig, offline: bool, out: &mut dyn std::io::Wri
                     String::new()
                 }
             )?;
+            if w.is_pubsub() {
+                writeln!(out, "            format: pubsub_push")?;
+            }
+            if let webhook::WebhookAuth::GoogleOidc(g) = &w.auth {
+                writeln!(
+                    out,
+                    "            audience: {}, service accounts: {}",
+                    super::google_oidc::audience(g, cfg.public_url.as_deref(), &w.route).unwrap_or_default(),
+                    g.service_accounts.join(", ")
+                )?;
+            }
             if offline {
                 continue;
             }

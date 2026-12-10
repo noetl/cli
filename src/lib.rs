@@ -414,6 +414,17 @@ enum Commands {
         #[arg(long, value_name = "N", default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=serve::limits::MAX_TRUSTED_PROXIES))]
         trust_proxy: u64,
 
+        /// The URL this server is reached at from outside (Cloud Run: the
+        /// service URL). A webhook route with auth kind google_oidc and no
+        /// `audience` requires tokens for <URL>/hooks/<route>
+        #[arg(long, value_name = "URL")]
+        public_url: Option<String>,
+
+        /// Fetch Google's OIDC signing keys (JWKS) from this URL instead of
+        /// Google's (testing: https, or http to a loopback host)
+        #[arg(long, value_name = "URL", hide = true)]
+        google_jwks_url: Option<String>,
+
         /// Do not serve: check what would be served with these flags (flag
         /// rules, exposed playbooks, the local-runtime preflight of each,
         /// routes and auth, route credentials), print a report and exit
@@ -3205,6 +3216,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     webhooks: serve_webhooks,
                     allow_unauthenticated_webhooks: false,
                     trust_proxy: serve_trust_proxy as usize,
+                    // google_oidc routes under subscribe --serve set `audience`.
+                    public_url: None,
+                    google_jwks_url: None,
                 }),
             };
             // Default the server URL (for --dispatch server) to the resolved
@@ -3240,6 +3254,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
             webhooks,
             allow_unauthenticated_webhooks,
             trust_proxy,
+            public_url,
+            google_jwks_url,
             check,
             offline,
             token_file,
@@ -3275,6 +3291,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 webhooks,
                 allow_unauthenticated_webhooks,
                 trust_proxy: trust_proxy as usize,
+                public_url,
+                google_jwks_url,
             };
             if check {
                 serve::check::run(&cfg, offline).await?;

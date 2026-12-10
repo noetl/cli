@@ -176,6 +176,12 @@ pub struct ServeConfig {
     /// Proxies in front of the listener (`--trust-proxy`): webhook
     /// per-caller limits key on the address they recorded.
     pub trust_proxy: usize,
+    /// The URL this server is reached at from outside (`--public-url`): a
+    /// `google_oidc` route without `audience` requires `<url>/hooks/<route>`.
+    pub public_url: Option<String>,
+    /// Where Google's signing keys are fetched (`--google-jwks-url`, for
+    /// tests); `None`: Google's own JWKS.
+    pub google_jwks_url: Option<String>,
 }
 
 /// Where `noetl serve` listens: `--listen` if given, else `0.0.0.0:<port>`
@@ -224,12 +230,16 @@ impl std::fmt::Debug for ServeConfig {
             .field("webhooks", &self.webhooks)
             .field("allow_unauthenticated_webhooks", &self.allow_unauthenticated_webhooks)
             .field("trust_proxy", &self.trust_proxy)
+            .field("public_url", &self.public_url)
+            .field("google_jwks_url", &self.google_jwks_url)
             .finish()
     }
 }
 
 pub mod check;
+pub mod google_oidc;
 pub mod limits;
+pub mod pubsub;
 pub mod schema;
 pub mod store;
 pub mod webhook;
@@ -702,6 +712,8 @@ pub struct AppState {
     hook_secrets: Arc<webhook::SecretCache>,
     /// Webhook rate and concurrency limit state (`rate_limit`).
     limits: Arc<limits::Limits>,
+    /// Google's signing keys for `google_oidc` routes.
+    google_keys: Arc<google_oidc::GoogleKeys>,
 }
 
 /// A catalog scan and when it was taken.
@@ -774,6 +786,7 @@ impl AppState {
             hook_scanned: Arc::new(tokio::sync::watch::channel(0).0),
             hook_secrets: Arc::default(),
             limits: Arc::default(),
+            google_keys: Arc::new(google_oidc::GoogleKeys::new(cfg.google_jwks_url.as_deref())),
             cfg: Arc::new(cfg),
             tasks: Arc::new(tasks),
             slots,
@@ -1635,6 +1648,12 @@ pub async fn serve_ready(
             cfg.listen
         );
     }
+    if let Some(u) = &cfg.public_url {
+        google_oidc::check_public_url(u).map_err(|e| anyhow::anyhow!(e))?;
+    }
+    if let Some(u) = &cfg.google_jwks_url {
+        google_oidc::check_jwks_url(u).map_err(|e| anyhow::anyhow!(e))?;
+    }
     let durable = cfg.task_db.clone();
     let strict = cfg.strict;
     let rescan = cfg.rescan;
@@ -1670,12 +1689,25 @@ pub async fn serve_ready(
         );
     }
     if cfg.webhooks {
-        let refused = check_webhooks(&cat, &webhook::Exposure::of(&cfg), strict).await?;
+        let refused = check_webhooks(&cat, &webhook::Exposure::of(&cfg), cfg.public_url.as_deref(), strict).await?;
         // Warm the route-key cache, so a rotation's previous secret (looked
         // up without waiting) is ready for the first request.
         for w in cat.playbooks.iter().filter_map(|p| p.webhook.as_ref()) {
             for alias in w.auth.credentials() {
                 let _ = state.hook_secrets.key_cached(alias, &w.route);
+            }
+        }
+        let exposure = webhook::Exposure::of(&cfg);
+        let oidc = cat
+            .playbooks
+            .iter()
+            .filter_map(|p| p.webhook.as_ref())
+            .any(|w| matches!(w.auth, webhook::WebhookAuth::GoogleOidc(_)) && exposure.allows(w));
+        if oidc {
+            // Not fatal (also under --strict): a request refetches the keys.
+            match state.google_keys.warm().await {
+                Ok(n) => eprintln!("   google : {n} signing key(s) from {}", state.google_keys.url()),
+                Err(e) => eprintln!("   warning: {e}; google_oidc routes answer 503 until it can be fetched"),
             }
         }
         let n = cat.playbooks.iter().filter(|p| p.webhook.is_some()).count();
@@ -1725,23 +1757,39 @@ pub async fn serve_ready(
 /// the Secret Manager cache), and refuse unauthenticated routes on a
 /// non-loopback listener. Under `--strict` any problem is fatal. Returns how
 /// many routes are refused.
-async fn check_webhooks(cat: &Catalog, exposure: &webhook::Exposure, strict: bool) -> Result<usize> {
+async fn check_webhooks(
+    cat: &Catalog,
+    exposure: &webhook::Exposure,
+    public_url: Option<&str>,
+    strict: bool,
+) -> Result<usize> {
     let mut problems = Vec::new();
     let mut refused = 0;
     // One at a time: a Secret Manager outage can stall startup by its fetch
     // timeout per route (a known limit).
     for (p, w) in cat.playbooks.iter().filter_map(|p| p.webhook.as_ref().map(|w| (p, w))) {
-        if !exposure.allows(w) {
+        if let Some(reason) = exposure.refusal(w) {
             refused += 1;
-            let why = format!(
-                "/hooks/{} ({}): auth kind none is only served with --allow-unauthenticated-webhooks on a loopback listener; refused",
-                w.route, p.path
-            );
+            let why = format!("/hooks/{} ({}): {reason}; refused", w.route, p.path);
             eprintln!("   refused: {why}");
             problems.push(why);
             continue;
         }
-        eprintln!("            /hooks/{} → {} (auth: {})", w.route, p.path, w.auth_kind());
+        eprintln!(
+            "            /hooks/{} → {} (auth: {}{})",
+            w.route,
+            p.path,
+            w.auth_kind(),
+            if w.is_pubsub() { ", format: pubsub_push" } else { "" }
+        );
+        if let webhook::WebhookAuth::GoogleOidc(g) = &w.auth {
+            let audience = google_oidc::audience(g, public_url, &w.route);
+            eprintln!(
+                "              audience {}, service accounts: {}",
+                audience.as_deref().unwrap_or("?"),
+                g.service_accounts.join(", ")
+            );
+        }
         if w.records_tasks() && !exposure.loopback && !exposure.has_token {
             eprintln!(
                 "   note: /hooks/{} records tasks, but GET /hooks/tasks/<id> answers 403 off loopback without --token-file",

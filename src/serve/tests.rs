@@ -102,6 +102,8 @@ fn cfg(d: &Path) -> ServeConfig {
         webhooks: false,
         allow_unauthenticated_webhooks: false,
         trust_proxy: 0,
+        public_url: None,
+        google_jwks_url: None,
     }
 }
 
@@ -1718,12 +1720,13 @@ workflow:
         loopback,
         allow_unauthenticated,
         has_token: false,
+        has_public_url: false,
     };
     assert!(ex(true, true).allows(w));
     assert!(!ex(true, false).allows(w), "the flag is needed even on loopback");
     assert!(!ex(false, true).allows(w), "never off loopback");
-    assert_eq!(check_webhooks(&cat, &ex(false, true), false).await.unwrap(), 1);
-    let err = check_webhooks(&cat, &ex(true, false), true)
+    assert_eq!(check_webhooks(&cat, &ex(false, true), None, false).await.unwrap(), 1);
+    let err = check_webhooks(&cat, &ex(true, false), None, true)
         .await
         .unwrap_err()
         .to_string();
@@ -1753,12 +1756,13 @@ async fn strict_refuses_a_route_whose_credential_does_not_resolve() {
         loopback: true,
         allow_unauthenticated: false,
         has_token: false,
+        has_public_url: false,
     };
     assert!(
-        check_webhooks(&cat, &ex, false).await.is_ok(),
+        check_webhooks(&cat, &ex, None, false).await.is_ok(),
         "only a warning without --strict"
     );
-    let err = check_webhooks(&cat, &ex, true).await.unwrap_err().to_string();
+    let err = check_webhooks(&cat, &ex, None, true).await.unwrap_err().to_string();
     assert!(
         err.contains("/hooks/orders/status") && err.contains("hook_test_secret"),
         "{err}"
@@ -2301,9 +2305,10 @@ async fn an_hmac_secret_can_live_in_secret_manager_and_strict_checks_both() {
         loopback: true,
         allow_unauthenticated: false,
         has_token: false,
+        has_public_url: false,
     };
-    assert!(check_webhooks(&cat, &ex, false).await.is_ok());
-    let err = check_webhooks(&cat, &ex, true).await.unwrap_err().to_string();
+    assert!(check_webhooks(&cat, &ex, None, false).await.is_ok());
+    let err = check_webhooks(&cat, &ex, None, true).await.unwrap_err().to_string();
     assert!(
         err.contains("/hooks/signed") && err.contains("previous secret"),
         "{err}"
