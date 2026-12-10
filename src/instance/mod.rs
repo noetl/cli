@@ -27,8 +27,20 @@ use identity::InstanceKey;
 /// Tool kinds the local runtime executes, advertised by default. Guarded by a test that
 /// parses each one through the executor's `Tool` enum, so this list cannot claim a kind
 /// the runtime would reject.
-pub const LOCAL_TOOL_KINDS: [&str; 11] = [
-    "shell", "http", "playbook", "duckdb", "postgres", "auth", "sink", "rhai", "provider", "agent", "mcp",
+pub const LOCAL_TOOL_KINDS: [&str; 13] = [
+    "shell",
+    "http",
+    "playbook",
+    "duckdb",
+    "postgres",
+    "auth",
+    "sink",
+    "rhai",
+    "provider",
+    "agent",
+    "mcp",
+    "noop",
+    "subscription",
 ];
 
 #[derive(Subcommand, Debug)]
@@ -813,6 +825,12 @@ mod tests {
                 "`{kind}` is advertised but the local runtime does not know it"
             );
         }
+        // And it is exactly the runtime's capability list.
+        let mut caps = noetl_executor::playbook::RuntimeCapabilities::local().tools;
+        caps.sort();
+        let mut advertised: Vec<String> = LOCAL_TOOL_KINDS.iter().map(|s| s.to_string()).collect();
+        advertised.sort();
+        assert_eq!(advertised, caps);
         let unknown: noetl_executor::playbook::Tool = serde_yaml::from_str("kind: python").unwrap();
         assert!(
             matches!(unknown, noetl_executor::playbook::Tool::Unsupported),

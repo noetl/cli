@@ -2976,21 +2976,52 @@ fn source_credential_aliases(cfg: &serde_json::Value) -> Vec<String> {
 /// The noetl-tools config and context for a (template-rendered)
 /// `Tool::Subscription`: the `auth` alias resolved from the local credential
 /// store into the context (an alias with no value is an error naming the
-/// variable to set), inline `password` / `token` registered with the scrubber.
+/// variable to set); `password` / `token` naming a stored secret resolved
+/// too (the worker's lookup), else registered as written; a password in
+/// `url` / `endpoint` / `brokers` registered with the scrubber.
 pub fn subscription_tool_config(
     tool: &Tool,
     bridge: &BridgeContext<'_>,
 ) -> Result<(ToolConfig, ToolsExecutionContext)> {
-    let (auth, password, token) = match tool {
+    let (auth, password, token, url, endpoint, brokers) = match tool {
         Tool::Subscription {
-            auth, password, token, ..
-        } => (auth, password, token),
+            auth,
+            password,
+            token,
+            url,
+            endpoint,
+            brokers,
+            ..
+        } => (auth, password, token, url, endpoint, brokers),
         _ => anyhow::bail!("subscription_tool_config called with a non-subscription tool"),
     };
-    for inline in [password, token].into_iter().flatten() {
-        crate::secret_scrubber::register(inline.expose());
-    }
     let mut ctx = to_tools_context(bridge);
+    // As on the worker, `password` / `token` may name a secret: one found
+    // in the local credential store is used (and registered by `resolve`);
+    // otherwise the value is used as written, and registered here.
+    for inline in [password, token].into_iter().flatten() {
+        let v = inline.expose();
+        let named = crate::local_credentials::validate_alias(v.trim())
+            .ok()
+            .and_then(|()| crate::local_credentials::resolve(v.trim()).ok());
+        match named {
+            Some(secret) => ctx.set_secret(v, secret),
+            None => crate::secret_scrubber::register(v),
+        }
+    }
+    // A password in a connection URL (`nats://user:pass@host`) is echoed by
+    // connect errors: register it like a DSN's.
+    for conn in [url, endpoint].into_iter().flatten() {
+        crate::local_credentials::register_credential_value(conn);
+    }
+    match brokers.as_ref().map(yaml_to_json) {
+        Some(serde_json::Value::String(s)) => crate::local_credentials::register_credential_value(&s),
+        Some(serde_json::Value::Array(a)) => a
+            .iter()
+            .filter_map(|b| b.as_str())
+            .for_each(crate::local_credentials::register_credential_value),
+        _ => {}
+    }
     if let Some(alias) = auth.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
         ctx.set_secret(alias, crate::local_credentials::resolve(alias)?);
     }
@@ -4815,7 +4846,7 @@ mod tests {
         let _lock = crate::secret_scrubber::test_lock();
         let _run = crate::secret_scrubber::begin_run();
         let tool: Tool = serde_yaml::from_str(
-            "kind: subscription\nsource: nats\nurl: nats://h:4222\npassword: sub-pass-7c1e9a\nstream: S\nconsumer: C\nbatch: 5\nack: defer\n",
+            "kind: subscription\nsource: nats\nurl: nats://u:sub-url-pw-41d2@h:4222\npassword: sub-pass-7c1e9a\ntoken: sub-tok-90b3\nstream: S\nconsumer: C\nbatch: 5\nack: defer\nack_ids: [a1, a2]\n",
         )
         .unwrap();
         assert!(
@@ -4828,11 +4859,18 @@ mod tests {
         assert_eq!(
             cfg.config,
             serde_json::json!({
-                "source": "nats", "url": "nats://h:4222", "password": "sub-pass-7c1e9a",
-                "stream": "S", "consumer": "C", "batch": 5, "ack": "defer"
+                "source": "nats", "url": "nats://u:sub-url-pw-41d2@h:4222", "password": "sub-pass-7c1e9a",
+                "token": "sub-tok-90b3", "stream": "S", "consumer": "C", "batch": 5, "ack": "defer",
+                "ack_ids": ["a1", "a2"]
             })
         );
-        assert_eq!(crate::secret_scrubber::scrub_str("x sub-pass-7c1e9a"), "x [REDACTED]");
+        for secret in ["sub-pass-7c1e9a", "sub-tok-90b3", "sub-url-pw-41d2"] {
+            let text = format!("connect failed: {secret}");
+            assert!(
+                !crate::secret_scrubber::scrub_str(&text).contains(secret),
+                "{secret} is scrubbed"
+            );
+        }
     }
 
     #[test]

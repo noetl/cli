@@ -1066,12 +1066,12 @@ pub enum Tool {
         url: Option<String>,
         #[serde(default)]
         user: Option<String>,
-        /// Used literally (the worker first looks it up as a secret name).
-        /// `Debug` redacts it.
+        /// A credential alias in the local store (as on the worker, looked up
+        /// first), else used as written. `Debug` redacts it.
         #[serde(default)]
         #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
         password: Option<SecretString>,
-        /// Used literally, like `password`. `Debug` redacts it.
+        /// Like `password`.
         #[serde(default)]
         #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
         token: Option<SecretString>,
