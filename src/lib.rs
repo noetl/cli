@@ -189,6 +189,14 @@ struct RunArgs {
     #[arg(long)]
     strict: bool,
 
+    /// Local runtime: print where the run spent its time (reading, parse and
+    /// validation, rendering, conditions, tool I/O, the rest) on stderr when
+    /// it ends.  Same as NOETL_PROFILE=1 (which `kind: shell` steps inherit).
+    /// stdout (the `--json` envelope) is unchanged.  Ignored by the
+    /// distributed runtime.
+    #[arg(long)]
+    profile: bool,
+
     /// Emit only JSON response (distributed runtime)
     #[arg(short, long)]
     json: bool,
@@ -2117,6 +2125,7 @@ async fn run_playbook(
         facts_out,
         event_buffer,
         strict,
+        profile,
         json,
     } = args;
 
@@ -2225,6 +2234,16 @@ async fn run_playbook(
                 .with_strict(strict)
                 .with_emit_json(json);
 
+            if profile
+                || std::env::var("NOETL_PROFILE").is_ok_and(|v| {
+                    !matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "" | "0" | "false" | "off" | "no"
+                    )
+                })
+            {
+                noetl_executor::profile::enable();
+            }
             if event_buffer {
                 run_local_with_event_buffer(&runner, &playbook_path, json)?;
             } else {

@@ -53,6 +53,7 @@ static RHAI_CONDITION_ENGINE: LazyLock<Engine> = LazyLock::new(|| {
 /// Variable references are substituted from the supplied `variables` map
 /// before the comparison is run.
 pub fn evaluate_condition(condition: &str, variables: &HashMap<String, String>) -> Result<bool> {
+    let _profile = crate::profile::span(crate::profile::Phase::Conditions);
     evaluate_expression(condition, variables)
 }
 
@@ -85,6 +86,7 @@ pub fn evaluate_guard(
     variables: &HashMap<String, String>,
     step_results: &HashMap<String, String>,
 ) -> Result<bool> {
+    let _profile = crate::profile::span(crate::profile::Phase::Conditions);
     let trimmed = guard.trim();
     if !trimmed.contains("{{") {
         return evaluate_condition(trimmed, variables);
@@ -694,6 +696,7 @@ fn unwrap_parens(expr: &str) -> Option<&str> {
 /// Three helper functions are registered: `eq(a, b)`, `ne(a, b)`,
 /// `contains(haystack, needle)`.
 pub fn evaluate_rhai_condition(code: &str, variables: &HashMap<String, String>) -> Result<bool> {
+    let _profile = crate::profile::span(crate::profile::Phase::Conditions);
     let engine: &Engine = &RHAI_CONDITION_ENGINE;
     let mut scope = Scope::new();
 
@@ -858,6 +861,7 @@ pub fn evaluate_structured_condition(
     ctx: &ToolsExecutionContext,
     result: Option<&serde_json::Value>,
 ) -> Result<bool> {
+    let _profile = crate::profile::span(crate::profile::Phase::Conditions);
     let template_engine = TemplateEngine::new();
     let left = resolve_value(&condition.left, ctx, result, &template_engine)?;
     let right = condition
