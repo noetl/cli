@@ -17,6 +17,7 @@
 //! implementation of anything.
 
 mod buffer_cli;
+pub mod bundle;
 mod config;
 mod credential_cli;
 pub mod dsl;
@@ -852,6 +853,69 @@ enum Commands {
     Dsl {
         #[command(subcommand)]
         command: DslCommand,
+    },
+    /// Compile playbooks into a `.noetl` bundle
+    ///
+    /// Runs the same local preflight as `noetl run` on every playbook, follows
+    /// `kind: playbook` children and agent tool `playbook:` bindings, and writes
+    /// one deterministic tar: `manifest.json` (name, version, entry, digests,
+    /// tool kinds and http hosts used, every file's sha256) plus the YAML under
+    /// `src/`. The same inputs give byte-identical bundles. Children must be
+    /// literal paths under the compile root (the file's directory, or the
+    /// directory given).
+    ///
+    /// The YAML is carried verbatim: keep credentials out of playbooks (use
+    /// `auth:` aliases and the credential store), since a bundle is meant to be
+    /// passed around. A directory carries every playbook under it.
+    ///
+    /// EXAMPLES:
+    ///     noetl compile flow.yaml
+    ///     noetl compile playbooks/ --entry main.yaml -o dist/app.noetl
+    #[command(verbatim_doc_comment)]
+    Compile {
+        /// A playbook file, or a directory of playbooks
+        input: std::path::PathBuf,
+        /// Output file (default: <name>-<version>.noetl in the current directory)
+        #[arg(long, short)]
+        output: Option<std::path::PathBuf>,
+        /// With a directory: the entry playbook (a path under it or a metadata.name)
+        #[arg(long)]
+        entry: Option<String>,
+        /// Bundle name (default: the entry's metadata.name)
+        #[arg(long)]
+        name: Option<String>,
+        /// Bundle version, semver (default: the entry's metadata.version, else 0.1.0)
+        #[arg(long = "bundle-version", value_name = "VERSION")]
+        bundle_version: Option<String>,
+        /// Treat dialect warnings as errors (as `noetl run --strict`)
+        #[arg(long)]
+        strict: bool,
+        /// Print nothing on success
+        #[arg(long, short)]
+        quiet: bool,
+    },
+    /// Inspect or verify a `.noetl` bundle
+    Bundle {
+        #[command(subcommand)]
+        command: BundleCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum BundleCommand {
+    /// Show a bundle's manifest (after checking its structure and hashes)
+    Inspect {
+        file: std::path::PathBuf,
+        /// Print the manifest and id as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check a bundle's structure and hashes, then preflight every playbook
+    Verify {
+        file: std::path::PathBuf,
+        /// Treat dialect warnings as errors
+        #[arg(long)]
+        strict: bool,
     },
 }
 
@@ -3587,6 +3651,28 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 None => print!("{text}"),
             }
         }
+        Some(Commands::Compile {
+            input,
+            output,
+            entry,
+            name,
+            bundle_version,
+            strict,
+            quiet,
+        }) => {
+            let opts = bundle::compile::CompileOptions {
+                input,
+                entry,
+                name,
+                version: bundle_version,
+                strict: strict || crate::local_dialect::strict_from_env(),
+            };
+            bundle::compile::run(&opts, output.as_deref(), quiet)?;
+        }
+        Some(Commands::Bundle { command }) => match command {
+            BundleCommand::Inspect { file, json } => bundle::inspect(&file, json)?,
+            BundleCommand::Verify { file, strict } => bundle::verify(&file, strict)?,
+        },
         Some(Commands::Dsl { command }) => match command {
             DslCommand::Validate {
                 files,

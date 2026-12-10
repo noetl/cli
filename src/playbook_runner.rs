@@ -3318,7 +3318,7 @@ impl PlaybookRunner {
 /// The local runtime, and `noetl serve` which runs on it, resolve a
 /// sub-playbook as a file next to its parent; without this check such a path
 /// failed as a missing file, which hid what was actually wrong.
-fn refuse_remote_reference(path: &str) -> Result<()> {
+pub(crate) fn refuse_remote_reference(path: &str) -> Result<()> {
     let remote = path.starts_with("noetl://")
         || path
             .strip_prefix("peer/")
