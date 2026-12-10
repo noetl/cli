@@ -101,6 +101,7 @@ fn cfg(d: &Path) -> ServeConfig {
         rescan: true,
         webhooks: false,
         allow_unauthenticated_webhooks: false,
+        trust_proxy: 0,
     }
 }
 
@@ -1250,7 +1251,8 @@ async fn start_state(state: AppState) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
-        axum::serve(listener, router(state)).await.unwrap();
+        let app = router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
+        axum::serve(listener, app).await.unwrap();
     });
     base
 }
@@ -3303,4 +3305,281 @@ fn idempotency_blocks_are_checked_when_loaded() {
         let err = parse(&format!("{{{base}, {w}}}")).unwrap_err();
         assert!(err.contains(want), "{w}: {err}");
     }
+}
+
+#[test]
+fn a_token_bucket_refills_on_the_injected_clock() {
+    use super::limits::Bucket;
+    let mut b = Bucket::full(2, 0);
+    assert_eq!(b.take(60, 2, 0), Ok(()));
+    assert_eq!(b.take(60, 2, 0), Ok(()));
+    assert_eq!(b.take(60, 2, 0), Err(1), "one token per second");
+    assert_eq!(b.take(60, 2, 999), Err(1));
+    assert_eq!(b.take(60, 2, 1000), Ok(()));
+    // Never more than the burst, however long it waited.
+    assert_eq!(b.take(60, 2, 1_000_000), Ok(()));
+    assert_eq!(b.take(60, 2, 1_000_000), Ok(()));
+    assert!(b.take(60, 2, 1_000_000).is_err());
+    // Slow rates answer the real wait: 1 per minute is 60 s.
+    let mut slow = Bucket::full(1, 0);
+    assert_eq!(slow.take(1, 1, 0), Ok(()));
+    assert_eq!(slow.take(1, 1, 0), Err(60));
+    assert_eq!(slow.take(1, 1, 30_000), Err(30));
+    // A clock that goes backwards does not mint tokens.
+    let mut b = Bucket::full(1, 10_000);
+    assert_eq!(b.take(60, 1, 10_000), Ok(()));
+    assert!(b.take(60, 1, 5_000).is_err());
+}
+
+#[test]
+fn per_caller_and_route_limits_are_separate_and_reset_when_changed() {
+    use super::limits::{Limited, Limits, RateLimit};
+    let l = Limits::default();
+    let cfg = RateLimit {
+        per_caller_per_minute: Some(60),
+        per_caller_burst: 1,
+        per_minute: Some(60),
+        burst: 2,
+        ..Default::default()
+    };
+    let a = Some("10.0.0.1".parse().unwrap());
+    let b = Some("10.0.0.2".parse().unwrap());
+    assert_eq!(l.check_caller("r", &cfg, a, 0), Ok(()));
+    assert_eq!(l.check_caller("r", &cfg, a, 0), Err(Limited::Rate(1)));
+    assert_eq!(
+        l.check_caller("r", &cfg, b, 0),
+        Ok(()),
+        "another caller has its own bucket"
+    );
+    assert_eq!(l.check_caller("other", &cfg, a, 0), Ok(()), "another route too");
+    assert_eq!(l.check_route("r", &cfg, 0), Ok(()));
+    assert_eq!(l.check_route("r", &cfg, 0), Ok(()));
+    assert_eq!(l.check_route("r", &cfg, 0), Err(Limited::Rate(1)));
+    let changed = RateLimit {
+        burst: 3,
+        ..cfg.clone()
+    };
+    assert_eq!(l.check_route("r", &changed, 0), Ok(()), "a changed limit starts full");
+    assert_eq!(l.check_caller("r", &changed, a, 0), Ok(()));
+    // max_concurrent: a slot per run, back when the permit drops.
+    let busy = RateLimit {
+        max_concurrent: Some(1),
+        ..Default::default()
+    };
+    let p = l.route_slot("b", &busy).unwrap();
+    assert!(p.is_some());
+    assert_eq!(l.route_slot("b", &busy).unwrap_err(), Limited::Busy);
+    drop(p);
+    assert!(l.route_slot("b", &busy).unwrap().is_some());
+    assert!(l.route_slot("b", &RateLimit::default()).unwrap().is_none());
+}
+
+#[test]
+fn many_callers_forget_the_idle_ones_first() {
+    use super::limits::{Limits, RateLimit, MAX_TRACKED_CALLERS};
+    let l = Limits::default();
+    let cfg = RateLimit {
+        per_caller_per_minute: Some(60),
+        per_caller_burst: 1,
+        ..Default::default()
+    };
+    let ip = |i: usize| Some(std::net::IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i as u32)));
+    for i in 0..MAX_TRACKED_CALLERS {
+        assert!(l.check_caller("r", &cfg, ip(i), 0).is_ok());
+    }
+    // Two seconds later every bucket is full again: the newcomer evicts
+    // them, and an evicted caller starts over.
+    assert!(l.check_caller("r", &cfg, ip(MAX_TRACKED_CALLERS), 2_000).is_ok());
+    assert!(l.check_caller("r", &cfg, ip(0), 2_000).is_ok());
+    assert!(l.check_caller("r", &cfg, ip(0), 2_000).is_err());
+}
+
+#[test]
+fn the_caller_is_the_peer_or_the_trusted_forwarded_entry() {
+    use super::limits::caller_ip;
+    let peer = Some("192.0.2.9".parse().unwrap());
+    let mut h = HeaderMap::new();
+    assert_eq!(caller_ip(peer, &h, 1), peer, "no header: the peer");
+    h.append("x-forwarded-for", "6.6.6.6, 203.0.113.5".parse().unwrap());
+    assert_eq!(caller_ip(peer, &h, 0), peer, "not trusted without the flag");
+    assert_eq!(caller_ip(peer, &h, 1), Some("203.0.113.5".parse().unwrap()));
+    assert_eq!(caller_ip(peer, &h, 2), Some("6.6.6.6".parse().unwrap()));
+    assert_eq!(caller_ip(peer, &h, 3), peer, "fewer entries than proxies: the peer");
+    h.append("x-forwarded-for", "198.51.100.7:4711".parse().unwrap());
+    assert_eq!(
+        caller_ip(peer, &h, 1),
+        Some("198.51.100.7".parse().unwrap()),
+        "every header, port dropped"
+    );
+    let v6 = Some("2001:db8:1:2:aaaa:bbbb:cccc:dddd".parse().unwrap());
+    assert_eq!(
+        caller_ip(v6, &HeaderMap::new(), 0),
+        Some("2001:db8:1:2::".parse().unwrap()),
+        "IPv6 per /64"
+    );
+    let mapped = Some("::ffff:192.0.2.1".parse().unwrap());
+    assert_eq!(
+        caller_ip(mapped, &HeaderMap::new(), 0),
+        Some("192.0.2.1".parse().unwrap())
+    );
+}
+
+#[test]
+fn rate_limit_blocks_are_checked_when_loaded() {
+    let parse = |w: &str| {
+        let doc: serde_yaml::Value = serde_yaml::from_str(&format!(
+            "kind: Playbook\nmetadata:\n  name: x\n  expose:\n    webhook: {w}\n"
+        ))
+        .unwrap();
+        parse_exposed("x/y", Path::new("x.yaml"), &doc)
+    };
+    let base = "auth: {kind: bearer, credential: a_b}, input_schema: {type: object}";
+    let ok = parse(&format!("{{{base}, rate_limit: {{per_minute: 120}}}}"))
+        .unwrap()
+        .unwrap();
+    let rl = ok.webhook.unwrap().rate_limit.unwrap();
+    assert_eq!(
+        (rl.per_minute, rl.burst, rl.per_caller_per_minute, rl.max_concurrent),
+        (Some(120), 120, None, None)
+    );
+    for (block, want) in [
+        ("{}", "must set"),
+        ("{burst: 5}", "needs `per_minute`"),
+        (
+            "{per_caller_burst: 5, max_concurrent: 1}",
+            "needs `per_caller_per_minute`",
+        ),
+        ("{per_minute: 0}", "must be 1..="),
+        ("{max_concurrent: 5000}", "must be 1..=1024"),
+        ("{per_minute: 1, per_hour: 3}", "per_hour"),
+        ("5", "must be a mapping"),
+    ] {
+        let err = parse(&format!("{{{base}, rate_limit: {block}}}"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(want), "{block}: {err}");
+    }
+}
+
+fn limit_dir() -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    for (route, extra, cmd) in [
+        ("l/route", "      rate_limit: { per_minute: 1 }", "echo ok"),
+        ("l/caller", "      rate_limit: { per_caller_per_minute: 1 }", "echo ok"),
+        ("l/busy", "      rate_limit: { max_concurrent: 1 }", "sleep 2"),
+    ] {
+        let name = route.replace('/', "_");
+        std::fs::write(
+            d.path().join(format!("{name}.yaml")),
+            hook_playbook(&name, route, extra, cmd),
+        )
+        .unwrap();
+    }
+    d
+}
+
+#[tokio::test]
+async fn limited_webhook_requests_get_429_with_retry_after() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
+    let d = limit_dir();
+    let base = start_state(AppState::new(hook_cfg(d.path()))).await;
+    let json = "application/json";
+    let retry = |r: &reqwest::Response| r.headers().get("retry-after").map(|v| v.to_str().unwrap().to_string());
+    let post = |route: &'static str, token: Option<&'static str>| {
+        let base = base.clone();
+        async move {
+            let mut req = reqwest::Client::new()
+                .post(format!("{base}/hooks/{route}"))
+                .header("content-type", "application/json")
+                .body("{}");
+            if let Some(t) = token {
+                req = req.bearer_auth(t);
+            }
+            req.send().await.unwrap()
+        }
+    };
+    // The route bucket is taken after auth: unauthenticated noise does not
+    // use the sender's budget.
+    for _ in 0..3 {
+        assert_eq!(post("l/route", None).await.status(), StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(post("l/route", Some(HOOK_SECRET)).await.status(), StatusCode::OK);
+    let r = post("l/route", Some(HOOK_SECRET)).await;
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(retry(&r).as_deref(), Some("60"));
+    assert_eq!(r.json::<Value>().await.unwrap()["error"], "rate_limited");
+    // The per-caller bucket is taken before auth.
+    assert_eq!(post("l/caller", None).await.status(), StatusCode::UNAUTHORIZED);
+    let r = post("l/caller", Some(HOOK_SECRET)).await;
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(retry(&r).is_some());
+    // max_concurrent: 429 route_busy while the run goes; other routes run.
+    let first = tokio::spawn(post("l/busy", Some(HOOK_SECRET)));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let r = post("l/busy", Some(HOOK_SECRET)).await;
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(retry(&r).as_deref(), Some("1"));
+    assert_eq!(r.json::<Value>().await.unwrap()["error"], "route_busy");
+    let (status, _) = post_hook(&base, "orders/status", Some(HOOK_SECRET), json, ORDER).await;
+    assert_ne!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(first.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        post("l/busy", Some(HOOK_SECRET)).await.status(),
+        StatusCode::OK,
+        "the slot is back"
+    );
+}
+
+#[tokio::test]
+async fn a_body_over_the_global_limit_is_413_and_a_busy_route_still_answers_repeats() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
+    let d = limit_dir();
+    std::fs::write(
+        d.path().join("l_idem.yaml"),
+        hook_playbook(
+            "l_idem",
+            "l/idem",
+            "      rate_limit: { max_concurrent: 1 }\n      idempotency: { header: x-event-id }",
+            "sleep 2",
+        ),
+    )
+    .unwrap();
+    let base = start_state(AppState::new(hook_cfg(d.path()))).await;
+    let big = format!(r#"{{"x": "{}"}}"#, "a".repeat(super::MAX_BODY_BYTES));
+    let (status, _) = post_hook(&base, "l/caller", Some(HOOK_SECRET), "application/json", &big).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    // A retry of a running key gets 409 in_progress, not 429 route_busy.
+    let first = {
+        let base = base.clone();
+        tokio::spawn(async move { post_keyed(&base, "l/idem", Some("evt-1"), "{}").await })
+    };
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let (status, _, v) = post_keyed(&base, "l/idem", Some("evt-1"), "{}").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"], "in_progress");
+    // Another key finds the route busy, and its key is released.
+    let (status, _, v) = post_keyed(&base, "l/idem", Some("evt-2"), "{}").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert_eq!(first.await.unwrap().0, StatusCode::OK);
+    let (status, replayed, _) = post_keyed(&base, "l/idem", Some("evt-2"), "{}").await;
+    assert_eq!((status, replayed), (StatusCode::OK, None), "evt-2 runs now");
+}
+
+#[tokio::test]
+async fn all_global_slots_busy_stays_503_not_429() {
+    let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET)]);
+    let d = limit_dir();
+    let base = start_state(AppState::new(ServeConfig {
+        max_concurrent: 1,
+        ..hook_cfg(d.path())
+    }))
+    .await;
+    let first = {
+        let base = base.clone();
+        tokio::spawn(async move { post_hook(&base, "l/busy", Some(HOOK_SECRET), "application/json", "{}").await })
+    };
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let (status, _) = post_hook(&base, "l/caller", Some(HOOK_SECRET), "application/json", "{}").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(first.await.unwrap().0, StatusCode::OK);
 }

@@ -365,6 +365,14 @@ enum Commands {
         #[arg(long)]
         allow_unauthenticated_webhooks: bool,
 
+        /// Proxies in front of this server that append to X-Forwarded-For
+        /// (Cloud Run's front end: 1). Webhook per-caller rate limits then key
+        /// on the Nth X-Forwarded-For entry from the right (the client as the
+        /// outermost proxy saw it) instead of the TCP peer. Set it only behind
+        /// such proxies, or callers choose their own address [0..=10]
+        #[arg(long, value_name = "N", default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=serve::limits::MAX_TRUSTED_PROXIES))]
+        trust_proxy: u64,
+
         /// Do not serve: check what would be served with these flags (flag
         /// rules, exposed playbooks, the local-runtime preflight of each,
         /// routes and auth, route credentials), print a report and exit
@@ -3148,6 +3156,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     rescan: true,
                     webhooks: false,
                     allow_unauthenticated_webhooks: false,
+                    trust_proxy: 0,
                 }),
             };
             // Default the server URL (for --dispatch server) to the resolved
@@ -3182,6 +3191,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             no_rescan,
             webhooks,
             allow_unauthenticated_webhooks,
+            trust_proxy,
             check,
             offline,
             token_file,
@@ -3216,6 +3226,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 rescan: !no_rescan,
                 webhooks,
                 allow_unauthenticated_webhooks,
+                trust_proxy: trust_proxy as usize,
             };
             if check {
                 serve::check::run(&cfg, offline).await?;

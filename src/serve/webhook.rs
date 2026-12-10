@@ -118,6 +118,41 @@
 //!    `504 {"error":"timed_out","request_id"}` (the run itself cannot be
 //!    cancelled and finishes in the background).
 //!
+//! # Rate and concurrency limits
+//!
+//! ```yaml
+//!       rate_limit:
+//!         per_caller_per_minute: 60   # per client address, before auth
+//!         per_caller_burst: 10        # default: per_caller_per_minute
+//!         per_minute: 600             # the whole route, after auth
+//!         burst: 50                   # default: per_minute
+//!         max_concurrent: 2           # runs of this route at once
+//! ```
+//!
+//! At least one of `per_caller_per_minute`, `per_minute` and
+//! `max_concurrent` is set; a burst defaults to its per-minute rate (at most 100 000). A request over a token bucket
+//! gets `429 {"error": "rate_limited"}` with `Retry-After` (seconds until a
+//! token is back); over `max_concurrent`, `429 {"error": "route_busy"}`
+//! with `Retry-After: 1` (all of `--max-concurrent` busy stays `503`). The
+//! per-caller bucket is taken before auth and before the body is read, so
+//! a flood from one address costs little; the route bucket only after auth,
+//! so unauthenticated traffic cannot use up the sender's budget. The caller
+//! is the TCP peer, or with `--trust-proxy N` the `N`th `X-Forwarded-For`
+//! entry from the right (Cloud Run: `--trust-proxy 1`); IPv6 counts per
+//! `/64`. Buckets are in memory and per instance, start full, and start
+//! over when a rescan finds the route's `rate_limit` changed (runs started
+//! under the old one do not count against the new `max_concurrent`).
+//! Every request counts against the buckets, idempotent repeats too; a
+//! repeat is answered before the `max_concurrent` slot (so for the moment
+//! between a first delivery's claim and its `429`/`503`, a retry can get
+//! `409 in_progress` naming a task that never starts). Restarted
+//! (resumed) tasks do not take a `max_concurrent` slot. Per route, at most
+//! 10 000 callers are tracked: past it, callers whose bucket is full again
+//! are forgotten, then all of them (the route bucket still holds). Behind a
+//! proxy without `--trust-proxy` every caller shares the proxy's bucket,
+//! which anonymous traffic can drain. A body must arrive within 10 s
+//! (`408`), at least ~100 KB/s for a 1 MiB body.
+//!
 //! # Idempotency keys
 //!
 //! ```yaml
@@ -129,7 +164,8 @@
 //!
 //! A request without the header runs as usual. With it (1..=200 visible
 //! ASCII characters, else `400`), the key is claimed once the body passed
-//! its checks and a run slot is free; the first delivery runs, and a repeat
+//! its checks (before a run slot is taken: a first delivery that then
+//! finds no slot releases it); the first delivery runs, and a repeat
 //! of the same key within `ttl_secs`:
 //!
 //! - with another body (SHA-256 of the raw bytes): `422`;
@@ -148,9 +184,8 @@
 //! a sync route's `timeout`); a run that outlives its `504` past `ttl_secs`
 //! can be started again by a retry. On a route that records tasks, a
 //! finished key is kept for `min(ttl_secs, retention_secs)`, so a replay
-//! never names a task that is gone. A malformed key is refused before a run
-//! slot is taken; a repeat needs a free slot like any request (`503`
-//! otherwise) before it is answered. Keep `ttl_secs` well above the
+//! never names a task that is gone. A repeat is answered without a run slot.
+//! Keep `ttl_secs` well above the
 //! timeout: with them equal, a retry right after the `504` can start a
 //! second run. Of the key and the body only digests are stored (the answer
 //! too when `persist` keeps results, scrubbed like the task row), in the memory store (at most
@@ -214,13 +249,14 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::body::Bytes;
-use axum::extract::{Path as AxPath, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{ConnectInfo, Path as AxPath, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Map, Value};
 
+use super::limits::{self, Limited, RateLimit};
 use super::store::{Claim, Persist, TaskInput, TaskKind, DEFAULT_RETENTION_SECS};
 use super::{
     error, outcome_to_state, run_blocking, schema, text, to_json, AppState, InflightGuard, RunTicket, Task, TaskState,
@@ -305,6 +341,57 @@ pub struct WebhookExpose {
     pub persist: Persist,
     pub retention_secs: u64,
     pub idempotency: Option<Idempotency>,
+    pub rate_limit: Option<RateLimit>,
+}
+
+/// How long a request body may take to arrive.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn parse_rate_limit(v: &serde_yaml::Value) -> Result<RateLimit, String> {
+    keys_of(
+        v,
+        &[
+            "per_minute",
+            "burst",
+            "per_caller_per_minute",
+            "per_caller_burst",
+            "max_concurrent",
+        ],
+        "expose.webhook.rate_limit",
+    )?;
+    let num = |k: &str, max: u64| -> Result<Option<u64>, String> {
+        match v.get(k) {
+            None => Ok(None),
+            Some(x) => match x.as_u64() {
+                Some(n) if (1..=max).contains(&n) => Ok(Some(n)),
+                _ => Err(format!("`expose.webhook.rate_limit.{k}` must be 1..={max}")),
+            },
+        }
+    };
+    let per_minute = num("per_minute", limits::MAX_PER_MINUTE)?;
+    let burst = num("burst", limits::MAX_BURST)?;
+    let per_caller_per_minute = num("per_caller_per_minute", limits::MAX_PER_MINUTE)?;
+    let per_caller_burst = num("per_caller_burst", limits::MAX_BURST)?;
+    let max_concurrent = num("max_concurrent", limits::MAX_ROUTE_CONCURRENCY as u64)?.map(|n| n as usize);
+    if burst.is_some() && per_minute.is_none() {
+        return Err("`expose.webhook.rate_limit.burst` needs `per_minute`".into());
+    }
+    if per_caller_burst.is_some() && per_caller_per_minute.is_none() {
+        return Err("`expose.webhook.rate_limit.per_caller_burst` needs `per_caller_per_minute`".into());
+    }
+    if per_minute.is_none() && per_caller_per_minute.is_none() && max_concurrent.is_none() {
+        return Err(
+            "`expose.webhook.rate_limit` must set `per_minute`, `per_caller_per_minute` or `max_concurrent`".into(),
+        );
+    }
+    let default_burst = |pm: Option<u64>| pm.unwrap_or(1).min(limits::MAX_BURST);
+    Ok(RateLimit {
+        per_minute,
+        burst: burst.unwrap_or_else(|| default_burst(per_minute)),
+        per_caller_per_minute,
+        per_caller_burst: per_caller_burst.unwrap_or_else(|| default_burst(per_caller_per_minute)),
+        max_concurrent,
+    })
 }
 
 /// `expose.webhook.idempotency`.
@@ -482,6 +569,7 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
             "persist",
             "retention_secs",
             "idempotency",
+            "rate_limit",
         ],
         "expose.webhook",
     )?;
@@ -648,6 +736,7 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
             }
             other => other,
         },
+        rate_limit: w.get("rate_limit").map(parse_rate_limit).transpose()?,
     })
 }
 
@@ -1049,12 +1138,13 @@ impl Exposure {
 pub(super) async fn hook(
     State(state): State<AppState>,
     AxPath(route): AxPath<String>,
+    peer: Option<ConnectInfo<std::net::SocketAddr>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let started = Instant::now();
     let route = route.trim_matches('/').to_string();
-    let response = handle(&state, &route, &headers, body).await;
+    let response = handle(&state, &route, peer.map(|c| c.0.ip()), &headers, body).await;
     tracing::info!(
         route = ?route,
         status = response.status().as_u16(),
@@ -1064,7 +1154,41 @@ pub(super) async fn hook(
     response
 }
 
-async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes) -> Response {
+/// A `429` for a limited request.
+fn limited(route: &str, l: Limited) -> Response {
+    tracing::debug!(route = ?route, limit = ?l, "webhook request limited");
+    let (retry, body) = match l {
+        Limited::Rate(secs) => (secs, json!({"error": "rate_limited"})),
+        Limited::Busy => (1, json!({"error": "route_busy"})),
+    };
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, retry.to_string())],
+        Json(body),
+    )
+        .into_response()
+}
+
+/// Read the body (at most `MAX_BODY_BYTES`, within `BODY_READ_TIMEOUT`).
+async fn read_body(body: Body) -> Result<Bytes, Response> {
+    match tokio::time::timeout(BODY_READ_TIMEOUT, axum::body::to_bytes(body, MAX_BODY_BYTES)).await {
+        Err(_) => Err(error(StatusCode::REQUEST_TIMEOUT, "the body took too long to arrive")),
+        Ok(Err(e)) if e.to_string().contains("length limit") => Err(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("the body is larger than {MAX_BODY_BYTES} bytes"),
+        )),
+        Ok(Err(_)) => Err(error(StatusCode::BAD_REQUEST, "could not read the body")),
+        Ok(Ok(b)) => Ok(b),
+    }
+}
+
+async fn handle(
+    state: &AppState,
+    route: &str,
+    peer: Option<std::net::IpAddr>,
+    headers: &HeaderMap,
+    body: Body,
+) -> Response {
     if state.is_draining() {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1077,6 +1201,17 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
     let exposure = Exposure::of(&state.cfg);
     let Some((p, hook)) = cat.webhook(route).filter(|(_, h)| exposure.allows(h)) else {
         return error(StatusCode::NOT_FOUND, "no such webhook");
+    };
+    let rate = hook.rate_limit.as_ref();
+    if let Some(rl) = rate {
+        let caller = limits::caller_ip(peer, headers, state.cfg.trust_proxy);
+        if let Err(l) = state.limits.check_caller(route, rl, caller, state.limits.now_ms()) {
+            return limited(route, l);
+        }
+    }
+    let body = match read_body(body).await {
+        Ok(b) => b,
+        Err(answer) => return answer,
     };
     match &hook.auth {
         WebhookAuth::Bearer { credential } => {
@@ -1115,6 +1250,11 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
             }
         }
         WebhookAuth::None => {}
+    }
+    if let Some(rl) = rate {
+        if let Err(l) = state.limits.check_route(route, rl, state.limits.now_ms()) {
+            return limited(route, l);
+        }
     }
     if !is_json(headers) {
         return error(
@@ -1162,14 +1302,20 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
             "shutting down; retry on another instance",
         );
     }
-    let Ok(permit) = state.slots.clone().try_acquire_owned() else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "all run slots are busy; retry later");
-    };
     let request_id = super::new_id();
-    // A repeated idempotency key is answered here; the slot is not used.
+    // A repeated idempotency key is answered here, before any run slot: a
+    // retry while the first delivery runs gets `409 in_progress`. A key
+    // claimed by a request that then finds no slot is released (dropped).
     let delivery = match claim(state, route, hook, key, body_sha256.as_deref(), &request_id) {
         Ok(d) => d,
         Err(answer) => return answer,
+    };
+    let route_slot = match rate.map(|rl| state.limits.route_slot(route, rl)).transpose() {
+        Ok(s) => s.flatten(),
+        Err(l) => return limited(route, l),
+    };
+    let Ok(permit) = state.slots.clone().try_acquire_owned() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "all run slots are busy; retry later");
     };
     if hook.records_tasks() {
         return start_task(
@@ -1178,7 +1324,7 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
             p.file.clone(),
             hook,
             workload,
-            permit,
+            (permit, route_slot),
             request_id,
             delivery,
         )
@@ -1189,7 +1335,7 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
         workload,
         state.cfg.verbose,
         hook.result_step.clone(),
-        RunTicket::for_request(state, permit),
+        RunTicket::for_request(state, permit).with_route_slot(route_slot),
     );
     // The key is settled by the run itself (also after a 504 or a client
     // hang-up); shutdown waits for that.
@@ -1435,6 +1581,12 @@ fn kept(done: &TaskState, persist: Persist, expose_errors: bool) -> TaskState {
     }
 }
 
+/// A run's `--max-concurrent` slot and its route's `max_concurrent` one.
+type Permits = (
+    tokio::sync::OwnedSemaphorePermit,
+    Option<tokio::sync::OwnedSemaphorePermit>,
+);
+
 /// Record a task for an async route (answer `202`), or for a sync route
 /// that persists (answer with the result, or `504` naming the task).
 #[allow(clippy::too_many_arguments)]
@@ -1444,7 +1596,7 @@ async fn start_task(
     file: std::path::PathBuf,
     hook: &WebhookExpose,
     workload: Map<String, Value>,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    permit: Permits,
     id: String,
     mut delivery: Option<DeliveryKey>,
 ) -> Response {
@@ -1509,7 +1661,7 @@ fn spawn_task(
     id: String,
     run: HookRun,
     workload: Map<String, Value>,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    permit: Permits,
     guard: InflightGuard,
     delivery: Option<DeliveryKey>,
 ) -> tokio::sync::oneshot::Receiver<TaskState> {
@@ -1525,7 +1677,7 @@ fn spawn_task(
                 workload,
                 st.cfg.verbose,
                 run.result_step,
-                RunTicket::slot_only(permit),
+                RunTicket::slot_only(permit.0).with_route_slot(permit.1),
             )
             .await;
             if let TaskState::Failed(e) = &done {
@@ -1611,7 +1763,7 @@ pub(super) fn resume_task(state: &AppState, id: String, input: TaskInput, attemp
             return;
         }
         // Nobody waits for a resumed task's outcome.
-        drop(spawn_task(&st, id, run, input.args, permit, guard, None));
+        drop(spawn_task(&st, id, run, input.args, (permit, None), guard, None));
     });
 }
 
