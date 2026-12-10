@@ -28,7 +28,7 @@ fn the_examples_load_as_webhook_routes() {
 fn the_examples_validate() {
     for name in ["order_status.yaml", "record_lookup_postgres.yaml"] {
         let out = Command::new(env!("CARGO_BIN_EXE_noetl"))
-            .arg("validate")
+            .args(["dsl", "validate", "--runtime", "local"])
             .arg(examples().join(name))
             .output()
             .expect("run noetl validate");
