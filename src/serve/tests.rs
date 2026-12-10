@@ -1232,12 +1232,18 @@ fn listen_address_resolution() {
     assert_eq!(resolve_listen(Some(given), None), given);
 }
 
-async fn readyz_of(state: AppState) -> (StatusCode, Value) {
+/// Serve an already-built state (its startup snapshot, if any, is taken now).
+async fn start_state(state: AppState) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         axum::serve(listener, router(state)).await.unwrap();
     });
+    base
+}
+
+async fn readyz_of(state: AppState) -> (StatusCode, Value) {
+    let base = start_state(state).await;
     let r = reqwest::get(format!("{base}/readyz")).await.unwrap();
     (r.status(), r.json().await.unwrap())
 }
@@ -1313,10 +1319,10 @@ async fn strict_refuses_to_start_with_a_broken_playbook() {
 #[tokio::test]
 async fn no_rescan_serves_the_startup_snapshot() {
     let d = dir();
-    let snap = start(ServeConfig {
+    let snap = start_state(AppState::new(ServeConfig {
         rescan: false,
         ..cfg(d.path())
-    })
+    }))
     .await;
     let live = start(cfg(d.path())).await;
     std::fs::write(d.path().join("later.yaml"), sleepy("later_tool", "sync", 0)).unwrap();
