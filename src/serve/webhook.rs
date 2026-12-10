@@ -25,11 +25,18 @@
 //!    1 MiB cap): `Authorization: Bearer <secret>` (scheme in any case),
 //!    compared in constant time (as SHA-256 digests, so the length does not
 //!    leak either) with the route's credential. The credential is resolved
-//!    once and its digest kept for 60 s (a rotated secret is picked up within
-//!    a minute, no restart); a failure is remembered for 5 s, and only one
-//!    resolution runs at a time, so anonymous traffic cannot hammer Secret
-//!    Manager. One generic `401` for every auth failure. A credential that
-//!    does not resolve gives `503` and an error in the log (never the value).
+//!    once and its digest reused; after 60 s a refresh starts in the
+//!    background while the old digest keeps answering. A rotated secret is
+//!    therefore picked up within about a minute for a credentials-file
+//!    alias, and within a minute plus the executor's Secret Manager cache
+//!    (`NOETL_GSM_CACHE_TTL_SECS`, default 300 s) for a `gsm://` one; an
+//!    environment variable needs a restart. Each alias resolves single-flight
+//!    in a detached task, a failure is remembered for 5 s, and a request
+//!    waits at most 5 s for a credential with no usable digest, so anonymous
+//!    traffic cannot hammer Secret Manager and one broken credential does not
+//!    stall other routes. One generic `401` for every auth failure. A
+//!    credential that does not resolve gives `503` and an error in the log
+//!    (never the value).
 //!    The global `--token-file` bearer does not apply to `/hooks/*`. Routes
 //!    are matched against a catalog scan reused for 2 s (or the
 //!    `--no-rescan` snapshot).
@@ -73,6 +80,7 @@
 //! malformed one makes the whole playbook not served (also for MCP and
 //! agents).
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -282,43 +290,92 @@ fn digest(s: &[u8]) -> [u8; 32] {
 
 /// How long a webhook route lookup reuses a catalog scan.
 pub const CATALOG_TTL: Duration = Duration::from_secs(2);
-/// How long a resolved route credential (its digest) is reused.
+/// How long a resolved route credential (its digest) is reused before a
+/// refresh starts. A stale digest keeps answering while the refresh runs.
 const SECRET_TTL: Duration = Duration::from_secs(60);
 /// How long a failed resolution is remembered.
 const SECRET_RETRY: Duration = Duration::from_secs(5);
+/// How long a request waits for a credential that has no usable digest yet
+/// (first use, or after a failure) before it is answered `503`.
+const SECRET_WAIT: Duration = Duration::from_secs(5);
 
-/// Route credential digests by alias, with when they were resolved (`None`:
-/// the resolution failed). Only the SHA-256 of a secret is kept. The async
-/// mutex makes resolution single-flight: concurrent requests at expiry wait
-/// for one fetch instead of each starting their own.
+/// Route credential digests by alias. Only the SHA-256 of a secret is kept.
+///
+/// Resolution is single-flight per alias and runs as a detached task, so a
+/// slow Secret Manager fetch never holds a lock, a dropped request does not
+/// cancel it (or start a second one), and one broken alias cannot stall the
+/// routes of another. A stale but valid digest keeps answering while its
+/// refresh runs; a request with no usable digest waits at most
+/// [`SECRET_WAIT`].
 #[derive(Default)]
-pub struct SecretCache(tokio::sync::Mutex<std::collections::HashMap<String, CachedDigest>>);
+pub struct SecretCache(std::sync::Mutex<std::collections::HashMap<String, SecretEntry>>);
 
-/// When a credential was resolved, and its digest (`None`: it failed).
-type CachedDigest = (Instant, Option<[u8; 32]>);
+/// One alias: its last resolution (when, and the digest, `None` when it
+/// failed), whether a refresh is running, and a channel that ticks each time
+/// one finishes.
+struct SecretEntry {
+    resolved: Option<(Instant, Option<[u8; 32]>)>,
+    refreshing: bool,
+    done: tokio::sync::watch::Sender<u64>,
+}
 
 impl SecretCache {
-    pub(super) async fn digest(&self, alias: &str, route: &str) -> Option<[u8; 32]> {
-        let mut cache = self.0.lock().await;
-        if let Some((at, d)) = cache.get(alias) {
-            let ttl = if d.is_some() { SECRET_TTL } else { SECRET_RETRY };
-            if at.elapsed() < ttl {
-                return *d;
+    pub(super) async fn digest(self: &Arc<Self>, alias: &str, route: &str) -> Option<[u8; 32]> {
+        let mut rx = {
+            let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(alias.to_string()).or_insert_with(|| SecretEntry {
+                resolved: None,
+                refreshing: false,
+                done: tokio::sync::watch::channel(0).0,
+            });
+            match entry.resolved {
+                Some((at, Some(d))) => {
+                    if at.elapsed() >= SECRET_TTL {
+                        self.refresh(entry, alias, route);
+                    }
+                    return Some(d);
+                }
+                Some((at, None)) if at.elapsed() < SECRET_RETRY => return None,
+                _ => {}
             }
-        }
-        let owned = alias.to_string();
-        let resolved = tokio::task::spawn_blocking(move || resolve_secret(&owned)).await;
-        let d = match resolved {
-            Ok(Ok(secret)) => Some(digest(secret.as_bytes())),
-            Ok(Err(e)) => {
-                let detail = noetl_executor::secret_scrubber::scrub_error_text(&e);
-                tracing::error!(route = ?route, error = %detail, "webhook credential does not resolve");
-                None
-            }
-            Err(_) => None,
+            let rx = entry.done.subscribe();
+            self.refresh(entry, alias, route);
+            rx
         };
-        cache.insert(alias.to_string(), (Instant::now(), d));
-        d
+        if tokio::time::timeout(SECRET_WAIT, rx.changed()).await.is_err() {
+            tracing::warn!(route = ?route, "webhook credential is still resolving");
+            return None;
+        }
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(alias).and_then(|e| e.resolved).and_then(|(_, d)| d)
+    }
+
+    /// Start a detached resolution of `alias` unless one is running.
+    fn refresh(self: &Arc<Self>, entry: &mut SecretEntry, alias: &str, route: &str) {
+        if entry.refreshing {
+            return;
+        }
+        entry.refreshing = true;
+        let (cache, alias, route) = (self.clone(), alias.to_string(), route.to_string());
+        tokio::spawn(async move {
+            let owned = alias.clone();
+            let resolved = tokio::task::spawn_blocking(move || resolve_secret(&owned)).await;
+            let d = match resolved {
+                Ok(Ok(secret)) => Some(digest(secret.as_bytes())),
+                Ok(Err(e)) => {
+                    let detail = noetl_executor::secret_scrubber::scrub_error_text(&e);
+                    tracing::error!(route = ?route, error = %detail, "webhook credential does not resolve");
+                    None
+                }
+                Err(_) => None,
+            };
+            let mut map = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(&alias) {
+                entry.resolved = Some((Instant::now(), d));
+                entry.refreshing = false;
+                entry.done.send_modify(|n| *n = n.wrapping_add(1));
+            }
+        });
     }
 }
 
@@ -403,7 +460,7 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
             "shutting down; retry on another instance",
         );
     }
-    let cat = state.hook_catalog();
+    let cat = state.hook_catalog().await;
     let exposure = Exposure::of(&state.cfg);
     let Some((p, hook)) = cat.webhook(route).filter(|(_, h)| exposure.allows(h)) else {
         return error(StatusCode::NOT_FOUND, "no such webhook");
@@ -450,6 +507,13 @@ async fn handle(state: &AppState, route: &str, headers: &HeaderMap, body: Bytes)
     let Value::Object(workload) = workload else {
         unreachable!("checked above");
     };
+    // Auth may have waited on a credential: re-check before starting a run.
+    if state.is_draining() {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shutting down; retry on another instance",
+        );
+    }
     let Ok(permit) = state.slots.clone().try_acquire_owned() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "all run slots are busy; retry later");
     };

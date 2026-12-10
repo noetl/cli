@@ -1894,3 +1894,29 @@ fn a_duplicate_webhook_route_is_not_served() {
     assert_eq!(cat.playbooks.len(), 1);
     assert!(cat.problems[0].reason.contains("/hooks/same"), "{:?}", cat.problems);
 }
+
+#[tokio::test]
+async fn route_credentials_resolve_once_per_alias_and_failures_are_remembered() {
+    let _env = crate::test_env::EnvScope::set(&[
+        (HOOK_SECRET_ENV, HOOK_SECRET),
+        ("NOETL_CREDENTIAL_HOOK_TEST_OTHER", "short"),
+        ("NOETL_CREDENTIALS_DIR", "/nonexistent-noetl-creds"),
+    ]);
+    let cache = std::sync::Arc::new(webhook::SecretCache::default());
+    let calls: Vec<_> = (0..16)
+        .map(|_| {
+            let c = cache.clone();
+            tokio::spawn(async move { c.digest("hook_test_secret", "r").await })
+        })
+        .collect();
+    let mut seen = Vec::new();
+    for c in calls {
+        seen.push(c.await.unwrap());
+    }
+    assert!(seen.iter().all(|d| d.is_some() && *d == seen[0]), "{seen:?}");
+
+    // A failure is remembered: fixing the credential is not seen at once.
+    assert!(cache.digest("hook_test_other", "r").await.is_none());
+    std::env::set_var("NOETL_CREDENTIAL_HOOK_TEST_OTHER", HOOK_SECRET);
+    assert!(cache.digest("hook_test_other", "r").await.is_none());
+}

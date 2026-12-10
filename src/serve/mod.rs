@@ -663,6 +663,8 @@ pub struct AppState {
     /// Webhook route lookups under rescanning: the last scan and when it was
     /// taken, so unauthenticated requests cannot force a scan each.
     hook_catalog: Arc<std::sync::Mutex<Option<TimedCatalog>>>,
+    /// Set while a webhook catalog rescan runs (others keep the stale one).
+    hook_scanning: Arc<std::sync::atomic::AtomicBool>,
     /// Route credential digests (see [`webhook::SecretCache`]).
     hook_secrets: Arc<webhook::SecretCache>,
 }
@@ -730,6 +732,7 @@ impl AppState {
             snapshot,
             strict_verdict: Arc::default(),
             hook_catalog: Arc::default(),
+            hook_scanning: Arc::default(),
             hook_secrets: Arc::default(),
             cfg: Arc::new(cfg),
             tasks: Arc::new(tasks),
@@ -819,19 +822,45 @@ impl AppState {
     }
 
     /// The catalog webhook requests are matched against: the snapshot, else a
-    /// scan reused for [`webhook::CATALOG_TTL`].
-    fn hook_catalog(&self) -> Arc<Catalog> {
+    /// scan reused for [`webhook::CATALOG_TTL`]. Rescans run off the async
+    /// workers, one at a time: while one runs, others keep the stale scan.
+    async fn hook_catalog(&self) -> Arc<Catalog> {
+        use std::sync::atomic::Ordering;
         if let Some(c) = &self.snapshot {
             return c.clone();
         }
         let cached = self.hook_catalog.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some((at, cat)) = cached {
+        if let Some((at, cat)) = &cached {
             if at.elapsed() < webhook::CATALOG_TTL {
+                return cat.clone();
+            }
+        }
+        // Clears the flag even if this request is dropped mid-scan.
+        struct Leader<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Leader<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let leader = self
+            .hook_scanning
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            .then(|| Leader(&self.hook_scanning));
+        if leader.is_none() {
+            if let Some((_, cat)) = cached {
                 return cat;
             }
         }
-        let cat = Arc::new(scan(&self.cfg.playbooks));
-        *self.hook_catalog.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), cat.clone()));
+        let dir = self.cfg.playbooks.clone();
+        let cat = match tokio::task::spawn_blocking(move || scan(&dir)).await {
+            Ok(c) => Arc::new(c),
+            Err(_) => return cached.map(|(_, c)| c).unwrap_or_else(|| Arc::new(Catalog::default())),
+        };
+        if leader.is_some() {
+            *self.hook_catalog.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((std::time::Instant::now(), cat.clone()));
+        }
         cat
     }
 
