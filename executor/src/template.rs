@@ -12,8 +12,10 @@
 //! own context shape but feeds the same data into rendering.
 
 use anyhow::Result;
+use regex::Regex;
 use rhai::Dynamic;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 /// Render a template by substituting `{{ var }}`, `{{ var | filter }}`,
 /// `{{ workload.var }}`, `{{ vars.var }}`, and `{{ step.result }}`
@@ -133,6 +135,18 @@ const PLAIN_PATTERN: &str = r"\{\{ (?P<key>[^{}]*?) \}\}";
 const RESULT_PATTERN: &str =
     r"\{\{\s*result\.(?P<rpath>[a-zA-Z0-9_.\[\]]+)\s*(?:\|\s*(?P<rfilter>[a-zA-Z_]+(?:\([^)]*\))?))?\s*\}\}";
 
+/// The token regex for [`render_template`] and friends: filter or plain
+/// tokens.  Compiled once per process; building it on every render was the
+/// largest CPU cost of a local run (about 40 µs a call, more than half of a
+/// run without I/O).
+static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!("{FILTER_PATTERN}|{PLAIN_PATTERN}")).expect("template token pattern compiles")
+});
+/// [`TOKEN_RE`] plus `{{ result.* }}` tokens, which take precedence.
+static RESULT_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!("{RESULT_PATTERN}|{FILTER_PATTERN}|{PLAIN_PATTERN}")).expect("result token pattern compiles")
+});
+
 /// Shared single-pass renderer.  `result_json` is `Some` when called
 /// from [`render_template_with_result`], which enables `{{ result.* }}`
 /// tokens (taking precedence over the other token kinds, as before).
@@ -142,12 +156,11 @@ fn render_tokens(
     step_results: &HashMap<String, String>,
     result_json: Option<Option<&serde_json::Value>>,
 ) -> String {
-    let pattern = if result_json.is_some() {
-        format!("{}|{}|{}", RESULT_PATTERN, FILTER_PATTERN, PLAIN_PATTERN)
+    let token_regex: &Regex = if result_json.is_some() {
+        &RESULT_TOKEN_RE
     } else {
-        format!("{}|{}", FILTER_PATTERN, PLAIN_PATTERN)
+        &TOKEN_RE
     };
-    let token_regex = regex::Regex::new(&pattern).unwrap();
 
     let rendered = token_regex.replace_all(template, |caps: &regex::Captures| {
         if let Some(path) = caps.name("rpath") {
@@ -177,7 +190,7 @@ pub fn render_template_tokens_with(
     step_results: &HashMap<String, String>,
     wrap: &dyn Fn(&str) -> Option<String>,
 ) -> std::result::Result<(String, usize), String> {
-    let token_regex = regex::Regex::new(&format!("{}|{}", FILTER_PATTERN, PLAIN_PATTERN)).unwrap();
+    let token_regex: &Regex = &TOKEN_RE;
     let mut count = 0usize;
     let mut refused: Option<String> = None;
     let rendered = token_regex.replace_all(template, |caps: &regex::Captures| {
@@ -379,6 +392,30 @@ pub fn rhai_to_json_string(value: &Dynamic) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The cached regexes are the same patterns the renderer used to build
+    /// per call: both compile, and only the result-aware one sees
+    /// `{{ result.* }}`.
+    #[test]
+    fn cached_token_regexes_keep_their_patterns() {
+        assert_eq!(TOKEN_RE.as_str(), format!("{FILTER_PATTERN}|{PLAIN_PATTERN}"));
+        assert_eq!(
+            RESULT_TOKEN_RE.as_str(),
+            format!("{RESULT_PATTERN}|{FILTER_PATTERN}|{PLAIN_PATTERN}")
+        );
+        let vars: HashMap<String, String> = [("a".to_string(), "1".to_string())].into_iter().collect();
+        let none = HashMap::new();
+        let json = serde_json::json!({"x": 7});
+        for _ in 0..3 {
+            assert_eq!(
+                render_template("{{ a }} {{ result.x }}", &vars, &none).unwrap(),
+                "1 {{ result.x }}"
+            );
+            assert_eq!(
+                render_template_with_result("{{ a }} {{ result.x }}", &vars, &none, Some(&json)).unwrap(),
+                "1 7"
+            );
+        }
+    }
 
     fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()

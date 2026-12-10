@@ -1,5 +1,8 @@
 [package]
 name = "noetl-executor"
+# 0.23.1 — perf only (a PATCH): the template token regexes are compiled once
+# per process (`LazyLock`) instead of on every render.  Same patterns, same
+# output; a local run without I/O takes about 40 % of the time it did.
 # 0.23.0 — `kind: subscription` runs locally (a 0.x MINOR: `Tool` gains the
 # `Subscription` variant).  One bounded operation (`poll`, or `ack` / `nack`
 # / `term` of a deferred poll's `ack_ids`) through noetl-tools'
@@ -228,7 +231,7 @@ name = "noetl-executor"
 # replaces _prev/_results injection with explicit set:/input: forward-
 # only data binding.  Bumped from noetl-tools "2.21" → "3" so both the
 # CLI and noetl-worker resolve to the same major version.
-version = "0.23.0"
+version = "0.23.1"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
