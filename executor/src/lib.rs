@@ -68,6 +68,7 @@ pub mod events;
 pub mod gsm_credentials;
 pub mod local_credentials;
 pub mod playbook;
+pub mod postgres_pools;
 pub mod runtime;
 pub mod secret_scrubber;
 pub mod template;

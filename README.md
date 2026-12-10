@@ -251,12 +251,14 @@ CLI resolves only the connection:
    set <alias>`). The value is one of:
    - a JSON object with the worker's field names: `db_host`/`host`,
      `db_port`/`port` (a number or a string), `db_user`/`user`,
-     `db_password`/`password`, `db_name`/`database`/`dbname`, and `sslmode`;
+     `db_password`/`password`, `db_name`/`database`/`dbname`, and the TLS
+     keys `sslmode`, `sslrootcert`, `sslcert`, `sslkey`;
      flat, or nested as the server keychain stores it,
      `{"type": "postgres", "data": {"db_host": ...}}` (a `type` other than
      `postgres` / `postgresql` is refused);
    - a JSON object holding a whole DSN under `connection_string`, `dsn` or
-     `url` (flat or under `data`; not mixed with separate fields);
+     `url` (flat or under `data`; not mixed with separate connection fields,
+     but TLS keys beside it override the DSN's own);
    - a DSN string (`postgresql://...`, `postgres://...` or libpq
      `host=... user=...`).
 
@@ -264,8 +266,15 @@ CLI resolves only the connection:
    expected keys; it never falls back to `postgres@localhost`.
 3. Only when the step has neither `connection_string:` nor an alias, the libpq
    environment: `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`,
-   `PGSSLMODE` (a blank variable counts as unset). The `PG*` variables are not
+   `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY` (a blank variable
+   counts as unset). The `PG*` variables are not
    read at all in cases 1 and 2.
+
+   Unlike libpq, this includes the TLS variables: `PGSSLMODE`,
+   `PGSSLROOTCERT`, `PGSSLCERT` and `PGSSLKEY` do **not** apply to a step
+   that uses a credential alias or `connection_string:`. Put the TLS keys in
+   the credential (JSON fields or the DSN) or in the connection string
+   instead.
 
 In cases 2 and 3, `host`, `port`, `user`, `password` and `database` set on the
 step override the credential or the environment, as on the worker: by key
@@ -273,7 +282,7 @@ presence, so a set-but-empty value counts (`password: ""` drops the
 credential's password). A DSN credential (a CLI-only shape; the worker's
 keychain record is always the JSON fields) follows the same rule: it is the
 base, and step fields override its parts (it is then rebuilt as key=value,
-keeping only host, port, user, password, dbname and sslmode). Anything still
+keeping only host, port, user, password, dbname and the TLS keys). Anything still
 unset uses the tool's defaults: `localhost:5432`, user and database
 `postgres`. The CLI passes the tool a quoted libpq key=value string, so a
 password may contain any character. A DSN with no step overrides is passed
@@ -294,15 +303,84 @@ dispatch) without showing the value. `as_objects:` is a boolean or a template
 (`as_objects: "{{ workload.objects }}"`, as the server accepts); a template
 must render to `true` / `True` / `false` / `False`.
 
-TLS: the local runtime has no TLS for postgres yet, so `sslmode=require`,
-`verify-ca` and `verify-full` are refused before connecting. Inside a DSN use
-`sslmode=disable` or `prefer` (the driver does not parse `allow`, and a DSN
-with `sslmode=allow` is refused with that hint). As a separate field, in a
-JSON credential's `sslmode` or in `PGSSLMODE`, `disable`, `prefer` and `allow`
-are accepted; `allow` is handled as `disable`. Passwords, DSNs and alias values
+TLS follows libpq's `sslmode` (noetl-tools' rustls connector, the same code
+the worker runs). Give it in a DSN (`?sslmode=...&sslrootcert=...` or
+`sslmode=... sslrootcert=...`), as JSON credential fields, or in `PGSSLMODE` /
+`PGSSLROOTCERT` / `PGSSLCERT` / `PGSSLKEY` (only for a step with neither a
+credential alias nor `connection_string:`, see above):
+
+| `sslmode`     | connection                    | server certificate                         |
+|---------------|-------------------------------|--------------------------------------------|
+| *(none)*      | plaintext (unchanged default) | -                                          |
+| `disable`     | plaintext                     | -                                          |
+| `prefer`      | TLS if the server offers it, else plaintext | not checked                  |
+| `allow`       | treated as `prefer`           | not checked                                |
+| `require`     | TLS                           | not checked (`verify-ca` if `sslrootcert` is a file) |
+| `verify-ca`   | TLS                           | chain to `sslrootcert`, any hostname       |
+| `verify-full` | TLS                           | chain to `sslrootcert` + hostname          |
+
+`sslrootcert` is a PEM file of trusted roots (or `system`: the bundled and OS
+roots, the default for `verify-*` without it); `sslcert` + `sslkey` (PEM, both
+or neither) add a client certificate. With no `sslmode` anywhere the
+connection stays plaintext, as before. An unknown `sslmode`, or `sslcert`
+without `sslkey`, is refused before connecting.
+
+Behaviour change: `prefer` and `allow` used to connect in plaintext; they now
+negotiate TLS whenever the server offers it. A failed TLS handshake (for
+example a server certificate the client cannot parse) fails the step; it
+does not fall back to plaintext. `allow` is treated as `prefer` (TLS first,
+not plaintext first as in libpq).
+
+For example:
+
+```bash
+# verify the server against your CA and its hostname
+export NOETL_CREDENTIAL_APP_DB='postgresql://app:...@db.example.internal:5432/app?sslmode=verify-full&sslrootcert=/etc/noetl/pg-ca.pem'
+# or as JSON fields
+echo '{"db_host":"db.example.internal","db_user":"app","db_password":"...","db_name":"app","sslmode":"verify-full","sslrootcert":"/etc/noetl/pg-ca.pem"}' \
+  | noetl credential set app_db
+# encrypt without verifying the server (no CA at hand)
+export NOETL_CREDENTIAL_APP_DB='host=db.example.internal user=app password=... dbname=app sslmode=require'
+```
+
+A Cloud SQL instance can also still be reached through the Cloud SQL Auth
+Proxy (a plaintext `localhost` connection to the proxy, which does the TLS).
+File paths (`sslrootcert` and friends) are not secrets and are shown in TLS
+setup errors; passwords, DSNs and alias values
 that are not valid aliases never appear in errors or output. Verbose output names
 only the source: `connection_string`, the credential alias (after it validated
 as an alias), or `step fields / PG* environment`.
+
+Connection pools are reused across steps. All `kind: postgres` steps in the
+process share one pool cache, keyed by a SHA-256 hash of the resolved
+connection parameters (password and TLS options included, so two credentials
+never share a pool; nothing is keyed or logged by the raw DSN). `noetl run`
+drops its pools when the run ends (also on an error): idle connections
+close, checked-out ones close when returned. `noetl serve` and
+`noetl subscribe` keep them from run to run while they are up. The cache is
+bounded by two environment variables, read once per process at the start of
+the first run (for `noetl serve` / `noetl subscribe`, when the command
+starts); changing them later has no effect:
+
+| variable                  | default | meaning                                                     |
+|---------------------------|---------|-------------------------------------------------------------|
+| `NOETL_PG_POOL_MAX`       | `16`    | most pools kept (least recently used dropped first; >= 1)   |
+| `NOETL_PG_POOL_IDLE_SECS` | `300`   | drop a pool unused for this many seconds (`0`: never; at most `31536000`, one year) |
+
+An invalid value falls back to the default with a warning on stderr; an
+idle time above one year is capped at `31536000` with a warning.
+
+Idle expiry is lazy, not a timer: a pool idle past `NOETL_PG_POOL_IDLE_SECS`
+is dropped the next time the cache is used, i.e. by the next postgres step in
+the same process. Long-running `noetl serve` and `noetl subscribe` also sweep
+the cache in the background about once a minute (every
+`NOETL_PG_POOL_IDLE_SECS` if that is shorter), so idle pools are dropped
+there even when no postgres step runs.
+
+With noetl-tools 6.2.1 or later a reused connection starts with a clean
+session: settings made on it (such as the `search_path` set from `schema:`),
+temporary tables and open transactions do not carry over from an earlier step
+or run.
 
 - `params:` are bound positionally (`$1`, `$2`, ...), never spliced into the
   SQL. A YAML string param is rendered once (its `{{ }}` tokens substituted)
