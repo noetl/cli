@@ -335,6 +335,22 @@ that are not valid aliases never appear in errors or output. Verbose output name
 only the source: `connection_string`, the credential alias (after it validated
 as an alias), or `step fields / PG* environment`.
 
+Connection pools are reused across steps. All `kind: postgres` steps in the
+process share one pool cache, keyed by a SHA-256 hash of the resolved
+connection parameters (password and TLS options included, so two credentials
+never share a pool; nothing is keyed or logged by the raw DSN). `noetl run`
+closes its pools when the run ends (also on an error). `noetl serve` and
+`noetl subscribe` keep them from run to run while they are up. The cache is
+bounded by two environment variables, read once when the first postgres
+step runs:
+
+| variable                  | default | meaning                                                     |
+|---------------------------|---------|-------------------------------------------------------------|
+| `NOETL_PG_POOL_MAX`       | `16`    | most pools kept (least recently used closed first; >= 1)    |
+| `NOETL_PG_POOL_IDLE_SECS` | `300`   | close a pool unused for this many seconds (`0`: never)      |
+
+An invalid value falls back to the default with a warning on stderr.
+
 - `params:` are bound positionally (`$1`, `$2`, ...), never spliced into the
   SQL. A YAML string param is rendered once (its `{{ }}` tokens substituted)
   and bound as text, byte for byte: it is never retyped, trimmed or parsed, so

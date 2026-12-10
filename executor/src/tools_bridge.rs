@@ -64,9 +64,7 @@ use noetl_tools::error::ToolError;
 pub use noetl_tools::registry::RetryConfig;
 use noetl_tools::registry::{AuthConfig as ToolsAuthConfig, Tool as ToolsRegistryTool, ToolConfig, ToolRegistry};
 use noetl_tools::result::{ToolResult, ToolStatus};
-use noetl_tools::tools::{
-    AgentSession, DuckdbTool, HttpTool, McpTool, PostgresTool, ProviderTool, RhaiTool, ShellTool,
-};
+use noetl_tools::tools::{AgentSession, DuckdbTool, HttpTool, McpTool, ProviderTool, RhaiTool, ShellTool};
 use object_store::path::Path as StorePath;
 use object_store::ObjectStore;
 use object_store::PutPayload;
@@ -2638,8 +2636,13 @@ pub async fn dispatch_with_retry(
             //   otherwise:     {"affected_rows": N}
             // A failure is the tool's `Database` error, which carries the
             // server's `severity: message (SQLSTATE code)` (+ DETAIL / HINT).
+            //
+            // The tool is a clone of the process-wide one
+            // (`postgres_pools`), so pools are reused across steps (and,
+            // under `noetl serve`, across runs); noetl-tools keys them by a
+            // hash of the resolved parameters, password and TLS included.
             let (config, ctx) = postgres_tool_config(tool, bridge)?;
-            let result = run_registered(PostgresTool::new(), config, retry, &ctx)
+            let result = run_registered(crate::postgres_pools::shared().tool(), config, retry, &ctx)
                 .await
                 .map_err(|e| anyhow::anyhow!("postgres dispatch failed: {}", e))?;
             from_tools_result(result)
@@ -5159,6 +5162,62 @@ params: ["{{ tenant_id }}", "{{ fetch.body }}"]
         for key in ["sslmode", "sslrootcert", "sslcert", "sslkey", "ssl_key"] {
             assert!(!crate::local_credentials::is_sensitive_key(key), "{key}");
         }
+    }
+
+    /// The noetl-tools config and context of a `connection_string:` step.
+    fn pg_config(connection_string: &str) -> (ToolConfig, ToolsExecutionContext) {
+        let vars = HashMap::new();
+        let no_resolve = |_: &str| -> Result<String> { panic!("no alias here") };
+        postgres_tool_config_with(
+            &pg_tool(vec![], connection_string),
+            &bridge(&vars),
+            &no_env,
+            &no_resolve,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pools_are_shared_per_resolved_params_and_cleared_at_run_end() {
+        // A private cache (the process-wide one is shared with other tests).
+        // Nothing listens on port 1: each dispatch fails to connect, but the
+        // pool is created (and cached) before the first connection attempt.
+        let pools = crate::postgres_pools::PgPools::new(8, None);
+        let run = pools.begin_run();
+        let dispatch = |cs: &'static str| {
+            let tool = pools.tool();
+            async move {
+                let (config, ctx) = pg_config(cs);
+                let err = run_registered(tool, config, None, &ctx).await.unwrap_err().to_string();
+                assert!(!err.contains("hunter"), "password leaked: {err}");
+            }
+        };
+        dispatch("postgresql://u:hunter1@127.0.0.1:1/d").await;
+        assert_eq!(pools.pool_count(), 1);
+        // The same parameters (here spelled as key=value) reuse that pool.
+        dispatch("postgresql://u:hunter1@127.0.0.1:1/d").await;
+        dispatch("host=127.0.0.1 port=1 user=u password=hunter1 dbname=d").await;
+        assert_eq!(pools.pool_count(), 1);
+        // Another password, or other TLS options, never share it.
+        dispatch("postgresql://u:hunter2@127.0.0.1:1/d").await;
+        assert_eq!(pools.pool_count(), 2);
+        dispatch("postgresql://u:hunter1@127.0.0.1:1/d?sslmode=prefer").await;
+        assert_eq!(pools.pool_count(), 3);
+        // Run end (the last guard): every pool is closed.
+        drop(run);
+        assert_eq!(pools.pool_count(), 0);
+
+        // The size bound holds (least recently used evicted).
+        let small = crate::postgres_pools::PgPools::new(2, None);
+        for cs in [
+            "postgresql://u:a@127.0.0.1:1/d",
+            "postgresql://u:b@127.0.0.1:1/d",
+            "postgresql://u:c@127.0.0.1:1/d",
+        ] {
+            let (config, ctx) = pg_config(cs);
+            run_registered(small.tool(), config, None, &ctx).await.unwrap_err();
+        }
+        assert_eq!(small.pool_count(), 2);
     }
 
     #[test]

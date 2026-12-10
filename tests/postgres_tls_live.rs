@@ -222,3 +222,40 @@ async fn no_sslmode_stays_plaintext_and_a_hostssl_server_refuses_it() {
         assert!(!err.contains(&e.password), "the password leaked into the error: {err}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a TLS postgres: see tests/fixtures/pg-tls/run-live.sh"]
+async fn consecutive_steps_reuse_one_pooled_connection() {
+    let e = env_or_skip!();
+    let alias = "pg_tls_reuse";
+    let cred = Credential::new(alias, &e.url(&e.host, &format!("sslmode=verify-full&{}", e.ca_param())));
+    let path = cred.dir.join("reuse.yaml");
+    let step = |name: &str, next: &str| {
+        format!(
+            "  - step: {name}\n    tool:\n      kind: postgres\n      auth: {alias}\n      \
+             query: \"SELECT pg_backend_pid() AS pid\"\n{next}"
+        )
+    };
+    std::fs::write(
+        &path,
+        format!(
+            "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: {{ name: pg_tls_reuse }}\nworkflow:\n{}{}",
+            step("start", "    next: [ { step: second } ]\n"),
+            step("second", "")
+        ),
+    )
+    .unwrap();
+    let outcome = {
+        let _scrub = noetl_executor::secret_scrubber::test_lock();
+        PlaybookRunner::new(path)
+            .with_variables(HashMap::new())
+            .with_quiet(true)
+            .run()
+            .expect("two postgres steps")
+    };
+    let pid = |step: &str| -> serde_json::Value {
+        serde_json::from_str::<serde_json::Value>(&outcome.step_results[step]).unwrap()["rows"][0]["pid"].clone()
+    };
+    assert!(pid("start").is_number(), "{}", outcome.step_results["start"]);
+    assert_eq!(pid("start"), pid("second"), "the second step opened a new connection");
+}

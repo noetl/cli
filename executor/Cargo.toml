@@ -1,5 +1,15 @@
 [package]
 name = "noetl-executor"
+# 0.22.0 — postgres TLS and pool reuse (a 0.x MINOR: `PgConnFields`, a public
+# struct, gains `sslrootcert` / `sslcert` / `sslkey`).  `kind: postgres`
+# accepts every libpq `sslmode` (disable, allow, prefer, require, verify-ca,
+# verify-full) plus the three file keys, from a DSN, JSON credential fields or
+# `PGSSL*`, and hands them to noetl-tools' rustls-backed `PostgresTool`
+# (requires the noetl-tools release with postgres TLS).  New module
+# `postgres_pools`: one process-wide `PostgresTool::with_pool_cache` (bounded
+# by `NOETL_PG_POOL_MAX`, default 16, and `NOETL_PG_POOL_IDLE_SECS`, default
+# 300) shared by every postgres dispatch; `begin_run()` returns a guard and
+# the pools are closed when the last guard in the process drops.
 # 0.21.0 — run-level secret VALUE scrubber (additive: a new public module, a
 # 0.x MINOR).  New `secret_scrubber`: a process-wide registry of the secret
 # values resolved or minted during the active runs.  `begin_run()` returns an
@@ -208,7 +218,7 @@ name = "noetl-executor"
 # replaces _prev/_results injection with explicit set:/input: forward-
 # only data binding.  Bumped from noetl-tools "2.21" → "3" so both the
 # CLI and noetl-worker resolve to the same major version.
-version = "0.21.0"
+version = "0.22.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
