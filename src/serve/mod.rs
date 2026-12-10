@@ -1142,6 +1142,11 @@ async fn get_task(State(state): State<AppState>, headers: HeaderMap, AxPath(id):
 pub async fn serve(cfg: ServeConfig, shutdown: impl std::future::Future<Output = ()> + Send + 'static) -> Result<()> {
     // A panic message can quote a run's secret: print it scrubbed.
     noetl_executor::secret_scrubber::install_panic_hook();
+    // Postgres pools outlive each run while the server is up (bounded by
+    // NOETL_PG_POOL_MAX / NOETL_PG_POOL_IDLE_SECS, idle ones swept about
+    // once a minute); dropped when it stops.
+    let _pg_pools = noetl_executor::postgres_pools::begin_run();
+    let _pg_sweeper = noetl_executor::postgres_pools::spawn_idle_sweeper();
     if !cfg.mcp && !cfg.agents {
         anyhow::bail!("nothing to serve: both --no-mcp and --no-agents were given");
     }

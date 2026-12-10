@@ -71,6 +71,12 @@ pub struct SubscribeArgs {
 
 /// Entry point dispatched from `main`.
 pub async fn run(args: SubscribeArgs) -> Result<()> {
+    // Postgres pools outlive each dispatched run while the listener is up
+    // (bounded by NOETL_PG_POOL_MAX / NOETL_PG_POOL_IDLE_SECS), as in
+    // `noetl serve` (idle ones swept about once a minute); dropped when it
+    // stops.
+    let _pg_pools = noetl_executor::postgres_pools::begin_run();
+    let _pg_sweeper = noetl_executor::postgres_pools::spawn_idle_sweeper();
     // A long-lived listener needs its diagnostics visible: install a tracing
     // subscriber (stderr) honoring `RUST_LOG` (default `info`).  `try_init`
     // is a no-op if the process already installed one.
