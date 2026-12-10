@@ -199,8 +199,10 @@ Settings that matter:
   - `503` busy, draining, or a credential that does not resolve
   - `504` timeout (the run finishes in the background)
   - `500` playbook failure (detail only with `expose_errors: true`)
+- **Idempotency keys** (`expose.webhook.idempotency`) are remembered per
+  instance (memory, or a `--task-db` under `/tmp`), so on several instances a
+  retry can still run twice: keep the upsert keyed by the event id.
 - **Not supported yet:**
-  - idempotency keys
   - rate limits
   - structured (`--log-format json`) logs
 
