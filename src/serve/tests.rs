@@ -2067,6 +2067,9 @@ async fn post_signed(base: &str, route: &str, headers: &[(&str, String)], body: 
     (r.status(), r.text().await.unwrap())
 }
 
+/// A case name, the request headers, the body and the expected status.
+type HmacCase<'a> = (&'a str, Vec<(&'a str, String)>, &'a str, StatusCode);
+
 #[tokio::test]
 async fn hmac_routes_verify_the_raw_body_timestamp_and_rotation() {
     let _env = crate::test_env::EnvScope::set(&[(HOOK_SECRET_ENV, HOOK_SECRET), (HOOK_PREV_ENV, HOOK_PREV)]);
@@ -2079,7 +2082,7 @@ async fn hmac_routes_verify_the_raw_body_timestamp_and_rotation() {
     let good = sign(HOOK_SECRET, Some(&now), body);
     let sig = |v: String| ("x-signature", v);
     let ts = |v: &str| ("x-timestamp", v.to_string());
-    let cases: Vec<(&str, Vec<(&str, String)>, &str, StatusCode)> = vec![
+    let cases: Vec<HmacCase> = vec![
         (
             "valid",
             vec![sig(format!("sha256={good}")), ts(&now)],
