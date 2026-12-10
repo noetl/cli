@@ -865,6 +865,7 @@ workflow:
 
 #[test]
 fn key_name_redaction_still_applies_before_value_scrubbing() {
+    let _scrub = scrub_lock();
     let state = outcome_to_state(
         Ok(RunOutcome {
             status: "ok".into(),
