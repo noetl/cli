@@ -335,6 +335,18 @@ enum Commands {
         #[arg(long, value_name = "DIR", requires = "serve")]
         serve_playbooks: Option<PathBuf>,
 
+        /// A compiled bundle to load (and verify) at startup; repeatable. With
+        /// --serve its exposed playbooks are served too. Separately,
+        /// `dispatch.playbook` may be `path/to/app.noetl#<member or name>`: that
+        /// path (relative to the cwd, then --playbook-dir) is loaded on first use,
+        /// reusing a --bundle that is the same file, and is never served
+        #[arg(long = "bundle", value_name = "FILE")]
+        bundles: Vec<PathBuf>,
+
+        /// Also load every `*.noetl` directly in this directory (not recursive)
+        #[arg(long, value_name = "DIR")]
+        plugins_dir: Option<PathBuf>,
+
         /// Bearer token file required by the served routes (needed off loopback)
         #[arg(long, value_name = "FILE", requires = "serve")]
         serve_token_file: Option<PathBuf>,
@@ -385,6 +397,17 @@ enum Commands {
         /// Directory scanned (recursively, on every request unless --no-rescan) for exposed playbooks
         #[arg(long, value_name = "DIR", default_value = ".")]
         playbooks: PathBuf,
+
+        /// A compiled bundle (`noetl compile`) to load at startup; repeatable.
+        /// It is verified once and served from memory, alongside the playbook
+        /// directory (point that at an empty directory to serve bundles only).
+        /// Replacing the file takes a restart
+        #[arg(long = "bundle", value_name = "FILE")]
+        bundles: Vec<PathBuf>,
+
+        /// Also load every `*.noetl` directly in this directory (not recursive)
+        #[arg(long, value_name = "DIR")]
+        plugins_dir: Option<PathBuf>,
 
         /// Listen address [default: 127.0.0.1:8765, or 0.0.0.0:PORT with
         /// --port]. Any non-loopback address needs --token-file
@@ -3293,6 +3316,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
             verbose,
             serve,
             serve_playbooks,
+            bundles,
+            plugins_dir,
             serve_token_file,
             callback_origins,
             serve_max_concurrent,
@@ -3303,6 +3328,15 @@ async fn dispatch(cli: Cli) -> Result<()> {
             serve_no_mcp,
             serve_no_agents,
         }) => {
+            for m in bundle::mount_all(&bundles, plugins_dir.as_deref())? {
+                eprintln!(
+                    "   bundle : {}@{} ({} playbook(s), sha256:{})",
+                    m.bundle.manifest.name,
+                    m.bundle.manifest.version,
+                    m.bundle.manifest.playbooks.len(),
+                    m.bundle.id
+                );
+            }
             let serve = match serve {
                 None => None,
                 Some(listen) => Some(serve::ServeConfig {
@@ -3361,6 +3395,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Some(Commands::Serve {
             playbooks,
+            bundles,
+            plugins_dir,
             listen,
             port,
             strict,
@@ -3382,6 +3418,16 @@ async fn dispatch(cli: Cli) -> Result<()> {
             // Log lines (task results, refused callbacks, store errors) go
             // through the secret scrubber like `noetl subscribe`'s.
             scrub_log::init_stderr();
+            let mounted = bundle::mount_all(&bundles, plugins_dir.as_deref())?;
+            for m in &mounted {
+                eprintln!(
+                    "   bundle : {}@{} ({} playbook(s), sha256:{})",
+                    m.bundle.manifest.name,
+                    m.bundle.manifest.version,
+                    m.bundle.manifest.playbooks.len(),
+                    m.bundle.id
+                );
+            }
             let port_env = std::env::var("PORT").ok();
             let (listen, from_port_env) = serve::resolve_listen(listen, port, port_env.as_deref())?;
             if from_port_env {

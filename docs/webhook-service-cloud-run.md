@@ -102,6 +102,29 @@ pod:
 - no secret appears in the logs;
 - SIGTERM drains cleanly.
 
+### Baking a bundle instead of loose YAML
+
+`noetl compile` turns the playbooks into one verified file (`app.noetl`):
+its manifest pins every member by sha256, so the image carries exactly the
+code that was reviewed. Serve it with `--bundle` (repeatable) or drop bundles
+into a directory and pass `--plugins-dir`:
+
+```bash
+noetl compile playbooks/order_status.yaml -o app.noetl
+mkdir -p empty
+noetl serve --check --webhooks --no-mcp --no-agents --playbooks ./empty --bundle app.noetl
+```
+
+In the image, copy `app.noetl`, create the empty directory
+(`RUN mkdir -p /app/empty`), and change the entrypoint to
+`noetl serve --webhooks --strict --no-rescan --no-mcp --no-agents --playbooks /app/empty --bundle /app/app.noetl`
+(`/app/empty` an empty directory: bundles are served alongside the
+playbook directory, which is still scanned). The bundle is verified once at
+startup and served from memory; an invalid bundle stops startup, so
+`/readyz` only answers once every bundle is loaded. Replacing the file takes a
+restart. `--check` checks a bundle's routes, credentials and playbooks the
+same way as loose YAML, from the copy the bundle carries.
+
 ## 3. Secrets
 
 Every secret is a credential alias. `auth: orders_db` or
