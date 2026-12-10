@@ -130,7 +130,7 @@
 //! ```
 //!
 //! At least one of `per_caller_per_minute`, `per_minute` and
-//! `max_concurrent` is set; a burst defaults to its per-minute rate. A request over a token bucket
+//! `max_concurrent` is set; a burst defaults to its per-minute rate (at most 100 000). A request over a token bucket
 //! gets `429 {"error": "rate_limited"}` with `Retry-After` (seconds until a
 //! token is back); over `max_concurrent`, `429 {"error": "route_busy"}`
 //! with `Retry-After: 1` (all of `--max-concurrent` busy stays `503`). The
@@ -143,7 +143,9 @@
 //! over when a rescan finds the route's `rate_limit` changed (runs started
 //! under the old one do not count against the new `max_concurrent`).
 //! Every request counts against the buckets, idempotent repeats too; a
-//! repeat is answered before the `max_concurrent` slot. Restarted
+//! repeat is answered before the `max_concurrent` slot (so for the moment
+//! between a first delivery's claim and its `429`/`503`, a retry can get
+//! `409 in_progress` naming a task that never starts). Restarted
 //! (resumed) tasks do not take a `max_concurrent` slot. Per route, at most
 //! 10 000 callers are tracked: past it, callers whose bucket is full again
 //! are forgotten, then all of them (the route bucket still holds). Behind a

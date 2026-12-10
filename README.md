@@ -999,7 +999,7 @@ metadata:
 - **Rate and concurrency limits**: `rate_limit: {per_caller_per_minute: 60,
   per_caller_burst: 10, per_minute: 600, burst: 50, max_concurrent: 2}`
   (at least one of the rates or `max_concurrent`; a burst defaults to its
-  per-minute rate). Over a
+  per-minute rate, at most 100 000). Over a
   bucket: `429 {"error": "rate_limited"}` with `Retry-After`; over the
   route's `max_concurrent`: `429 {"error": "route_busy"}` (all of
   `--max-concurrent` busy stays `503`). The per-caller bucket is checked

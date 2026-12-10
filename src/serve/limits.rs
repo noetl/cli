@@ -178,10 +178,12 @@ impl Limits {
     /// really ends (`Ok(None)`: the route sets no limit).
     pub fn route_slot(&self, route: &str, cfg: &RateLimit) -> Result<Option<OwnedSemaphorePermit>, Limited> {
         let now_ms = self.now_ms();
-        let Some(slots) = self.with(route, cfg, now_ms, |r| r.slots.clone()) else {
-            return Ok(None);
-        };
-        slots.try_acquire_owned().map(Some).map_err(|_| Limited::Busy)
+        // Taken under the lock (it never waits), so a state dropped at the
+        // cap cannot hand out a second semaphore for the same route.
+        self.with(route, cfg, now_ms, |r| match &r.slots {
+            None => Ok(None),
+            Some(s) => s.clone().try_acquire_owned().map(Some).map_err(|_| Limited::Busy),
+        })
     }
 }
 
