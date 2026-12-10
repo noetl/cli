@@ -131,6 +131,73 @@ pub struct LocalPreflight {
     pub executor_warnings: Vec<String>,
 }
 
+/// Most preflights [`preflight_local_cached`] keeps; past this the cache is
+/// emptied and starts over (a long-lived `noetl serve` sees few playbooks).
+const PREFLIGHT_CACHE_MAX: usize = 256;
+
+/// [`preflight_local`], memoised per process by `(path, SHA-256 of the
+/// content)`.  `noetl serve` and `noetl subscribe` run the same playbook
+/// for every request or message, and a sub-playbook runs once per parent
+/// step or loop item; each used to parse and validate it again.  The key is
+/// the exact bytes read, so an edited file is a new entry and is checked
+/// afresh.  The result depends on little else: the path appears in messages
+/// only and the local runtime's capabilities are fixed.  The one
+/// environment read, whether an MCP endpoint variable is set, can refuse a
+/// playbook; only successes are cached, and the process environment does
+/// not change while `serve` or `subscribe` runs, so a cached success stays
+/// right.  Only successes are
+/// kept: a refused playbook is re-checked, and its error re-reported, on
+/// every run.  Findings are still surfaced by the caller on every run, so
+/// strict mode and warnings behave as before.
+pub fn preflight_local_cached(path: &std::path::Path, content: &str) -> Result<Arc<LocalPreflight>, PreflightFailure> {
+    use sha2::{Digest, Sha256};
+    type Key = (PathBuf, [u8; 32]);
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<Key, Arc<LocalPreflight>>>> = std::sync::OnceLock::new();
+    let key: Key = (path.to_path_buf(), Sha256::digest(content.as_bytes()).into());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(hit.clone());
+    }
+    let pre = Arc::new(preflight_local(path, content)?);
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= PREFLIGHT_CACHE_MAX {
+        map.clear();
+    }
+    map.insert(key, pre.clone());
+    Ok(pre)
+}
+
+#[cfg(test)]
+mod preflight_cache_tests {
+    use super::*;
+
+    const OK: &str = "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: {name: cache_probe, path: t/cache_probe}\nworkflow:\n  - step: start\n    tool: {kind: noop}\n";
+
+    #[test]
+    fn same_path_and_bytes_reuse_one_preflight() {
+        let p = Path::new("/cache-probe/a.yaml");
+        let a = preflight_local_cached(p, OK).unwrap();
+        let b = preflight_local_cached(p, OK).unwrap();
+        assert!(Arc::ptr_eq(&a, &b), "a repeat is served from the cache");
+        let edited = format!("{OK}# edited\n");
+        let c = preflight_local_cached(p, &edited).unwrap();
+        assert!(!Arc::ptr_eq(&a, &c), "new bytes are checked afresh");
+        let other = preflight_local_cached(Path::new("/cache-probe/b.yaml"), OK).unwrap();
+        assert!(!Arc::ptr_eq(&a, &other), "the path is part of the key");
+    }
+
+    #[test]
+    fn a_refusal_is_reported_on_every_run() {
+        let p = Path::new("/cache-probe/bad.yaml");
+        let bad = "apiVersion: noetl.io/v2\nkind: Playbook\nworkflow: 3\n";
+        let first = preflight_local_cached(p, bad).unwrap_err().message;
+        let again = preflight_local_cached(p, bad).unwrap_err().message;
+        assert_eq!(first, again, "the same refusal, re-checked");
+        // Fixing the file at the same path is checked afresh and accepted.
+        assert!(preflight_local_cached(p, OK).is_ok());
+    }
+}
+
 /// Why [`preflight_local`] refused a playbook.
 #[derive(Debug)]
 pub struct PreflightFailure {
@@ -794,9 +861,9 @@ impl PlaybookRunner {
     /// lines (unless `quiet`) or refused in strict mode
     /// ([`surface_findings`]), and `executor:` notes as `Warning:` lines, in
     /// that order, before an `executor:` requirement error.
-    fn load(&self, content: &str) -> Result<LocalPlaybook> {
-        let (playbook, executor_warnings) = match preflight_local(&self.playbook_path, content) {
-            Ok(pre) => (pre.playbook, pre.executor_warnings),
+    fn load(&self, content: &str) -> Result<Arc<LocalPreflight>> {
+        let pre = match preflight_local_cached(&self.playbook_path, content) {
+            Ok(pre) => pre,
             Err(f) => {
                 if f.stage == PreflightStage::Executor {
                     surface_findings(&self.playbook_path, &f.warnings, self.strict, self.quiet)?;
@@ -805,9 +872,9 @@ impl PlaybookRunner {
                 anyhow::bail!("{}", f.message);
             }
         };
-        surface_findings(&self.playbook_path, &playbook.warnings, self.strict, self.quiet)?;
-        self.print_executor_warnings(&executor_warnings);
-        Ok(playbook)
+        surface_findings(&self.playbook_path, &pre.playbook.warnings, self.strict, self.quiet)?;
+        self.print_executor_warnings(&pre.executor_warnings);
+        Ok(pre)
     }
 
     fn print_executor_warnings(&self, warnings: &[String]) {
@@ -878,7 +945,8 @@ impl PlaybookRunner {
         let content = fs::read_to_string(&self.playbook_path).context("Failed to read playbook file")?;
         // Includes the `executor:` requirements against the local runtime's
         // capabilities (`preflight_local`).
-        let playbook = self.load(&content)?;
+        let preflight = self.load(&content)?;
+        let playbook: &LocalPlaybook = &preflight.playbook;
         *self.join_state() = JoinState {
             plan: JoinPlan::new(&playbook.core.workflow),
             ..Default::default()
@@ -947,7 +1015,7 @@ impl PlaybookRunner {
         let final_step = playbook.final_step();
 
         // Execute workflow starting from the entry step
-        self.execute_step(&playbook, &starting_step, &mut context)?;
+        self.execute_step(playbook, &starting_step, &mut context)?;
 
         // Execute final_step if configured and not already executed (as the
         // entry, on a branch, or as a join while the fan-out drained: rulings
@@ -964,7 +1032,7 @@ impl PlaybookRunner {
                 if self.chatty() {
                     scrubbed_eprintln!("\n📍 Running final step: {}", final_step_name);
                 }
-                self.execute_step(&playbook, final_step_name, &mut context)?;
+                self.execute_step(playbook, final_step_name, &mut context)?;
             }
         }
 
