@@ -68,6 +68,10 @@ its own data. `noetl plugin remove` refuses to delete a version folder that
 holds anything besides the bundle unless you pass `--force`. Use absolute
 paths for data that has to outlive a version.
 
+Plugins are resolved by the local runtime (`noetl run -r local`, `serve`,
+`subscribe`). A playbook with a `plugin://` child submitted to the
+distributed runtime fails on the worker.
+
 `noetl compile` does not carry plugins into a bundle, and its manifest does
 not list them yet. A `plugin://` child is resolved on the machine where the
 bundle runs, so install it there too. A plugin file replaced after it was

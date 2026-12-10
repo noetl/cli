@@ -203,7 +203,7 @@ fn plugins_dir_and_plugin_path_are_searched_first() {
         .env("NOETL_PLUGIN_PATH", &flat)
         .output()
         .unwrap();
-    assert!(text(&o).contains("greeter-1.5.0"), "{}", text(&o));
+    assert!(o.status.success() && text(&o).contains("greeter-1.5.0"), "{}", text(&o));
 }
 
 #[test]
@@ -248,6 +248,13 @@ fn remove_ignores_finder_metadata() {
     std::fs::write(h.join(".noetl/plugins/greeter/1.0.0/.DS_Store"), b"x").unwrap();
     let o = noetl(h, w, &["plugin", "remove", "greeter"]);
     assert!(o.status.success(), "{}", text(&o));
+    // A device reports no length: still capped.
+    let o = noetl(h, w, &["plugin", "install", "/dev/zero"]);
+    assert!(
+        !o.status.success() && text(&o).contains("larger than a bundle"),
+        "{}",
+        text(&o)
+    );
     let o = noetl(h, w, &["plugin", "install", "gs://bucket/*.noetl"]);
     assert!(!o.status.success() && text(&o).contains("wildcards"), "{}", text(&o));
 }
