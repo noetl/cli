@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.17.0](https://github.com/noetl/cli/compare/v9.16.0...v9.17.0) (2026-12-10)
+
+### Features
+
+* **compile:** noetl compile writes a deterministic .noetl bundle ([#167](https://github.com/noetl/cli/issues/167)) ([eb273ca](https://github.com/noetl/cli/commit/eb273ca4cc1949cfe92e6a3c327d785e3e75bb67))
+
 ## [9.16.0](https://github.com/noetl/cli/compare/v9.15.4...v9.16.0) (2026-12-10)
 
 ### Features
