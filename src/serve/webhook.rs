@@ -1247,9 +1247,10 @@ fn spawn_task(
 /// for a slot; otherwise fail it by name.
 pub(super) fn resume_task(state: &AppState, id: String, input: TaskInput, attempt: i64) {
     let cat = state.catalog();
-    let served = (state.cfg.webhooks)
-        .then(|| cat.webhook(&input.agent))
-        .flatten()
+    // Not served at all without --webhooks: then nothing could poll it.
+    let served = cat
+        .webhook(&input.agent)
+        .filter(|_| state.cfg.webhooks)
         .filter(|(_, h)| Exposure::of(&state.cfg).allows(h))
         .filter(|(_, h)| h.mode == HookMode::Async && h.persist == Persist::InputAndResult);
     let current = served.map(|(p, h)| {
