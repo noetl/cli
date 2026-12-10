@@ -842,6 +842,27 @@ removed in 10.0.0. Until then it is handed to the tool like step `args` (when
 the step has no `args`), it still binds `input.<key>` template variables, and
 each use prints a `warning[dialect]`.
 
+### `noetl serve` as a container service
+
+`noetl serve` (MCP tools and agents from playbooks that opt in with
+`metadata.expose`) has flags for running in a container on Cloud Run or
+Kubernetes:
+
+| Flag | What it does |
+|---|---|
+| `--port N` | Listen on `0.0.0.0:N`. Without `--listen` and `--port`, a non-empty `PORT` environment variable (Cloud Run sets it) does the same, and the startup line says so. `--listen` wins and then `PORT` is ignored. A non-loopback listener still needs `--token-file` |
+| `--strict` | Refuse to start when a playbook declares `expose` but cannot be served (instead of listing it as not served) |
+| `--no-rescan` | Scan the playbook directory once at startup instead of on every request (playbook files are still read when a run starts) |
+| `--shutdown-grace S` | On SIGTERM or Ctrl-C, drain in-flight work for at most `S` seconds (default 8, under Cloud Run's 10) |
+
+`GET /healthz` is liveness; `GET /readyz` answers `200 {"status":"ready"}`, or
+`503` while draining, when the playbook directory is missing, or (with
+`--strict`) when a playbook cannot be served. Neither needs the bearer token.
+
+```bash
+noetl serve --playbooks /app/playbooks --token-file /secrets/serve-token --strict --no-rescan
+```
+
 ### Webhooks with `noetl serve --webhooks`
 
 A playbook that declares `metadata.expose.webhook` becomes `POST

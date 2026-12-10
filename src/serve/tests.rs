@@ -1223,14 +1223,20 @@ async fn mcp_calls_are_refused_while_draining() {
 #[test]
 fn listen_address_resolution() {
     let given: SocketAddr = "127.0.0.1:9000".parse().unwrap();
-    assert_eq!(resolve_listen(None, None), "127.0.0.1:8765".parse().unwrap());
-    assert_eq!(resolve_listen(None, Some(8080)), "0.0.0.0:8080".parse().unwrap());
+    let r = |l, p, e| resolve_listen(l, p, e).map_err(|e| e.to_string());
+    assert_eq!(r(None, None, None), Ok(("127.0.0.1:8765".parse().unwrap(), false)));
+    assert_eq!(r(None, None, Some("")), Ok(("127.0.0.1:8765".parse().unwrap(), false)));
+    assert_eq!(r(None, Some(8080), None), Ok(("0.0.0.0:8080".parse().unwrap(), false)));
+    assert_eq!(r(None, None, Some("8081")), Ok(("0.0.0.0:8081".parse().unwrap(), true)));
     assert_eq!(
-        resolve_listen(Some(given), Some(8080)),
-        given,
-        "--listen wins over PORT"
+        r(None, Some(8080), Some("8081")),
+        Ok(("0.0.0.0:8080".parse().unwrap(), false))
     );
-    assert_eq!(resolve_listen(Some(given), None), given);
+    // --listen wins, and a bad PORT is then not even looked at.
+    assert_eq!(r(Some(given), Some(8080), Some("abc")), Ok((given, false)));
+    assert_eq!(r(Some(given), None, Some("70000")), Ok((given, false)));
+    let err = r(None, None, Some("abc")).unwrap_err();
+    assert!(err.contains("PORT") && err.contains("abc"), "{err}");
 }
 
 /// Serve an already-built state (its startup snapshot, if any, is taken now).

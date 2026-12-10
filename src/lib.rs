@@ -336,18 +336,22 @@ enum Commands {
         listen: Option<std::net::SocketAddr>,
 
         /// Listen on all interfaces, 0.0.0.0:PORT, as container platforms
-        /// (Cloud Run) expect; read from the PORT environment variable when
-        /// not given. --listen wins when both are set
-        #[arg(long, env = "PORT", value_name = "PORT")]
+        /// (Cloud Run) expect. Without --listen and --port, the PORT
+        /// environment variable is used the same way when it is set and not
+        /// empty (and the startup line says so)
+        #[arg(long, value_name = "PORT")]
         port: Option<u16>,
 
         /// Refuse to start when a playbook declares expose but cannot be
-        /// served, and report not ready (/readyz 503) if one breaks later
+        /// served, and report not ready (/readyz 503) if one breaks later.
+        /// (Unlike `noetl run --strict`, it does not change how runs treat
+        /// warnings)
         #[arg(long)]
         strict: bool,
 
         /// Scan the playbook directory once at startup instead of on every
-        /// request (for an image whose playbooks do not change)
+        /// request (for an image whose playbooks do not change; a playbook
+        /// file is still read when its run starts, so do not edit them)
         #[arg(long)]
         no_rescan: bool,
 
@@ -3170,9 +3174,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
             // Log lines (task results, refused callbacks, store errors) go
             // through the secret scrubber like `noetl subscribe`'s.
             scrub_log::init_stderr();
+            let port_env = std::env::var("PORT").ok();
+            let (listen, from_port_env) = serve::resolve_listen(listen, port, port_env.as_deref())?;
+            if from_port_env {
+                eprintln!("   listen : 0.0.0.0 on the PORT environment variable ({listen}); pass --listen to choose");
+            }
             let cfg = serve::ServeConfig {
                 playbooks,
-                listen: serve::resolve_listen(listen, port),
+                listen,
                 mcp: !no_mcp,
                 agents: !no_agents,
                 token: token_file.as_deref().map(serve::read_token_file).transpose()?,
@@ -3187,7 +3196,12 @@ async fn dispatch(cli: Cli) -> Result<()> {
             };
             // The handlers are installed here, before startup (scan, bind, task-db
             // resume), so a SIGTERM that early still drains instead of killing.
-            serve::serve(cfg, signals::shutdown_signal()).await?;
+            let served = serve::serve(cfg, signals::shutdown_signal()).await;
+            if from_port_env {
+                served.context("the listen address came from the PORT environment variable")?;
+            } else {
+                served?;
+            }
         }
         Some(Commands::RunLegacy {
             reference,
