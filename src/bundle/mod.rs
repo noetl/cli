@@ -20,6 +20,7 @@
 //! there is no PAX record, padding variation or trailing data a bundle id
 //! does not cover.
 
+pub mod caps;
 pub mod compile;
 pub mod plugin;
 pub mod sign;
