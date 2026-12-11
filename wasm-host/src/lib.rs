@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
+pub mod disk_cache;
 mod observe;
 use observe::observer;
 pub use observe::{set_observer, HostObserver};
@@ -414,6 +415,8 @@ pub struct WasmPluginHost {
     linker: Linker<HostState>,
     cache: HashMap<PluginKey, Module>,
     compiles: u64,
+    disk: Option<disk_cache::DiskCache>,
+    disk_hits: u64,
     limits: PluginLimits,
 }
 
@@ -477,8 +480,23 @@ impl WasmPluginHost {
             linker,
             cache: HashMap::new(),
             compiles: 0,
+            disk: None,
+            disk_hits: 0,
             limits,
         })
+    }
+
+    /// Use the on-disk compiled-module cache in `dir` (see [`disk_cache`]).
+    /// If the directory fails its checks, the cache stays off and the reason
+    /// is returned.
+    pub fn enable_disk_cache(&mut self, dir: &std::path::Path) -> Result<(), String> {
+        self.disk = Some(disk_cache::DiskCache::open(dir)?);
+        Ok(())
+    }
+
+    /// Modules loaded from the on-disk cache instead of being compiled.
+    pub fn disk_hits(&self) -> u64 {
+        self.disk_hits
     }
 
     /// The guardrails every invocation runs under.
@@ -576,6 +594,16 @@ impl WasmPluginHost {
         if self.cache.contains_key(key) {
             return Ok(());
         }
+        let source = source.as_ref();
+        if let Some(disk) = &self.disk {
+            let t = Instant::now();
+            if let Some(module) = disk.get(&self.engine, source) {
+                observer().plugin_load("deserialize", t.elapsed().as_secs_f64());
+                self.cache.insert(key.clone(), module);
+                self.disk_hits += 1;
+                return Ok(());
+            }
+        }
         // Cranelift JIT compile — the dominant one-time cold-start cost
         // (noetl/ai-meta#130): a ~1.6MB module compiles in fractions of a
         // second on a fast host, multiples of that on a constrained worker
@@ -587,6 +615,9 @@ impl WasmPluginHost {
             source: e,
         })?;
         observer().plugin_load("compile", t.elapsed().as_secs_f64());
+        if let Some(disk) = &self.disk {
+            disk.put(&self.engine, source, &module);
+        }
         self.cache.insert(key.clone(), module);
         self.compiles += 1;
         Ok(())

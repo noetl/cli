@@ -94,7 +94,7 @@ duckdb-integration = ["dep:duckdb", "noetl-tools/duckdb-integration"]
 # so this dependency can be satisfied from crates.io.
 noetl-executor = { path = "executor", version = "0.25.0" }
 # `kind: wasm` on the local runtime (plan item 2.2).
-noetl-wasm-host = { path = "wasm-host", version = "0.1.0" }
+noetl-wasm-host = { path = "wasm-host", version = "0.2.0" }
 
 # The playbook grammar, parser and validator the server runs (plan issue #6,
 # "one playbook language"): the CLI parses and validates every local playbook
