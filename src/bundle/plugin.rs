@@ -400,6 +400,7 @@ async fn fetch(source: &str) -> Result<Vec<u8>> {
 pub async fn install(source: &str, force: bool, quiet: bool) -> Result<PathBuf> {
     let bytes = fetch(source).await?;
     let b = super::read(&bytes).with_context(|| format!("{source} is not a valid bundle"))?;
+    super::sign::check(b.signer.as_deref(), source)?;
     let name = b.manifest.name.clone();
     check_name(&name).with_context(|| format!("{source}: cannot install"))?;
     let version = Version::parse(&b.manifest.version)

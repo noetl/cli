@@ -22,6 +22,7 @@
 
 pub mod compile;
 pub mod plugin;
+pub mod sign;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -116,8 +117,14 @@ pub struct Bundle {
     pub manifest: Manifest,
     /// sha256 (hex) of the manifest bytes: the bundle's identity.
     pub id: String,
-    /// Every member except the manifest, by path.
+    /// Every member except the manifest and the signature, by path.
     pub files: BTreeMap<String, Vec<u8>>,
+    /// The manifest's exact bytes (what the id hashes and a signature covers).
+    pub manifest_bytes: Vec<u8>,
+    /// The publisher id of a verified signature ([`sign`]); `None` unsigned.
+    pub signer: Option<String>,
+    /// The `signature.json` member, when signed.
+    pub signature: Option<Vec<u8>>,
 }
 
 impl Bundle {
@@ -257,6 +264,12 @@ pub fn read(bytes: &[u8]) -> Result<Bundle> {
     let manifest_bytes = members
         .remove(MANIFEST)
         .ok_or_else(|| anyhow::anyhow!("the bundle has no {MANIFEST}"))?;
+    // A signature is not a manifest file; a present one must verify.
+    let signature = members.remove(sign::SIGNATURE);
+    let signer = match &signature {
+        Some(s) => Some(sign::verify(s, &manifest_bytes)?),
+        None => None,
+    };
     let manifest: Manifest = serde_json::from_slice(&manifest_bytes).context("parsing the bundle manifest")?;
     for s in m_strings(&manifest) {
         if s.chars().any(char::is_control) {
@@ -321,7 +334,15 @@ pub fn read(bytes: &[u8]) -> Result<Bundle> {
         bail!("the bundle entry `{}` is not one of its playbooks", manifest.entry);
     }
 
-    if write(&manifest_bytes, &members)? != bytes {
+    let canonical = match &signature {
+        Some(s) => {
+            let mut all = members.clone();
+            all.insert(sign::SIGNATURE.to_string(), s.clone());
+            write(&manifest_bytes, &all)?
+        }
+        None => write(&manifest_bytes, &members)?,
+    };
+    if canonical != bytes {
         bail!("the bundle is not in canonical form (rebuild it with `noetl compile`)");
     }
 
@@ -329,6 +350,9 @@ pub fn read(bytes: &[u8]) -> Result<Bundle> {
         id: sha256_hex(&manifest_bytes),
         manifest,
         files: members,
+        manifest_bytes,
+        signer,
+        signature,
     })
 }
 
@@ -433,6 +457,7 @@ impl Mounted {
     /// [`read_file`], then mount it.
     pub fn open(file: &Path) -> Result<Arc<Mounted>> {
         let bundle = read_file(file)?;
+        sign::check(bundle.signer.as_deref(), &file.display().to_string())?;
         let root = lexical(&std::path::absolute(file).with_context(|| format!("resolving {}", file.display()))?);
         let dir = root
             .parent()
@@ -714,13 +739,17 @@ pub fn split_reference(reference: &str) -> Option<(PathBuf, Option<String>)> {
 pub fn inspect(path: &std::path::Path, json: bool) -> Result<()> {
     let bundle = read_file(path)?;
     if json {
-        let out = serde_json::json!({ "id": bundle.id, "manifest": bundle.manifest });
+        let out = serde_json::json!({ "id": bundle.id, "signer": bundle.signer, "manifest": bundle.manifest });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
     let m = &bundle.manifest;
     println!("{}@{}  ({})", m.name, m.version, m.format);
     println!("  id:        sha256:{}", bundle.id);
+    match &bundle.signer {
+        Some(s) => println!("  signed:    {s} (signature valid; trust is checked when it runs)"),
+        None => println!("  signed:    no"),
+    }
     println!("  entry:     {}", m.entry);
     println!("  noetl:     >= {} (built with {})", m.noetl.min, m.noetl.built_with);
     println!("  tools:     {}", m.capabilities.tools.join(", "));
