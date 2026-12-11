@@ -2048,6 +2048,11 @@ impl PlaybookRunner {
         retry: Option<&noetl_executor::tools_bridge::RetryConfig>,
         context: &mut ExecutionContext,
     ) -> Result<Option<String>> {
+        // A bundled playbook: check the tool kind (and the rendered http host
+        // below) against the manifest's capabilities. Loose YAML is unchecked.
+        if let Some(b) = &self.bundle {
+            crate::bundle::caps::check(b, crate::bundle::caps::kind_of(tool), None)?;
+        }
         match tool {
             Tool::Shell { command, cmds } => {
                 // R-1.1 PR-2c-4: dispatch through the noetl-tools
@@ -2131,6 +2136,12 @@ impl PlaybookRunner {
                 // bridge, so the bridge dispatches against fully
                 // expanded values.
                 let rendered_url = self.render_template(url, context)?;
+                if let Some(b) = &self.bundle {
+                    let host = url::Url::parse(&rendered_url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string));
+                    crate::bundle::caps::check(b, "http", Some(host.as_deref()))?;
+                }
 
                 if self.chatty() {
                     scrubbed_eprintln!("   HTTP {} {}", method, rendered_url);
@@ -2902,8 +2913,20 @@ impl PlaybookRunner {
                 let yaml = |v: &Option<serde_yaml::Value>| -> Result<Option<serde_yaml::Value>> {
                     v.as_ref().map(|y| self.render_yaml_typed(y, context)).transpose()
                 };
+                let endpoint = opt(endpoint)?;
+                // Any non-empty endpoint is used as-is (only an unset or empty
+                // one falls back to NOETL_MCP_*), so check every one. One the
+                // URL parser can't read has no host and needs `*`.
+                if let (Some(b), Some(ep)) = (&self.bundle, endpoint.as_deref()) {
+                    if !ep.trim().is_empty() {
+                        let host = url::Url::parse(ep.trim())
+                            .ok()
+                            .and_then(|u| u.host_str().map(str::to_string));
+                        crate::bundle::caps::check(b, "mcp", Some(host.as_deref()))?;
+                    }
+                }
                 let rendered_tool = Tool::Mcp {
-                    endpoint: opt(endpoint)?,
+                    endpoint,
                     server: opt(server)?,
                     method: opt(method)?,
                     tool: opt(tool)?,
@@ -3051,6 +3074,46 @@ impl PlaybookRunner {
                         other => Some(other.to_string()),
                     },
                 )
+            }
+            Tool::Wasm {
+                module,
+                plugin,
+                entry,
+                input,
+            } => {
+                if module.is_some() && plugin.is_some() {
+                    anyhow::bail!("kind: wasm takes `module:` (local) or `plugin:` (distributed), not both");
+                }
+                let Some(module) = module else {
+                    if plugin.is_some() {
+                        anyhow::bail!(
+                            "kind: wasm with `plugin:` names a module in the server's plug-in registry; \
+                             on the local runtime give `module: <file.wasm>` (or run with --runtime distributed)"
+                        );
+                    }
+                    anyhow::bail!("kind: wasm needs `module: <file.wasm>` on the local runtime");
+                };
+                if self.bundle.is_some() {
+                    anyhow::bail!("kind: wasm in a bundle is not supported yet: a bundle does not carry module files");
+                }
+                let module = self.render_template(module, context)?;
+                let entry = match entry {
+                    Some(e) => self.render_template(e, context)?,
+                    None => "run".to_string(),
+                };
+                let input = match input {
+                    Some(v) => serde_json::to_vec(&serde_json::to_value(self.render_yaml_typed(v, context)?)?)?,
+                    None => Vec::new(),
+                };
+                let path = self.resolve_playbook_path(&module)?;
+                if self.chatty() {
+                    scrubbed_eprintln!("   WASM {} ({entry})", path.display());
+                }
+                let value = tool_io_block_in_place(|| crate::wasm_step::run_file(&path, &entry, &input))?;
+                Ok(Some(match value {
+                    serde_json::Value::String(s) => s,
+                    other => other.to_string(),
+                }))
             }
             Tool::Unsupported => {
                 // `reject_unsupported_kinds` refuses every unknown kind before

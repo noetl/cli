@@ -57,6 +57,7 @@ impl RuntimeCapabilities {
                 "mcp",
                 "noop",
                 "subscription",
+                "wasm",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -1109,6 +1110,28 @@ pub enum Tool {
         #[serde(default)]
         #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
         result: Option<serde_yaml::Value>,
+    },
+    /// `kind: wasm`: run a compiled WebAssembly module.
+    ///
+    /// - Local runtime: `module` is the `.wasm` (or `.wat`) file, relative to
+    ///   the playbook. The module's `entry` export (default `run`) is called
+    ///   with the rendered `input` as JSON bytes, through the linear-memory
+    ///   ABI (`alloc` + `run(ptr, len) -> i64`).
+    /// - Distributed runtime: `plugin: {path, version, entry?}` names a module
+    ///   in the server's plug-in registry, and the worker runs it.
+    ///
+    /// No host capabilities are granted locally.
+    Wasm {
+        #[serde(default)]
+        module: Option<String>,
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        plugin: Option<serde_yaml::Value>,
+        #[serde(default)]
+        entry: Option<String>,
+        #[serde(default, alias = "args")]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        input: Option<serde_yaml::Value>,
     },
     #[serde(other)]
     Unsupported,

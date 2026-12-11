@@ -146,23 +146,44 @@ pub fn compile(opts: &CompileOptions) -> Result<Compiled> {
             let Some(kind) = block.get("kind").and_then(Value::as_str) else {
                 continue;
             };
+            if kind == "wasm" {
+                bail!(
+                    "{} step `{label}`: kind: wasm in a bundle is not supported yet: a bundle does not carry module files",
+                    path.display()
+                );
+            }
             tools.insert(kind.to_string());
             let mut refs = Vec::new();
             match kind {
-                "http" => match block.get("url").and_then(Value::as_str) {
-                    Some(url) if is_templated(url) => {
-                        hosts.insert("*".to_string());
-                    }
-                    Some(url) => match url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)) {
-                        Some(h) => {
-                            hosts.insert(h);
-                        }
-                        None => {
+                // The hosts a step calls: an http `url`, or an mcp `endpoint`
+                // URL (a named `server` resolves where it runs). A templated
+                // or host-less URL records `*`.
+                "http" | "mcp" => {
+                    // mcp accepts `url` as another name for `endpoint`.
+                    let url = if kind == "http" {
+                        block.get("url")
+                    } else {
+                        block.get("endpoint").or_else(|| block.get("url"))
+                    };
+                    match url.and_then(Value::as_str) {
+                        Some(url) if url.trim().is_empty() => {}
+                        Some(url) if is_templated(url) => {
                             hosts.insert("*".to_string());
                         }
-                    },
-                    None => {}
-                },
+                        Some(url) => match url::Url::parse(url.trim())
+                            .ok()
+                            .and_then(|u| u.host_str().map(str::to_string))
+                        {
+                            Some(h) => {
+                                hosts.insert(h);
+                            }
+                            None => {
+                                hosts.insert("*".to_string());
+                            }
+                        },
+                        None => {}
+                    }
+                }
                 "playbook" => {
                     if let Some(p) = block.get("path") {
                         refs.push(p);
@@ -310,8 +331,17 @@ pub fn compile(opts: &CompileOptions) -> Result<Compiled> {
 
 /// `noetl compile`: compile, then write `output` (default
 /// `<name>-<version>.noetl` in the current directory) atomically.
-pub fn run(opts: &CompileOptions, output: Option<&Path>, quiet: bool) -> Result<PathBuf> {
-    let compiled = compile(opts)?;
+pub fn run(
+    opts: &CompileOptions,
+    output: Option<&Path>,
+    quiet: bool,
+    key: Option<&super::sign::PublisherKey>,
+) -> Result<PathBuf> {
+    let mut compiled = compile(opts)?;
+    // Signed before the one atomic write: never an unsigned file at `-o`.
+    if let Some(k) = key {
+        compiled.bytes = super::sign::sign_bytes(&compiled.bytes, k)?;
+    }
     let m = &compiled.manifest;
     let out = match output {
         Some(p) => p.to_path_buf(),
@@ -354,6 +384,9 @@ pub fn run(opts: &CompileOptions, output: Option<&Path>, quiet: bool) -> Result<
             m.playbooks.len(),
             compiled.id
         );
+        if let Some(k) = key {
+            println!("Signed by {}", k.id());
+        }
     }
     Ok(out)
 }

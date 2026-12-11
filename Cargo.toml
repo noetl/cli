@@ -92,7 +92,9 @@ duckdb-integration = ["dep:duckdb", "noetl-tools/duckdb-integration"]
 # dev uses the path; `cargo publish` resolves against the crates.io
 # version constraint.  R-1.2 PR-1 set the executor's `publish = true`
 # so this dependency can be satisfied from crates.io.
-noetl-executor = { path = "executor", version = "0.24.0" }
+noetl-executor = { path = "executor", version = "0.25.0" }
+# `kind: wasm` on the local runtime (plan item 2.2).
+noetl-wasm-host = { path = "wasm-host", version = "0.2.0" }
 
 # The playbook grammar, parser and validator the server runs (plan issue #6,
 # "one playbook language"): the CLI parses and validates every local playbook
@@ -120,7 +122,7 @@ noetl-orchestrate-core = { version = "=0.3.1", features = ["json-schema"] }
 # Default features pull in the pubsub + kafka + gcs source/backends.
 # `noetl-events` is the shared `EventSink` trait + `ExecutorEvent` envelope the
 # local `FileEventSink` implements (same wire shape as the worker's NATS/HTTP sinks).
-noetl-tools = "6.2.2"
+noetl-tools = "6.3.0"
 noetl-events = { path = "events", version = "0.1.0" }
 async-trait = "0.1"
 
@@ -199,7 +201,7 @@ tempfile = "3"
 wiremock = "0.6"
 # tests/local_tool_keys.rs: the shared-tool key lists in `dsl` are checked
 # against the executor `Tool` model's schema (test builds only).
-noetl-executor = { path = "executor", version = "0.24.0", features = ["json-schema", "test-util"] }
+noetl-executor = { path = "executor", version = "0.25.0", features = ["json-schema", "test-util"] }
 schemars = "1"
 # Test-only RSA keys that sign google_oidc tokens (src/serve/pubsub_tests.rs);
 # already in the tree through jsonwebtoken.

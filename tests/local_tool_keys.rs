@@ -12,6 +12,7 @@ fn aliases(kind: &str) -> &'static [&'static str] {
     match kind {
         "mcp" => &["url", "name", "action", "tool_name", "args"],
         "duckdb" => &["db_path"],
+        "wasm" => &["args"],
         _ => &[],
     }
 }
@@ -50,8 +51,8 @@ fn shared_tool_key_lists_match_the_executor_tool_model() {
         checked += 1;
     }
     assert_eq!(
-        checked, 10,
-        "shell, http, playbook, duckdb, postgres, rhai, agent, mcp, noop, subscription"
+        checked, 11,
+        "shell, http, playbook, duckdb, postgres, rhai, agent, mcp, noop, subscription, wasm"
     );
 }
 

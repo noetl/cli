@@ -19,7 +19,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-MEMBERS=(executor)
+MEMBERS=(executor wasm-host)
 
 # The last release tag is the baseline. Without one there is nothing to compare
 # against and every member reads as unchanged — a false clean.

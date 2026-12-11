@@ -627,6 +627,20 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
             "noop",
             serde_json::json!({"message": message, "result": result.as_ref().map(yaml_to_json)}),
         ),
+        Tool::Wasm {
+            module,
+            plugin,
+            entry,
+            input,
+        } => (
+            "wasm",
+            serde_json::json!({
+                "module": module,
+                "plugin": plugin.as_ref().map(yaml_to_json),
+                "entry": entry,
+                "input": input.as_ref().map(yaml_to_json),
+            }),
+        ),
         Tool::Unsupported => ("unsupported", serde_json::json!({})),
     };
 
@@ -2948,6 +2962,9 @@ pub async fn dispatch_with_retry(
             message.as_deref(),
             result.as_ref().map(yaml_to_json),
         ))),
+        Tool::Wasm { .. } => {
+            anyhow::bail!("kind: wasm runs in the noetl CLI's runner (noetl-wasm-host), not through the tools bridge");
+        }
         Tool::Unsupported => {
             anyhow::bail!("unsupported tool kind");
         }
@@ -3487,9 +3504,11 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert_eq!(json["dry_run"], serde_json::json!(true));
         assert_eq!(json["would_call"]["method"], serde_json::json!("GET"));
+        // noetl-tools >= 6.3 redacts the query string of a shown URL (it can
+        // carry keys or tokens); the dry-run plan keeps the path.
         assert_eq!(
             json["would_call"]["url"],
-            serde_json::json!("https://cloudresourcemanager.googleapis.com/v3/folders?parent=organizations/42")
+            serde_json::json!("https://cloudresourcemanager.googleapis.com/v3/folders?REDACTED")
         );
     }
 
