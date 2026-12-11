@@ -67,6 +67,7 @@ pub const KINDS: &[&str] = &[
     "agent",
     "mcp",
     "subscription",
+    "wasm",
 ];
 
 /// Normalize a host the way `url::Url::host_str` reports it: lowercase,
@@ -261,6 +262,7 @@ pub fn kind_of(tool: &noetl_executor::playbook::Tool) -> &'static str {
         Tool::Agent { .. } => "agent",
         Tool::Mcp { .. } => "mcp",
         Tool::Subscription { .. } => "subscription",
+        Tool::Wasm { .. } => "wasm",
         Tool::Noop { .. } => "noop",
         Tool::Unsupported => "unsupported",
     }

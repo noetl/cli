@@ -33,6 +33,7 @@ pub mod signals;
 mod subscribe;
 #[cfg(test)]
 mod test_env;
+pub mod wasm_step;
 
 /// The local execution engine and its structured outcome.
 ///

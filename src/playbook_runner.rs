@@ -3075,6 +3075,46 @@ impl PlaybookRunner {
                     },
                 )
             }
+            Tool::Wasm {
+                module,
+                plugin,
+                entry,
+                input,
+            } => {
+                if module.is_some() && plugin.is_some() {
+                    anyhow::bail!("kind: wasm takes `module:` (local) or `plugin:` (distributed), not both");
+                }
+                let Some(module) = module else {
+                    if plugin.is_some() {
+                        anyhow::bail!(
+                            "kind: wasm with `plugin:` names a module in the server's plug-in registry; \
+                             on the local runtime give `module: <file.wasm>` (or run with --runtime distributed)"
+                        );
+                    }
+                    anyhow::bail!("kind: wasm needs `module: <file.wasm>` on the local runtime");
+                };
+                if self.bundle.is_some() {
+                    anyhow::bail!("kind: wasm in a bundle is not supported yet: a bundle does not carry module files");
+                }
+                let module = self.render_template(module, context)?;
+                let entry = match entry {
+                    Some(e) => self.render_template(e, context)?,
+                    None => "run".to_string(),
+                };
+                let input = match input {
+                    Some(v) => serde_json::to_vec(&serde_json::to_value(self.render_yaml_typed(v, context)?)?)?,
+                    None => Vec::new(),
+                };
+                let path = self.resolve_playbook_path(&module)?;
+                if self.chatty() {
+                    scrubbed_eprintln!("   WASM {} ({entry})", path.display());
+                }
+                let value = tool_io_block_in_place(|| crate::wasm_step::run_file(&path, &entry, &input))?;
+                Ok(Some(match value {
+                    serde_json::Value::String(s) => s,
+                    other => other.to_string(),
+                }))
+            }
             Tool::Unsupported => {
                 // `reject_unsupported_kinds` refuses every unknown kind before
                 // the run starts, so nothing reaches here.

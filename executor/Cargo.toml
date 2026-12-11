@@ -242,7 +242,10 @@ name = "noetl-executor"
 # replaces _prev/_results injection with explicit set:/input: forward-
 # only data binding.  Bumped from noetl-tools "2.21" → "3" so both the
 # CLI and noetl-worker resolve to the same major version.
-version = "0.24.0"
+# 0.25.0 — `Tool::Wasm` (`kind: wasm`, a 0.x MINOR: a new enum variant and
+# a new kind in `RuntimeCapabilities::local()`). The CLI runs it with
+# noetl-wasm-host; the tools bridge refuses it.
+version = "0.25.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"

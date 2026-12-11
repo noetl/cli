@@ -3584,6 +3584,7 @@ dependencies = [
  "noetl-executor",
  "noetl-orchestrate-core",
  "noetl-tools",
+ "noetl-wasm-host",
  "rand 0.8.8",
  "ratatui",
  "regex",
@@ -3685,7 +3686,7 @@ dependencies = [
 
 [[package]]
 name = "noetl-executor"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
