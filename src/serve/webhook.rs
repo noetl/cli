@@ -10,7 +10,7 @@
 //!     webhook:
 //!       path: order-status            # route: POST /hooks/order-status (default: metadata.path)
 //!       auth:
-//!         kind: bearer                # bearer | hmac | none
+//!         kind: bearer                # bearer | hmac | google_oidc | none
 //!         credential: order_hook      # alias: NOETL_CREDENTIAL_ORDER_HOOK, the credentials file, or a gsm:// reference in either
 //!       input_schema: { ... }         # required, hand-written, enforced at every depth (see `schema`)
 //!       result_step: respond          # optional; else the playbook's final result
@@ -20,7 +20,14 @@
 //!       mode: sync                    # sync (default) | async
 //!       persist: none                 # none (default) | result | input_and_result
 //!       retention_secs: 86400         # how long a finished task is kept, 60..=2592000 (default 24 h)
+//!       format: json                  # json (default) | pubsub_push (see `pubsub`)
 //! ```
+//!
+//! `auth.kind: google_oidc` accepts a Google-signed OIDC ID token instead
+//! (Pub/Sub push, Cloud Scheduler, Cloud Tasks): see [`super::google_oidc`].
+//! `format: pubsub_push` takes Pub/Sub push deliveries: see [`super::pubsub`]
+//! for the envelope, the workload it becomes and how outcomes map to
+//! ack / nack.
 //!
 //! `auth.kind: hmac` checks a signature of the raw request bytes instead:
 //!
@@ -96,9 +103,12 @@
 //!    The global `--token-file` bearer does not apply to `/hooks/*`. Routes
 //!    are matched against a catalog scan reused for 2 s (or the
 //!    `--no-rescan` snapshot).
-//! 3. `Content-Type` must be `application/json` (or `…+json`): else `415`.
+//! 3. `Content-Type` must be `application/json` (or `…+json`): else `415`
+//!    (except an unwrapped Pub/Sub push, whose body is the raw data).
 //! 4. Larger than `max_body_bytes`: `413`.
-//! 5. Not JSON `400`. Every string in the body, and every key, is defanged
+//! 5. (`format: pubsub_push`: the delivery is decoded instead, `400` when it
+//!    is malformed, and `input_schema` checks the message data; see
+//!    [`super::pubsub`].) Not JSON `400`. Every string in the body, and every key, is defanged
 //!    (`{{` → `{ {`, as for MCP arguments); then not a JSON object, or
 //!    against `input_schema`: `422` with the locations and rules that failed
 //!    (never the values). The schema checks the defanged body, which is what
@@ -256,7 +266,9 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Map, Value};
 
+use super::google_oidc::{self, GoogleOidcAuth};
 use super::limits::{self, Limited, RateLimit};
+use super::pubsub::{self, PubsubPush, Wrapper};
 use super::store::{Claim, Persist, TaskInput, TaskKind, DEFAULT_RETENTION_SECS};
 use super::{
     error, outcome_to_state, run_blocking, schema, text, to_json, AppState, InflightGuard, RunTicket, Task, TaskState,
@@ -286,6 +298,8 @@ pub enum WebhookAuth {
     Bearer { credential: String },
     /// An HMAC-SHA256 signature of the raw body (see [`HmacAuth`]).
     Hmac(HmacAuth),
+    /// A Google-signed OIDC ID token (see [`google_oidc`]).
+    GoogleOidc(GoogleOidcAuth),
     /// No auth (`allow_unauthenticated: true`); loopback listeners only.
     None,
 }
@@ -322,9 +336,18 @@ impl WebhookAuth {
             WebhookAuth::Hmac(h) => std::iter::once(h.credential.as_str())
                 .chain(h.previous_credential.as_deref())
                 .collect(),
-            WebhookAuth::None => vec![],
+            WebhookAuth::GoogleOidc(_) | WebhookAuth::None => vec![],
         }
     }
+}
+
+/// `expose.webhook.format`: what a request body is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BodyFormat {
+    /// A JSON object whose top-level keys become workload keys (default).
+    Json,
+    /// A Google Cloud Pub/Sub push delivery (see [`pubsub`]).
+    PubsubPush(PubsubPush),
 }
 
 #[derive(Debug, Clone)]
@@ -332,6 +355,7 @@ pub struct WebhookExpose {
     /// The route under `/hooks/`, without leading or trailing `/`.
     pub route: String,
     pub auth: WebhookAuth,
+    pub format: BodyFormat,
     pub input_schema: Value,
     pub result_step: Option<String>,
     pub timeout: u64,
@@ -397,8 +421,9 @@ fn parse_rate_limit(v: &serde_yaml::Value) -> Result<RateLimit, String> {
 /// `expose.webhook.idempotency`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Idempotency {
-    /// The request header carrying the key (lowercased).
-    pub header: String,
+    /// The request header carrying the key (lowercased); `None` for a
+    /// Pub/Sub route, whose key is the message id.
+    pub header: Option<String>,
     pub ttl_secs: u64,
     /// `true`: a repeat gets the first answer; `false` (`reject`): `409`.
     pub replay: bool,
@@ -407,19 +432,32 @@ pub struct Idempotency {
 /// Longest idempotency key accepted.
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 200;
 
-fn parse_idempotency(v: &serde_yaml::Value) -> Result<Idempotency, String> {
+/// Parse `expose.webhook.idempotency`. A Pub/Sub route (`pubsub`) keys on
+/// the message id: no `header`, and a repeat is always replayed.
+fn parse_idempotency(v: &serde_yaml::Value, pubsub: bool) -> Result<Idempotency, String> {
     keys_of(v, &["header", "ttl_secs", "on_conflict"], "expose.webhook.idempotency")?;
-    let header = v
-        .get("header")
-        .and_then(|h| h.as_str())
-        .map(|h| h.trim().to_ascii_lowercase())
-        .filter(|h| axum::http::HeaderName::from_bytes(h.as_bytes()).is_ok())
-        .ok_or("`expose.webhook.idempotency.header` (an HTTP header name) is required")?;
-    if ["authorization", "proxy-authorization", "cookie"].contains(&header.as_str()) {
-        return Err(format!(
-            "`expose.webhook.idempotency.header` cannot be `{header}`: a credential is not an event id"
-        ));
-    }
+    let header = if pubsub {
+        if v.get("header").is_some() {
+            return Err(
+                "`expose.webhook.idempotency.header` does not apply to format: pubsub_push (the key is the message id)"
+                    .into(),
+            );
+        }
+        None
+    } else {
+        let header = v
+            .get("header")
+            .and_then(|h| h.as_str())
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| axum::http::HeaderName::from_bytes(h.as_bytes()).is_ok())
+            .ok_or("`expose.webhook.idempotency.header` (an HTTP header name) is required")?;
+        if ["authorization", "proxy-authorization", "cookie"].contains(&header.as_str()) {
+            return Err(format!(
+                "`expose.webhook.idempotency.header` cannot be `{header}`: a credential is not an event id"
+            ));
+        }
+        Some(header)
+    };
     let ttl_secs = match v.get("ttl_secs") {
         None => DEFAULT_RETENTION_SECS,
         Some(t) => match t.as_u64() {
@@ -436,6 +474,9 @@ fn parse_idempotency(v: &serde_yaml::Value) -> Result<Idempotency, String> {
         Some(Some("reject")) => false,
         _ => return Err("`expose.webhook.idempotency.on_conflict` must be replay or reject".into()),
     };
+    if pubsub && !replay {
+        return Err("`expose.webhook.idempotency.on_conflict: reject` does not apply to format: pubsub_push (a 409 is a nack: the message would be redelivered until it is dead-lettered)".into());
+    }
     Ok(Idempotency {
         header,
         ttl_secs,
@@ -453,8 +494,13 @@ impl WebhookExpose {
         match self.auth {
             WebhookAuth::Bearer { .. } => "bearer",
             WebhookAuth::Hmac(_) => "hmac",
+            WebhookAuth::GoogleOidc(_) => "google_oidc",
             WebhookAuth::None => "none",
         }
+    }
+
+    pub fn is_pubsub(&self) -> bool {
+        matches!(self.format, BodyFormat::PubsubPush(_))
     }
 }
 
@@ -570,9 +616,26 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
             "retention_secs",
             "idempotency",
             "rate_limit",
+            "format",
+            "pubsub",
         ],
         "expose.webhook",
     )?;
+    let format = match text(w.get("format")).as_deref() {
+        None | Some("json") => {
+            if w.get("pubsub").is_some() {
+                return Err("`expose.webhook.pubsub` applies to format: pubsub_push only".into());
+            }
+            BodyFormat::Json
+        }
+        Some("pubsub_push") => BodyFormat::PubsubPush(pubsub::parse(w.get("pubsub"))?),
+        Some(other) => {
+            return Err(format!(
+                "`expose.webhook.format` must be json or pubsub_push, got `{other}`"
+            ))
+        }
+    };
+    let is_pubsub = matches!(format, BodyFormat::PubsubPush(_));
     if w.get("path").is_some_and(|p| !p.is_string()) {
         return Err("`expose.webhook.path` must be a string".into());
     }
@@ -595,6 +658,9 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
         Some("async") => HookMode::Async,
         Some(other) => return Err(format!("`expose.webhook.mode` must be sync or async, got `{other}`")),
     };
+    if is_pubsub && mode == HookMode::Async {
+        return Err("`expose.webhook.format: pubsub_push` needs mode: sync (a 202 acks the message before the run, so a failed run would not be redelivered)".into());
+    }
     if mode == HookMode::Async && w.get("timeout").is_some() {
         return Err("`expose.webhook.timeout` applies to mode: sync only (an async task runs to its end)".into());
     }
@@ -636,10 +702,19 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
             "timestamp_header",
             "tolerance_secs",
             "require_timestamp",
+            "audience",
+            "service_accounts",
         ],
         "expose.webhook.auth",
     )?;
     let kind = text(auth.get("kind"));
+    if kind.as_deref() != Some("google_oidc") {
+        for k in ["audience", "service_accounts"] {
+            if auth.get(k).is_some() {
+                return Err(format!("`expose.webhook.auth.{k}` applies to kind: google_oidc only"));
+            }
+        }
+    }
     if kind.as_deref() != Some("hmac") {
         for k in [
             "previous_credential",
@@ -655,6 +730,16 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
     }
     let auth = match kind.as_deref() {
         Some("hmac") => WebhookAuth::Hmac(parse_hmac(auth)?),
+        Some("google_oidc") => {
+            for k in ["credential", "allow_unauthenticated"] {
+                if auth.get(k).is_some() {
+                    return Err(format!(
+                        "`expose.webhook.auth.{k}` does not apply to kind: google_oidc (the token is checked against Google's keys and `service_accounts`)"
+                    ));
+                }
+            }
+            WebhookAuth::GoogleOidc(google_oidc::parse(auth)?)
+        }
         Some("bearer") => {
             let credential = text(auth.get("credential"))
                 .ok_or("`expose.webhook.auth.credential` (a credential alias) is required for kind: bearer")?;
@@ -669,10 +754,10 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
         }
         Some(other) => {
             return Err(format!(
-                "`expose.webhook.auth.kind` must be bearer, hmac or none, got `{other}`"
+                "`expose.webhook.auth.kind` must be bearer, hmac, google_oidc or none, got `{other}`"
             ))
         }
-        None => return Err("`expose.webhook.auth.kind` is required (bearer, hmac or none)".into()),
+        None => return Err("`expose.webhook.auth.kind` is required (bearer, hmac, google_oidc or none)".into()),
     };
     let input_schema = w
         .get("input_schema")
@@ -680,13 +765,17 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
         .filter(Value::is_object)
         .ok_or("`expose.webhook.input_schema` (a mapping) is required and is written by hand")?;
     schema::check_schema(&input_schema).map_err(|e| format!("`expose.webhook.input_schema`: {e}"))?;
-    if input_schema.get("type").is_some_and(|t| t.as_str() != Some("object")) {
+    // A Pub/Sub route's schema checks the message data (any type), which
+    // lands under `workload.message.data` and so cannot override other keys.
+    if !is_pubsub && input_schema.get("type").is_some_and(|t| t.as_str() != Some("object")) {
         return Err("`expose.webhook.input_schema.type` must be object (the body is a JSON object)".into());
     }
-    if !matches!(
-        input_schema.get("additionalProperties"),
-        None | Some(Value::Bool(false))
-    ) {
+    if !is_pubsub
+        && !matches!(
+            input_schema.get("additionalProperties"),
+            None | Some(Value::Bool(false))
+        )
+    {
         return Err(
             "`expose.webhook.input_schema` must be closed at the top level (no `additionalProperties` there): list every key a caller may set, so it cannot override other workload keys"
                 .into(),
@@ -719,6 +808,7 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
     Ok(WebhookExpose {
         route,
         auth,
+        format,
         input_schema,
         result_step: text(w.get("result_step")),
         timeout,
@@ -727,7 +817,18 @@ pub fn parse(path: &str, w: &serde_yaml::Value) -> Result<WebhookExpose, String>
         mode,
         persist,
         retention_secs,
-        idempotency: match w.get("idempotency").map(parse_idempotency).transpose()? {
+        idempotency: match w
+            .get("idempotency")
+            .map(|i| parse_idempotency(i, is_pubsub))
+            .transpose()?
+            // A Pub/Sub route dedupes on the message id by default.
+            .or_else(|| {
+                is_pubsub.then_some(Idempotency {
+                    header: None,
+                    ttl_secs: DEFAULT_RETENTION_SECS,
+                    replay: true,
+                })
+            }) {
             Some(i) if mode == HookMode::Sync && i.ttl_secs < timeout => {
                 return Err(format!(
                     "`expose.webhook.idempotency.ttl_secs` ({}) must be at least the route's timeout ({timeout}), or a key could expire while its run is going",
@@ -1117,6 +1218,8 @@ pub struct Exposure {
     pub allow_unauthenticated: bool,
     /// A global `--token-file` bearer is set (task polling off loopback).
     pub has_token: bool,
+    /// `--public-url` is set (the default `google_oidc` audience).
+    pub has_public_url: bool,
 }
 
 impl Exposure {
@@ -1125,13 +1228,28 @@ impl Exposure {
             loopback: cfg.listen.ip().is_loopback(),
             allow_unauthenticated: cfg.allow_unauthenticated_webhooks,
             has_token: cfg.token.is_some(),
+            has_public_url: cfg.public_url.is_some(),
         }
     }
 
     /// An authenticated route always; `kind: none` only with the flag on a
-    /// loopback listener.
+    /// loopback listener; `google_oidc` without an `audience` only with
+    /// `--public-url`.
     pub fn allows(&self, hook: &WebhookExpose) -> bool {
-        hook.auth != WebhookAuth::None || (self.loopback && self.allow_unauthenticated)
+        self.refusal(hook).is_none()
+    }
+
+    /// Why a route is not served, if it is not.
+    pub fn refusal(&self, hook: &WebhookExpose) -> Option<&'static str> {
+        match &hook.auth {
+            WebhookAuth::None if !(self.loopback && self.allow_unauthenticated) => {
+                Some("auth kind none is only served with --allow-unauthenticated-webhooks on a loopback listener")
+            }
+            WebhookAuth::GoogleOidc(g) if g.audience.is_none() && !self.has_public_url => {
+                Some("auth kind google_oidc needs `audience`, or --public-url to default it to the route's URL")
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1249,6 +1367,22 @@ async fn handle(
                 return bad_signature();
             }
         }
+        WebhookAuth::GoogleOidc(g) => {
+            let Some(audience) = google_oidc::audience(g, state.cfg.public_url.as_deref(), &hook.route) else {
+                // `Exposure::allows` refused such a route above.
+                return error(StatusCode::NOT_FOUND, "no such webhook");
+            };
+            match google_oidc::authenticate(&state.google_keys, headers, g, &audience).await {
+                Ok(_) => {}
+                Err(google_oidc::Refused::Unauthorized(reason)) => {
+                    tracing::debug!(route = ?route, reason, "webhook auth failed");
+                    return unauthorized();
+                }
+                Err(google_oidc::Refused::Unavailable) => {
+                    return error(StatusCode::SERVICE_UNAVAILABLE, "webhook unavailable");
+                }
+            }
+        }
         WebhookAuth::None => {}
     }
     if let Some(rl) = rate {
@@ -1256,7 +1390,9 @@ async fn handle(
             return limited(route, l);
         }
     }
-    if !is_json(headers) {
+    // An unwrapped Pub/Sub push carries the raw message data, of any type.
+    let unwrapped = matches!(&hook.format, BodyFormat::PubsubPush(p) if p.wrapper == Wrapper::None);
+    if !unwrapped && !is_json(headers) {
         return error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "Content-Type must be application/json",
@@ -1268,32 +1404,15 @@ async fn handle(
             format!("the body is larger than {} bytes", hook.max_body_bytes),
         );
     }
-    let parsed: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(_) => return error(StatusCode::BAD_REQUEST, "the body is not valid JSON"),
-    };
-    // Digest of the exact bytes, for idempotency (a retry resends them).
-    let body_sha256 = hook.idempotency.as_ref().map(|_| hex_sha256(&body));
-    drop(body);
-    // Defang first: the schema checks what the playbook will get.
-    let Value::Object(workload) = defang_value(&parsed) else {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, "the body must be a JSON object");
-    };
-    drop(parsed);
-    let workload = Value::Object(workload);
-    if let Err(errors) = schema::validate(&hook.input_schema, &workload) {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({"error": "the body does not match the input schema", "details": errors})),
-        )
-            .into_response();
-    }
-    let Value::Object(workload) = workload else {
-        unreachable!("checked above");
-    };
-    let key = match idempotency_key(hook, headers) {
-        Ok(k) => k,
-        Err(answer) => return answer,
+    let (workload, key, body_sha256) = match &hook.format {
+        BodyFormat::Json => match json_workload(hook, headers, body) {
+            Ok(w) => w,
+            Err(answer) => return answer,
+        },
+        BodyFormat::PubsubPush(p) => match pubsub_workload(hook, p, headers, body) {
+            Ok(w) => w,
+            Err(answer) => return answer,
+        },
     };
     // Auth may have waited on a credential: re-check before starting a run.
     if state.is_draining() {
@@ -1306,7 +1425,7 @@ async fn handle(
     // A repeated idempotency key is answered here, before any run slot: a
     // retry while the first delivery runs gets `409 in_progress`. A key
     // claimed by a request that then finds no slot is released (dropped).
-    let delivery = match claim(state, route, hook, key, body_sha256.as_deref(), &request_id) {
+    let delivery = match claim(state, route, hook, key.as_deref(), body_sha256.as_deref(), &request_id) {
         Ok(d) => d,
         Err(answer) => return answer,
     };
@@ -1364,6 +1483,81 @@ async fn handle(
             respond(route, &request_id, hook, done)
         }
     }
+}
+
+/// A workload and its idempotency key and body digest.
+type Prepared = (Map<String, Value>, Option<String>, Option<String>);
+
+/// `format: json`: the body's top-level keys, defanged and checked against
+/// the schema; the key from the route's idempotency header.
+fn json_workload(hook: &WebhookExpose, headers: &HeaderMap, body: Bytes) -> Result<Prepared, Response> {
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return Err(error(StatusCode::BAD_REQUEST, "the body is not valid JSON")),
+    };
+    // Digest of the exact bytes, for idempotency (a retry resends them).
+    let body_sha256 = hook.idempotency.as_ref().map(|_| hex_sha256(&body));
+    drop(body);
+    // Defang first: the schema checks what the playbook will get.
+    let Value::Object(workload) = defang_value(&parsed) else {
+        return Err(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the body must be a JSON object",
+        ));
+    };
+    drop(parsed);
+    let workload = Value::Object(workload);
+    if let Err(errors) = schema::validate(&hook.input_schema, &workload) {
+        return Err(schema_refused(errors));
+    }
+    let Value::Object(workload) = workload else {
+        unreachable!("checked above");
+    };
+    let key = idempotency_key(hook, headers)?.map(str::to_string);
+    Ok((workload, key, body_sha256))
+}
+
+/// `format: pubsub_push`: the decoded message (`400` when the delivery is
+/// malformed), defanged, its data checked against the schema; the key is
+/// the message id.
+fn pubsub_workload(
+    hook: &WebhookExpose,
+    p: &PubsubPush,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<Prepared, Response> {
+    let mut delivery = match p.wrapper {
+        Wrapper::Envelope => pubsub::from_envelope(&body),
+        Wrapper::None => pubsub::from_unwrapped(&body, headers, p),
+    }
+    .map_err(|reason| error(StatusCode::BAD_REQUEST, reason))?;
+    drop(body);
+    let key = delivery.key();
+    let body_sha256 = hook
+        .idempotency
+        .as_ref()
+        .filter(|_| key.is_some())
+        .map(|_| hex_sha256(delivery.digest_input()));
+    let data = std::mem::take(&mut delivery.data);
+    let Value::Object(workload) = defang_value(&Value::Object(delivery.into_workload(data))) else {
+        unreachable!("an object defangs to an object");
+    };
+    let data = workload
+        .get("message")
+        .and_then(|m| m.get("data"))
+        .unwrap_or(&Value::Null);
+    if let Err(errors) = schema::validate(&hook.input_schema, data) {
+        return Err(schema_refused(errors));
+    }
+    Ok((workload, key, body_sha256))
+}
+
+fn schema_refused(errors: Vec<String>) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({"error": "the body does not match the input schema", "details": errors})),
+    )
+        .into_response()
 }
 
 fn hex_sha256(b: &[u8]) -> String {
@@ -1436,10 +1630,10 @@ impl Drop for DeliveryKey {
 /// `Ok(None)` when the route has no `idempotency` or the request no key
 /// header, `Err(400)` for a malformed key.
 fn idempotency_key<'h>(hook: &WebhookExpose, headers: &'h HeaderMap) -> Result<Option<&'h str>, Response> {
-    let Some(idem) = &hook.idempotency else {
+    let Some(header) = hook.idempotency.as_ref().and_then(|i| i.header.as_deref()) else {
         return Ok(None);
     };
-    let Some(raw) = headers.get(idem.header.as_str()) else {
+    let Some(raw) = headers.get(header) else {
         return Ok(None);
     };
     raw.to_str()
@@ -1530,6 +1724,8 @@ fn claim(
 /// The sync answer for a finished run.
 fn respond(route: &str, request_id: &str, hook: &WebhookExpose, done: TaskState) -> Response {
     match done {
+        // Pub/Sub ignores the body: `204` acks the message.
+        TaskState::Completed(_) if hook.is_pubsub() => StatusCode::NO_CONTENT.into_response(),
         TaskState::Completed(v) => Json(v).into_response(),
         TaskState::Failed(e) => {
             // The error can quote request values (a tool's error text): debug only.

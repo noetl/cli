@@ -1009,6 +1009,34 @@ metadata:
   Run: 1) the `N`th `X-Forwarded-For` entry from the right; IPv6 per `/64`.
   Buckets are in memory, per instance. A body must arrive within 10 s
   (`408`; about 100 KB/s for a 1 MiB body).
+- **Google OIDC tokens** (`kind: google_oidc`): for callers that send a
+  Google-signed ID token, such as Pub/Sub push subscriptions, Cloud
+  Scheduler and Cloud Tasks:
+
+  ```yaml
+      auth:
+        kind: google_oidc
+        service_accounts: [orders-push@PROJECT.iam.gserviceaccount.com]  # the token's verified email
+        audience: https://orders-abc123-uc.a.run.app/hooks/orders/events # default: --public-url + /hooks/<route>
+  ```
+
+  The RS256 signature is checked against Google's JWKS (cached for its
+  `max-age`, refetched on an unknown `kid` at most every 30 s), then `iss`
+  (`accounts.google.com`, with or without `https://`), `exp` / `iat` (60 s
+  skew), `aud`, `email_verified` and `email`. The audience is never taken
+  from the request: without `audience` the route needs `--public-url` (else
+  it is refused). Every failure is the same `401`; no usable key set `503`.
+- **Pub/Sub push** (`format: pubsub_push`): the body is a Pub/Sub push
+  envelope (or, with `pubsub: {wrapper: none}`, the raw message data with
+  the metadata in `x-goog-pubsub-*` headers). The playbook gets typed,
+  defanged `workload.message.data` (JSON when it parses, else text),
+  `.attributes`, `.message_id`, `.publish_time`, `.ordering_key`,
+  `.delivery_attempt` and `workload.subscription`; `input_schema` checks the
+  data. A run that finished answers `204` (an ack); a failed run `500`, a
+  timeout `504`, busy `503` / `429` (nacks: Pub/Sub redelivers); a malformed
+  envelope `400`. The idempotency key defaults to the message id, so a
+  redelivery of a message that already ran is acked without a second run.
+  Routes must be `mode: sync`. Guide: `docs/pubsub-push-cloud-run.md`.
 - **In a container**: `noetl serve --webhooks --no-mcp --no-agents --strict
   --no-rescan --playbooks /app/playbooks` with `PORT` set listens on
   `0.0.0.0:$PORT` and needs no `--token-file` (only the webhook routes are
