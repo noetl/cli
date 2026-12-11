@@ -215,6 +215,19 @@ struct RunArgs {
     /// Refuse unsigned bundles and plugins (needs --trusted-keys)
     #[arg(long)]
     require_signed: bool,
+
+    /// Bundle capability checks: off, warn (default for run), or enforce
+    /// (default for serve and subscribe); else NOETL_BUNDLE_CAPABILITIES
+    #[arg(long, value_name = "MODE", value_enum)]
+    capabilities: Option<crate::bundle::caps::Mode>,
+
+    /// Also allow this tool kind in bundled playbooks (repeatable)
+    #[arg(long = "allow-tool", value_name = "KIND")]
+    allow_tools: Vec<String>,
+
+    /// Also allow this http host in bundled playbooks (repeatable)
+    #[arg(long = "allow-host", value_name = "HOST")]
+    allow_hosts: Vec<String>,
 }
 
 /// Where the resolved runtime came from, for the one-line provenance echo.
@@ -379,6 +392,19 @@ enum Commands {
         #[arg(long)]
         require_signed: bool,
 
+        /// Bundle capability checks: off, warn (default for run), or enforce
+        /// (default for serve and subscribe); else NOETL_BUNDLE_CAPABILITIES
+        #[arg(long, value_name = "MODE", value_enum)]
+        capabilities: Option<crate::bundle::caps::Mode>,
+
+        /// Also allow this tool kind in bundled playbooks (repeatable)
+        #[arg(long = "allow-tool", value_name = "KIND")]
+        allow_tools: Vec<String>,
+
+        /// Also allow this http host in bundled playbooks (repeatable)
+        #[arg(long = "allow-host", value_name = "HOST")]
+        allow_hosts: Vec<String>,
+
         /// Bearer token file required by the served routes (needed off loopback)
         #[arg(long, value_name = "FILE", requires = "serve")]
         serve_token_file: Option<PathBuf>,
@@ -454,6 +480,19 @@ enum Commands {
         /// Refuse unsigned bundles and plugins (implied by --trusted-keys; needs it)
         #[arg(long)]
         require_signed: bool,
+
+        /// Bundle capability checks: off, warn (default for run), or enforce
+        /// (default for serve and subscribe); else NOETL_BUNDLE_CAPABILITIES
+        #[arg(long, value_name = "MODE", value_enum)]
+        capabilities: Option<crate::bundle::caps::Mode>,
+
+        /// Also allow this tool kind in bundled playbooks (repeatable)
+        #[arg(long = "allow-tool", value_name = "KIND")]
+        allow_tools: Vec<String>,
+
+        /// Also allow this http host in bundled playbooks (repeatable)
+        #[arg(long = "allow-host", value_name = "HOST")]
+        allow_hosts: Vec<String>,
 
         /// Listen address [default: 127.0.0.1:8765, or 0.0.0.0:PORT with
         /// --port]. Any non-loopback address needs --token-file
@@ -2383,8 +2422,12 @@ async fn run_playbook(
         plugins_dir,
         trusted_keys,
         require_signed,
+        capabilities,
+        allow_tools,
+        allow_hosts,
     } = args;
     bundle::sign::configure(trusted_keys.as_deref(), require_signed)?;
+    bundle::caps::configure(capabilities, bundle::caps::Mode::Warn, &allow_tools, &allow_hosts)?;
     if let Some(dir) = &plugins_dir {
         bundle::plugin::add_search_dir(dir);
     }
@@ -3487,6 +3530,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
             plugins_dir,
             trusted_keys,
             require_signed,
+            capabilities,
+            allow_tools,
+            allow_hosts,
             serve_token_file,
             callback_origins,
             serve_max_concurrent,
@@ -3498,6 +3544,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             serve_no_agents,
         }) => {
             bundle::sign::configure(trusted_keys.as_deref(), require_signed)?;
+            bundle::caps::configure(capabilities, bundle::caps::Mode::Enforce, &allow_tools, &allow_hosts)?;
             if let Some(dir) = &plugins_dir {
                 bundle::plugin::add_search_dir(dir);
             }
@@ -3572,6 +3619,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
             plugins_dir,
             trusted_keys,
             require_signed,
+            capabilities,
+            allow_tools,
+            allow_hosts,
             listen,
             port,
             strict,
@@ -3594,6 +3644,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             // through the secret scrubber like `noetl subscribe`'s.
             scrub_log::init_stderr();
             bundle::sign::configure(trusted_keys.as_deref(), require_signed)?;
+            bundle::caps::configure(capabilities, bundle::caps::Mode::Enforce, &allow_tools, &allow_hosts)?;
             if let Some(dir) = &plugins_dir {
                 bundle::plugin::add_search_dir(dir);
             }

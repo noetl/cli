@@ -2048,6 +2048,11 @@ impl PlaybookRunner {
         retry: Option<&noetl_executor::tools_bridge::RetryConfig>,
         context: &mut ExecutionContext,
     ) -> Result<Option<String>> {
+        // A bundled playbook: check the tool kind (and the rendered http host
+        // below) against the manifest's capabilities. Loose YAML is unchecked.
+        if let Some(b) = &self.bundle {
+            crate::bundle::caps::check(b, crate::bundle::caps::kind_of(tool), None)?;
+        }
         match tool {
             Tool::Shell { command, cmds } => {
                 // R-1.1 PR-2c-4: dispatch through the noetl-tools
@@ -2131,6 +2136,12 @@ impl PlaybookRunner {
                 // bridge, so the bridge dispatches against fully
                 // expanded values.
                 let rendered_url = self.render_template(url, context)?;
+                if let Some(b) = &self.bundle {
+                    let host = url::Url::parse(&rendered_url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string));
+                    crate::bundle::caps::check(b, "http", Some(host.as_deref()))?;
+                }
 
                 if self.chatty() {
                     scrubbed_eprintln!("   HTTP {} {}", method, rendered_url);
@@ -2902,8 +2913,20 @@ impl PlaybookRunner {
                 let yaml = |v: &Option<serde_yaml::Value>| -> Result<Option<serde_yaml::Value>> {
                     v.as_ref().map(|y| self.render_yaml_typed(y, context)).transpose()
                 };
+                let endpoint = opt(endpoint)?;
+                // Any non-empty endpoint is used as-is (only an unset or empty
+                // one falls back to NOETL_MCP_*), so check every one. One the
+                // URL parser can't read has no host and needs `*`.
+                if let (Some(b), Some(ep)) = (&self.bundle, endpoint.as_deref()) {
+                    if !ep.trim().is_empty() {
+                        let host = url::Url::parse(ep.trim())
+                            .ok()
+                            .and_then(|u| u.host_str().map(str::to_string));
+                        crate::bundle::caps::check(b, "mcp", Some(host.as_deref()))?;
+                    }
+                }
                 let rendered_tool = Tool::Mcp {
-                    endpoint: opt(endpoint)?,
+                    endpoint,
                     server: opt(server)?,
                     method: opt(method)?,
                     tool: opt(tool)?,
