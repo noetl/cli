@@ -3504,9 +3504,11 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert_eq!(json["dry_run"], serde_json::json!(true));
         assert_eq!(json["would_call"]["method"], serde_json::json!("GET"));
+        // noetl-tools >= 6.3 redacts the query string of a shown URL (it can
+        // carry keys or tokens); the dry-run plan keeps the path.
         assert_eq!(
             json["would_call"]["url"],
-            serde_json::json!("https://cloudresourcemanager.googleapis.com/v3/folders?parent=organizations/42")
+            serde_json::json!("https://cloudresourcemanager.googleapis.com/v3/folders?REDACTED")
         );
     }
 
