@@ -70,7 +70,16 @@ endpoints. It is not a network sandbox.
 - **Not recorded:** credential aliases, filesystem paths and environment
   variables are not in the manifest, so they are not checked.
 
-A compiled bundle always declares what it uses. The checks catch a manifest
+## Upgrading from noetl 9.20 or older
+
+Before 9.21, `noetl compile` recorded hosts only for `kind: http`. A bundle
+built with 9.20 or older that has a `kind: mcp` step with a literal
+`endpoint:` declares no host for it, so `noetl serve` and `noetl subscribe`
+(which enforce by default) refuse that step, and the error names the noetl
+that built it. Recompile such bundles with 9.21 or newer (and re-sign them),
+or pass `--allow-host <host>` or `--capabilities warn` until you do.
+
+A bundle compiled with 9.21 or newer declares what it uses. The checks catch a manifest
 that understates its playbooks (edited, or built elsewhere). Together with
 signed bundles (#175), they let an operator approve a bundle by its
 manifest, within the limits above.

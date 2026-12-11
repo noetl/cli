@@ -38,8 +38,7 @@ plane.
 
 ## Worker migration (not done here)
 
-1. Depend on `noetl-wasm-host = "0.2"`, using a path or git source until it
-   is published. Drop the direct `wasmtime` dependency, so that
+1. Depend on `noetl-wasm-host = "0.2"` from crates.io. Drop the direct `wasmtime` dependency, so that
    `wasm-plugin = ["dep:noetl-wasm-host"]`.
 2. Replace the host half of `src/plugin.rs` with
    `pub use noetl_wasm_host::*;`. Keep `HttpPluginSource`, `WasmDispatcher`,
@@ -92,9 +91,8 @@ plane.
 
 ## Publishing
 
-Nothing published depends on this crate yet. When `noetl` starts depending
-on it (plan item 2.2):
-
-- the dependency needs `version = "0.2.0"` next to `path`;
-- `release.yml` needs a `cargo publish -p noetl-wasm-host` step, with the
-  usual already-published check, before the root crate is published.
+`noetl` depends on this crate (`kind: wasm`, with `version` next to `path`),
+so `release.yml` publishes it, with the usual already-published check,
+before the root crate. Bump its version with every change: the release
+refuses a changed member whose version did not move
+(`ci/check-member-versions.sh`).

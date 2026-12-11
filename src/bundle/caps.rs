@@ -209,11 +209,20 @@ pub fn check(bundle: &Mounted, kind: &str, host: Option<Option<&str>>) -> Result
         Some(Some(h)) if host_allowed(&caps.hosts, &s.hosts, h) => {}
         Some(Some(h)) => problems.push(format!(
             "a `{kind}` step calls host `{h}`, which {name} does not declare (declared: {}); \
-             pass --allow-host {h} to permit it",
+             pass --allow-host {h} to permit it{}",
             if caps.hosts.is_empty() {
                 "none".to_string()
             } else {
                 caps.hosts.join(", ")
+            },
+            if kind == "mcp" && predates_mcp_hosts(&bundle.bundle.manifest.noetl.built_with) {
+                format!(
+                    " (it was built with noetl {}, before compile recorded mcp hosts; \
+                     recompile it to declare them)",
+                    bundle.bundle.manifest.noetl.built_with
+                )
+            } else {
+                String::new()
             }
         )),
         Some(None) if host_allowed(&caps.hosts, &s.hosts, "*") => {}
@@ -246,6 +255,15 @@ pub fn check(bundle: &Mounted, kind: &str, host: Option<Option<&str>>) -> Result
     }
 }
 
+/// The first noetl whose `compile` records mcp endpoint hosts. A bundle built
+/// before it declares no mcp hosts, so enforcement refuses its mcp steps
+/// until it is recompiled (or the host is allowed); the error says so.
+const FIRST_MCP_HOSTS: semver::Version = semver::Version::new(9, 21, 0);
+
+fn predates_mcp_hosts(built_with: &str) -> bool {
+    semver::Version::parse(built_with).is_ok_and(|v| v < FIRST_MCP_HOSTS)
+}
+
 /// The DSL kind name of a tool (as the manifest records it).
 pub fn kind_of(tool: &noetl_executor::playbook::Tool) -> &'static str {
     use noetl_executor::playbook::Tool;
@@ -270,6 +288,15 @@ pub fn kind_of(tool: &noetl_executor::playbook::Tool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bundles_before_9_21_predate_mcp_hosts() {
+        assert!(super::predates_mcp_hosts("9.20.0"));
+        assert!(super::predates_mcp_hosts("9.15.3"));
+        assert!(!super::predates_mcp_hosts("9.21.0"));
+        assert!(!super::predates_mcp_hosts("10.0.0"));
+        assert!(!super::predates_mcp_hosts("not-a-version"));
+    }
+
     use super::*;
 
     #[test]

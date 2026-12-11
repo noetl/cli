@@ -122,7 +122,7 @@ noetl-orchestrate-core = { version = "=0.3.1", features = ["json-schema"] }
 # Default features pull in the pubsub + kafka + gcs source/backends.
 # `noetl-events` is the shared `EventSink` trait + `ExecutorEvent` envelope the
 # local `FileEventSink` implements (same wire shape as the worker's NATS/HTTP sinks).
-noetl-tools = "6.2.2"
+noetl-tools = "6.3.0"
 noetl-events = { path = "events", version = "0.1.0" }
 async-trait = "0.1"
 
