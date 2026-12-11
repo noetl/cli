@@ -34,7 +34,7 @@
     [
       "@semantic-release/exec",
       {
-        "prepareCmd": "bash -c \"set -euo pipefail; perl -0777 -i -pe 's/^version = \\\".*?\\\"/version = \\\"${nextRelease.version}\\\"/m' Cargo.toml; cargo generate-lockfile\"",
+        "prepareCmd": "bash -c \"set -euo pipefail; perl -0777 -i -pe 's/^version = \\\".*?\\\"/version = \\\"${nextRelease.version}\\\"/m' Cargo.toml; cargo update --workspace\"",
         "verifyConditionsCmd": "./ci/check-member-versions.sh"
       }
     ],
