@@ -24,7 +24,13 @@ It provides:
   `NOETL_WASM_CACHE_DIR` (`off` disables it), then `$XDG_CACHE_HOME/noetl/wasm`,
   then `~/.cache/noetl/wasm`. Only 0600 files owned by this user, in a
   0700 directory owned by this user, are loaded. The checks are made on
-  open descriptors (see `src/disk_cache.rs`).
+  open descriptors (see `src/disk_cache.rs`). These checks keep out other
+  users, not other code running as the same user: a cache entry is native
+  code, so anything that can write a file there as this uid can run code
+  outside the wasm sandbox. Leave the cache off (it is off unless
+  `enable_disk_cache` is called) wherever untrusted playbooks or bundles
+  run as the same user, and never share a cache directory across trust
+  domains (for example a volume mounted into pods of different tenants).
 
 These stay in the worker: `HttpPluginSource`, `WasmDispatcher`,
 `apply_intents` and the TTL resolver, because they depend on the control

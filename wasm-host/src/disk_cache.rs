@@ -207,9 +207,13 @@ mod imp {
             // SAFETY: the bytes were read from a descriptor that `fstat` shows
             // is a regular file owned by this user with mode 0600, opened
             // without following symlinks, relative to a 0700 directory owned
-            // by this user that we hold open. Only `put` (via
-            // `Module::serialize`) writes such files. wasmtime also checks
-            // its header and engine compatibility.
+            // by this user that we hold open. That rules out other users, not
+            // other code running as this user: anything that can write a
+            // chosen file here as this uid can run native code through this
+            // load. The trust boundary is the uid, so the cache is opt-in and
+            // must stay off where untrusted code (for example a bundle allowed
+            // a file-writing tool) runs as the same user. wasmtime also checks
+            // the header and engine compatibility.
             match unsafe { Module::deserialize(engine, &data) } {
                 Ok(m) => Some(m),
                 Err(e) => {
