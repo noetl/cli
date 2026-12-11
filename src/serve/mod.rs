@@ -454,64 +454,88 @@ pub fn scan(dir: &Path) -> Catalog {
         let Ok(body) = std::fs::read_to_string(&file) else {
             continue;
         };
-        if !body.contains("expose") {
-            continue;
-        }
-        let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(&body) else {
-            continue;
-        };
-        if doc.get("kind").and_then(|k| k.as_str()) != Some("Playbook") {
-            continue;
-        }
         let rel = file
             .strip_prefix(dir)
             .unwrap_or(&file)
             .with_extension("")
             .to_string_lossy()
             .replace('\\', "/");
-        let path = doc
-            .get("metadata")
-            .and_then(|m| m.get("path"))
-            .and_then(|p| p.as_str())
-            .map(|p| p.trim_matches('/').to_string())
-            .unwrap_or(rel);
-        match parse_exposed(&path, &file, &doc) {
-            Ok(Some(e)) => {
-                if let Some(m) = &e.mcp {
-                    if cat.mcp_tool(&m.tool).is_some() {
-                        cat.problems.push(Problem {
-                            source: path.clone(),
-                            reason: format!("mcp tool name `{}` is already served by another playbook", m.tool),
-                        });
-                        continue;
-                    }
-                }
-                if let Some(w) = &e.webhook {
-                    if cat.webhook(&w.route).is_some() {
-                        cat.problems.push(Problem {
-                            source: path.clone(),
-                            reason: format!(
-                                "webhook route `/hooks/{}` is already served by another playbook",
-                                w.route
-                            ),
-                        });
-                        continue;
-                    }
-                }
-                if e.agent.is_some() && cat.agent(&e.path).is_some() {
-                    cat.problems.push(Problem {
-                        source: path.clone(),
-                        reason: "agent path is already served by another playbook".into(),
-                    });
-                    continue;
-                }
-                cat.playbooks.push(e);
-            }
-            Ok(None) => {}
-            Err(reason) => cat.problems.push(Problem { source: path, reason }),
+        add_to_catalog(&mut cat, &file, &body, rel, None);
+    }
+    // Mounted bundles (`--bundle`, `--plugins-dir`): their playbooks are
+    // served from memory at their virtual paths, after the directory's.
+    for m in crate::bundle::registered() {
+        for pb in &m.bundle.manifest.playbooks {
+            let Some(body) = m.bundle.source(&pb.path) else {
+                continue;
+            };
+            let member = pb.path.strip_prefix(crate::bundle::SRC_PREFIX).unwrap_or(&pb.path);
+            let rel = Path::new(member).with_extension("").to_string_lossy().into_owned();
+            let label = format!("{}#{}", m.root.display(), pb.path);
+            add_to_catalog(&mut cat, &m.path_of(&pb.path), body, rel, Some(&label));
         }
     }
     cat
+}
+
+/// Add one playbook (`body` read from `file`, or a bundle member at its
+/// virtual path) to `cat`; `rel` is its default route path. `label` names
+/// where a bundle member came from in its problems.
+fn add_to_catalog(cat: &mut Catalog, file: &Path, body: &str, rel: String, label: Option<&str>) {
+    if !body.contains("expose") {
+        return;
+    }
+    let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(body) else {
+        return;
+    };
+    if doc.get("kind").and_then(|k| k.as_str()) != Some("Playbook") {
+        return;
+    }
+    let path = doc
+        .get("metadata")
+        .and_then(|m| m.get("path"))
+        .and_then(|p| p.as_str())
+        .map(|p| p.trim_matches('/').to_string())
+        .unwrap_or(rel);
+    let source = match label {
+        Some(l) => format!("{path} ({l})"),
+        None => path.clone(),
+    };
+    match parse_exposed(&path, file, &doc) {
+        Ok(Some(e)) => {
+            if let Some(m) = &e.mcp {
+                if cat.mcp_tool(&m.tool).is_some() {
+                    cat.problems.push(Problem {
+                        source: source.clone(),
+                        reason: format!("mcp tool name `{}` is already served by another playbook", m.tool),
+                    });
+                    return;
+                }
+            }
+            if let Some(w) = &e.webhook {
+                if cat.webhook(&w.route).is_some() {
+                    cat.problems.push(Problem {
+                        source: source.clone(),
+                        reason: format!(
+                            "webhook route `/hooks/{}` is already served by another playbook",
+                            w.route
+                        ),
+                    });
+                    return;
+                }
+            }
+            if e.agent.is_some() && cat.agent(&e.path).is_some() {
+                cat.problems.push(Problem {
+                    source: source.clone(),
+                    reason: "agent path is already served by another playbook".into(),
+                });
+                return;
+            }
+            cat.playbooks.push(e);
+        }
+        Ok(None) => {}
+        Err(reason) => cat.problems.push(Problem { source, reason }),
+    }
 }
 
 // ---------------------------------------------------------------------------

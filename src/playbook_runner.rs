@@ -198,6 +198,13 @@ mod preflight_cache_tests {
     }
 }
 
+/// `tokio::task::block_in_place` for a tool call, counted as tool I/O by
+/// `noetl run --profile`.
+fn tool_io_block_in_place<T>(f: impl FnOnce() -> T) -> T {
+    let _profile = noetl_executor::profile::span(noetl_executor::profile::Phase::ToolIo);
+    tokio::task::block_in_place(f)
+}
+
 /// Why [`preflight_local`] refused a playbook.
 #[derive(Debug)]
 pub struct PreflightFailure {
@@ -755,10 +762,14 @@ pub struct PlaybookRunner {
     facts_out: Option<PathBuf>,
     /// Fan-in state of the current `run()` (reset at its start).
     joins: Mutex<JoinState>,
+    /// `noetl run x.noetl`: playbooks (this one and every sub-playbook) come
+    /// from the mounted bundle, never from disk. Propagated to sub-playbooks.
+    bundle: Option<Arc<crate::bundle::Mounted>>,
 }
 
 impl PlaybookRunner {
     pub fn new(playbook_path: PathBuf) -> Self {
+        let bundle = crate::bundle::mounted_for(&playbook_path);
         Self {
             playbook_path,
             workload_overrides: serde_json::Map::new(),
@@ -771,7 +782,15 @@ impl PlaybookRunner {
             emit_json: false,
             facts_out: None,
             joins: Mutex::new(JoinState::default()),
+            // A path under a registered bundle (serve / subscribe) reads from it.
+            bundle,
         }
+    }
+
+    /// Run from a mounted bundle (see [`crate::bundle::Mounted`]).
+    pub fn with_bundle(mut self, bundle: Option<Arc<crate::bundle::Mounted>>) -> Self {
+        self.bundle = bundle;
+        self
     }
 
     pub fn with_facts_out(mut self, facts_out: Option<PathBuf>) -> Self {
@@ -899,6 +918,21 @@ impl PlaybookRunner {
     /// connection pools of `kind: postgres` steps are reused across the run's
     /// steps and dropped when the last concurrent run in the process ends.
     pub fn run(&self) -> Result<RunOutcome> {
+        // `--profile`: the phase table on stderr when this run ends, also on
+        // an error (it is timing only: no values, nothing to scrub).
+        struct ProfileReport(Option<std::time::Instant>);
+        impl Drop for ProfileReport {
+            fn drop(&mut self) {
+                if let Some(start) = self.0 {
+                    let report = noetl_executor::profile::Report::snapshot(start.elapsed());
+                    eprint!("{}", report.render());
+                }
+            }
+        }
+        let _profile = ProfileReport(noetl_executor::profile::is_enabled().then(|| {
+            noetl_executor::profile::reset();
+            std::time::Instant::now()
+        }));
         let _scrub = noetl_executor::secret_scrubber::begin_run();
         // Postgres pools are shared by the steps of this run and dropped when
         // the last run in the process ends (also on an error or a panic);
@@ -941,11 +975,20 @@ impl PlaybookRunner {
         let started_instant = std::time::Instant::now();
 
         // Load, parse and validate with the shared core.  Runs for
-        // sub-playbooks too: they go through this same `run()`.
-        let content = fs::read_to_string(&self.playbook_path).context("Failed to read playbook file")?;
+        // sub-playbooks too: they go through this same `run_unscrubbed()`.
+        let content = {
+            let _profile = noetl_executor::profile::span(noetl_executor::profile::Phase::Read);
+            match &self.bundle {
+                Some(b) => b.source_at(&self.playbook_path)?.to_string(),
+                None => fs::read_to_string(&self.playbook_path).context("Failed to read playbook file")?,
+            }
+        };
         // Includes the `executor:` requirements against the local runtime's
         // capabilities (`preflight_local`).
-        let preflight = self.load(&content)?;
+        let preflight = {
+            let _profile = noetl_executor::profile::span(noetl_executor::profile::Phase::Preflight);
+            self.load(&content)?
+        };
         let playbook: &LocalPlaybook = &preflight.playbook;
         *self.join_state() = JoinState {
             plan: JoinPlan::new(&playbook.core.workflow),
@@ -2052,7 +2095,7 @@ impl PlaybookRunner {
                     worker_id: None,
                     command_id: None,
                 };
-                let outcome = tokio::task::block_in_place(|| {
+                let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
@@ -2144,7 +2187,7 @@ impl PlaybookRunner {
                     worker_id: None,
                     command_id: None,
                 };
-                let outcome = tokio::task::block_in_place(|| {
+                let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
@@ -2183,8 +2226,7 @@ impl PlaybookRunner {
                 // `noetl_executor::tools_bridge::sub_playbook_workload`;
                 // the child merges them over its defaults.
                 let rendered_path = self.render_template(path, context)?;
-                refuse_remote_reference(&rendered_path)?;
-                let playbook_path = self.resolve_playbook_path(&rendered_path)?;
+                let (playbook_path, child_bundle) = self.resolve_child(&rendered_path)?;
 
                 if self.chatty() {
                     scrubbed_eprintln!("   Executing sub-playbook: {}", playbook_path.display());
@@ -2206,7 +2248,8 @@ impl PlaybookRunner {
                     .with_workload(overrides)
                     .with_verbose(self.verbose)
                     .with_quiet(self.quiet)
-                    .with_strict(self.strict);
+                    .with_strict(self.strict)
+                    .with_bundle(child_bundle);
                 let sub_outcome = sub_runner.run_unscrubbed()?;
 
                 if !*return_result {
@@ -2281,7 +2324,7 @@ impl PlaybookRunner {
                     worker_id: None,
                     command_id: None,
                 };
-                let outcome = tokio::task::block_in_place(|| {
+                let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
@@ -2402,7 +2445,7 @@ impl PlaybookRunner {
                     worker_id: None,
                     command_id: None,
                 };
-                let outcome = tokio::task::block_in_place(|| {
+                let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
@@ -2443,7 +2486,7 @@ impl PlaybookRunner {
                     credential: None,
                     header: None,
                 };
-                let token = tokio::task::block_in_place(|| {
+                let token = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current()
                         .block_on(noetl_executor::tools_bridge::resolve_auth_to_bearer(&auth_cfg))
                 })?;
@@ -2529,7 +2572,7 @@ impl PlaybookRunner {
                         // with `object_store` crate via the executor bridge helper.
                         // Auth flows through ADC / workload-identity — same chain as
                         // `resolve_auth_to_bearer` and the former gsutil call.
-                        tokio::task::block_in_place(|| {
+                        tool_io_block_in_place(|| {
                             tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::gcs_upload(
                                 &rendered_bucket,
                                 &rendered_path,
@@ -2570,7 +2613,7 @@ impl PlaybookRunner {
                     worker_id: None,
                     command_id: None,
                 };
-                let outcome = tokio::task::block_in_place(|| {
+                let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
@@ -2677,7 +2720,7 @@ impl PlaybookRunner {
                     worker_id: None,
                     command_id: None,
                 };
-                let outcome = tokio::task::block_in_place(|| {
+                let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
@@ -2794,7 +2837,7 @@ impl PlaybookRunner {
                     worker_id: None,
                     command_id: None,
                 };
-                let mut session = tokio::task::block_in_place(|| {
+                let mut session = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::start_agent_session(
                         &rendered_tool,
                         &bridge_ctx,
@@ -2811,7 +2854,7 @@ impl PlaybookRunner {
 
                 loop {
                     let turn =
-                        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(session.next_turn()))
+                        tool_io_block_in_place(|| tokio::runtime::Handle::current().block_on(session.next_turn()))
                             .map_err(|e| anyhow::anyhow!("agent turn failed: {}", e))?;
 
                     match turn {
@@ -2827,7 +2870,7 @@ impl PlaybookRunner {
                                 // `mcp_servers:` / `agents:` calls are answered by
                                 // the session itself (the same code the worker
                                 // runs); `tools:` calls run here as sub-playbooks.
-                                let sourced = tokio::task::block_in_place(|| {
+                                let sourced = tool_io_block_in_place(|| {
                                     tokio::runtime::Handle::current().block_on(session.run_source_tool(call))
                                 });
                                 outputs.push(match sourced {
@@ -2893,7 +2936,7 @@ impl PlaybookRunner {
                     worker_id: None,
                     command_id: None,
                 };
-                let outcome = tokio::task::block_in_place(|| {
+                let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
@@ -2985,7 +3028,7 @@ impl PlaybookRunner {
                     worker_id: None,
                     command_id: None,
                 };
-                let outcome = tokio::task::block_in_place(|| {
+                let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
                         &rendered_tool,
                         &bridge_ctx,
@@ -3050,9 +3093,9 @@ impl PlaybookRunner {
         let Some(relative) = spec.binding.get("playbook").and_then(|p| p.as_str()) else {
             return error(format!("tool `{}` has no `playbook:` binding", call.name));
         };
-        let playbook_path = match self.resolve_playbook_path(relative) {
+        let (playbook_path, child_bundle) = match self.resolve_child(relative) {
             Ok(p) => p,
-            Err(e) => return error(format!("tool `{}`: {}", call.name, e)),
+            Err(e) => return error(format!("tool `{}`: {:#}", call.name, e)),
         };
 
         // The model's input is the tool playbook's workload overrides (as
@@ -3077,7 +3120,8 @@ impl PlaybookRunner {
             .with_workload(overrides)
             .with_verbose(self.verbose)
             .with_quiet(self.quiet)
-            .with_strict(self.strict);
+            .with_strict(self.strict)
+            .with_bundle(child_bundle);
         match sub_runner.run_unscrubbed() {
             Ok(outcome) if outcome.status == "ok" => noetl_tools::tools::AgentToolOutput {
                 tool_use_id: call.id.clone(),
@@ -3162,11 +3206,7 @@ impl PlaybookRunner {
             Ok(PathBuf::from(expanded.as_ref()))
         } else {
             // Relative to playbook directory
-            let base_dir = self
-                .playbook_path
-                .parent()
-                .context("Failed to get playbook directory")?;
-            Ok(base_dir.join(db_path))
+            Ok(self.data_dir()?.join(db_path))
         }
     }
 
@@ -3176,11 +3216,7 @@ impl PlaybookRunner {
             let expanded = shellexpand::tilde(file_path);
             Ok(PathBuf::from(expanded.as_ref()))
         } else {
-            let base_dir = self
-                .playbook_path
-                .parent()
-                .context("Failed to get playbook directory")?;
-            Ok(base_dir.join(file_path))
+            Ok(self.data_dir()?.join(file_path))
         }
     }
 
@@ -3273,6 +3309,42 @@ impl PlaybookRunner {
         )
     }
 
+    /// Where relative data paths (DuckDB files, file sinks) resolve: the
+    /// playbook's directory, or for a bundle the matching real directory
+    /// next to the `.noetl` file ([`crate::bundle::Mounted::real_dir`]).
+    fn data_dir(&self) -> Result<PathBuf> {
+        let dir = self
+            .playbook_path
+            .parent()
+            .context("Failed to get playbook directory")?;
+        Ok(match &self.bundle {
+            Some(b) => b.real_dir(dir),
+            None => dir.to_path_buf(),
+        })
+    }
+
+    /// A child playbook reference (`kind: playbook path:`, an agent tool's
+    /// `playbook:`): `plugin://name@range#sel` runs from that plugin's bundle
+    /// (see [`crate::bundle::plugin`]); anything else is a path next to this
+    /// playbook, in this runner's bundle when it has one.
+    fn resolve_child(&self, reference: &str) -> Result<(PathBuf, Option<Arc<crate::bundle::Mounted>>)> {
+        if let Some(resolved) = crate::bundle::plugin::resolve_reference(reference) {
+            let (mounted, path) = resolved?;
+            if self.chatty() {
+                scrubbed_eprintln!(
+                    "   Plugin: {} -> {}@{} ({})",
+                    reference,
+                    mounted.bundle.manifest.name,
+                    mounted.bundle.manifest.version,
+                    mounted.root.display()
+                );
+            }
+            return Ok((path, Some(mounted)));
+        }
+        refuse_remote_reference(reference)?;
+        Ok((self.resolve_playbook_path(reference)?, self.bundle.clone()))
+    }
+
     /// Get a value from JSON using a path like "status", "body.name", "items[0].id"
     fn resolve_playbook_path(&self, relative_path: &str) -> Result<PathBuf> {
         let base_dir = self
@@ -3290,7 +3362,7 @@ impl PlaybookRunner {
 /// The local runtime, and `noetl serve` which runs on it, resolve a
 /// sub-playbook as a file next to its parent; without this check such a path
 /// failed as a missing file, which hid what was actually wrong.
-fn refuse_remote_reference(path: &str) -> Result<()> {
+pub(crate) fn refuse_remote_reference(path: &str) -> Result<()> {
     let remote = path.starts_with("noetl://")
         || path
             .strip_prefix("peer/")

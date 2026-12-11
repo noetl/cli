@@ -75,7 +75,14 @@ pub async fn report(cfg: &ServeConfig, offline: bool, out: &mut dyn std::io::Wri
         (cfg.mcp && p.mcp.is_some()) || (cfg.agents && p.agent.is_some()) || (cfg.webhooks && p.webhook.is_some())
     };
     for p in cat.playbooks.iter().filter(serves) {
-        let content = match std::fs::read_to_string(&p.file) {
+        // A bundle member is checked from the source the bundle carries (the
+        // same preflight its run does), never re-read from disk.
+        let bundled = crate::bundle::mounted_for(&p.file).map(|m| m.source_at(&p.file).map(str::to_string));
+        let read = match bundled {
+            Some(r) => r.map_err(|e| e.to_string()),
+            None => std::fs::read_to_string(&p.file).map_err(|e| e.to_string()),
+        };
+        let content = match read {
             Ok(c) => c,
             Err(e) => {
                 problems.push(format!("{}: cannot read {}: {e}", p.path, p.file.display()));

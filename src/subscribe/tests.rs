@@ -969,3 +969,61 @@ async fn a_server_that_cannot_start_stops_the_subscription_and_fails_the_command
         "no message may be dispatched before the server is ready"
     );
 }
+
+/// `dispatch.playbook: app.noetl#<name>`: the bundle (relative to the
+/// playbook dir) is mounted on first use and the member runs from memory; a
+/// selector the bundle does not carry fails the dispatch.
+///
+/// The bundle stays in the process-wide registry for the rest of this test
+/// binary. It is mounted not-served, so it never reaches a serve catalog
+/// test; keep it that way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_dispatch_runs_a_bundle_member() {
+    use super::dispatch::LocalDispatcher;
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(
+        src.path().join("handle.yaml"),
+        "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: { name: handle }\nworkflow:\n  - step: start\n    tool: { kind: shell, cmds: [ \"echo {{ workload.order_id }}\" ] }\n",
+    )
+    .unwrap();
+    let c = crate::bundle::compile::compile(&crate::bundle::compile::CompileOptions {
+        input: src.path().join("handle.yaml"),
+        ..Default::default()
+    })
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("app.noetl"), c.bytes).unwrap();
+    drop(src);
+    let dispatcher = LocalDispatcher::new(dir.path().to_path_buf(), false, Arc::new(LocalIdGen::new()));
+    let m = msg("m-1", serde_json::json!({ "order_id": 42 }));
+    let ok = dispatcher
+        .dispatch(
+            "app.noetl#handle",
+            None,
+            &m,
+            &DispatchPlan::default(),
+            "message.json",
+            "s",
+            "nats",
+        )
+        .await
+        .unwrap();
+    assert!(ok.ok(), "{:?}", ok.error);
+    let missing = dispatcher
+        .dispatch(
+            "app.noetl#nope",
+            None,
+            &m,
+            &DispatchPlan::default(),
+            "message.json",
+            "s",
+            "nats",
+        )
+        .await;
+    let err = format!("{:#}", missing.unwrap_err());
+    assert!(err.contains("nope"), "{err}");
+    // A bundle a subscription names is runnable, not served.
+    assert!(crate::bundle::registered()
+        .iter()
+        .all(|m| !m.root.starts_with(dir.path())));
+}

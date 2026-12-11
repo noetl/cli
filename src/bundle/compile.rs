@@ -1,0 +1,488 @@
+//! `noetl compile`: playbooks to a `.noetl` bundle (see [`super`]).
+//!
+//! Every playbook must pass the local preflight `noetl run` makes. The
+//! closure of `kind: playbook` children (and agent tool `playbook:`
+//! bindings) is followed from every playbook and pinned: each child is
+//! carried in the bundle and listed, by member path, in its parent's
+//! `children`. A templated child path cannot be pinned and is refused, as is
+//! a child outside the compile root (a file's directory, or the directory
+//! given) and a reference to another NoETL instance.
+//!
+//! A child path must be relative and must not climb above the root, even on
+//! the way back in, so it resolves the same wherever the bundle is run.
+//! Member paths are ASCII. Digests cover the bytes as read: a checkout with
+//! different line endings (`core.autocrlf`) gives a different bundle, and a
+//! child named with the wrong case compiles on a case-insensitive filesystem
+//! only.
+//!
+//! Paths are resolved lexically, the way the runner joins a child path onto
+//! its parent's directory, so a bundle runs the same children `noetl run`
+//! would. Each file must also really be under the root once symlinks are
+//! followed.
+
+use super::{
+    check_member_path, check_name, sha256_hex, write, Capabilities, FileEntry, Manifest, NoetlVersions, PlaybookEntry,
+    FORMAT, FORMAT_MIN_NOETL, MAX_FILE_BYTES, SRC_PREFIX,
+};
+use crate::dsl::validate::{self, Candidate, Runtime};
+use anyhow::{anyhow, bail, Context, Result};
+use serde_yaml::Value;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone, Default)]
+pub struct CompileOptions {
+    /// A playbook file, or a directory of playbooks.
+    pub input: PathBuf,
+    /// With a directory: the entry playbook, as a path under it or a
+    /// `metadata.name`. Required when the directory has several playbooks.
+    pub entry: Option<String>,
+    /// Bundle name; default: the entry's `metadata.name`.
+    pub name: Option<String>,
+    /// Bundle version (semver); default: the entry's `metadata.version`,
+    /// else `0.1.0`.
+    pub version: Option<String>,
+    /// Refuse dialect warnings, as `noetl run --strict` does.
+    pub strict: bool,
+}
+
+/// A compiled bundle.
+#[derive(Debug, Clone)]
+pub struct Compiled {
+    pub bytes: Vec<u8>,
+    pub manifest: Manifest,
+    /// sha256 (hex) of the manifest bytes.
+    pub id: String,
+    /// The files compiled (canonical paths).
+    pub sources: Vec<PathBuf>,
+}
+
+struct Source {
+    text: String,
+    doc: Value,
+}
+
+/// Compile `opts.input` into bundle bytes. Nothing is written.
+pub fn compile(opts: &CompileOptions) -> Result<Compiled> {
+    let input = lexical(&opts.input)?;
+    let (root, seeds, entry) = if input.is_dir() {
+        let mut seeds = Vec::new();
+        for c in validate::expand_paths(std::slice::from_ref(&input)) {
+            match c {
+                Candidate::File(p) => seeds.push(lexical(&p)?),
+                Candidate::Broken(p, why) => bail!("{}: {why}", p.display()),
+            }
+        }
+        seeds.sort();
+        seeds.dedup();
+        if seeds.is_empty() {
+            bail!(
+                "{} has no playbooks (`*.yaml` / `*.yml` with `kind: Playbook`)",
+                input.display()
+            );
+        }
+        let entry = pick_entry(&input, &seeds, opts.entry.as_deref())?;
+        (input, seeds, entry)
+    } else {
+        if opts.entry.is_some() {
+            bail!("--entry applies to a directory; {} is a file", input.display());
+        }
+        let root = input
+            .parent()
+            .ok_or_else(|| anyhow!("{} has no parent directory", input.display()))?
+            .to_path_buf();
+        (root, vec![input.clone()], input)
+    };
+    let real_root = canonical(&root)?;
+
+    let mut sources: BTreeMap<String, Source> = BTreeMap::new();
+    let mut real_paths = Vec::new();
+    let mut children: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut tools = BTreeSet::new();
+    let mut hosts = BTreeSet::new();
+    let mut queue: VecDeque<PathBuf> = seeds.into_iter().collect();
+    while let Some(path) = queue.pop_front() {
+        let member = member_path(&root, &path)?;
+        if sources.contains_key(&member) {
+            continue;
+        }
+        let real = canonical(&path)?;
+        if !real.starts_with(&real_root) {
+            bail!(
+                "{} resolves, through a symlink, to {}, outside {}",
+                path.display(),
+                real.display(),
+                root.display()
+            );
+        }
+        let meta = std::fs::metadata(&real).with_context(|| format!("reading {}", path.display()))?;
+        if !meta.is_file() {
+            bail!("{} is not a file", path.display());
+        }
+        if meta.len() > MAX_FILE_BYTES {
+            bail!(
+                "{} is {} bytes; a bundle file is at most {MAX_FILE_BYTES}",
+                path.display(),
+                meta.len()
+            );
+        }
+        let text = std::fs::read_to_string(&real).with_context(|| format!("reading {}", path.display()))?;
+        let (errors, _) = validate::validate_str_at(&path, &text, Runtime::Local, opts.strict);
+        if !errors.is_empty() {
+            bail!(
+                "{} does not pass the local preflight:\n  {}",
+                path.display(),
+                errors.join("\n  ")
+            );
+        }
+        let mut doc: Value = serde_yaml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        crate::dsl::normalize_outer_keys(&mut doc);
+
+        let mut blocks = Vec::new();
+        validate::collect_tool_blocks(&doc, None, &mut blocks);
+        let dir = path.parent().unwrap_or(&root).to_path_buf();
+        let kids = children.entry(member.clone()).or_default();
+        for (label, block) in blocks {
+            let Some(kind) = block.get("kind").and_then(Value::as_str) else {
+                continue;
+            };
+            tools.insert(kind.to_string());
+            let mut refs = Vec::new();
+            match kind {
+                "http" => match block.get("url").and_then(Value::as_str) {
+                    Some(url) if is_templated(url) => {
+                        hosts.insert("*".to_string());
+                    }
+                    Some(url) => match url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)) {
+                        Some(h) => {
+                            hosts.insert(h);
+                        }
+                        None => {
+                            hosts.insert("*".to_string());
+                        }
+                    },
+                    None => {}
+                },
+                "playbook" => {
+                    if let Some(p) = block.get("path") {
+                        refs.push(p);
+                    }
+                }
+                "agent" => {
+                    if let Some(t) = block.get("tools") {
+                        collect_playbook_bindings(t, &mut refs);
+                    }
+                }
+                _ => {}
+            }
+            for r in refs {
+                let rel = r.as_str().ok_or_else(|| {
+                    anyhow!(
+                        "{}: step `{label}` names a child playbook that is not a string",
+                        path.display()
+                    )
+                })?;
+                // A plugin is resolved where the bundle runs, not carried in it.
+                if rel.starts_with(super::plugin::SCHEME) {
+                    super::plugin::parse(rel)
+                        .expect("plugin scheme")
+                        .with_context(|| format!("{}: step `{label}`", path.display()))?;
+                    continue;
+                }
+                crate::playbook_runner::refuse_remote_reference(rel)
+                    .with_context(|| format!("{}: step `{label}`", path.display()))?;
+                if is_templated(rel) {
+                    bail!(
+                        "{}: step `{label}` calls the templated playbook path `{rel}`; a bundle pins its \
+                         children, so use a literal path",
+                        path.display()
+                    );
+                }
+                if Path::new(rel).is_absolute() || climbs_above(&member, rel) {
+                    bail!(
+                        "{}: step `{label}` calls `{rel}`, which is absolute or climbs above the compile root; \
+                         a bundle is moved as a whole, so use a path relative to the calling playbook that stays \
+                         under {}",
+                        path.display(),
+                        root.display()
+                    );
+                }
+                let child = lexical(&dir.join(rel))?;
+                // `noetl run` lets the OS resolve `..` after symlinks; the
+                // bundle resolves it lexically. Refuse where they differ.
+                {
+                    let os = std::fs::canonicalize(dir.join(rel)).ok();
+                    let lex = std::fs::canonicalize(&child).ok();
+                    if os != lex && (os.is_some() || lex.is_some()) {
+                        bail!(
+                            "{}: step `{label}` calls `{rel}`, which a symlinked directory resolves differently \
+                             from its plain path; use a path without `..` through the link",
+                            path.display()
+                        );
+                    }
+                }
+                let child_member = member_path(&root, &child).with_context(|| {
+                    format!(
+                        "{}: step `{label}` calls `{rel}`, outside {}; compile a directory that holds both \
+                         (with --entry)",
+                        path.display(),
+                        root.display()
+                    )
+                })?;
+                if !child.is_file() {
+                    bail!("{}: step `{label}` calls `{rel}`, which is not a file", path.display());
+                }
+                kids.insert(child_member);
+                queue.push_back(child);
+            }
+        }
+        sources.insert(member, Source { text, doc });
+        real_paths.push(real);
+    }
+
+    let entry_member = member_path(&root, &entry)?;
+    let entry_doc = &sources[&entry_member].doc;
+    let name = match &opts.name {
+        Some(n) => n.clone(),
+        None => meta_str(entry_doc, "name")
+            .ok_or_else(|| anyhow!("the entry playbook has no metadata.name; pass --name"))?,
+    };
+    match &opts.name {
+        Some(_) => check_name(&name)?,
+        None => check_name(&name).map_err(|e| anyhow!("{e} (from metadata.name; pass --name)"))?,
+    }
+    let version = match &opts.version {
+        Some(v) => v.clone(),
+        None => meta_str(entry_doc, "version").unwrap_or_else(|| "0.1.0".to_string()),
+    };
+    semver::Version::parse(&version)
+        .with_context(|| format!("bundle version `{version}` is not semver (pass --bundle-version X.Y.Z)"))?;
+
+    let mut files = BTreeMap::new();
+    let mut playbooks = Vec::new();
+    for (member, src) in &sources {
+        playbooks.push(PlaybookEntry {
+            path: member.clone(),
+            name: meta_str(&src.doc, "name").unwrap_or_default(),
+            digest: format!("sha256:{}", sha256_hex(src.text.as_bytes())),
+            children: children
+                .get(member)
+                .map(|c| c.iter().cloned().collect())
+                .unwrap_or_default(),
+        });
+        files.insert(member.clone(), src.text.as_bytes().to_vec());
+    }
+    let manifest = Manifest {
+        format: FORMAT.to_string(),
+        name,
+        version,
+        entry: entry_member,
+        noetl: NoetlVersions {
+            min: FORMAT_MIN_NOETL.to_string(),
+            built_with: env!("CARGO_PKG_VERSION").to_string(),
+        },
+        playbooks,
+        capabilities: Capabilities {
+            tools: tools.into_iter().collect(),
+            hosts: hosts.into_iter().collect(),
+        },
+        files: files
+            .iter()
+            .map(|(path, data)| FileEntry {
+                path: path.clone(),
+                sha256: sha256_hex(data),
+                size: data.len() as u64,
+            })
+            .collect(),
+    };
+    let mut manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    manifest_bytes.push(b'\n');
+    let bytes = write(&manifest_bytes, &files)?;
+    // What we wrote must be what `noetl run` accepts.
+    let check = super::read(&bytes).context("the compiled bundle does not read back")?;
+    Ok(Compiled {
+        bytes,
+        manifest,
+        id: check.id,
+        sources: real_paths,
+    })
+}
+
+/// `noetl compile`: compile, then write `output` (default
+/// `<name>-<version>.noetl` in the current directory) atomically.
+pub fn run(opts: &CompileOptions, output: Option<&Path>, quiet: bool) -> Result<PathBuf> {
+    let compiled = compile(opts)?;
+    let m = &compiled.manifest;
+    let out = match output {
+        Some(p) => p.to_path_buf(),
+        None => PathBuf::from(format!("{}-{}.noetl", m.name, m.version)),
+    };
+    if let Ok(real) = std::fs::canonicalize(&out) {
+        if compiled.sources.contains(&real) {
+            bail!(
+                "{} is one of the playbooks being compiled; choose another -o",
+                out.display()
+            );
+        }
+    }
+    let file_name = out
+        .file_name()
+        .ok_or_else(|| anyhow!("{} is not a file path", out.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let tmp = out.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    let mut created = false;
+    let written = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        created = true;
+        std::io::Write::write_all(&mut f, &compiled.bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &out)
+    })();
+    if let Err(e) = written {
+        if created {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return Err(e).with_context(|| format!("writing {}", out.display()));
+    }
+    if !quiet {
+        println!(
+            "Compiled {}@{} -> {} ({} playbook(s), sha256:{})",
+            m.name,
+            m.version,
+            out.display(),
+            m.playbooks.len(),
+            compiled.id
+        );
+    }
+    Ok(out)
+}
+
+fn canonical(p: &Path) -> Result<PathBuf> {
+    std::fs::canonicalize(p).with_context(|| format!("{} not found", p.display()))
+}
+
+/// `p` made absolute, with `.` and `..` removed lexically (symlinks are not
+/// followed), as the runner joins child paths.
+fn lexical(p: &Path) -> Result<PathBuf> {
+    let abs = std::path::absolute(p).with_context(|| format!("resolving {}", p.display()))?;
+    let mut out = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Ok(out)
+}
+
+/// `path` (lexical) as a bundle member path under `root` (lexical).
+fn member_path(root: &Path, path: &Path) -> Result<String> {
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|_| anyhow!("{} is outside {}", path.display(), root.display()))?;
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(s) => parts.push(
+                s.to_str()
+                    .ok_or_else(|| anyhow!("{} is not a UTF-8 path", path.display()))?
+                    .to_string(),
+            ),
+            _ => bail!("{} is not a plain path under {}", path.display(), root.display()),
+        }
+    }
+    let member = format!("{SRC_PREFIX}{}", parts.join("/"));
+    check_member_path(&member)?;
+    Ok(member)
+}
+
+fn pick_entry(root: &Path, seeds: &[PathBuf], entry: Option<&str>) -> Result<PathBuf> {
+    let Some(entry) = entry else {
+        return match seeds {
+            [one] => Ok(one.clone()),
+            _ => bail!(
+                "{} has {} playbooks; pass --entry <path or metadata.name>",
+                root.display(),
+                seeds.len()
+            ),
+        };
+    };
+    if let Ok(p) = lexical(&root.join(entry)) {
+        if seeds.contains(&p) {
+            return Ok(p);
+        }
+    }
+    let named: Vec<&PathBuf> = seeds
+        .iter()
+        .filter(|p| {
+            std::fs::read_to_string(p)
+                .ok()
+                .and_then(|t| serde_yaml::from_str::<Value>(&t).ok())
+                .map(|mut d| {
+                    crate::dsl::normalize_outer_keys(&mut d);
+                    d
+                })
+                .and_then(|d| meta_str(&d, "name"))
+                .as_deref()
+                == Some(entry)
+        })
+        .collect();
+    match named.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => bail!(
+            "--entry `{entry}` is neither a playbook under {} nor a metadata.name",
+            root.display()
+        ),
+        _ => bail!("--entry `{entry}` names {} playbooks; pass its path", named.len()),
+    }
+}
+
+fn meta_str(doc: &Value, key: &str) -> Option<String> {
+    match doc.get("metadata")?.get(key)? {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Whether `rel`, joined to the directory of `member`, ever goes above the
+/// compile root (`src/`) on the way.
+fn climbs_above(member: &str, rel: &str) -> bool {
+    let mut depth = member.trim_start_matches(SRC_PREFIX).matches('/').count() as i64;
+    for c in Path::new(rel).components() {
+        match c {
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return true;
+                }
+            }
+            Component::Normal(_) => depth += 1,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_templated(s: &str) -> bool {
+    s.contains("{{") || s.contains("{%")
+}
+
+/// The `playbook:` binding of each agent tool (a list of tool entries, or a
+/// map of name to entry), as the runner reads it: top-level keys only.
+fn collect_playbook_bindings<'a>(tools: &'a Value, out: &mut Vec<&'a Value>) {
+    let items: Vec<&Value> = match tools {
+        Value::Sequence(seq) => seq.iter().collect(),
+        Value::Mapping(map) => map.values().collect(),
+        _ => Vec::new(),
+    };
+    for item in items {
+        if let Some(p) = item.get("playbook").filter(|p| p.is_string()) {
+            out.push(p);
+        }
+    }
+}

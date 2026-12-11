@@ -2593,6 +2593,7 @@ async fn run_in_registry(
     ctx: &ToolsExecutionContext,
 ) -> std::result::Result<ToolResult, ToolError> {
     config.retry = retry.cloned();
+    let _profile = crate::profile::span(crate::profile::Phase::ToolIo);
     registry.execute(name, &config, ctx).await
 }
 

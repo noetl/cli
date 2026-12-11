@@ -19,11 +19,14 @@
 #   without dragging in the rest of the executor's surface.
 #   `noetl-executor::events` re-exports every symbol verbatim so
 #   existing call sites in the cli + noetl-worker work unchanged.
-members = ["events", "executor", "arrow-cache", "arrow-flight-client"]
+# - `wasm-host` — `noetl-wasm-host`, the wasmtime plug-in host (limits,
+#   compile cache, capability Linker) shared by the local runtime and,
+#   once it migrates, noetl-worker.  wasmtime is pinned there once.
+members = ["events", "executor", "arrow-cache", "arrow-flight-client", "wasm-host"]
 
 [package]
 name = "noetl"
-version = "9.15.4"
+version = "9.19.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/noetl"
@@ -89,7 +92,7 @@ duckdb-integration = ["dep:duckdb", "noetl-tools/duckdb-integration"]
 # dev uses the path; `cargo publish` resolves against the crates.io
 # version constraint.  R-1.2 PR-1 set the executor's `publish = true`
 # so this dependency can be satisfied from crates.io.
-noetl-executor = { path = "executor", version = "0.23.3" }
+noetl-executor = { path = "executor", version = "0.24.0" }
 
 # The playbook grammar, parser and validator the server runs (plan issue #6,
 # "one playbook language"): the CLI parses and validates every local playbook
@@ -176,6 +179,12 @@ jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_c
 # ⚠ Not independently audited (its README says so).
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"] }
 url = "2.5"
+# `.noetl` bundles (src/bundle): a deterministic, uncompressed tar read in
+# memory. Already in the dependency tree at this version (through the duckdb
+# build); no default features, so no xattr support is pulled in.
+tar = { version = "0.4.46", default-features = false }
+# The bundle version and noetl.min gate. Already in the dependency tree.
+semver = "1.0.28"
 # R-1.4 local Feather event buffer (blueprint § H.11, `src/local_buffer.rs`).
 # Same arrow-rs 53 line noetl-tools already links (`arrow-ipc` is the Feather V2
 # / IPC file reader+writer), so this adds no second arrow major to the graph.
@@ -190,7 +199,7 @@ tempfile = "3"
 wiremock = "0.6"
 # tests/local_tool_keys.rs: the shared-tool key lists in `dsl` are checked
 # against the executor `Tool` model's schema (test builds only).
-noetl-executor = { path = "executor", version = "0.23.3", features = ["json-schema", "test-util"] }
+noetl-executor = { path = "executor", version = "0.24.0", features = ["json-schema", "test-util"] }
 schemars = "1"
 # Test-only RSA keys that sign google_oidc tokens (src/serve/pubsub_tests.rs);
 # already in the tree through jsonwebtoken.

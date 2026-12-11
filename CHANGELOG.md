@@ -2,6 +2,30 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.19.0](https://github.com/noetl/cli/compare/v9.18.0...v9.19.0) (2026-12-10)
+
+### Features
+
+* serve and subscribe compiled bundles, plugins, and the noetl-wasm-host crate ([#173](https://github.com/noetl/cli/issues/173)) ([000f9fb](https://github.com/noetl/cli/commit/000f9fb7a63c6b326465d85d09ced11d5d7e7596)), closes [#170](https://github.com/noetl/cli/issues/170) [#171](https://github.com/noetl/cli/issues/171) [#172](https://github.com/noetl/cli/issues/172) [#174](https://github.com/noetl/cli/issues/174) [#177](https://github.com/noetl/cli/issues/177) [#178](https://github.com/noetl/cli/issues/178)
+
+## [9.18.0](https://github.com/noetl/cli/compare/v9.17.0...v9.18.0) (2026-12-10)
+
+### Features
+
+* **run:** noetl run x.noetl runs a compiled bundle from memory ([#169](https://github.com/noetl/cli/issues/169)) ([7c4b80e](https://github.com/noetl/cli/commit/7c4b80e907c812fb03e3e7e7a6dc36cd00d9555d))
+
+## [9.17.0](https://github.com/noetl/cli/compare/v9.16.0...v9.17.0) (2026-12-10)
+
+### Features
+
+* **compile:** noetl compile writes a deterministic .noetl bundle ([#167](https://github.com/noetl/cli/issues/167)) ([eb273ca](https://github.com/noetl/cli/commit/eb273ca4cc1949cfe92e6a3c327d785e3e75bb67))
+
+## [9.16.0](https://github.com/noetl/cli/compare/v9.15.4...v9.16.0) (2026-12-10)
+
+### Features
+
+* **run:** --profile shows where a local run spends its time ([#166](https://github.com/noetl/cli/issues/166)) ([5369af5](https://github.com/noetl/cli/commit/5369af51205a3843a0230218ebccf9fbf675469a))
+
 ## [9.15.4](https://github.com/noetl/cli/compare/v9.15.3...v9.15.4) (2026-12-10)
 
 ### Performance Improvements

@@ -1,0 +1,32 @@
+[package]
+name = "noetl-wasm-host"
+# 0.1.0: the wasmtime plug-in host, moved out of noetl-worker's
+# `src/plugin.rs` (worker da6f0d0). It carries the limits, the compile cache,
+# the capability `Linker`, `invoke`/`invoke_bytes` and `PluginSource`.
+# Worker-only pieces stay in the worker: the HTTP source, the dispatcher, and
+# intent flushing to the control plane.
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/noetl/cli"
+homepage = "https://noetl.io"
+readme = "README.md"
+keywords = ["wasm", "wasmtime", "plugin", "sandbox", "noetl"]
+categories = ["wasm", "development-tools"]
+description = "NoETL WASM plug-in host: wasmtime with fuel, deadline and memory limits, a compile cache, and deny-by-default capability imports"
+
+[dependencies]
+# Pinned here once for the CLI and (later) the worker. Default features, as
+# in the worker today (no behaviour change). They pull in C builds
+# (zstd-sys for `cache`, ittapi-sys for `profiling`), winch, pulley and the
+# component model. Trimming to cranelift + wat + runtime + std +
+# parallel-compilation is a follow-up for both crates, after checking that
+# the reference materializer still runs.
+wasmtime = "27"
+async-trait = "0.1"
+thiserror = "1.0"
+anyhow = "1.0"
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

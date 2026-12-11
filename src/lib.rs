@@ -17,6 +17,7 @@
 //! implementation of anything.
 
 mod buffer_cli;
+pub mod bundle;
 mod config;
 mod credential_cli;
 pub mod dsl;
@@ -189,9 +190,22 @@ struct RunArgs {
     #[arg(long)]
     strict: bool,
 
+    /// Local runtime: print where the run spent its time (reading, parse and
+    /// validation, rendering, conditions, tool I/O, the rest) on stderr when
+    /// it ends.  Same as NOETL_PROFILE=1 (which `kind: shell` steps inherit).
+    /// stdout (the `--json` envelope) is unchanged.  Ignored by the
+    /// distributed runtime.
+    #[arg(long)]
+    profile: bool,
+
     /// Emit only JSON response (distributed runtime)
     #[arg(short, long)]
     json: bool,
+
+    /// Also look for `plugin://` references in this directory (before
+    /// NOETL_PLUGIN_PATH and ~/.noetl/plugins)
+    #[arg(long, value_name = "DIR")]
+    plugins_dir: Option<PathBuf>,
 }
 
 /// Where the resolved runtime came from, for the one-line provenance echo.
@@ -214,6 +228,14 @@ enum Commands {
     ///   - A catalog reference: catalog://amadeus_ai_api@2.0
     ///   - A database ID: pbk_01J... (playbook ID from catalog)
     ///   - A catalog path: workflows/etl-pipeline (requires --runtime distributed)
+    ///   - A compiled bundle (`noetl compile`): app.noetl, or app.noetl#<playbook>
+    ///     (a member path or metadata.name; default: the bundle's entry). Local
+    ///     runtime only; the bundle is verified first and its playbooks, including
+    ///     sub-playbooks, are read from it, never from disk. Verified is not
+    ///     sandboxed: relative data paths land next to the .noetl file.
+    ///   - A plugin: plugin://name@^1, or plugin://name@^1#<playbook>: the highest
+    ///     matching version on --plugins-dir, NOETL_PLUGIN_PATH, ~/.noetl/plugins
+    ///     (see `noetl plugin`). Local runtime only, like a bundle.
     ///
     /// Where it runs is resolved by a precedence ladder (flag > context > default).
     /// 1. --runtime local|distributed on the command line always wins.
@@ -228,6 +250,8 @@ enum Commands {
     ///     noetl run ./playbooks/http_test.yaml -r local            # force local
     ///     noetl run catalog://amadeus_ai_api@2.0 -r distributed    # catalog + distributed
     ///     noetl run my-playbook --runtime distributed              # catalog path
+    ///     noetl run dist/app.noetl#child                           # a bundle's playbook
+    ///     noetl run plugin://orders@^1#sync                        # an installed plugin
     ///     noetl run ./foo.yaml --set key=value --verbose           # with variables
     ///     noetl run pbk_01J... -r distributed                      # by db ID
     #[command(verbatim_doc_comment)]
@@ -320,6 +344,22 @@ enum Commands {
         #[arg(long, value_name = "DIR", requires = "serve")]
         serve_playbooks: Option<PathBuf>,
 
+        /// A compiled bundle to load (and verify) at startup; repeatable.
+        /// Of several bundles with one name, only the highest release is served. With
+        /// --serve its exposed playbooks are served too. Separately,
+        /// `dispatch.playbook` may be `path/to/app.noetl#<member or name>`: that
+        /// path (relative to the cwd, then --playbook-dir) is loaded on first use,
+        /// reusing a --bundle that is the same file, and is never served
+        #[arg(long = "bundle", value_name = "FILE")]
+        bundles: Vec<PathBuf>,
+
+        /// Also load every `*.noetl` directly in this directory (not recursive). With
+        /// serving, their exposed playbooks become routes (the highest version per
+        /// bundle name). The directory is also first on the `plugin://` search path,
+        /// and a served bundle decides the version a matching `plugin://` uses
+        #[arg(long, value_name = "DIR")]
+        plugins_dir: Option<PathBuf>,
+
         /// Bearer token file required by the served routes (needed off loopback)
         #[arg(long, value_name = "FILE", requires = "serve")]
         serve_token_file: Option<PathBuf>,
@@ -370,6 +410,21 @@ enum Commands {
         /// Directory scanned (recursively, on every request unless --no-rescan) for exposed playbooks
         #[arg(long, value_name = "DIR", default_value = ".")]
         playbooks: PathBuf,
+
+        /// A compiled bundle (`noetl compile`) to load at startup; repeatable.
+        /// Of several bundles with one name, only the highest release is served.
+        /// It is verified once and served from memory, alongside the playbook
+        /// directory (point that at an empty directory to serve bundles only).
+        /// Replacing the file takes a restart
+        #[arg(long = "bundle", value_name = "FILE")]
+        bundles: Vec<PathBuf>,
+
+        /// Also load every `*.noetl` directly in this directory (not recursive). With
+        /// serving, their exposed playbooks become routes (the highest version per
+        /// bundle name). The directory is also first on the `plugin://` search path,
+        /// and a served bundle decides the version a matching `plugin://` uses
+        #[arg(long, value_name = "DIR")]
+        plugins_dir: Option<PathBuf>,
 
         /// Listen address [default: 127.0.0.1:8765, or 0.0.0.0:PORT with
         /// --port]. Any non-loopback address needs --token-file
@@ -855,6 +910,120 @@ enum Commands {
     Dsl {
         #[command(subcommand)]
         command: DslCommand,
+    },
+    /// Compile playbooks into a `.noetl` bundle
+    ///
+    /// Runs the same local preflight as `noetl run` on every playbook, follows
+    /// `kind: playbook` children and agent tool `playbook:` bindings, and writes
+    /// one deterministic tar: `manifest.json` (name, version, entry, digests,
+    /// tool kinds and http hosts used, every file's sha256) plus the YAML under
+    /// `src/`. The same inputs give byte-identical bundles. Children must be
+    /// literal paths under the compile root (the file's directory, or the
+    /// directory given).
+    ///
+    /// The YAML is carried verbatim: keep credentials out of playbooks (use
+    /// `auth:` aliases and the credential store), since a bundle is meant to be
+    /// passed around. A directory carries every playbook under it.
+    ///
+    /// EXAMPLES:
+    ///     noetl compile flow.yaml
+    ///     noetl compile playbooks/ --entry main.yaml -o dist/app.noetl
+    #[command(verbatim_doc_comment)]
+    Compile {
+        /// A playbook file, or a directory of playbooks
+        input: std::path::PathBuf,
+        /// Output file (default: <name>-<version>.noetl in the current directory)
+        #[arg(long, short)]
+        output: Option<std::path::PathBuf>,
+        /// With a directory: the entry playbook (a path under it or a metadata.name)
+        #[arg(long)]
+        entry: Option<String>,
+        /// Bundle name (default: the entry's metadata.name)
+        #[arg(long)]
+        name: Option<String>,
+        /// Bundle version, semver (default: the entry's metadata.version, else 0.1.0)
+        #[arg(long = "bundle-version", value_name = "VERSION")]
+        bundle_version: Option<String>,
+        /// Treat dialect warnings as errors (as `noetl run --strict`)
+        #[arg(long)]
+        strict: bool,
+        /// Print nothing on success
+        #[arg(long, short)]
+        quiet: bool,
+    },
+    /// Inspect or verify a `.noetl` bundle
+    Bundle {
+        #[command(subcommand)]
+        command: BundleCommand,
+    },
+    /// Install, list or remove plugins (compiled bundles found by name)
+    ///
+    /// A playbook calls a plugin with `kind: playbook` and
+    /// `path: plugin://name@^1[#playbook]` (or an agent tool's `playbook:`), and
+    /// `noetl run plugin://name@^1` runs one. The highest version matching the
+    /// range is used, searched in --plugins-dir, then NOETL_PLUGIN_PATH, then
+    /// the plugin home (~/.noetl/plugins, or NOETL_PLUGIN_HOME), and pinned for
+    /// the life of the process.
+    ///
+    /// EXAMPLES:
+    ///     noetl plugin install dist/orders-1.2.0.noetl
+    ///     noetl plugin install https://example.com/orders-1.2.0.noetl
+    ///     noetl plugin install gs://my-bucket/plugins/orders-1.2.0.noetl
+    ///     noetl plugin list
+    ///     noetl plugin remove orders@1.2.0
+    #[command(verbatim_doc_comment)]
+    Plugin {
+        #[command(subcommand)]
+        command: PluginCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginCommand {
+    /// Verify a bundle and install it as <home>/<name>/<version>/
+    Install {
+        /// A .noetl file, an https:// URL, or a gs:// object (read with `gcloud storage cat`)
+        source: String,
+        /// Replace an installed version whose contents differ
+        #[arg(long)]
+        force: bool,
+        /// Print nothing on success
+        #[arg(long, short)]
+        quiet: bool,
+    },
+    /// List the plugins on the search path
+    List {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an installed plugin: name (every version) or name@version
+    Remove {
+        spec: String,
+        /// Also delete other files in the version folder (data the plugin wrote)
+        #[arg(long)]
+        force: bool,
+        /// Print nothing on success
+        #[arg(long, short)]
+        quiet: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BundleCommand {
+    /// Show a bundle's manifest (after checking its structure and hashes)
+    Inspect {
+        file: std::path::PathBuf,
+        /// Print the manifest and id as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check a bundle's structure and hashes, then preflight every playbook
+    Verify {
+        file: std::path::PathBuf,
+        /// Treat dialect warnings as errors
+        #[arg(long)]
+        strict: bool,
     },
 }
 
@@ -1950,6 +2119,10 @@ enum RefType {
     DatabaseId(String),
     /// Catalog path (requires distributed): workflows/etl-pipeline
     CatalogPath(String),
+    /// A compiled bundle (local runtime): app.noetl or app.noetl#playbook
+    Bundle { file: PathBuf, selector: Option<String> },
+    /// A plugin (local runtime): plugin://name@^1#playbook
+    Plugin(bundle::plugin::PluginRef),
 }
 
 /// Execution context parsed from reference
@@ -1977,6 +2150,32 @@ fn parse_exec_reference(reference: &str, version_override: Option<&str>) -> Resu
                 version: version.clone(),
             },
             version,
+            inferred_target: None,
+        });
+    }
+
+    // Pattern 1a: a plugin, `plugin://name@range#playbook` (local runtime;
+    // resolved into a `Bundle` once the runtime is known).
+    if let Some(r) = bundle::plugin::parse(reference) {
+        let r = r?;
+        if version_override.is_some() {
+            bail!("--version does not apply to a plugin: give the range in the reference (plugin://name@^1)");
+        }
+        return Ok(ExecContext {
+            ref_type: RefType::Plugin(r),
+            version: None,
+            inferred_target: None,
+        });
+    }
+
+    // Pattern 1b: a compiled bundle, `x.noetl` or `x.noetl#playbook`.
+    if let Some((file, selector)) = bundle::split_reference(reference) {
+        if version_override.is_some() {
+            bail!("--version does not apply to a bundle: it is pinned when compiled (`noetl bundle inspect` shows it)");
+        }
+        return Ok(ExecContext {
+            ref_type: RefType::Bundle { file, selector },
+            version: None,
             inferred_target: None,
         });
     }
@@ -2128,8 +2327,13 @@ async fn run_playbook(
         facts_out,
         event_buffer,
         strict,
+        profile,
         json,
+        plugins_dir,
     } = args;
+    if let Some(dir) = &plugins_dir {
+        bundle::plugin::add_search_dir(dir);
+    }
 
     if let Some(alias) = deprecated_as {
         eprintln!(
@@ -2143,8 +2347,19 @@ async fn run_playbook(
     let context_runtime: Option<String> = eff_ctx.map(|(_, ctx)| ctx.runtime.clone());
 
     // Parse the reference to determine type and resolve runtime via the ladder.
-    let exec_ctx = parse_exec_reference(&reference, version.as_deref())?;
+    let mut exec_ctx = parse_exec_reference(&reference, version.as_deref())?;
     let (effective_runtime, runtime_source) = resolve_runtime(&runtime, context_runtime.as_deref())?;
+    // A plugin is looked up only for a run that can use it.
+    if let RefType::Plugin(r) = &exec_ctx.ref_type {
+        if effective_runtime != "local" {
+            bail!("{reference} is a plugin; plugins run on the local runtime: noetl run {reference} --runtime local");
+        }
+        let mounted = bundle::plugin::resolve(r)?;
+        exec_ctx.ref_type = RefType::Bundle {
+            file: mounted.root.clone(),
+            selector: r.selector.clone(),
+        };
+    }
 
     // Provenance echo — one line to stderr on every run, so a stale context
     // can never silently enqueue what the user expected to run locally.
@@ -2185,6 +2400,7 @@ async fn run_playbook(
         println!("\n[DRY RUN] Would execute with:");
         println!("  Runtime: {}", effective_runtime);
         match &exec_ctx.ref_type {
+            RefType::Plugin(_) => unreachable!("a plugin is resolved to a bundle above"),
             RefType::File(path) => println!("  File: {}", path.display()),
             RefType::Catalog { name, version } => {
                 println!("  Catalog: {}", name);
@@ -2194,6 +2410,20 @@ async fn run_playbook(
             }
             RefType::DatabaseId(id) => println!("  DB ID: {}", id),
             RefType::CatalogPath(path) => println!("  Path: {}", path),
+            RefType::Bundle { file, selector } => {
+                // Verified and resolved, so a dry run fails as the run would.
+                if effective_runtime != "local" {
+                    bail!(
+                        "{} is a compiled bundle; bundles run on the local runtime: noetl run {} --runtime local",
+                        file.display(),
+                        reference
+                    );
+                }
+                let mounted = bundle::mount(file, false)?;
+                let member = mounted.select(selector.as_deref())?;
+                println!("  Bundle: {} (sha256:{})", file.display(), mounted.bundle.id);
+                println!("  Playbook: {}", member);
+            }
         }
         return Ok(());
     }
@@ -2201,8 +2431,14 @@ async fn run_playbook(
     match effective_runtime.as_str() {
         "local" => {
             // Local execution using Rust interpreter
-            let playbook_path = match &exec_ctx.ref_type {
-                RefType::File(path) => path.clone(),
+            let (playbook_path, mounted) = match &exec_ctx.ref_type {
+                RefType::Plugin(_) => unreachable!("a plugin is resolved to a bundle above"),
+                RefType::File(path) => (path.clone(), None),
+                RefType::Bundle { file, selector } => {
+                    let mounted = bundle::mount(file, false)?;
+                    let member = mounted.select(selector.as_deref())?;
+                    (mounted.path_of(&member), Some(mounted))
+                }
                 RefType::Catalog { .. } | RefType::DatabaseId(_) | RefType::CatalogPath(_) => {
                     eprintln!("Error: Local runtime requires a file path reference");
                     eprintln!("  Use: noetl run ./path/to/playbook.yaml");
@@ -2225,6 +2461,7 @@ async fn run_playbook(
             // lets the agent bridge (and any other programmatic
             // consumer) get clean JSON to pipe into `jq`.
             let runner = playbook_runner::PlaybookRunner::new(playbook_path.clone())
+                .with_bundle(mounted)
                 .with_variables(vars)
                 .with_verbose(verbose)
                 .with_target(effective_target)
@@ -2236,6 +2473,16 @@ async fn run_playbook(
                 .with_strict(strict)
                 .with_emit_json(json);
 
+            if profile
+                || std::env::var("NOETL_PROFILE").is_ok_and(|v| {
+                    !matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "" | "0" | "false" | "off" | "no"
+                    )
+                })
+            {
+                noetl_executor::profile::enable();
+            }
             if event_buffer {
                 run_local_with_event_buffer(&runner, &playbook_path, json)?;
             } else {
@@ -2245,6 +2492,7 @@ async fn run_playbook(
         "distributed" => {
             // Distributed execution via server
             let (path, version) = match &exec_ctx.ref_type {
+                RefType::Plugin(_) => unreachable!("a plugin is resolved to a bundle above"),
                 RefType::File(file_path) => {
                     playbook_compat::ensure_distributed_allowed_file(file_path)?;
                     // For file refs, we need to register first or use a different approach
@@ -2265,6 +2513,11 @@ async fn run_playbook(
                     (id.clone(), None) // Server handles ID lookup
                 }
                 RefType::CatalogPath(path) => (path.clone(), exec_ctx.version.clone()),
+                RefType::Bundle { file, .. } => bail!(
+                    "{} is a compiled bundle; bundles run on the local runtime: noetl run {} --runtime local",
+                    file.display(),
+                    reference
+                ),
             };
 
             let request_payload = build_distributed_payload(input.as_ref(), payload.as_deref(), &variables)?;
@@ -3176,6 +3429,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
             verbose,
             serve,
             serve_playbooks,
+            bundles,
+            plugins_dir,
             serve_token_file,
             callback_origins,
             serve_max_concurrent,
@@ -3186,6 +3441,18 @@ async fn dispatch(cli: Cli) -> Result<()> {
             serve_no_mcp,
             serve_no_agents,
         }) => {
+            if let Some(dir) = &plugins_dir {
+                bundle::plugin::add_search_dir(dir);
+            }
+            for m in bundle::mount_all(&bundles, plugins_dir.as_deref())? {
+                eprintln!(
+                    "   bundle : {}@{} ({} playbook(s), sha256:{})",
+                    m.bundle.manifest.name,
+                    m.bundle.manifest.version,
+                    m.bundle.manifest.playbooks.len(),
+                    m.bundle.id
+                );
+            }
             let serve = match serve {
                 None => None,
                 Some(listen) => Some(serve::ServeConfig {
@@ -3247,6 +3514,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Some(Commands::Serve {
             playbooks,
+            bundles,
+            plugins_dir,
             listen,
             port,
             strict,
@@ -3270,6 +3539,19 @@ async fn dispatch(cli: Cli) -> Result<()> {
             // Log lines (task results, refused callbacks, store errors) go
             // through the secret scrubber like `noetl subscribe`'s.
             scrub_log::init_stderr();
+            if let Some(dir) = &plugins_dir {
+                bundle::plugin::add_search_dir(dir);
+            }
+            let mounted = bundle::mount_all(&bundles, plugins_dir.as_deref())?;
+            for m in &mounted {
+                eprintln!(
+                    "   bundle : {}@{} ({} playbook(s), sha256:{})",
+                    m.bundle.manifest.name,
+                    m.bundle.manifest.version,
+                    m.bundle.manifest.playbooks.len(),
+                    m.bundle.id
+                );
+            }
             let port_env = std::env::var("PORT").ok();
             let (listen, from_port_env) = serve::resolve_listen(listen, port, port_env.as_deref())?;
             if from_port_env {
@@ -3586,6 +3868,35 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 None => print!("{text}"),
             }
         }
+        Some(Commands::Compile {
+            input,
+            output,
+            entry,
+            name,
+            bundle_version,
+            strict,
+            quiet,
+        }) => {
+            let opts = bundle::compile::CompileOptions {
+                input,
+                entry,
+                name,
+                version: bundle_version,
+                strict: strict || crate::local_dialect::strict_from_env(),
+            };
+            bundle::compile::run(&opts, output.as_deref(), quiet)?;
+        }
+        Some(Commands::Plugin { command }) => match command {
+            PluginCommand::Install { source, force, quiet } => {
+                bundle::plugin::install(&source, force, quiet).await?;
+            }
+            PluginCommand::List { json } => bundle::plugin::list(json)?,
+            PluginCommand::Remove { spec, force, quiet } => bundle::plugin::remove(&spec, force, quiet)?,
+        },
+        Some(Commands::Bundle { command }) => match command {
+            BundleCommand::Inspect { file, json } => bundle::inspect(&file, json)?,
+            BundleCommand::Verify { file, strict } => bundle::verify(&file, strict)?,
+        },
         Some(Commands::Dsl { command }) => match command {
             DslCommand::Validate {
                 files,
