@@ -93,11 +93,11 @@ fn a_symlink_out_of_the_root_is_refused() {
 fn writing_over_a_source_is_refused() {
     let dir = tree(&[("main.yaml", pb("main", SHELL))]);
     let main = dir.path().join("main.yaml");
-    let err = super::compile::run(&opts(main.clone()), Some(&main), true).unwrap_err();
+    let err = super::compile::run(&opts(main.clone()), Some(&main), true, None).unwrap_err();
     assert!(format!("{err:#}").contains("being compiled"), "{err:#}");
     assert_eq!(std::fs::read_to_string(&main).unwrap(), pb("main", SHELL));
     let out = dir.path().join("out.noetl");
-    super::compile::run(&opts(main), Some(&out), true).unwrap();
+    super::compile::run(&opts(main), Some(&out), true, None).unwrap();
     let leftovers: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|e| e.ok())

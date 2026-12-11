@@ -206,6 +206,15 @@ struct RunArgs {
     /// NOETL_PLUGIN_PATH and ~/.noetl/plugins)
     #[arg(long, value_name = "DIR")]
     plugins_dir: Option<PathBuf>,
+
+    /// Publisher ids (one per line) whose signed bundles may run; a bundle
+    /// signed by anyone else is refused (default: NOETL_TRUSTED_KEYS)
+    #[arg(long, value_name = "FILE")]
+    trusted_keys: Option<PathBuf>,
+
+    /// Refuse unsigned bundles and plugins (needs --trusted-keys)
+    #[arg(long)]
+    require_signed: bool,
 }
 
 /// Where the resolved runtime came from, for the one-line provenance echo.
@@ -360,6 +369,16 @@ enum Commands {
         #[arg(long, value_name = "DIR")]
         plugins_dir: Option<PathBuf>,
 
+        /// Publisher ids (one per line): only bundles signed by one of them may
+        /// run; unsigned or otherwise signed bundles are refused (default:
+        /// NOETL_TRUSTED_KEYS)
+        #[arg(long, value_name = "FILE")]
+        trusted_keys: Option<PathBuf>,
+
+        /// Refuse unsigned bundles and plugins (implied by --trusted-keys; needs it)
+        #[arg(long)]
+        require_signed: bool,
+
         /// Bearer token file required by the served routes (needed off loopback)
         #[arg(long, value_name = "FILE", requires = "serve")]
         serve_token_file: Option<PathBuf>,
@@ -425,6 +444,16 @@ enum Commands {
         /// and a served bundle decides the version a matching `plugin://` uses
         #[arg(long, value_name = "DIR")]
         plugins_dir: Option<PathBuf>,
+
+        /// Publisher ids (one per line): only bundles signed by one of them may
+        /// run; unsigned or otherwise signed bundles are refused (default:
+        /// NOETL_TRUSTED_KEYS)
+        #[arg(long, value_name = "FILE")]
+        trusted_keys: Option<PathBuf>,
+
+        /// Refuse unsigned bundles and plugins (implied by --trusted-keys; needs it)
+        #[arg(long)]
+        require_signed: bool,
 
         /// Listen address [default: 127.0.0.1:8765, or 0.0.0.0:PORT with
         /// --port]. Any non-loopback address needs --token-file
@@ -950,6 +979,14 @@ enum Commands {
         /// Print nothing on success
         #[arg(long, short)]
         quiet: bool,
+        /// Sign the bundle with this publisher key (`noetl key new --publisher`)
+        #[arg(long, value_name = "KEY")]
+        sign: Option<PathBuf>,
+    },
+    /// Create or show a publisher signing key
+    Key {
+        #[command(subcommand)]
+        command: KeyCommand,
     },
     /// Inspect or verify a `.noetl` bundle
     Bundle {
@@ -976,6 +1013,21 @@ enum Commands {
         #[command(subcommand)]
         command: PluginCommand,
     },
+}
+
+#[derive(Subcommand)]
+enum KeyCommand {
+    /// Write a new ML-DSA-87 publisher key (mode 0600) for signing bundles
+    New {
+        /// A key for signing bundles (the only kind today)
+        #[arg(long, required = true)]
+        publisher: bool,
+        /// Where to write it (must not exist)
+        #[arg(long, short, value_name = "FILE")]
+        output: PathBuf,
+    },
+    /// Print a publisher key's id (np-…), the line a --trusted-keys file lists
+    Id { file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -1024,6 +1076,16 @@ enum BundleCommand {
         /// Treat dialect warnings as errors
         #[arg(long)]
         strict: bool,
+    },
+    /// Sign a bundle with a publisher key (in place unless -o)
+    Sign {
+        file: PathBuf,
+        /// The publisher key (`noetl key new --publisher`)
+        #[arg(long, value_name = "KEY")]
+        key: PathBuf,
+        /// Write the signed bundle here instead
+        #[arg(long, short)]
+        output: Option<PathBuf>,
     },
 }
 
@@ -2330,7 +2392,10 @@ async fn run_playbook(
         profile,
         json,
         plugins_dir,
+        trusted_keys,
+        require_signed,
     } = args;
+    bundle::sign::configure(trusted_keys.as_deref(), require_signed)?;
     if let Some(dir) = &plugins_dir {
         bundle::plugin::add_search_dir(dir);
     }
@@ -3431,6 +3496,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
             serve_playbooks,
             bundles,
             plugins_dir,
+            trusted_keys,
+            require_signed,
             serve_token_file,
             callback_origins,
             serve_max_concurrent,
@@ -3441,6 +3508,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             serve_no_mcp,
             serve_no_agents,
         }) => {
+            bundle::sign::configure(trusted_keys.as_deref(), require_signed)?;
             if let Some(dir) = &plugins_dir {
                 bundle::plugin::add_search_dir(dir);
             }
@@ -3516,6 +3584,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
             playbooks,
             bundles,
             plugins_dir,
+            trusted_keys,
+            require_signed,
             listen,
             port,
             strict,
@@ -3539,6 +3609,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             // Log lines (task results, refused callbacks, store errors) go
             // through the secret scrubber like `noetl subscribe`'s.
             scrub_log::init_stderr();
+            bundle::sign::configure(trusted_keys.as_deref(), require_signed)?;
             if let Some(dir) = &plugins_dir {
                 bundle::plugin::add_search_dir(dir);
             }
@@ -3876,7 +3947,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
             bundle_version,
             strict,
             quiet,
+            sign,
         }) => {
+            let key = sign.as_deref().map(bundle::sign::PublisherKey::load).transpose()?;
             let opts = bundle::compile::CompileOptions {
                 input,
                 entry,
@@ -3884,8 +3957,12 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 version: bundle_version,
                 strict: strict || crate::local_dialect::strict_from_env(),
             };
-            bundle::compile::run(&opts, output.as_deref(), quiet)?;
+            bundle::compile::run(&opts, output.as_deref(), quiet, key.as_ref())?;
         }
+        Some(Commands::Key { command }) => match command {
+            KeyCommand::New { publisher: _, output } => bundle::sign::new_key(&output)?,
+            KeyCommand::Id { file } => bundle::sign::key_id(&file)?,
+        },
         Some(Commands::Plugin { command }) => match command {
             PluginCommand::Install { source, force, quiet } => {
                 bundle::plugin::install(&source, force, quiet).await?;
@@ -3896,6 +3973,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Some(Commands::Bundle { command }) => match command {
             BundleCommand::Inspect { file, json } => bundle::inspect(&file, json)?,
             BundleCommand::Verify { file, strict } => bundle::verify(&file, strict)?,
+            BundleCommand::Sign { file, key, output } => bundle::sign::sign_file(&file, &key, output.as_deref())?,
         },
         Some(Commands::Dsl { command }) => match command {
             DslCommand::Validate {

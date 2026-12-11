@@ -310,8 +310,17 @@ pub fn compile(opts: &CompileOptions) -> Result<Compiled> {
 
 /// `noetl compile`: compile, then write `output` (default
 /// `<name>-<version>.noetl` in the current directory) atomically.
-pub fn run(opts: &CompileOptions, output: Option<&Path>, quiet: bool) -> Result<PathBuf> {
-    let compiled = compile(opts)?;
+pub fn run(
+    opts: &CompileOptions,
+    output: Option<&Path>,
+    quiet: bool,
+    key: Option<&super::sign::PublisherKey>,
+) -> Result<PathBuf> {
+    let mut compiled = compile(opts)?;
+    // Signed before the one atomic write: never an unsigned file at `-o`.
+    if let Some(k) = key {
+        compiled.bytes = super::sign::sign_bytes(&compiled.bytes, k)?;
+    }
     let m = &compiled.manifest;
     let out = match output {
         Some(p) => p.to_path_buf(),
@@ -354,6 +363,9 @@ pub fn run(opts: &CompileOptions, output: Option<&Path>, quiet: bool) -> Result<
             m.playbooks.len(),
             compiled.id
         );
+        if let Some(k) = key {
+            println!("Signed by {}", k.id());
+        }
     }
     Ok(out)
 }
