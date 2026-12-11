@@ -217,8 +217,8 @@ pub fn check(bundle: &Mounted, kind: &str, host: Option<Option<&str>>) -> Result
             },
             if kind == "mcp" && predates_mcp_hosts(&bundle.bundle.manifest.noetl.built_with) {
                 format!(
-                    " (it was built with noetl {}, before compile recorded mcp hosts; \
-                     recompile it to declare them)",
+                    " (it was built with noetl {}, which may predate compile recording mcp \
+                     hosts; if so, recompile it to declare them)",
                     bundle.bundle.manifest.noetl.built_with
                 )
             } else {
