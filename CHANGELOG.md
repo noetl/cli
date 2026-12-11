@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.20.0](https://github.com/noetl/cli/compare/v9.19.0...v9.20.0) (2026-12-11)
+
+### Features
+
+* **serve:** Google OIDC webhook auth and Pub/Sub push routes ([#168](https://github.com/noetl/cli/issues/168)) ([1af6ab6](https://github.com/noetl/cli/commit/1af6ab6b3f01da976555356694225f2f1e3c0acf))
+
 ## [9.19.0](https://github.com/noetl/cli/compare/v9.18.0...v9.19.0) (2026-12-10)
 
 ### Features
