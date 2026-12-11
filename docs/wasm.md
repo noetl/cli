@@ -65,6 +65,7 @@ is an error.
 
 ## Not yet
 
-- A bundle cannot carry module files yet, so `kind: wasm` inside a `.noetl`
-  bundle is refused.
+- A bundle cannot carry module files yet, so `noetl compile` refuses a
+  playbook with a `kind: wasm` step, and the runner refuses one found in a
+  hand-built `.noetl` bundle.
 - `plugin://` modules are not supported.

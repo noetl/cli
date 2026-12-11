@@ -146,6 +146,12 @@ pub fn compile(opts: &CompileOptions) -> Result<Compiled> {
             let Some(kind) = block.get("kind").and_then(Value::as_str) else {
                 continue;
             };
+            if kind == "wasm" {
+                bail!(
+                    "{} step `{label}`: kind: wasm in a bundle is not supported yet: a bundle does not carry module files",
+                    path.display()
+                );
+            }
             tools.insert(kind.to_string());
             let mut refs = Vec::new();
             match kind {

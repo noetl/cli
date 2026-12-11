@@ -141,3 +141,27 @@ fn a_missing_module_file_is_reported() {
     let o = run(dir.path(), &flow("{ kind: wasm, module: nope.wasm }"), &[]);
     assert!(!o.status.success() && text(&o).contains("nope.wasm"), "{}", text(&o));
 }
+
+#[test]
+fn compile_refuses_a_wasm_step() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("echo.wat"), noetl_wasm_host::ECHO_PLUGIN_WAT).unwrap();
+    let f = dir.path().join("flow.yaml");
+    std::fs::write(&f, flow("{ kind: wasm, module: echo.wat }")).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_noetl"))
+        .arg("compile")
+        .arg(&f)
+        .arg("-o")
+        .arg(dir.path().join("flow.noetl"))
+        .arg("-q")
+        .env("HOME", dir.path())
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains("kind: wasm in a bundle is not supported"),
+        "{}",
+        text(&o)
+    );
+    assert!(!dir.path().join("flow.noetl").exists());
+}
