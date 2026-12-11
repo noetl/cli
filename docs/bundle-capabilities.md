@@ -76,7 +76,8 @@ Before 9.21, `noetl compile` recorded hosts only for `kind: http`. A bundle
 built with 9.20 or older that has a `kind: mcp` step with a literal
 `endpoint:` declares no host for it, so `noetl serve` and `noetl subscribe`
 (which enforce by default) refuse that step, and the error names the noetl
-that built it. Recompile such bundles with 9.21 or newer (and re-sign them),
+that built it. (A development build stamps the previous release's version,
+so the hint can also appear for a bundle built from unreleased code.) Recompile such bundles with 9.21 or newer (and re-sign them),
 or pass `--allow-host <host>` or `--capabilities warn` until you do.
 
 A bundle compiled with 9.21 or newer declares what it uses. The checks catch a manifest
