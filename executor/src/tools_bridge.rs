@@ -1124,8 +1124,8 @@ pub async fn resolve_http_auth_header_in(
 
 /// `Authorization: Basic base64(user:password)`.  The password, the base64
 /// token and the whole header value are registered with the run's scrubber.
-/// An empty user name, a user name with `:` (RFC 7617) or an empty password
-/// is an error that names neither value.
+/// An empty user name or a user name with `:` (RFC 7617) is an error that
+/// names neither value; an empty password is allowed (`user:`, RFC 7617).
 pub fn basic_auth_header(user: &str, password: &str) -> Result<(String, String)> {
     use base64::Engine as _;
     if user.is_empty() {
@@ -1133,9 +1133,6 @@ pub fn basic_auth_header(user: &str, password: &str) -> Result<(String, String)>
     }
     if user.contains(':') {
         anyhow::bail!("http basic auth: the username must not contain `:`");
-    }
-    if password.is_empty() {
-        anyhow::bail!("http basic auth: the password is empty");
     }
     let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
     let value = format!("Basic {token}");
@@ -1418,9 +1415,27 @@ fn tool_option<T>(kind: &str, checked: std::result::Result<T, String>) -> Result
 /// is informational for noetl-tools 6.4.0, which does not apply it: the bridge
 /// picks a client that does not follow redirects instead
 /// ([`shared_http_registry_for`]).
+///
+/// A `json:` that is set but renders to `null` (a quoted `"null"`, a blank
+/// string, a template typing to null) is a JSON `null` body, which
+/// noetl-tools' `json: Option<Value>` would read as unset.  It goes as the
+/// body string `null`, sent verbatim, with `Content-Type: application/json`
+/// unless the step sets a content type: the same request on the wire.
 fn apply_http_options(config: &mut serde_json::Value, opts: &HttpOptions<'_>) {
-    if let Some(json) = opts.json {
-        config["json"] = json.clone();
+    match opts.json {
+        Some(serde_json::Value::Null) => {
+            config["body"] = serde_json::json!("null");
+            if !config["headers"].is_object() {
+                config["headers"] = serde_json::json!({});
+            }
+            if let Some(headers) = config["headers"].as_object_mut() {
+                if !headers.keys().any(|k| k.eq_ignore_ascii_case("content-type")) {
+                    headers.insert("Content-Type".to_string(), serde_json::json!("application/json"));
+                }
+            }
+        }
+        Some(json) => config["json"] = json.clone(),
+        None => {}
     }
     if let Some(form) = opts.form {
         config["form"] = serde_json::json!(form);
@@ -7876,6 +7891,69 @@ mod shell_http_parity_tests {
         assert_eq!(form["response_type"], "text");
     }
 
+    /// A `Tool::Http` whose rendered `json:` is null (a quoted `"null"`, a
+    /// blank string or a template typing to null).
+    fn http_json_null(yaml_extra: &str) -> Tool {
+        let mut tool = http(yaml_extra);
+        if let Tool::Http { json, .. } = &mut tool {
+            *json = Some(serde_json::Value::Null);
+        }
+        tool
+    }
+
+    /// The dispatch path's config for `tool`: [`http_tool_config`] plus
+    /// [`apply_http_options`].
+    fn dispatched_http_config(tool: &Tool) -> serde_json::Value {
+        let Tool::Http {
+            method,
+            url,
+            headers,
+            params,
+            body,
+            ..
+        } = tool
+        else {
+            panic!("expected http");
+        };
+        let mut config = http_tool_config(method, url, headers, params, body.as_ref(), None);
+        apply_http_options(&mut config.config, &HttpOptions::of(tool).unwrap());
+        config.config
+    }
+
+    #[test]
+    fn http_json_null_is_sent_as_a_json_null_body() {
+        for cfg in [
+            to_tools_config(&http_json_null("")).config,
+            dispatched_http_config(&http_json_null("")),
+        ] {
+            assert!(cfg.get("json").is_none(), "json kept: {cfg}");
+            assert_eq!(cfg["body"], "null");
+            assert_eq!(cfg["headers"]["Content-Type"], "application/json");
+        }
+        // The step's own content type wins, whatever its case.
+        let tool = http_json_null("headers: {content-type: application/vnd.api+json}\n");
+        for cfg in [to_tools_config(&tool).config, dispatched_http_config(&tool)] {
+            assert_eq!(cfg["body"], "null");
+            assert_eq!(
+                cfg["headers"],
+                serde_json::json!({"content-type": "application/vnd.api+json"})
+            );
+        }
+    }
+
+    #[test]
+    fn http_json_unset_sends_no_body_and_no_content_type() {
+        for cfg in [to_tools_config(&http("")).config, dispatched_http_config(&http(""))] {
+            assert!(cfg.get("json").is_none(), "{cfg}");
+            assert!(cfg["body"].is_null(), "{cfg}");
+            assert!(cfg["headers"].get("Content-Type").is_none(), "{cfg}");
+        }
+        let tool = http("json: {a: 1}\n");
+        let cfg = dispatched_http_config(&tool);
+        assert_eq!(cfg["json"], serde_json::json!({"a": 1}));
+        assert!(cfg["body"].is_null(), "{cfg}");
+    }
+
     #[test]
     fn http_response_type_rejects_an_unknown_value() {
         let err = serde_yaml::from_str::<Tool>("kind: http\nurl: https://x\nresponse_type: xml\n")
@@ -8139,6 +8217,34 @@ mod shell_http_parity_tests {
                 resolve_http_auth_header(&cfg).await.unwrap(),
                 basic_header("inline-u", "inline-pw-4c11")
             );
+        });
+    }
+
+    #[test]
+    fn basic_auth_allows_an_empty_password() {
+        locked(async {
+            let want = basic_header("empty-pw-user", "");
+            assert_eq!(want.1, format!("Basic {}", b64("empty-pw-user:")));
+            // Inline `password: ""`.
+            let mut cfg = block("basic", None);
+            cfg.username = Some("empty-pw-user".into());
+            cfg.password = Some("".into());
+            assert_eq!(resolve_http_auth_header(&cfg).await.unwrap(), want);
+            // A stored `user:` pair.
+            let kc = kc_map("parity-empty-pair", "empty-pw-user:");
+            let cfg = block("basic", Some("parity-empty-pair"));
+            assert_eq!(resolve_http_auth_header_in(&cfg, Some(&kc)).await.unwrap(), want);
+            // A stored JSON object with `"password": ""`.
+            let kc = kc_map("parity-empty-json", r#"{"username":"empty-pw-user","password":""}"#);
+            let cfg = block("basic", Some("parity-empty-json"));
+            assert_eq!(resolve_http_auth_header_in(&cfg, Some(&kc)).await.unwrap(), want);
+            // A missing password still errors; so does an unknown alias.
+            let mut cfg = block("basic", None);
+            cfg.username = Some("empty-pw-user".into());
+            let err = resolve_http_auth_header(&cfg).await.unwrap_err().to_string();
+            assert!(err.contains("credential: <alias>"), "{err}");
+            let cfg = block("basic", Some("parity_basic_no_such_alias_5e1d"));
+            assert!(resolve_http_auth_header(&cfg).await.is_err());
         });
     }
 

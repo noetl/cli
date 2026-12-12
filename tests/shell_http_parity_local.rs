@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use wiremock::matchers::{body_json, body_string_contains, header, method, path};
+use wiremock::matchers::{body_json, body_string, body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const HEADER: &str = "apiVersion: noetl.io/v2
@@ -319,6 +319,45 @@ async fn http_json_body_is_rendered_and_sent_as_json() {
         run.http("start"),
         serde_json::json!({"status": 201, "body": {"ok": true}})
     );
+}
+
+/// A `json:` that renders to null (a quoted `"null"`, a blank string) sends
+/// the JSON body `null` as `application/json`, not an empty request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_json_null_sends_a_json_null_body() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/null"))
+        .and(header("content-type", "application/json"))
+        .and(body_string("null"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"got": "null"})))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let body = with_base(
+        &server,
+        r#"workflow:
+  - step: start
+    tool:
+      kind: http
+      method: POST
+      url: "BASE/null"
+      json: "null"
+    next:
+      - step: blank
+  - step: blank
+    tool:
+      kind: http
+      method: POST
+      url: "BASE/null"
+      json: ""
+"#,
+    );
+    let run = run("json_null", &body, &[]);
+    run.assert_ok();
+    let want = serde_json::json!({"status": 200, "body": {"got": "null"}});
+    assert_eq!(run.http("start"), want);
+    assert_eq!(run.http("blank"), want);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
