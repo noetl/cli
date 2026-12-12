@@ -113,6 +113,18 @@ fn run(name: &str, body: &str, env: &[(&str, &str)]) -> Run {
     run
 }
 
+/// [`run`] with workload overrides (`--set key=value`).
+fn run_set(name: &str, body: &str, sets: &[&str]) -> Run {
+    let dir = scratch(name);
+    let mut flags = vec!["--json"];
+    for set in sets {
+        flags.extend(["--set", *set]);
+    }
+    let run = run_in(&dir, body, &flags, &[]);
+    std::fs::remove_dir_all(&dir).ok();
+    run
+}
+
 /// `yaml` with every `BASE` replaced by the mock server's URL.
 fn with_base(server: &MockServer, yaml: &str) -> String {
     yaml.replace("BASE", &server.uri())
@@ -247,6 +259,37 @@ fn shell_capture_false_returns_an_empty_result() {
     assert!(run.stderr.contains("uncaptured-marker-58"), "{}", run.stderr);
 }
 
+/// Codex r3 #1: `timeout_seconds:` / `capture:` may be templates, rendered
+/// before they are checked (the distributed runtime accepts them too).
+#[test]
+fn shell_timeout_and_capture_from_templates() {
+    let body = r#"workflow:
+  - step: start
+    tool: { kind: shell, command: "sleep 5", timeout_seconds: "{{ workload.timeout }}" }
+"#;
+    let run = run_set("tpltimeout", body, &["timeout=1"]);
+    assert!(!run.ok, "the step must fail:\n{}", run.all());
+    assert!(run.elapsed < Duration::from_secs(4), "took {:?}", run.elapsed);
+    let all = run.all();
+    assert!(
+        all.contains("Command failed with exit code: unknown (Execution timed out after 1 seconds)"),
+        "{all}"
+    );
+
+    let run = run_set("tplbadtimeout", body, &["timeout=soon"]);
+    assert!(!run.ok, "the step must fail:\n{}", run.all());
+    assert!(run.all().contains("shell tool: `timeout_seconds:`"), "{}", run.all());
+
+    let body = r#"workflow:
+  - step: start
+    tool: { kind: shell, command: "echo uncaptured-marker-71 >&2", capture: "{{ workload.capture }}" }
+"#;
+    let run = run_set("tplcapture", body, &["capture=false"]);
+    run.assert_ok();
+    assert_eq!(run.step("start"), "");
+    assert!(run.stderr.contains("uncaptured-marker-71"), "{}", run.stderr);
+}
+
 // ---- kind: http: request keys ----------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -377,6 +420,34 @@ async fn http_follow_redirects_false_returns_the_3xx() {
         serde_json::json!({"status": 200, "body": {"landed": true}})
     );
     assert_eq!(run.http("stay")["status"], 302, "{}", run.all());
+}
+
+/// Codex r3 #1: `follow_redirects:` / `response_type:` /
+/// `timeout_seconds:` from templates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_options_from_templates() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/old"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", format!("{}/new", server.uri())))
+        .mount(&server)
+        .await;
+    let body = with_base(
+        &server,
+        r#"workflow:
+  - step: start
+    tool:
+      kind: http
+      method: GET
+      url: "BASE/old"
+      follow_redirects: "{{ workload.follow }}"
+      response_type: "{{ workload.rtype }}"
+      timeout_seconds: "{{ workload.timeout }}"
+"#,
+    );
+    let run = run_set("tplhttp", &body, &["follow=false", "rtype=text", "timeout=10"]);
+    run.assert_ok();
+    assert_eq!(run.http("start")["status"], 302, "{}", run.all());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

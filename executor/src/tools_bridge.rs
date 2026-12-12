@@ -72,7 +72,10 @@ use object_store::ObjectStore;
 use object_store::PutPayload;
 use tracing::{info_span, Instrument};
 
-use crate::playbook::{AuthConfig as CliAuthConfig, CmdsList, HttpResponseType, SinkFormat, Tool};
+use crate::playbook::{
+    option_bool, option_response_type, option_timeout_seconds, AuthConfig as CliAuthConfig, CmdsList, HttpResponseType,
+    SinkFormat, Tool,
+};
 
 // ---------------------------------------------------------------------------
 // Bridge outcome — what the dispatch returns back to the caller.
@@ -267,9 +270,14 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
             // this helper: it resolves the processes with
             // [`shell_processes`] and runs each through
             // [`shell_command_config`].
+            // `timeout_seconds` / `capture` as noetl-tools would read them;
+            // an invalid value goes through as written for it to refuse.
             let mut cfg = serde_json::json!({
                 "shell": shell.as_deref().unwrap_or(DEFAULT_LOCAL_SHELL),
-                "capture": capture.unwrap_or(true),
+                "capture": match option_bool(capture.as_ref(), "capture") {
+                    Ok(b) => serde_json::json!(b.unwrap_or(true)),
+                    Err(_) => capture.clone().unwrap_or_default(),
+                },
             });
             if let Some(dir) = cwd {
                 cfg["cwd"] = serde_json::json!(dir);
@@ -279,8 +287,10 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
                 // (and refuses an object / array) the way `shell_env` does.
                 cfg["env"] = serde_json::json!(env);
             }
-            if let Some(t) = timeout_seconds {
-                cfg["timeout_seconds"] = serde_json::json!(t);
+            match option_timeout_seconds(timeout_seconds.as_ref()) {
+                Ok(Some(t)) => cfg["timeout_seconds"] = serde_json::json!(t),
+                Ok(None) => {}
+                Err(_) => cfg["timeout_seconds"] = timeout_seconds.clone().unwrap_or_default(),
             }
             match (command, cmds) {
                 (Some(c), CmdsList::Multiple(v)) if v.is_empty() => cfg["command"] = serde_json::json!(c),
@@ -321,16 +331,28 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
                 "params": params,
                 "body": body.as_ref().map(http_body_json),
             });
-            apply_http_options(
-                &mut cfg,
-                &HttpOptions {
-                    json: json.as_ref(),
-                    form: form.as_ref(),
-                    timeout_seconds: *timeout_seconds,
-                    follow_redirects: follow_redirects.unwrap_or(true),
-                    response_type: response_type.unwrap_or_default(),
-                },
-            );
+            match HttpOptions::of(tool) {
+                Ok(opts) => apply_http_options(&mut cfg, &opts),
+                // An invalid option goes through as written for noetl-tools
+                // to refuse (dispatch refuses it before this point).
+                Err(_) => {
+                    if let Some(json) = json {
+                        cfg["json"] = json.clone();
+                    }
+                    if let Some(form) = form {
+                        cfg["form"] = serde_json::json!(form);
+                    }
+                    for (key, value) in [
+                        ("timeout_seconds", timeout_seconds),
+                        ("follow_redirects", follow_redirects),
+                        ("response_type", response_type),
+                    ] {
+                        if let Some(v) = value {
+                            cfg[key] = v.clone();
+                        }
+                    }
+                }
+            }
             ("http", cfg)
         }
         Tool::Playbook {
@@ -1358,26 +1380,36 @@ struct HttpOptions<'a> {
 }
 
 impl<'a> HttpOptions<'a> {
-    /// The options of a `Tool::Http`; `None` for any other tool.
-    fn of(tool: &'a Tool) -> Option<Self> {
-        match tool {
-            Tool::Http {
-                json,
-                form,
-                timeout_seconds,
-                follow_redirects,
-                response_type,
-                ..
-            } => Some(HttpOptions {
-                json: json.as_ref(),
-                form: form.as_ref(),
-                timeout_seconds: *timeout_seconds,
-                follow_redirects: follow_redirects.unwrap_or(true),
-                response_type: response_type.unwrap_or_default(),
-            }),
-            _ => None,
-        }
+    /// The options of a `Tool::Http`, the rendered scalar options checked
+    /// (`timeout_seconds` / `follow_redirects` / `response_type` may have
+    /// been templates).  An error for any other tool.
+    fn of(tool: &'a Tool) -> Result<Self> {
+        let Tool::Http {
+            json,
+            form,
+            timeout_seconds,
+            follow_redirects,
+            response_type,
+            ..
+        } = tool
+        else {
+            anyhow::bail!("HttpOptions::of called with a non-http tool");
+        };
+        Ok(HttpOptions {
+            json: json.as_ref(),
+            form: form.as_ref(),
+            timeout_seconds: tool_option("http", option_timeout_seconds(timeout_seconds.as_ref()))?,
+            follow_redirects: tool_option("http", option_bool(follow_redirects.as_ref(), "follow_redirects"))?
+                .unwrap_or(true),
+            response_type: tool_option("http", option_response_type(response_type.as_ref()))?.unwrap_or_default(),
+        })
     }
+}
+
+/// A checked template-capable option ([`option_timeout_seconds`] and
+/// friends), its error prefixed with the tool kind (`shell tool: ...`).
+fn tool_option<T>(kind: &str, checked: std::result::Result<T, String>) -> Result<T> {
+    checked.map_err(|e| anyhow::anyhow!("{kind} tool: {e}"))
 }
 
 /// Add `opts` to a noetl-tools http config object.  `json` / `form` /
@@ -3269,9 +3301,9 @@ pub async fn dispatch_with_retry(
             let opts = ShellOptions {
                 cwd: cwd.clone(),
                 env: shell_env(env)?,
-                timeout_seconds: *timeout_seconds,
+                timeout_seconds: tool_option("shell", option_timeout_seconds(timeout_seconds.as_ref()))?,
                 shell: shell.clone().filter(|s| !s.trim().is_empty()),
-                capture: *capture,
+                capture: tool_option("shell", option_bool(capture.as_ref(), "capture"))?,
             };
 
             let (registry, name) = single_tool_registry(ShellTool::new());
@@ -3343,7 +3375,7 @@ pub async fn dispatch_with_retry(
             //   application/json automatically), otherwise sends it
             //   verbatim.  See `http_body_value`.
             http_check_body_fields(body.is_some(), json.is_some(), form.is_some())?;
-            let opts = HttpOptions::of(tool).expect("a Tool::Http");
+            let opts = HttpOptions::of(tool)?;
             let auth_header = match auth {
                 Some(auth_cfg) => Some(resolve_http_auth_header_in(auth_cfg, bridge.keychain_auth).await?),
                 None => None,
@@ -7584,9 +7616,9 @@ mod shell_http_parity_tests {
             cmds: CmdsList::default(),
             cwd: opts.cwd,
             env: env.collect(),
-            timeout_seconds: opts.timeout_seconds,
+            timeout_seconds: opts.timeout_seconds.map(serde_json::Value::from),
             shell: opts.shell,
-            capture: opts.capture,
+            capture: opts.capture.map(serde_json::Value::from),
         }
     }
 
@@ -7850,6 +7882,75 @@ mod shell_http_parity_tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("xml") && err.contains("binary"), "{err}");
+    }
+
+    #[test]
+    fn scalar_options_accept_templates_at_load_and_check_literals() {
+        let yaml = "kind: http\nurl: https://x\ntimeout_seconds: \"{{ workload.t }}\"\n\
+                    follow_redirects: \"{{ workload.f }}\"\nresponse_type: \"{{ workload.r }}\"\n";
+        let tool: Tool = serde_yaml::from_str(yaml).unwrap();
+        let Tool::Http { timeout_seconds, .. } = &tool else {
+            panic!("expected http");
+        };
+        let want = serde_json::json!("{{ workload.t }}");
+        assert_eq!(timeout_seconds.as_ref(), Some(&want));
+        let yaml = "kind: shell\ncommand: x\ntimeout_seconds: \"5\"\ncapture: \"{{ c }}\"\n";
+        let tool: Tool = serde_yaml::from_str(yaml).unwrap();
+        assert!(matches!(tool, Tool::Shell { .. }));
+        for (yaml, needle) in [
+            ("kind: shell\ncommand: x\ntimeout_seconds: -1\n", "timeout_seconds"),
+            ("kind: shell\ncommand: x\ntimeout_seconds: soon\n", "timeout_seconds"),
+            ("kind: shell\ncommand: x\ncapture: maybe\n", "capture"),
+            ("kind: http\nurl: https://x\nfollow_redirects: 1\n", "follow_redirects"),
+        ] {
+            let err = serde_yaml::from_str::<Tool>(yaml).unwrap_err().to_string();
+            assert!(err.contains(needle), "{yaml}: {err}");
+        }
+    }
+
+    #[test]
+    fn rendered_scalar_options_are_typed_like_the_server() {
+        use serde_json::json;
+        let timeout = |v: serde_json::Value| option_timeout_seconds(Some(&v));
+        assert_eq!(timeout(json!(" 30 ")), Ok(Some(30)));
+        assert_eq!(timeout(json!(0)), Ok(Some(0)));
+        assert_eq!(timeout(json!("")), Ok(None));
+        assert_eq!(option_timeout_seconds(None), Ok(None));
+        assert!(timeout(json!("1.5")).is_err());
+        assert!(timeout(json!("{{ t }}")).is_err());
+        let capture = |v: serde_json::Value| option_bool(Some(&v), "capture");
+        assert_eq!(capture(json!("False")), Ok(Some(false)));
+        assert_eq!(capture(json!(true)), Ok(Some(true)));
+        let err = capture(json!("yes")).unwrap_err();
+        assert!(err.contains("`capture:`") && err.contains("yes"), "{err}");
+        let response = |v: serde_json::Value| option_response_type(Some(&v));
+        assert_eq!(response(json!("text")), Ok(Some(HttpResponseType::Text)));
+        assert!(response(json!("xml")).is_err());
+    }
+
+    #[test]
+    fn dispatch_refuses_a_bad_rendered_option_with_the_kind() {
+        locked(async {
+            let vars = HashMap::new();
+            let mut tool = shell("echo x", ShellOptions::default());
+            if let Tool::Shell { timeout_seconds, .. } = &mut tool {
+                *timeout_seconds = Some(serde_json::json!("soon"));
+            }
+            let err = dispatch_via_registry(&tool, &bridge(&vars))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.starts_with("shell tool: `timeout_seconds:`"), "{err}");
+            let mut tool = http("");
+            if let Tool::Http { response_type, .. } = &mut tool {
+                *response_type = Some(serde_json::json!("xml"));
+            }
+            let err = dispatch_via_registry(&tool, &bridge(&vars))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.starts_with("http tool: `response_type:`"), "{err}");
+        });
     }
 
     #[test]

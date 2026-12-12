@@ -704,26 +704,34 @@ pub enum Tool {
         #[serde(default)]
         cwd: Option<String>,
         /// Extra environment variables (noetl-tools `ShellConfig.env`), set
-        /// after the inherited environment.  Keys and values are rendered,
-        /// keeping surrounding whitespace (no trim); a string,
+        /// after the inherited environment.  Keys and values are rendered
+        /// and string values typed like the server's renderer types them
+        /// (`"null"` or blank is null, `" 3 "` the number 3), keeping
+        /// surrounding whitespace while a value stays a string; a string,
         /// number or bool becomes its text, null becomes `""`, an object or
         /// array is an error (`tools_bridge::shell_env`).
         #[serde(default)]
         env: HashMap<String, serde_json::Value>,
         /// Kill each process after this many seconds; the step then fails
         /// with `Command failed with exit code: unknown (Execution timed out
-        /// after N seconds)`.  Unset: no limit, as before.
-        #[serde(default)]
-        timeout_seconds: Option<u64>,
+        /// after N seconds)`.  Unset: no limit, as before.  A whole number,
+        /// or a template (`"{{ workload.timeout }}"`) the runner renders and
+        /// [`option_timeout_seconds`] checks at dispatch; `0` is passed to
+        /// noetl-tools as is (a zero-second limit).
+        #[serde(default, deserialize_with = "template_timeout")]
+        #[cfg_attr(feature = "json-schema", schemars(with = "Option<TemplateOr<u64>>"))]
+        timeout_seconds: Option<serde_json::Value>,
         /// Interpreter run as `<shell> -c <command>`.  Unset: `bash` (the
         /// local default since the start; noetl-tools defaults to `sh`).
         #[serde(default)]
         shell: Option<String>,
         /// Capture stdout / stderr (default `true`).  With `false` the process
         /// writes straight to the CLI's own stdout / stderr (not scrubbed),
-        /// and the step result is empty.
-        #[serde(default)]
-        capture: Option<bool>,
+        /// and the step result is empty.  A boolean or a template
+        /// ([`option_bool`] checks the rendered value).
+        #[serde(default, deserialize_with = "template_capture")]
+        #[cfg_attr(feature = "json-schema", schemars(with = "Option<TemplateOr<bool>>"))]
+        capture: Option<serde_json::Value>,
     },
     Http {
         #[serde(default = "default_method")]
@@ -746,21 +754,29 @@ pub enum Tool {
         json: Option<serde_json::Value>,
         /// Form fields, sent `application/x-www-form-urlencoded`
         /// (noetl-tools `HttpConfig.form`).  Keys and string values are
-        /// rendered, keeping surrounding whitespace (no trim); numbers and bools are sent as their text, null drops the
+        /// rendered and typed like shell `env:` values (surrounding
+        /// whitespace kept while a value stays a string); numbers and bools
+        /// are sent as their text, null (also `"null"` or blank) drops the
         /// field.
         #[serde(default)]
         form: Option<HashMap<String, serde_json::Value>>,
-        /// Request timeout (default: the client's 30 s).
-        #[serde(default)]
-        timeout_seconds: Option<u64>,
+        /// Request timeout (default: the client's 30 s).  A whole number or
+        /// a template, like the shell `timeout_seconds:`.
+        #[serde(default, deserialize_with = "template_timeout")]
+        #[cfg_attr(feature = "json-schema", schemars(with = "Option<TemplateOr<u64>>"))]
+        timeout_seconds: Option<serde_json::Value>,
         /// Follow 3xx redirects (default `true`).  With `false` the 3xx
-        /// response is the step result (`{"status": 302, ...}`).
-        #[serde(default)]
-        follow_redirects: Option<bool>,
+        /// response is the step result (`{"status": 302, ...}`).  A boolean
+        /// or a template.
+        #[serde(default, deserialize_with = "template_follow_redirects")]
+        #[cfg_attr(feature = "json-schema", schemars(with = "Option<TemplateOr<bool>>"))]
+        follow_redirects: Option<serde_json::Value>,
         /// How the response body is read: `json` (default; a body that is not
         /// JSON stays a string), `text`, or `binary` (`{"base64", "size"}`).
-        #[serde(default)]
-        response_type: Option<HttpResponseType>,
+        /// One of those or a template ([`option_response_type`]).
+        #[serde(default, deserialize_with = "template_response_type")]
+        #[cfg_attr(feature = "json-schema", schemars(with = "Option<TemplateOr<HttpResponseType>>"))]
+        response_type: Option<serde_json::Value>,
         /// Local runtime only: add the response headers to the result
         /// (`{status, body, headers}`), names lowercased, credentials-bearing
         /// headers redacted.  Default `false`: `{status, body}`.
@@ -1325,6 +1341,112 @@ pub enum HttpAuthSchema {
     Alias(String),
     /// An auth block (`{type: bearer, credential: <alias>}`).
     Block(AuthConfig),
+}
+
+/// Schema of a template-capable scalar option (shell / http
+/// `timeout_seconds:`, `capture:`, `follow_redirects:`, `response_type:`):
+/// the literal value or a template string.
+#[cfg(feature = "json-schema")]
+#[derive(schemars::JsonSchema)]
+#[schemars(untagged)]
+#[allow(dead_code)]
+pub enum TemplateOr<T> {
+    /// The value itself.
+    Value(T),
+    /// A template (`"{{ workload.timeout }}"`) rendered at dispatch.
+    Template(String),
+}
+
+/// A template-capable scalar option as written: unset / null is `None`; a
+/// string holding `{{` is kept for the runner to render (checked at
+/// dispatch); anything else must pass `check` now, so a bad literal fails
+/// at load as before.
+fn template_scalar<'de, D: serde::Deserializer<'de>>(
+    d: D,
+    check: &dyn Fn(&serde_json::Value) -> Result<(), String>,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    let value = match Option::<serde_yaml::Value>::deserialize(d)? {
+        None | Some(serde_yaml::Value::Null) => return Ok(None),
+        Some(v) => serde_json::to_value(v).map_err(serde::de::Error::custom)?,
+    };
+    if !matches!(&value, serde_json::Value::String(s) if s.contains("{{")) {
+        check(&value).map_err(serde::de::Error::custom)?;
+    }
+    Ok(Some(value))
+}
+
+fn template_timeout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    template_scalar(d, &|v| option_timeout_seconds(Some(v)).map(drop))
+}
+
+fn template_capture<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    template_scalar(d, &|v| option_bool(Some(v), "capture").map(drop))
+}
+
+fn template_follow_redirects<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    template_scalar(d, &|v| option_bool(Some(v), "follow_redirects").map(drop))
+}
+
+fn template_response_type<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    template_scalar(d, &|v| option_response_type(Some(v)).map(drop))
+}
+
+/// A string option typed the way the server's renderer types a rendered
+/// value ([`crate::template::typed_value`]); other values as they are.
+fn typed_option(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(s) => crate::template::typed_value(s),
+        other => other.clone(),
+    }
+}
+
+/// A rendered `timeout_seconds:` (shell or http) as noetl-tools reads it: a
+/// whole number of seconds, written as a number or as text (`"30"`, as a
+/// template renders).  Null or blank is unset; `0` is kept (noetl-tools
+/// applies a zero-second limit).
+pub fn option_timeout_seconds(value: Option<&serde_json::Value>) -> Result<Option<u64>, String> {
+    match value.map(typed_option) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) if n.as_u64().is_some() => Ok(n.as_u64()),
+        Some(other) => Err(format!(
+            "`timeout_seconds:` must be a whole number of seconds (0 or more) or a template \
+             (`\"{{{{ workload.timeout }}}}\"`) rendering to one; got {other}"
+        )),
+    }
+}
+
+/// A rendered boolean option (shell `capture:`, http `follow_redirects:`):
+/// `true` / `false`, also as text (`"true"`, `"False"`, as a template
+/// renders).  Null or blank is unset (the default applies).  `key` names
+/// the option in the error.
+pub fn option_bool(value: Option<&serde_json::Value>, key: &str) -> Result<Option<bool>, String> {
+    match value.map(typed_option) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Bool(b)) => Ok(Some(b)),
+        Some(other) => Err(format!(
+            "`{key}:` must be true or false, or a template (`\"{{{{ workload.flag }}}}\"`) rendering to one; \
+             got {other}"
+        )),
+    }
+}
+
+/// A rendered http `response_type:`: `json`, `text` or `binary`.  Null or
+/// blank is unset (`json`).
+pub fn option_response_type(value: Option<&serde_json::Value>) -> Result<Option<HttpResponseType>, String> {
+    match value.map(typed_option) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => match s.trim() {
+            "json" => Ok(Some(HttpResponseType::Json)),
+            "text" => Ok(Some(HttpResponseType::Text)),
+            "binary" => Ok(Some(HttpResponseType::Binary)),
+            other => Err(format!(
+                "`response_type:` must be json, text or binary, or a template rendering to one; got `{other}`"
+            )),
+        },
+        Some(other) => Err(format!(
+            "`response_type:` must be json, text or binary, or a template rendering to one; got {other}"
+        )),
+    }
 }
 
 /// `kind: http` `response_type:` (noetl-tools `ResponseType`).
