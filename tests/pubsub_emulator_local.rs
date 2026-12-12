@@ -17,6 +17,7 @@
 //! sends no credentials. Each run creates its own topic and subscription
 //! (`noetl-cli-<pid>`); a guard deletes them even when an assertion fails.
 
+use base64::Engine;
 use std::process::Command;
 
 const PROJECT: &str = "noetl-cli-test";
@@ -68,7 +69,7 @@ impl Fixture {
         assert_eq!(st, 200, "create topic: {body}");
         let sub = serde_json::json!({
             "topic": format!("projects/{PROJECT}/topics/{}", f.topic),
-            "ackDeadlineSeconds": 10
+            "ackDeadlineSeconds": 60
         });
         let (st, body) = emulator(
             host,
@@ -272,9 +273,17 @@ fn publish_poll_extend_ack_through_noetl_run_against_a_real_emulator() {
     let released = step(&v, "release");
     assert_eq!(released["operation"], "extend", "{released:#}");
     assert_eq!(released["ack_deadline_seconds"], 0);
-    // The released message is available again (the emulator may hold the second
-    // one under its own lease, so only the first is asserted). A pull can
-    // return early or empty, so ask until it shows up.
+    // The message the release run drained is available again well inside the
+    // 60 s lease, so only `extend` by 0 can have put it back. A pull can return
+    // early or empty, so ask until it shows up (the emulator may hold the other
+    // message under its own lease).
+    let drained = step(&v, "drain");
+    let drained_data = drained["messages"][0]["data"]
+        .as_str()
+        .expect("a text payload")
+        .to_string();
+    let wanted = base64::engine::general_purpose::STANDARD.encode(&drained_data);
+    let started = std::time::Instant::now();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let (released_again, last) = loop {
         let (st, body) = emulator(
@@ -289,12 +298,15 @@ fn publish_poll_extend_ack_through_noetl_run_against_a_real_emulator() {
             .as_array()
             .into_iter()
             .flatten()
-            .any(|m| m["message"]["data"] == "b25l"); // base64("one")
+            .any(|m| m["message"]["data"] == wanted.as_str());
         if seen || std::time::Instant::now() > deadline {
             break (seen, body);
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
     };
-    assert!(released_again, "extend by 0 released the first message: {last}");
+    assert!(
+        released_again && started.elapsed() < std::time::Duration::from_secs(30),
+        "extend by 0 released {drained_data:?} for redelivery: {last}"
+    );
     eprintln!("pubsub emulator e2e ran against {host}: publish -> poll -> extend -> ack OK");
 }

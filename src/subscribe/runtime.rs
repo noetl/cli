@@ -310,6 +310,7 @@ impl LocalRuntime {
             Ok(report) if report.is_clean() => {
                 tracing::warn!(
                     source = source_name,
+                    pending = ack_ids.len(),
                     acked = report.disposed,
                     error = %reason,
                     "in-drain ack failed; the batch was acknowledged on the retry"
@@ -318,6 +319,7 @@ impl LocalRuntime {
             Ok(report) => {
                 tracing::warn!(
                     source = source_name,
+                    pending = ack_ids.len(),
                     acked = report.disposed,
                     failed = report.errors.len(),
                     error = %reason,
@@ -327,6 +329,7 @@ impl LocalRuntime {
             Err(e) => {
                 tracing::warn!(
                     source = source_name,
+                    pending = ack_ids.len(),
                     error = %reason,
                     retry_error = %scrub_string(e.to_string()),
                     "in-drain ack failed and so did the retry: the batch is processed but will be redelivered (keep the playbook idempotent)"

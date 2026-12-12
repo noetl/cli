@@ -159,6 +159,26 @@ async fn data_strings_are_typed_like_the_worker_and_base64_keeps_the_bytes() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A tracing writer that keeps what it is given.
+#[derive(Clone, Default)]
+struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl CapturedLog {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
+    }
+}
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// noetl-tools 6.4.0: a poll whose own acknowledge fails still succeeds, with
 /// `acked: false`, the `ack_ids` and an `ack_error` (a step `retry:` does not
 /// cover it).
@@ -181,6 +201,16 @@ async fn a_poll_whose_in_drain_ack_fails_succeeds_with_an_ack_error() {
         .expect(1)
         .mount(&server)
         .await;
+    // The runner logs a warning for it (the subscriber is this thread's, which
+    // is where the runner executes).
+    let captured = CapturedLog::default();
+    let writer = captured.clone();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish(),
+    );
     let (dir, file) = write(
         "ackerr",
         &format!(
@@ -196,6 +226,9 @@ async fn a_poll_whose_in_drain_ack_fails_succeeds_with_an_ack_error() {
         drain["ack_error"].as_str().is_some_and(|e| e.contains("403")),
         "{drain:#}"
     );
+    let logged = captured.text();
+    assert!(logged.contains("in-drain ack failed"), "{logged}");
+    assert!(logged.contains("will be redelivered"), "{logged}");
     std::fs::remove_dir_all(&dir).ok();
 }
 

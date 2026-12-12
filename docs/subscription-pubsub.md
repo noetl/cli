@@ -69,7 +69,8 @@ an array. The typing reaches every string in `data`, `messages` and
   attributes must be strings.
 
 When the bytes of a message must not change, send them as `data_encoding:
-base64` (a base64 text that is not all digits is left alone) or build the value
+base64` (a base64 text is left alone unless it reads as a number, a boolean or
+null: all digits, `1e5`, `true`, `None`) or build the value
 with structured `data`. The string-only keys (`project`, `topic`,
 `subscription`, `data_encoding`, `ordering_key`, `ack_id`) are rendered as plain
 text locally, while the worker types them too: an `ordering_key` of
