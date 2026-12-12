@@ -39,6 +39,60 @@ Any other value is a string, used as `{{ keychain.api }}`.
 `residency: strict` with a `region` is checked against `NOETL_SERVER_REGION`
 (and `allowed_regions`) before anything is fetched, as on the server.
 
+## `auth: <alias>` on a tool
+
+A credential alias named by a tool, not a template, also falls back to a
+root `keychain:` entry: `auth:` / `credential:` on `kind: postgres`, `auth:`
+(bare alias or block `credential:`) on `kind: mcp`, `auth:` on
+`kind: subscription`, and `auth: {type: bearer|api_key, credential: <alias>}`
+on `kind: http`. The order is:
+
+1. the local credential store (`NOETL_CREDENTIAL_<ALIAS>`, then the
+   credentials file; a `gsm://` value is dereferenced), unchanged: a stored
+   credential always wins;
+2. the `keychain:` entry whose `name` is the alias, in the playbook's own
+   root `keychain:`, resolved exactly as for `{{ keychain.<alias> }}` above
+   (rendered `credential:`, `provider: gcp`, residency, once per run, shared
+   by all fan-out branches).
+
+An alias in neither fails the step with an error naming both places. A
+`keychain.<alias>` variable alone is never used as the credential: a
+sub-playbook does not send its parent's resolved entry unless it declares an
+entry of that name itself, and a workload key named `keychain` is not a
+credential. The resolved value is registered with the secret scrubber like
+any other.
+
+### Recipe: per-tenant Postgres credentials
+
+```yaml
+workload:
+  tenant_code: acme
+
+keychain:
+  - name: tenant_db
+    credential: "pg_{{ workload.tenant_code }}"
+
+workflow:
+  - step: start
+    tool:
+      kind: postgres
+      auth: tenant_db
+      command: SELECT current_database()
+```
+
+Store one credential per tenant (a DSN or a postgres JSON object):
+
+```bash
+export NOETL_CREDENTIAL_PG_ACME='postgresql://app:secret@db-acme:5432/acme'
+noetl credential set pg_globex   # credentials file; the value may also be gsm://projects/<p>/secrets/<s>
+noetl run -r local tenant.yaml                          # connects with pg_acme
+noetl run -r local tenant.yaml --set tenant_code=globex # connects with pg_globex
+```
+
+`auth: tenant_db` is not in the local store, so the `tenant_db` entry
+resolves it to `pg_acme` (or `pg_globex`). Storing a `tenant_db` credential
+locally overrides the entry for every tenant.
+
 ## Errors
 
 The local runtime behaves like the worker with `NOETL_KEYCHAIN_STRICT=1`: an
@@ -78,7 +132,7 @@ secret paths, never values.
 - `scope` (`local`/`global`/`shared`), `auto_renew` and the server's keychain
   cache table: the value lives for the run only.
 - Non-GCP providers and the cross-region broker (`no_broker_fallback`).
-- `auth: <alias>` on a tool still reads the local credential store only; it
-  does not fall back to a `keychain:` entry yet.
+- `auth: {type: google_oauth, credential: <alias>}`, agent `auth:` and
+  provider `auth:` aliases read the local credential store only.
 
 See `examples/keychain/keychain_local.yaml`.

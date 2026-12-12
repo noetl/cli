@@ -133,6 +133,15 @@ pub struct BridgeContext<'a> {
     /// Worker id / command id — `None` in CLI local mode.
     pub worker_id: Option<String>,
     pub command_id: Option<String>,
+
+    /// Credential aliases the current playbook's own root `keychain:`
+    /// resolved for this tool (alias -> value), the only source of the
+    /// keychain fallback of an `auth:` / `credential:` alias
+    /// ([`resolve_credential_alias`], noetl/cli#186).  Kept apart from
+    /// `variables` so an inherited or workload `keychain.<alias>` variable is
+    /// never sent as a credential.  `None` (no fallback) outside the CLI local
+    /// runtime.
+    pub keychain_auth: Option<&'a HashMap<String, String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -721,6 +730,59 @@ fn shell_command_config(command: &str) -> ToolConfig {
     }
 }
 
+/// Most bytes of each captured stream a failed shell step's error shows.
+const SHELL_ERROR_TAIL_BYTES: usize = 4096;
+/// Most lines of each captured stream a failed shell step's error shows.
+const SHELL_ERROR_TAIL_LINES: usize = 40;
+
+/// The error of a shell process that did not succeed (noetl/cli#185):
+/// `Command failed with exit code: <N>`, then the captured `stderr:` and
+/// `stdout:`, in that order, each omitted when empty.
+///
+/// Each stream is scrubbed of the run's registered secrets
+/// ([`crate::secret_scrubber`]) first, then trimmed of trailing whitespace
+/// and cut to its tail ([`shell_output_tail`]).  `exit_code` is `None` when
+/// the tool reported none (a timeout); `reason` (the tool's error) is then
+/// shown with it.  noetl-tools reports a process killed by a signal as `-1`.
+pub fn shell_failure_message(exit_code: Option<i64>, reason: Option<&str>, stdout: &str, stderr: &str) -> String {
+    let code = match (exit_code, reason.map(str::trim).filter(|r| !r.is_empty())) {
+        (Some(-1), _) => "-1 (terminated by a signal)".to_string(),
+        (Some(c), _) => c.to_string(),
+        (None, Some(r)) => format!("unknown ({})", crate::secret_scrubber::scrub_str(r)),
+        (None, None) => "unknown".to_string(),
+    };
+    let mut msg = format!("Command failed with exit code: {code}");
+    for (label, text) in [("stderr", stderr), ("stdout", stdout)] {
+        let scrubbed = crate::secret_scrubber::scrub_str(text);
+        let tail = shell_output_tail(scrubbed.trim_end());
+        if !tail.is_empty() {
+            msg.push_str(&format!("\n{label}:\n{tail}"));
+        }
+    }
+    msg
+}
+
+/// The tail of `text`: at most [`SHELL_ERROR_TAIL_LINES`] lines and
+/// [`SHELL_ERROR_TAIL_BYTES`] bytes (cut on a char boundary), after a
+/// `... (N bytes truncated)` line when anything was cut.
+fn shell_output_tail(text: &str) -> String {
+    let mut start = text
+        .rmatch_indices('\n')
+        .nth(SHELL_ERROR_TAIL_LINES - 1)
+        .map_or(0, |(i, _)| i + 1);
+    if text.len() - start > SHELL_ERROR_TAIL_BYTES {
+        start = text.len() - SHELL_ERROR_TAIL_BYTES;
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    if start == 0 {
+        text.to_string()
+    } else {
+        format!("... ({start} bytes truncated)\n{}", &text[start..])
+    }
+}
+
 /// Convert a CLI HTTP body string into a JSON [`serde_json::Value`]
 /// suitable for noetl-tools' `HttpConfig.body` field.  If the body
 /// parses as JSON, the parsed value is returned (and `reqwest` sends
@@ -773,6 +835,72 @@ pub async fn resolve_auth_to_bearer(cfg: &CliAuthConfig) -> Result<String> {
     }
 }
 
+/// Resolve the credential alias a tool's `auth:` / `credential:` names, in
+/// the order of noetl/cli#186:
+///
+/// 1. the local credential store ([`crate::local_credentials::resolve`]), as
+///    before, whenever the alias is set there;
+/// 2. otherwise the current playbook's root `keychain:` entry of the same
+///    name, which the runner resolved (once per run, through
+///    [`crate::keychain`]) and handed over in `keychain_auth`
+///    ([`BridgeContext::keychain_auth`]) before the tool dispatched (see
+///    [`keychain_fallback_aliases`]).  Variables are never consulted: a
+///    `keychain.<alias>` variable inherited from a parent playbook or set by
+///    the workload is not a credential.
+///
+/// An alias found in neither is an error naming both places, never a value.
+/// The returned value is registered with the run's scrubber.
+pub fn resolve_credential_alias(alias: &str, keychain_auth: Option<&HashMap<String, String>>) -> Result<String> {
+    if crate::local_credentials::is_set(alias) {
+        return crate::local_credentials::resolve(alias);
+    }
+    if let Some(value) = keychain_auth
+        .and_then(|m| m.get(alias))
+        .filter(|v| !v.trim().is_empty())
+    {
+        // Registered when the keychain entry resolved; registered again here
+        // (idempotent) so the value is masked however it was handed over.
+        crate::local_credentials::register_credential_value(value);
+        return Ok(value.clone());
+    }
+    crate::local_credentials::resolve(alias).map_err(|e| {
+        anyhow::anyhow!(
+            "{e:#}; the playbook has no root `keychain:` entry named `{alias}` to fall back to either (add one, \
+             e.g. `- name: {alias}` with `credential: <stored alias>`)"
+        )
+    })
+}
+
+/// The credential aliases a (rendered) tool names through `auth:` /
+/// `credential:` that [`resolve_credential_alias`] may resolve from a root
+/// `keychain:` entry: an http `bearer` / `api_key` `credential:`, the
+/// postgres alias [`postgres_connection_source`] picks (none with
+/// `connection_string:`), an mcp bare alias or block `credential:`, and a
+/// subscription `auth:`.  The runner resolves those that are not in the local
+/// store and match an entry before it dispatches the tool.
+pub fn keychain_fallback_aliases(tool: &Tool) -> Vec<String> {
+    let alias = match tool {
+        Tool::Http { auth: Some(a), .. } if matches!(a.provider.as_str(), "bearer" | "api_key") => a.credential.clone(),
+        Tool::Postgres {
+            auth,
+            credential,
+            connection_string: None,
+            ..
+        } => auth.clone().or_else(|| credential.clone()),
+        Tool::Mcp { auth: Some(a), .. } => match a {
+            serde_yaml::Value::String(s) => Some(s.clone()),
+            block => block.get("credential").and_then(|c| c.as_str()).map(str::to_string),
+        },
+        Tool::Subscription { auth, .. } => auth.clone(),
+        _ => None,
+    };
+    alias
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+        .into_iter()
+        .collect()
+}
+
 /// Resolve an `http` step's `auth:` block to the header it adds.
 ///
 /// | `type` / `provider` | header | credential |
@@ -787,6 +915,17 @@ pub async fn resolve_auth_to_bearer(cfg: &CliAuthConfig) -> Result<String> {
 /// refused as a `bearer` / `api_key` value, so a refresh token can never be
 /// sent verbatim to whatever host the step names.
 pub async fn resolve_http_auth_header(cfg: &CliAuthConfig) -> Result<(String, String)> {
+    resolve_http_auth_header_in(cfg, None).await
+}
+
+/// [`resolve_http_auth_header`] with the aliases the playbook's root
+/// `keychain:` resolved ([`BridgeContext::keychain_auth`]), so a `bearer` /
+/// `api_key` alias falls back to the entry of the same name
+/// ([`resolve_credential_alias`]).
+pub async fn resolve_http_auth_header_in(
+    cfg: &CliAuthConfig,
+    keychain_auth: Option<&HashMap<String, String>>,
+) -> Result<(String, String)> {
     let credential = || -> Result<&str> {
         cfg.credential
             .as_deref()
@@ -794,7 +933,7 @@ pub async fn resolve_http_auth_header(cfg: &CliAuthConfig) -> Result<(String, St
             .ok_or_else(|| anyhow::anyhow!("http auth type `{}` needs `credential: <alias>`", cfg.provider))
     };
     let secret = |alias: &str| -> Result<String> {
-        let value = crate::local_credentials::resolve(alias)?;
+        let value = resolve_credential_alias(alias, keychain_auth)?;
         if crate::local_credentials::is_google_oauth(&value) {
             anyhow::bail!(
                 "credential `{}` is a google_oauth refresh token; use `type: google_oauth`, not `{}`",
@@ -1946,14 +2085,12 @@ fn pg_pass_through(ctx: &mut ToolsExecutionContext, name: &str, value: &str) -> 
 
 /// The noetl-tools config and context for a (template-rendered)
 /// `Tool::Postgres`, reading the real process environment and local
-/// credential store.  See [`postgres_tool_config_with`].
+/// credential store, then the root `keychain:` entry of the alias's name
+/// ([`resolve_credential_alias`]).  See [`postgres_tool_config_with`].
 pub fn postgres_tool_config(tool: &Tool, bridge: &BridgeContext<'_>) -> Result<(ToolConfig, ToolsExecutionContext)> {
-    postgres_tool_config_with(
-        tool,
-        bridge,
-        &|k| std::env::var(k).ok(),
-        &crate::local_credentials::resolve,
-    )
+    postgres_tool_config_with(tool, bridge, &|k| std::env::var(k).ok(), &|alias| {
+        resolve_credential_alias(alias, bridge.keychain_auth)
+    })
 }
 
 /// The noetl-tools config and context for a (template-rendered)
@@ -2701,12 +2838,15 @@ pub async fn dispatch_with_retry(
                 // directly here.  `from_tools_result` would
                 // otherwise stringify the whole JSON dict.
                 if result.status != ToolStatus::Success {
-                    let exit_code = result
-                        .data
-                        .as_ref()
-                        .and_then(|d| d.get("exit_code"))
-                        .and_then(|v| v.as_i64());
-                    anyhow::bail!("Command failed with exit code: {:?}", exit_code);
+                    // noetl/cli#185: the error carries the captured output
+                    // (scrubbed, tail only), not just the exit code.
+                    let data = result.data.as_ref();
+                    let field = |k: &str| data.and_then(|d| d.get(k)?.as_str()).unwrap_or_default();
+                    let exit_code = data.and_then(|d| d.get("exit_code")?.as_i64());
+                    anyhow::bail!(
+                        "{}",
+                        shell_failure_message(exit_code, result.error.as_deref(), field("stdout"), field("stderr"))
+                    );
                 }
                 let stdout = result
                     .data
@@ -2746,7 +2886,7 @@ pub async fn dispatch_with_retry(
             //   application/json automatically), otherwise sends it
             //   verbatim.  See `http_body_value`.
             let auth_header = match auth {
-                Some(auth_cfg) => Some(resolve_http_auth_header(auth_cfg).await?),
+                Some(auth_cfg) => Some(resolve_http_auth_header_in(auth_cfg, bridge.keychain_auth).await?),
                 None => None,
             };
             let config = escape_prerendered(http_tool_config(
@@ -3074,8 +3214,9 @@ fn source_credential_aliases(cfg: &serde_json::Value) -> Vec<String> {
 
 /// The noetl-tools config and context for a (template-rendered)
 /// `Tool::Subscription`: the `auth` alias resolved from the local credential
-/// store into the context (an alias with no value is an error naming the
-/// variable to set); `password` / `token` naming a stored secret resolved
+/// store, else the root `keychain:` entry of its name
+/// ([`resolve_credential_alias`]), into the context (an alias with no value is
+/// an error naming the variable to set); `password` / `token` naming a stored secret resolved
 /// too (the worker's lookup), else registered as written; a password in
 /// `url` / `endpoint` / `brokers` registered with the scrubber.
 pub fn subscription_tool_config(
@@ -3122,7 +3263,7 @@ pub fn subscription_tool_config(
         _ => {}
     }
     if let Some(alias) = auth.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
-        ctx.set_secret(alias, crate::local_credentials::resolve(alias)?);
+        ctx.set_secret(alias, resolve_credential_alias(alias, bridge.keychain_auth)?);
     }
     Ok((to_tools_config(tool), ctx))
 }
@@ -3130,8 +3271,9 @@ pub fn subscription_tool_config(
 /// The noetl-tools config and context for a (template-rendered) `Tool::Mcp`.
 ///
 /// `auth:` accepts a bare alias (sent as a bearer token) or an `auth:` block;
-/// the alias resolves from the local credential store, and an alias with no
-/// value is an error naming the variable to set.
+/// the alias resolves from the local credential store, then the root
+/// `keychain:` entry of its name ([`resolve_credential_alias`]), and an alias
+/// with no value is an error naming the variable to set.
 pub fn mcp_tool_config(tool: &Tool, bridge: &BridgeContext<'_>) -> Result<(ToolConfig, ToolsExecutionContext)> {
     let auth = match tool {
         Tool::Mcp { auth, .. } => auth.as_ref(),
@@ -3154,7 +3296,7 @@ pub fn mcp_tool_config(tool: &Tool, bridge: &BridgeContext<'_>) -> Result<(ToolC
     let mut ctx = to_tools_context(bridge);
     if let Some(a) = auth.as_ref() {
         let value = match a.credential.as_deref() {
-            Some(alias) => Some((alias, crate::local_credentials::resolve(alias)?)),
+            Some(alias) => Some((alias, resolve_credential_alias(alias, bridge.keychain_auth)?)),
             None => None,
         };
         register_tools_auth(a, value.as_ref().map(|(_, v)| v.as_str()));
@@ -3252,6 +3394,7 @@ mod tests {
             server_url: String::new(),
             worker_id: None,
             command_id: None,
+            keychain_auth: None,
         }
     }
 
@@ -3417,6 +3560,7 @@ mod tests {
             server_url: String::new(),
             worker_id: None,
             command_id: None,
+            keychain_auth: None,
         };
         // The alias has no value: the error names the variable to set.
         let err = mcp_tool_config(&tool, &bridge).unwrap_err().to_string();
@@ -5248,6 +5392,7 @@ mod postgres_tests {
             server_url: String::new(),
             worker_id: None,
             command_id: None,
+            keychain_auth: None,
         }
     }
 
@@ -6570,5 +6715,267 @@ params: ["{{ tenant_id }}", "{{ fetch.body }}"]
             *schema = Some("app, \"Odd Name\"".into());
         }
         assert_eq!(tool_view(&tool, &vars)["schema"], "app, \"Odd Name\"");
+    }
+}
+
+/// noetl/cli#185 (a failed shell step's error carries its output) and
+/// noetl/cli#186 (a tool's credential alias falls back to a root `keychain:`
+/// entry).
+#[cfg(test)]
+mod shell_error_and_alias_fallback_tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn bridge(vars: &HashMap<String, String>) -> BridgeContext<'_> {
+        bridge_with(vars, None)
+    }
+
+    fn bridge_with<'a>(
+        vars: &'a HashMap<String, String>,
+        keychain_auth: Option<&'a HashMap<String, String>>,
+    ) -> BridgeContext<'a> {
+        BridgeContext {
+            execution_id: 0,
+            step: "t",
+            variables: vars,
+            server_url: String::new(),
+            worker_id: None,
+            command_id: None,
+            keychain_auth,
+        }
+    }
+
+    /// What the runner hands over for an alias its root `keychain:` resolved.
+    fn keychain_auth(alias: &str, value: &str) -> HashMap<String, String> {
+        [(alias.to_string(), value.to_string())].into()
+    }
+
+    /// A `keychain.<alias>` variable, as a parent playbook's resolved entry
+    /// (inherited by a sub-playbook) or a workload key would bind it.
+    fn keychain_var(alias: &str, value: &str) -> HashMap<String, String> {
+        [(format!("keychain.{alias}"), value.to_string())].into()
+    }
+
+    #[test]
+    fn shell_failure_shows_stderr_only() {
+        assert_eq!(
+            shell_failure_message(Some(1), None, "", "boom\n\n"),
+            "Command failed with exit code: 1\nstderr:\nboom"
+        );
+    }
+
+    #[test]
+    fn shell_failure_shows_stdout_only() {
+        assert_eq!(
+            shell_failure_message(Some(2), None, "partial out  \n", " \n"),
+            "Command failed with exit code: 2\nstdout:\npartial out"
+        );
+    }
+
+    #[test]
+    fn shell_failure_shows_stderr_then_stdout() {
+        assert_eq!(
+            shell_failure_message(Some(3), None, "out\n", "err\n"),
+            "Command failed with exit code: 3\nstderr:\nerr\nstdout:\nout"
+        );
+        assert_eq!(
+            shell_failure_message(Some(4), None, "", ""),
+            "Command failed with exit code: 4"
+        );
+    }
+
+    #[test]
+    fn shell_failure_without_an_exit_code() {
+        assert_eq!(
+            shell_failure_message(None, Some("Tool timed out after 5 seconds"), "", ""),
+            "Command failed with exit code: unknown (Tool timed out after 5 seconds)"
+        );
+        assert_eq!(
+            shell_failure_message(None, None, "", ""),
+            "Command failed with exit code: unknown"
+        );
+        assert!(shell_failure_message(Some(-1), None, "", "").contains("signal"));
+    }
+
+    #[test]
+    fn shell_failure_keeps_the_tail_of_long_output() {
+        let many: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        let msg = shell_failure_message(Some(1), None, "", &many);
+        assert!(msg.contains("bytes truncated)\nline 60\n"), "{msg}");
+        assert!(msg.ends_with("line 99"), "{msg}");
+        assert!(!msg.contains("line 59\n"), "{msg}");
+
+        // One long line of 2-byte chars: cut on a char boundary, at most
+        // SHELL_ERROR_TAIL_BYTES bytes kept.
+        let wide = "é".repeat(5000);
+        let msg = shell_failure_message(Some(1), None, &wide, "");
+        let kept = msg.rsplit('\n').next().unwrap();
+        assert!(
+            kept.len() <= SHELL_ERROR_TAIL_BYTES && kept.chars().all(|c| c == 'é'),
+            "{}",
+            kept.len()
+        );
+        assert!(
+            msg.contains(&format!("... ({} bytes truncated)", wide.len() - kept.len())),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn shell_failure_scrubs_registered_secrets() {
+        let _l = crate::secret_scrubber::test_lock();
+        let _g = crate::secret_scrubber::begin_run();
+        let secret = "shell-err-secret-5d1c8e";
+        crate::secret_scrubber::register(secret);
+        let msg = shell_failure_message(
+            Some(1),
+            None,
+            &format!("stdout has {secret}\n"),
+            &format!("auth failed for {secret}\n"),
+        );
+        assert!(!msg.contains(secret), "{msg}");
+        assert!(msg.contains("auth failed for [REDACTED]"), "{msg}");
+        assert!(msg.contains("stdout has [REDACTED]"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn dispatch_shell_failure_carries_stderr_and_stdout() {
+        let vars = HashMap::new();
+        let tool = Tool::Shell {
+            command: Some("echo partial-stdout; echo oops-on-stderr >&2; exit 3".into()),
+            cmds: CmdsList::default(),
+        };
+        let err = dispatch_via_registry(&tool, &bridge(&vars))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("Command failed with exit code: 3\n"), "{err}");
+        assert!(err.contains("stderr:\noops-on-stderr"), "{err}");
+        assert!(err.contains("stdout:\npartial-stdout"), "{err}");
+    }
+
+    fn aliases(yaml: &str) -> Vec<String> {
+        keychain_fallback_aliases(&serde_yaml::from_str::<Tool>(yaml).unwrap())
+    }
+
+    const PG: &str = "kind: postgres\ncommand: select 1\n";
+    const HTTP: &str = "kind: http\nurl: http://x\n";
+    const MCP: &str = "kind: mcp\nurl: http://x/mcp\n";
+
+    #[test]
+    fn fallback_aliases_per_tool_kind() {
+        let none: [&str; 0] = [];
+        let pg_auth = aliases(&format!("{PG}auth: db\ncredential: other"));
+        assert_eq!(pg_auth, ["db"]);
+        let pg_credential = aliases(&format!("{PG}credential: ' db '"));
+        assert_eq!(pg_credential, ["db"]);
+        let pg_dsn = aliases(&format!("{PG}auth: db\nconnection_string: host=h"));
+        assert_eq!(pg_dsn, none);
+        let http_bearer = aliases(&format!("{HTTP}auth: {{type: bearer, credential: a}}"));
+        assert_eq!(http_bearer, ["a"]);
+        let http_gcp = aliases(&format!("{HTTP}auth: {{type: gcp}}"));
+        assert_eq!(http_gcp, none);
+        let mcp_bare = aliases(&format!("{MCP}auth: tok"));
+        assert_eq!(mcp_bare, ["tok"]);
+        let mcp_block = aliases(&format!("{MCP}auth: {{type: bearer, credential: blk}}"));
+        assert_eq!(mcp_block, ["blk"]);
+        let shell = aliases("kind: shell\ncommand: echo hi\n");
+        assert_eq!(shell, none);
+    }
+
+    #[test]
+    fn alias_falls_back_to_the_keychain_binding_and_is_scrubbed() {
+        let _l = crate::secret_scrubber::test_lock();
+        let _g = crate::secret_scrubber::begin_run();
+        let kc = keychain_auth("kcfb_only_alias", "kc-fallback-value-71a2");
+        assert_eq!(
+            resolve_credential_alias("kcfb_only_alias", Some(&kc)).unwrap(),
+            "kc-fallback-value-71a2"
+        );
+        let out = crate::secret_scrubber::scrub_str("x kc-fallback-value-71a2 y").into_owned();
+        assert_eq!(out, "x [REDACTED] y");
+    }
+
+    #[test]
+    fn local_store_wins_over_the_keychain_binding() {
+        let _l = crate::secret_scrubber::test_lock();
+        std::env::set_var("NOETL_CREDENTIAL_KCFB_BOTH_ALIAS", "local-store-value-3c9d");
+        let kc = keychain_auth("kcfb_both_alias", "kc-value-3c9d");
+        let got = resolve_credential_alias("kcfb_both_alias", Some(&kc));
+        std::env::remove_var("NOETL_CREDENTIAL_KCFB_BOTH_ALIAS");
+        assert_eq!(got.unwrap(), "local-store-value-3c9d");
+    }
+
+    #[test]
+    fn unresolved_alias_names_the_store_and_the_keychain() {
+        let err = format!(
+            "{:#}",
+            resolve_credential_alias("kcfb_nowhere_alias", None).unwrap_err()
+        );
+        assert!(err.contains("NOETL_CREDENTIAL_KCFB_NOWHERE_ALIAS"), "{err}");
+        assert!(
+            err.contains("no root `keychain:` entry named `kcfb_nowhere_alias`"),
+            "{err}"
+        );
+    }
+
+    /// Codex review P1: a `keychain.api` variable (inherited from a parent
+    /// playbook's resolved entry, or a workload key) is not the current
+    /// playbook's root `keychain:` entry, so a bare `auth: api` never sends it.
+    #[test]
+    fn keychain_variable_without_a_root_entry_is_not_a_credential() {
+        let _l = crate::secret_scrubber::test_lock();
+        let vars = keychain_var("kcfb_inherited_api", "parent-secret-4b7e");
+        let tool: Tool = serde_yaml::from_str(&format!("{PG}auth: kcfb_inherited_api")).unwrap();
+        let none_for_this_playbook = HashMap::new();
+        for kc in [None, Some(&none_for_this_playbook)] {
+            let bridge = bridge_with(&vars, kc);
+            let err = format!("{:#}", postgres_tool_config(&tool, &bridge).unwrap_err());
+            assert!(
+                err.contains("no root `keychain:` entry named `kcfb_inherited_api`"),
+                "{err}"
+            );
+            assert!(!err.contains("parent-secret-4b7e"), "{err}");
+        }
+    }
+
+    /// `auth: <alias>` on `kind: postgres`, backed by a keychain entry such as
+    /// `credential: "pg_{{ workload.tenant_code }}"` that the runner resolved.
+    #[test]
+    fn postgres_auth_alias_uses_the_keychain_binding() {
+        let _l = crate::secret_scrubber::test_lock();
+        let _g = crate::secret_scrubber::begin_run();
+        let tool: Tool = serde_yaml::from_str(&format!("{PG}auth: kcfb_tenant_db")).unwrap();
+        let dsn = "postgresql://app:kc-pg-pass-90e1@db-acme:5432/acme";
+        let vars = HashMap::new();
+        let kc = keychain_auth("kcfb_tenant_db", dsn);
+        let (_config, ctx) = postgres_tool_config(&tool, &bridge_with(&vars, Some(&kc))).unwrap();
+        let dsn = ctx.variables["_noetl_pg_connection_string"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let cfg = tokio_postgres::Config::from_str(&dsn).unwrap();
+        assert_eq!(cfg.get_password(), Some("kc-pg-pass-90e1".as_bytes()));
+        assert_eq!(cfg.get_dbname(), Some("acme"));
+        let out = crate::secret_scrubber::scrub_str("pw kc-pg-pass-90e1").into_owned();
+        assert_eq!(out, "pw [REDACTED]");
+    }
+
+    #[tokio::test]
+    async fn http_bearer_alias_uses_the_keychain_binding() {
+        let cfg = CliAuthConfig {
+            provider: "bearer".into(),
+            scopes: vec![],
+            credential: Some("kcfb-http-alias".into()),
+            header: None,
+        };
+        let kc = keychain_auth("kcfb-http-alias", "kc-bearer-tok-61f0");
+        assert_eq!(
+            resolve_http_auth_header_in(&cfg, Some(&kc)).await.unwrap(),
+            ("Authorization".to_string(), "Bearer kc-bearer-tok-61f0".to_string())
+        );
+        // Without the resolved entries (the old entry point) the alias is
+        // unresolved.
+        assert!(resolve_http_auth_header(&cfg).await.is_err());
     }
 }
