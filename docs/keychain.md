@@ -44,8 +44,9 @@ Any other value is a string, used as `{{ keychain.api }}`.
 A credential alias named by a tool, not a template, also falls back to a
 root `keychain:` entry: `auth:` / `credential:` on `kind: postgres`, `auth:`
 (bare alias or block `credential:`) on `kind: mcp`, `auth:` on
-`kind: subscription`, and `auth: {type: bearer|api_key, credential: <alias>}`
-on `kind: http`. The order is:
+`kind: subscription`, and on `kind: http` both
+`auth: {type: bearer|api_key|basic, credential: <alias>}` and the bare
+`auth: <alias>`. The order is:
 
 1. the local credential store (`NOETL_CREDENTIAL_<ALIAS>`, then the
    credentials file; a `gsm://` value is dereferenced), unchanged: a stored
@@ -93,6 +94,56 @@ noetl run -r local tenant.yaml --set tenant_code=globex # connects with pg_globe
 resolves it to `pg_acme` (or `pg_globex`). Storing a `tenant_db` credential
 locally overrides the entry for every tenant.
 
+### `kind: http` basic auth and bare aliases
+
+`type: basic` sends `Authorization: Basic base64(user:password)`, from either
+inline fields (rendered, so they can come from the keychain) or a credential:
+
+```yaml
+keychain:
+  - name: billing_api
+    credential: "billing_{{ workload.env }}"
+
+workflow:
+  - step: start
+    tool:
+      kind: http
+      url: https://billing.example.com/v1/invoices
+      auth: { type: basic, credential: billing_api }
+    next: [ { step: inline } ]
+  - step: inline
+    tool:
+      kind: http
+      url: https://billing.example.com/v1/status
+      auth:
+        type: basic
+        username: svc-reporting
+        password: "{{ keychain.billing_api.password }}"
+```
+
+The `credential:` value may be a JSON object `{"username": .., "password": ..}`
+(also under `data`), a `user:password` string, or, when the block sets
+`username:`, just the password (the whole value, `:` included). A block
+`username:` wins over a stored one. Setting both `password:` and
+`credential:` is an error.
+
+A bare `auth: <alias>` lets the stored value pick the header:
+
+| Resolved value | Header |
+|---|---|
+| a plain string | `Authorization: Bearer <value>` |
+| `{"type": "bearer", "token": ..}` | `Authorization: Bearer <token>` |
+| `{"type": "basic", "username": .., "password": ..}`, or the pair without `type` | `Authorization: Basic ..` |
+| `{"type": "api_key", "value" (or "key"): .., "header"?: ..}` | `<header, default X-API-Key>: <value>` |
+| `{"token": ..}` without `type` | `Authorization: Bearer <token>` |
+| a `google_oauth` document | refused: use `auth: {type: google_oauth, credential: <alias>}` |
+| any other JSON object or `type` | refused |
+
+A `{"type": .., "data": {..}}` envelope is read as its `data` object with the
+outer `type`. Both forms resolve through the store-then-keychain order above.
+The password, the base64 token and the whole `Basic ..` / `Bearer ..` header
+value are registered with the scrubber; errors never print them.
+
 ## Errors
 
 The local runtime behaves like the worker with `NOETL_KEYCHAIN_STRICT=1`: an
@@ -134,5 +185,8 @@ secret paths, never values.
 - Non-GCP providers and the cross-region broker (`no_broker_fallback`).
 - `auth: {type: google_oauth, credential: <alias>}`, agent `auth:` and
   provider `auth:` aliases read the local credential store only.
+- The bare http `auth: <alias>` is a local convenience (noetl-tools'
+  `AuthConfig` is a block): for a playbook that must also run distributed,
+  write the block (`type: bearer` / `basic` / `api_key`).
 
 See `examples/keychain/keychain_local.yaml`.

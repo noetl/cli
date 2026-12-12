@@ -697,6 +697,32 @@ pub enum Tool {
         /// the first failure. Setting both `command` and `cmds` is an error.
         #[serde(default)]
         cmds: CmdsList,
+        /// Working directory of every process (noetl-tools `ShellConfig.cwd`).
+        /// Rendered; a relative path resolves against the playbook's
+        /// directory (like a DuckDB `db:` or a file sink), `~` expands.
+        /// Unset: the CLI's own working directory, as before.
+        #[serde(default)]
+        cwd: Option<String>,
+        /// Extra environment variables (noetl-tools `ShellConfig.env`), set
+        /// after the inherited environment.  Values are rendered; a string,
+        /// number or bool becomes its text, null becomes `""`, an object or
+        /// array is an error (`tools_bridge::shell_env`).
+        #[serde(default)]
+        env: HashMap<String, serde_json::Value>,
+        /// Kill each process after this many seconds; the step then fails
+        /// with `Command failed with exit code: unknown (Execution timed out
+        /// after N seconds)`.  Unset: no limit, as before.
+        #[serde(default)]
+        timeout_seconds: Option<u64>,
+        /// Interpreter run as `<shell> -c <command>`.  Unset: `bash` (the
+        /// local default since the start; noetl-tools defaults to `sh`).
+        #[serde(default)]
+        shell: Option<String>,
+        /// Capture stdout / stderr (default `true`).  With `false` the process
+        /// writes straight to the CLI's own stdout / stderr (not scrubbed),
+        /// and the step result is empty.
+        #[serde(default)]
+        capture: Option<bool>,
     },
     Http {
         #[serde(default = "default_method")]
@@ -712,7 +738,35 @@ pub enum Tool {
         /// `tools_bridge::http_body_value`).
         #[serde(default)]
         body: Option<serde_json::Value>,
+        /// Any JSON shape, sent as a JSON body (noetl-tools `HttpConfig.json`).
+        /// Rendered like `body:`.  At most one of `body` / `json` / `form`.
         #[serde(default)]
+        json: Option<serde_json::Value>,
+        /// Form fields, sent `application/x-www-form-urlencoded`
+        /// (noetl-tools `HttpConfig.form`).  Keys and string values are
+        /// rendered; numbers and bools are sent as their text, null drops the
+        /// field.
+        #[serde(default)]
+        form: Option<HashMap<String, serde_json::Value>>,
+        /// Request timeout (default: the client's 30 s).
+        #[serde(default)]
+        timeout_seconds: Option<u64>,
+        /// Follow 3xx redirects (default `true`).  With `false` the 3xx
+        /// response is the step result (`{"status": 302, ...}`).
+        #[serde(default)]
+        follow_redirects: Option<bool>,
+        /// How the response body is read: `json` (default; a body that is not
+        /// JSON stays a string), `text`, or `binary` (`{"base64", "size"}`).
+        #[serde(default)]
+        response_type: Option<HttpResponseType>,
+        /// Local runtime only: add the response headers to the result
+        /// (`{status, body, headers}`), names lowercased, credentials-bearing
+        /// headers redacted.  Default `false`: `{status, body}`.
+        #[serde(default)]
+        expose_response_headers: bool,
+        /// An auth block, or a bare credential alias (`auth: my_api`) whose
+        /// stored value decides the header (`tools_bridge::resolve_http_auth_header_in`).
+        #[serde(default, deserialize_with = "http_auth")]
         auth: Option<AuthConfig>,
     },
     Playbook {
@@ -1240,6 +1294,45 @@ fn pg_credential_alias<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<
     }
 }
 
+/// A `kind: http` `auth:`: an auth block, or a bare credential alias string
+/// (`auth: my_api`), kept as [`AuthConfig::bare_alias`].
+fn http_auth<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<AuthConfig>, D::Error> {
+    match Option::<serde_yaml::Value>::deserialize(d)? {
+        None | Some(serde_yaml::Value::Null) => Ok(None),
+        Some(serde_yaml::Value::String(alias)) => Ok(Some(AuthConfig::bare_alias(alias))),
+        Some(block @ serde_yaml::Value::Mapping(_)) => match serde_yaml::from_value::<AuthConfig>(block) {
+            Ok(auth) => Ok(Some(auth)),
+            Err(e) => Err(serde::de::Error::custom(format!("kind: http `auth:`: {e}"))),
+        },
+        Some(_) => Err(serde::de::Error::custom(
+            "kind: http `auth:` is an auth block (`{type: bearer, credential: <alias>}`) or a credential alias \
+             string (`auth: <alias>`)",
+        )),
+    }
+}
+
+/// `kind: http` `response_type:` (noetl-tools `ResponseType`).
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HttpResponseType {
+    #[default]
+    Json,
+    Text,
+    Binary,
+}
+
+impl HttpResponseType {
+    /// The noetl-tools spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HttpResponseType::Json => "json",
+            HttpResponseType::Text => "text",
+            HttpResponseType::Binary => "binary",
+        }
+    }
+}
+
 pub fn default_method() -> String {
     "GET".to_string()
 }
@@ -1249,12 +1342,12 @@ pub fn default_duckdb_path() -> String {
 }
 
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Default)]
 pub struct AuthConfig {
     /// Auth provider type: `gcp` / `google` / `adc` (Application Default
-    /// Credentials), `bearer`, `api_key`, or `google_oauth` (a stored refresh
-    /// token, exchanged per run).  `type:` is accepted as an alias so `http`
-    /// steps use the same spelling as `agent` steps.
+    /// Credentials), `bearer`, `api_key`, `basic`, or `google_oauth` (a
+    /// stored refresh token, exchanged per run).  `type:` is accepted as an
+    /// alias so `http` steps use the same spelling as `agent` steps.
     #[serde(alias = "source", alias = "type")]
     pub provider: String,
     #[serde(default)]
@@ -1266,6 +1359,31 @@ pub struct AuthConfig {
     /// Header for `api_key` (default `X-API-Key`).
     #[serde(default)]
     pub header: Option<String>,
+    /// `basic`: the user name (rendered).  Wins over a username stored in
+    /// the `credential:`.
+    #[serde(default)]
+    pub username: Option<String>,
+    /// `basic`: the password (rendered, e.g. `"{{ keychain.api.password }}"`);
+    /// the alternative to `credential:`.  `Debug` redacts it.
+    #[serde(default)]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
+    pub password: Option<SecretString>,
+    /// Set for the bare form `auth: <alias>` (`credential` holds the alias,
+    /// `provider` is empty): the stored value decides the header.  Never read
+    /// from YAML.
+    #[serde(skip)]
+    pub bare: bool,
+}
+
+impl AuthConfig {
+    /// The bare form `auth: <alias>`.
+    pub fn bare_alias(alias: impl Into<String>) -> Self {
+        AuthConfig {
+            credential: Some(alias.into()),
+            bare: true,
+            ..AuthConfig::default()
+        }
+    }
 }
 
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]

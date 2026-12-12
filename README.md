@@ -147,6 +147,10 @@ step runs. The local runtime then executes it with the server's semantics:
 | tool `eval:`, tool `spec.policy` | Refused at load time (worker flow control) |
 | `kind: shell` `command:` | One process, as on the worker ([noetl/tools#126](https://github.com/noetl/tools/pull/126)). A multi-line `command` runs as one script, so a variable, `cd` or function from one line is visible on the next |
 | `kind: shell` `cmds:` (CLI spelling) | A string is one process, like `command:`. A list runs one process per entry, in order, and stops at the first failure. Setting both `command` and `cmds` is a load-time error |
+| `kind: shell` `cwd:` / `env:` / `timeout_seconds:` / `shell:` / `capture:` | Passed to noetl-tools' `ShellConfig` for every process. `cwd` is rendered; a relative path resolves against the playbook's directory (like DuckDB and sink paths), `~` expands. `env` values are rendered; numbers and bools become text, `null` becomes `""`, an object or array fails the step. `timeout_seconds` kills each process after N s and fails the step with `Command failed with exit code: unknown (Execution timed out after N seconds)`. `shell` defaults to `bash` locally (noetl-tools' own default is `sh`). `capture: false` lets the process write straight to the CLI's stdout / stderr (not scrubbed; keep it off stdout with `--json`), and the step result is empty |
+| `kind: http` `json:` / `form:` / `timeout_seconds:` / `follow_redirects:` / `response_type:` | Passed to noetl-tools' `HttpConfig` and rendered like `body:` (`json`) or `headers:` (`form` keys and string values). `json` is sent as JSON, `form` URL-encoded (numbers and bools as text); at most one of `body` / `json` / `form`, else a load-time error. `timeout_seconds` overrides the 30 s client timeout. `follow_redirects: false` returns the 3xx response itself (`{"status": 302, ...}`); the CLI applies it with a client that does not follow redirects. `response_type`: `json` (default), `text` (the body stays a string) or `binary` (`{"base64", "size"}`) |
+| `kind: http` `expose_response_headers: true` (local only) | The result becomes `{status, body, headers}`: header names lowercased, `set-cookie`, `cookie`, `authorization`, `proxy-authorization`, `www-authenticate`, `proxy-authenticate`, `x-api-key` and any name containing `token` or `secret` shown as `[REDACTED]`, other values scrubbed. Default `false`: `{status, body}` as before |
+| `kind: http` `auth:` | `type: gcp` / `google` / `adc`, `bearer`, `api_key`, `basic` (`username` + `password`, or `credential:`) or `google_oauth`; or a bare `auth: <alias>` whose stored value picks the header. Aliases resolve from the local store, then the playbook's root `keychain:`. See [docs/keychain.md](docs/keychain.md#kind-http-basic-auth-and-bare-aliases) |
 | `kind: postgres` | Runs noetl-tools' `PostgresTool`, the code the worker runs. The connection comes from the step's `connection_string:` (used as written, as on the worker), else its `auth:` (or `credential:`) alias in the local credential store, else the libpq `PG*` environment; see [`kind: postgres` locally](#kind-postgres-locally) |
 | `kind: subscription` | Runs noetl-tools' `SubscriptionTool`, the code the worker runs: one bounded operation (`operation: poll`, the default, returns `{count, messages, acked, ack_ids, …}` within `timeout_ms`, at most 5 s; `ack` / `nack` / `term` dispose the `ack_ids` of an `ack: defer` poll) against `source: nats`, `pubsub`, `kafka` or `timer`. `auth:` is a credential alias from the local credential store holding JSON (NATS `{"url", "user"?, "password"?, "token"?}`, Pub/Sub `{"token"}`); `password:` / `token:` naming a stored credential use it, as on the worker, else they are used as written. It is a step, not a listener: each run builds its source anew, so a `timer` poll returns one `tick: 1` (`immediate: true`, the default) or, with `immediate: false`, waits at most `timeout_ms` and returns nothing for a longer `every`. For a schedule or a long-lived subscription use `kind: Subscription` with `noetl subscribe` |
 | tool `retry:` (on a tool or a pipeline task) | Parsed when the playbook loads, and a malformed block is a load-time error. It is handed to noetl-tools as `ToolConfig.retry` and applied by the noetl-tools retry engine ([noetl/tools#127](https://github.com/noetl/tools/pull/127)), the same one the worker uses. The CLI has no retry loop of its own. Ignored with a warning on `kind: playbook` and `kind: agent`, because a retry would start a second child execution |
@@ -438,7 +442,7 @@ echo gsm://my-project/api_token | noetl credential set api
 - **Where it works:** everywhere the local runtime resolves a credential alias
   through the local store (`noetl_executor::local_credentials::resolve`):
   `kind: postgres` (`auth:` / `credential:`, as JSON or a DSN), http bearer
-  auth, agent sessions and their tool sources, `google_oauth` documents, and
+  / api_key / basic auth and bare `auth: <alias>`, agent sessions and their tool sources, `google_oauth` documents, and
   the other `auth:` aliases. The fetched payload replaces the value and is
   trimmed like any other credential, so it may hold any shape the alias
   normally holds.
@@ -585,7 +589,9 @@ layer.
   `google_oauth` access tokens (cached ones included), and the identity
   provider token, client secrets and gateway session token of `noetl auth
   login`;
-- `http` `bearer` / `api_key` values, and agent / mcp / provider `auth:`
+- `http` `bearer` / `api_key` / `basic` values and bare `auth: <alias>`
+  values (for `basic` also the base64 `user:password` and the whole
+  `Basic …` header value), and agent / mcp / provider `auth:`
   blocks (inline `token` / `password`; for `type: basic` the base64
   `user:password` pair);
 - the content of `noetl subscribe --credential <file>` (whole and its

@@ -257,7 +257,12 @@ name = "noetl-executor"
 # public struct; pass `keychain_auth: None` outside the CLI local runtime):
 # the aliases a playbook's own root `keychain:` resolved, the only source of
 # the `auth:` / `credential:` fallback (`tools_bridge::resolve_credential_alias`).
-version = "0.28.0"
+# 0.29.0 - local shell/http parity: Tool::Shell gains cwd, env,
+# timeout_seconds, shell, capture; Tool::Http gains json, form,
+# timeout_seconds, follow_redirects, response_type, expose_response_headers,
+# a bare-string auth alias and type: basic (new fields on public enum
+# variants, a 0.x MINOR).
+version = "0.29.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"

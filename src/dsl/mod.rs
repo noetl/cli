@@ -1319,8 +1319,21 @@ const TOOL_COMMON_KEYS: &[&str] = &["kind", "retry", "eval", "spec"];
 /// executor's `Tool` schema).  `None` for kinds without a local model.
 pub fn local_tool_keys(kind: &str) -> Option<&'static [&'static str]> {
     Some(match kind {
-        "shell" => &["command", "cmds"],
-        "http" => &["method", "url", "headers", "params", "body", "auth"],
+        "shell" => &["command", "cmds", "cwd", "env", "timeout_seconds", "shell", "capture"],
+        "http" => &[
+            "method",
+            "url",
+            "headers",
+            "params",
+            "body",
+            "json",
+            "form",
+            "timeout_seconds",
+            "follow_redirects",
+            "response_type",
+            "expose_response_headers",
+            "auth",
+        ],
         "playbook" => &["path", "args", "input", "return_result", "result_step"],
         "duckdb" => &["db", "db_path", "command", "query", "params"],
         // noetl-tools `PostgresConfig` (`query` aliased `command`) plus the
@@ -1424,7 +1437,8 @@ pub fn local_tool_keys(kind: &str) -> Option<&'static [&'static str]> {
 
 /// Keys of a tool's `auth:` map the local runtime reads (review r7 #4):
 /// `kind: http` decodes it into the executor's `AuthConfig` (`provider`, with
-/// its aliases `source` / `type`, `scopes`, `credential`, `header`); `agent`,
+/// its aliases `source` / `type`, `scopes`, `credential`, `header`,
+/// `username`, `password`); `agent`,
 /// `mcp` and `provider` hand it to the noetl-tools `AuthConfig`. Neither
 /// refuses an unknown key, so a misspelt one (`haeder:`) is dropped and a
 /// different header or credential is used. `None` for kinds whose `auth` the
@@ -1432,7 +1446,16 @@ pub fn local_tool_keys(kind: &str) -> Option<&'static [&'static str]> {
 /// these lists equal to both structs.
 pub fn local_auth_keys(kind: &str) -> Option<&'static [&'static str]> {
     Some(match kind {
-        "http" => &["provider", "source", "type", "scopes", "credential", "header"],
+        "http" => &[
+            "provider",
+            "source",
+            "type",
+            "scopes",
+            "credential",
+            "header",
+            "username",
+            "password",
+        ],
         "agent" | "mcp" | "provider" => &[
             "type",
             "credential",
@@ -1858,8 +1881,16 @@ fn decode_tool(label: &str, path: &str, spec: &Value, errors: &mut Vec<String>) 
     }
     match serde_path_to_error::deserialize::<_, Tool>(spec.clone()) {
         Ok(t) => {
-            if let Tool::Shell { command, cmds } = &t {
+            if let Tool::Shell { command, cmds, .. } = &t {
                 if let Err(e) = noetl_executor::tools_bridge::shell_processes(command.as_deref(), cmds) {
+                    errors.push(format!("step '{label}': {path}: {e}"));
+                    return None;
+                }
+            }
+            // At most one of `body` / `json` / `form` (checked again at dispatch).
+            if let Tool::Http { body, json, form, .. } = &t {
+                let (b, j, f) = (body.is_some(), json.is_some(), form.is_some());
+                if let Err(e) = noetl_executor::tools_bridge::http_check_body_fields(b, j, f) {
                     errors.push(format!("step '{label}': {path}: {e}"));
                     return None;
                 }
@@ -2339,7 +2370,7 @@ mod tests {
             .unwrap();
         match &pb.tools["start"] {
             LocalStepTool::Single {
-                tool: Tool::Shell { command, cmds },
+                tool: Tool::Shell { command, cmds, .. },
                 ..
             } => {
                 assert_eq!(command.as_deref(), Some("X=1\necho \"$X\"\n"));

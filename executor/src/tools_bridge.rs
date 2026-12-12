@@ -72,7 +72,7 @@ use object_store::ObjectStore;
 use object_store::PutPayload;
 use tracing::{info_span, Instrument};
 
-use crate::playbook::{AuthConfig as CliAuthConfig, CmdsList, SinkFormat, Tool};
+use crate::playbook::{AuthConfig as CliAuthConfig, CmdsList, HttpResponseType, SinkFormat, Tool};
 
 // ---------------------------------------------------------------------------
 // Bridge outcome — what the dispatch returns back to the caller.
@@ -248,7 +248,15 @@ pub fn to_tools_context_for_rhai(bridge: &BridgeContext) -> ToolsExecutionContex
 /// current behaviour of emitting an error.
 pub fn to_tools_config(tool: &Tool) -> ToolConfig {
     let (kind, config) = match tool {
-        Tool::Shell { command, cmds } => {
+        Tool::Shell {
+            command,
+            cmds,
+            cwd,
+            env,
+            timeout_seconds,
+            shell,
+            capture,
+        } => {
             // The noetl/tools#126 shape, never joined and never split:
             // `command` (or a `cmds` string) is ONE process; a `cmds` list
             // stays a list, each entry its own process. With both set, both
@@ -259,7 +267,21 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
             // this helper: it resolves the processes with
             // [`shell_processes`] and runs each through
             // [`shell_command_config`].
-            let mut cfg = serde_json::json!({ "shell": "bash", "capture": true });
+            let mut cfg = serde_json::json!({
+                "shell": shell.as_deref().unwrap_or(DEFAULT_LOCAL_SHELL),
+                "capture": capture.unwrap_or(true),
+            });
+            if let Some(dir) = cwd {
+                cfg["cwd"] = serde_json::json!(dir);
+            }
+            if !env.is_empty() {
+                // Raw values: noetl-tools' `deserialize_env` coerces them
+                // (and refuses an object / array) the way `shell_env` does.
+                cfg["env"] = serde_json::json!(env);
+            }
+            if let Some(t) = timeout_seconds {
+                cfg["timeout_seconds"] = serde_json::json!(t);
+            }
             match (command, cmds) {
                 (Some(c), CmdsList::Multiple(v)) if v.is_empty() => cfg["command"] = serde_json::json!(c),
                 (Some(c), other) => {
@@ -277,9 +299,14 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
             headers,
             params,
             body,
+            json,
+            form,
+            timeout_seconds,
+            follow_redirects,
+            response_type,
+            expose_response_headers: _, // local-only: shapes the result, not the request
             auth: _, // resolved at dispatch time into a Bearer header; not threaded through ToolConfig.auth (see PR-2c-5)
-        } => (
-            "http",
+        } => {
             // noetl-tools' HttpConfig deserializes the method via
             // `#[serde(rename_all = "UPPERCASE")]`, so we emit the
             // uppercased CLI string here.  The body is wrapped as a
@@ -287,14 +314,25 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
             // parsed Value (so reqwest serialises it as JSON with the
             // right Content-Type); otherwise we pass it as a JSON
             // string which noetl-tools sends verbatim as the body.
-            serde_json::json!({
+            let mut cfg = serde_json::json!({
                 "method": method.to_uppercase(),
                 "url": url,
                 "headers": headers,
                 "params": params,
                 "body": body.as_ref().map(http_body_json),
-            }),
-        ),
+            });
+            apply_http_options(
+                &mut cfg,
+                &HttpOptions {
+                    json: json.as_ref(),
+                    form: form.as_ref(),
+                    timeout_seconds: *timeout_seconds,
+                    follow_redirects: follow_redirects.unwrap_or(true),
+                    response_type: response_type.unwrap_or_default(),
+                },
+            );
+            ("http", cfg)
+        }
         Tool::Playbook {
             path,
             args,
@@ -714,16 +752,72 @@ pub fn shell_processes(command: Option<&str>, cmds: &CmdsList) -> Result<Vec<Str
     Ok(all.into_iter().filter(|c| !c.trim().is_empty()).collect())
 }
 
+/// The interpreter a local `kind: shell` step runs when it sets no `shell:`.
+/// The local runtime has always used `bash`; noetl-tools defaults to `sh`.
+pub const DEFAULT_LOCAL_SHELL: &str = "bash";
+
+/// The per-process settings of a `kind: shell` step besides the command
+/// (noetl-tools `ShellConfig`), already rendered.  `Debug` is not derived:
+/// `env` may hold a resolved secret.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ShellOptions {
+    /// Working directory (`ShellConfig.cwd`); `None` inherits the CLI's.
+    pub cwd: Option<String>,
+    /// Extra environment, already coerced to strings ([`shell_env`]).
+    pub env: HashMap<String, String>,
+    /// Per-process timeout (`ShellConfig.timeout_seconds`).
+    pub timeout_seconds: Option<u64>,
+    /// Interpreter; `None` is [`DEFAULT_LOCAL_SHELL`].
+    pub shell: Option<String>,
+    /// Capture stdout / stderr; `None` is `true`.
+    pub capture: Option<bool>,
+}
+
+/// A `kind: shell` `env:` as process environment, the way noetl-tools'
+/// `ShellConfig` coerces it: a string as is, a number or bool as its text,
+/// null as `""`; an object or array is an error naming the variable (never
+/// its value).
+pub fn shell_env(env: &HashMap<String, serde_json::Value>) -> Result<HashMap<String, String>> {
+    let mut out = HashMap::with_capacity(env.len());
+    for (key, value) in env {
+        let text = match value {
+            serde_json::Value::Null => String::new(),
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Bool(b) => b.to_string(),
+            serde_json::Value::Array(_) => {
+                anyhow::bail!("shell tool: env.{key} must be a string, number, bool or null; got an array")
+            }
+            serde_json::Value::Object(_) => {
+                anyhow::bail!("shell tool: env.{key} must be a string, number, bool or null; got an object")
+            }
+        };
+        out.insert(key.clone(), text);
+    }
+    Ok(out)
+}
+
 /// Build a single-process ToolConfig for the shell tool. The `Tool::Shell`
-/// dispatch arm runs one of these per entry of [`shell_processes`].
-fn shell_command_config(command: &str) -> ToolConfig {
+/// dispatch arm runs one of these per entry of [`shell_processes`], each with
+/// the step's `opts` (so a `timeout_seconds` limits each process).
+fn shell_command_config(command: &str, opts: &ShellOptions) -> ToolConfig {
+    let mut config = serde_json::json!({
+        "command": command,
+        "shell": opts.shell.as_deref().unwrap_or(DEFAULT_LOCAL_SHELL),
+        "capture": opts.capture.unwrap_or(true),
+    });
+    if let Some(dir) = &opts.cwd {
+        config["cwd"] = serde_json::json!(dir);
+    }
+    if !opts.env.is_empty() {
+        config["env"] = serde_json::json!(opts.env);
+    }
+    if let Some(t) = opts.timeout_seconds {
+        config["timeout_seconds"] = serde_json::json!(t);
+    }
     ToolConfig {
         kind: "shell".to_string(),
-        config: serde_json::json!({
-            "command": command,
-            "shell": "bash",
-            "capture": true,
-        }),
+        config,
         timeout: None,
         retry: None,
         auth: None,
@@ -873,14 +967,15 @@ pub fn resolve_credential_alias(alias: &str, keychain_auth: Option<&HashMap<Stri
 
 /// The credential aliases a (rendered) tool names through `auth:` /
 /// `credential:` that [`resolve_credential_alias`] may resolve from a root
-/// `keychain:` entry: an http `bearer` / `api_key` `credential:`, the
+/// `keychain:` entry: an http `bearer` / `api_key` / `basic` `credential:` or
+/// bare `auth: <alias>`, the
 /// postgres alias [`postgres_connection_source`] picks (none with
 /// `connection_string:`), an mcp bare alias or block `credential:`, and a
 /// subscription `auth:`.  The runner resolves those that are not in the local
 /// store and match an entry before it dispatches the tool.
 pub fn keychain_fallback_aliases(tool: &Tool) -> Vec<String> {
     let alias = match tool {
-        Tool::Http { auth: Some(a), .. } if matches!(a.provider.as_str(), "bearer" | "api_key") => a.credential.clone(),
+        Tool::Http { auth: Some(a), .. } if a.bare || http_alias_auth_type(&a.provider) => a.credential.clone(),
         Tool::Postgres {
             auth,
             credential,
@@ -901,6 +996,12 @@ pub fn keychain_fallback_aliases(tool: &Tool) -> Vec<String> {
         .collect()
 }
 
+/// The http auth types whose `credential:` is a store alias the root
+/// `keychain:` may stand in for ([`keychain_fallback_aliases`]).
+fn http_alias_auth_type(provider: &str) -> bool {
+    matches!(provider, "bearer" | "api_key" | "basic")
+}
+
 /// Resolve an `http` step's `auth:` block to the header it adds.
 ///
 /// | `type` / `provider` | header | credential |
@@ -908,29 +1009,38 @@ pub fn keychain_fallback_aliases(tool: &Tool) -> Vec<String> {
 /// | `gcp` / `google` / `adc` | `Authorization: Bearer <ADC token>` | none (ambient ADC, as before) |
 /// | `bearer` | `Authorization: Bearer <value>` | required |
 /// | `api_key` | `<header, default X-API-Key>: <value>` | required |
+/// | `basic` | `Authorization: Basic <base64>` | `username` + `password`, or `credential` ([`basic_credentials`]) |
 /// | `google_oauth` | `Authorization: Bearer <access token>` | required; a refresh-token document |
+/// | bare `auth: <alias>` | decided by the stored value ([`bare_alias_header`]) | the alias |
 ///
 /// Credential aliases resolve through
 /// [`crate::local_credentials::resolve`].  A `google_oauth` document is
-/// refused as a `bearer` / `api_key` value, so a refresh token can never be
-/// sent verbatim to whatever host the step names.
+/// refused as a `bearer` / `api_key` / `basic` value, so a refresh token can
+/// never be sent verbatim to whatever host the step names.
 pub async fn resolve_http_auth_header(cfg: &CliAuthConfig) -> Result<(String, String)> {
     resolve_http_auth_header_in(cfg, None).await
 }
 
 /// [`resolve_http_auth_header`] with the aliases the playbook's root
 /// `keychain:` resolved ([`BridgeContext::keychain_auth`]), so a `bearer` /
-/// `api_key` alias falls back to the entry of the same name
-/// ([`resolve_credential_alias`]).
+/// `api_key` / `basic` alias (or a bare `auth: <alias>`) falls back to the
+/// entry of the same name ([`resolve_credential_alias`]).
+///
+/// Every secret the header carries is registered with the run's scrubber
+/// (for `basic` also the base64 token and the whole `Basic <token>` value);
+/// no error names a secret.
 pub async fn resolve_http_auth_header_in(
     cfg: &CliAuthConfig,
     keychain_auth: Option<&HashMap<String, String>>,
 ) -> Result<(String, String)> {
+    let alias = cfg.credential.as_deref().map(str::trim).filter(|c| !c.is_empty());
+    if cfg.bare {
+        let alias = alias.ok_or_else(|| anyhow::anyhow!("http `auth:` is an empty credential alias"))?;
+        let value = resolve_credential_alias(alias, keychain_auth)?;
+        return bare_alias_header(alias, &value);
+    }
     let credential = || -> Result<&str> {
-        cfg.credential
-            .as_deref()
-            .filter(|c| !c.trim().is_empty())
-            .ok_or_else(|| anyhow::anyhow!("http auth type `{}` needs `credential: <alias>`", cfg.provider))
+        alias.ok_or_else(|| anyhow::anyhow!("http auth type `{}` needs `credential: <alias>`", cfg.provider))
     };
     let secret = |alias: &str| -> Result<String> {
         let value = resolve_credential_alias(alias, keychain_auth)?;
@@ -956,6 +1066,26 @@ pub async fn resolve_http_auth_header_in(
             cfg.header.clone().unwrap_or_else(|| "X-API-Key".to_string()),
             secret(credential()?)?,
         )),
+        "basic" => {
+            let username = cfg.username.as_deref().filter(|u| !u.is_empty());
+            let (user, password) = match (alias, cfg.password.as_ref()) {
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("http auth type `basic`: set `password:` or `credential: <alias>`, not both")
+                }
+                (Some(alias), None) => basic_credentials(alias, &secret(alias)?, username)?,
+                (None, Some(password)) => {
+                    let Some(user) = username else {
+                        anyhow::bail!("http auth type `basic` needs `username:` with its `password:`");
+                    };
+                    (user.to_string(), password.expose().to_string())
+                }
+                (None, None) => anyhow::bail!(
+                    "http auth type `basic` needs `username:` + `password:`, or `credential: <alias>` (a stored \
+                     `{{\"username\": .., \"password\": ..}}`, `user:password`, or the password with `username:`)"
+                ),
+            };
+            basic_auth_header(&user, &password)
+        }
         "google_oauth" => Ok((
             "Authorization".to_string(),
             format!(
@@ -964,8 +1094,174 @@ pub async fn resolve_http_auth_header_in(
             ),
         )),
         other => anyhow::bail!(
-            "unsupported http auth type: {}. Supported: gcp, google, adc, bearer, api_key, google_oauth",
+            "unsupported http auth type: {}. Supported: gcp, google, adc, bearer, api_key, basic, google_oauth",
             other
+        ),
+    }
+}
+
+/// `Authorization: Basic base64(user:password)`.  The password, the base64
+/// token and the whole header value are registered with the run's scrubber.
+/// An empty user name, a user name with `:` (RFC 7617) or an empty password
+/// is an error that names neither value.
+pub fn basic_auth_header(user: &str, password: &str) -> Result<(String, String)> {
+    use base64::Engine as _;
+    if user.is_empty() {
+        anyhow::bail!("http basic auth: the username is empty");
+    }
+    if user.contains(':') {
+        anyhow::bail!("http basic auth: the username must not contain `:`");
+    }
+    if password.is_empty() {
+        anyhow::bail!("http basic auth: the password is empty");
+    }
+    let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+    let value = format!("Basic {token}");
+    crate::secret_scrubber::register_basic_auth(user, password);
+    crate::secret_scrubber::register(&token);
+    crate::secret_scrubber::register(&value);
+    Ok(("Authorization".to_string(), value))
+}
+
+/// A stored credential as a JSON object: the object itself, or for the
+/// `{"type": .., "data": {..}}` envelope the `data` object with the outer
+/// `type` (unless `data` has its own).  `None` for anything else.
+fn credential_object(value: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let trimmed = value.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let serde_json::Value::Object(mut obj) = serde_json::from_str::<serde_json::Value>(trimmed).ok()? else {
+        return None;
+    };
+    if let Some(serde_json::Value::Object(mut data)) = obj.remove("data") {
+        if let Some(kind) = obj.remove("type") {
+            data.entry("type").or_insert(kind);
+        }
+        return Some(data);
+    }
+    Some(obj)
+}
+
+/// A string (or number) field of a credential object.
+fn credential_field(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
+    match obj.get(key)? {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// The `(username, password)` of an http `basic` credential `alias` whose
+/// resolved value is `value`:
+///
+/// - a JSON object `{"username": .., "password": ..}` (or that object under
+///   `data`);
+/// - with `username` set: the whole string is the password (a password may
+///   hold `:`);
+/// - otherwise a `user:password` string, split at the first `:`.
+///
+/// `username` (the step's `username:`) wins over a stored one.  Each password
+/// is registered with the scrubber; no error names a value.
+pub fn basic_credentials(alias: &str, value: &str, username: Option<&str>) -> Result<(String, String)> {
+    let (user, password) = if let Some(obj) = credential_object(value) {
+        let Some(password) = credential_field(&obj, "password") else {
+            anyhow::bail!("credential `{alias}` has no `password` field for http basic auth");
+        };
+        let stored_user = credential_field(&obj, "username");
+        let Some(user) = username.map(str::to_string).or(stored_user) else {
+            anyhow::bail!("credential `{alias}` has no `username` field; set `username:` on the auth block");
+        };
+        (user, password)
+    } else if let Some(user) = username {
+        (user.to_string(), value.to_string())
+    } else {
+        let Some((user, password)) = value.split_once(':') else {
+            anyhow::bail!(
+                "credential `{alias}` is not `user:password` or a {{\"username\", \"password\"}} object; set \
+                 `username:` on the auth block to use it as the password"
+            );
+        };
+        (user.to_string(), password.to_string())
+    };
+    crate::secret_scrubber::register(&password);
+    Ok((user, password))
+}
+
+/// The header of a bare `auth: <alias>` on `kind: http`, from the alias's
+/// resolved `value`:
+///
+/// - a `google_oauth` document: refused (use `type: google_oauth`);
+/// - a JSON object (or `{"type", "data": {..}}` envelope) with `type`:
+///   `bearer` (`token`), `basic` (`username` + `password`), or `api_key`
+///   (`value` or `key`, optional `header`, default `X-API-Key`);
+/// - a JSON object without `type`: `username` + `password` is basic, `token`
+///   is bearer; anything else is refused;
+/// - any other string: `Authorization: Bearer <value>`.
+///
+/// Secrets are registered with the scrubber; no error names a value.
+pub fn bare_alias_header(alias: &str, value: &str) -> Result<(String, String)> {
+    if crate::local_credentials::is_google_oauth(value) {
+        anyhow::bail!(
+            "credential `{alias}` is a google_oauth refresh token; use `auth: {{type: google_oauth, credential: \
+             {alias}}}`, not a bare `auth: {alias}`"
+        );
+    }
+    let bearer = |token: String| -> Result<(String, String)> {
+        if token.trim().is_empty() {
+            anyhow::bail!("credential `{alias}` has an empty token");
+        }
+        crate::secret_scrubber::register(&token);
+        let value = format!("Bearer {token}");
+        crate::secret_scrubber::register(&value);
+        Ok(("Authorization".to_string(), value))
+    };
+    let Some(obj) = credential_object(value) else {
+        return bearer(value.trim().to_string());
+    };
+    let kind = credential_field(&obj, "type").map(|t| t.to_ascii_lowercase());
+    match kind.as_deref() {
+        Some("bearer") => {
+            let Some(token) = credential_field(&obj, "token") else {
+                anyhow::bail!("credential `{alias}` (type bearer) has no `token` field");
+            };
+            bearer(token)
+        }
+        Some("basic") => {
+            let (user, password) = basic_credentials(alias, value, None)?;
+            basic_auth_header(&user, &password)
+        }
+        Some("api_key") => {
+            let value_field = credential_field(&obj, "value");
+            let Some(key) = value_field.or_else(|| credential_field(&obj, "key")) else {
+                anyhow::bail!("credential `{alias}` (type api_key) has no `value` (or `key`) field");
+            };
+            if key.trim().is_empty() {
+                anyhow::bail!("credential `{alias}` (type api_key) has an empty key");
+            }
+            crate::secret_scrubber::register(&key);
+            let header = credential_field(&obj, "header")
+                .filter(|h| !h.trim().is_empty())
+                .unwrap_or_else(|| "X-API-Key".to_string());
+            Ok((header, key))
+        }
+        Some(other) => anyhow::bail!(
+            "credential `{alias}` has type `{other}`, which a bare http `auth: {alias}` cannot send (supported: \
+             bearer, basic, api_key); use an auth block instead"
+        ),
+        None if obj.contains_key("username") && obj.contains_key("password") => {
+            let (user, password) = basic_credentials(alias, value, None)?;
+            basic_auth_header(&user, &password)
+        }
+        None if obj.contains_key("token") => {
+            let Some(token) = credential_field(&obj, "token") else {
+                anyhow::bail!("credential `{alias}` has a non-string `token` field");
+            };
+            bearer(token)
+        }
+        None => anyhow::bail!(
+            "credential `{alias}` is a JSON object without a `type` (bearer / basic / api_key), `token`, or \
+             `username` + `password`; a bare http `auth: {alias}` cannot tell which header to send"
         ),
     }
 }
@@ -1024,13 +1320,23 @@ fn http_tool_config(
 /// transport failures bubble up as `anyhow::Error`; HTTP error
 /// statuses come back inside the JSON envelope.
 fn reshape_http_result(result: ToolResult) -> Result<BridgeOutcome> {
+    reshape_http_result_with(result, false)
+}
+
+/// [`reshape_http_result`]; with `expose_headers` (the step's
+/// `expose_response_headers: true`) the envelope also carries the response
+/// headers, `{status, body, headers}`, through [`redact_response_headers`].
+fn reshape_http_result_with(result: ToolResult, expose_headers: bool) -> Result<BridgeOutcome> {
     if let Some(data) = result.data {
         let status_code = data.get("status_code").and_then(|v| v.as_u64()).unwrap_or(0) as i32;
         let body = data.get("body").cloned().unwrap_or(serde_json::Value::Null);
-        let envelope = serde_json::json!({
+        let mut envelope = serde_json::json!({
             "status": status_code,
             "body": body,
         });
+        if expose_headers {
+            envelope["headers"] = redact_response_headers(data.get("headers"));
+        }
         return Ok(BridgeOutcome {
             result: Some(envelope.to_string()),
         });
@@ -1038,6 +1344,119 @@ fn reshape_http_result(result: ToolResult) -> Result<BridgeOutcome> {
     // No data — fall back to the generic from_tools_result path so
     // we surface whatever error / stdout the tool emitted.
     from_tools_result(result)
+}
+
+/// The `kind: http` request settings besides method / url / headers / params
+/// / body, already rendered (noetl-tools `HttpConfig`).
+#[derive(Clone, Copy)]
+struct HttpOptions<'a> {
+    json: Option<&'a serde_json::Value>,
+    form: Option<&'a HashMap<String, serde_json::Value>>,
+    timeout_seconds: Option<u64>,
+    follow_redirects: bool,
+    response_type: HttpResponseType,
+}
+
+impl<'a> HttpOptions<'a> {
+    /// The options of a `Tool::Http`; `None` for any other tool.
+    fn of(tool: &'a Tool) -> Option<Self> {
+        match tool {
+            Tool::Http {
+                json,
+                form,
+                timeout_seconds,
+                follow_redirects,
+                response_type,
+                ..
+            } => Some(HttpOptions {
+                json: json.as_ref(),
+                form: form.as_ref(),
+                timeout_seconds: *timeout_seconds,
+                follow_redirects: follow_redirects.unwrap_or(true),
+                response_type: response_type.unwrap_or_default(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Add `opts` to a noetl-tools http config object.  `json` / `form` /
+/// `timeout_seconds` only when set; `follow_redirects` and `response_type`
+/// always (noetl-tools' defaults are `true` / `json` too).  `follow_redirects`
+/// is informational for noetl-tools 6.4.0, which does not apply it: the bridge
+/// picks a client that does not follow redirects instead
+/// ([`shared_http_registry_for`]).
+fn apply_http_options(config: &mut serde_json::Value, opts: &HttpOptions<'_>) {
+    if let Some(json) = opts.json {
+        config["json"] = json.clone();
+    }
+    if let Some(form) = opts.form {
+        config["form"] = serde_json::json!(form);
+    }
+    if let Some(t) = opts.timeout_seconds {
+        config["timeout_seconds"] = serde_json::json!(t);
+    }
+    config["follow_redirects"] = serde_json::json!(opts.follow_redirects);
+    config["response_type"] = serde_json::json!(opts.response_type.as_str());
+}
+
+/// A `kind: http` step sets at most one request body: `body`, `json` or
+/// `form` (noetl-tools would silently pick `json`, then `form`, then `body`).
+pub fn http_check_body_fields(body: bool, json: bool, form: bool) -> Result<()> {
+    let set: Vec<&str> = [("body", body), ("json", json), ("form", form)]
+        .into_iter()
+        .filter_map(|(name, on)| on.then_some(name))
+        .collect();
+    if set.len() > 1 {
+        anyhow::bail!(
+            "http tool: set only one request body, `body`, `json` or `form`; this step sets {}",
+            set.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>().join(" and ")
+        );
+    }
+    Ok(())
+}
+
+/// Response headers whose value is always shown as `[REDACTED]` in an
+/// `expose_response_headers` result, besides any name holding `token` or
+/// `secret`.
+const SENSITIVE_RESPONSE_HEADERS: &[&str] = &[
+    "set-cookie",
+    "cookie",
+    "authorization",
+    "proxy-authorization",
+    "www-authenticate",
+    "proxy-authenticate",
+    "x-api-key",
+];
+
+/// Whether a response header's value is never shown (see
+/// [`SENSITIVE_RESPONSE_HEADERS`]); `name` is lowercase.
+fn is_sensitive_response_header(name: &str) -> bool {
+    SENSITIVE_RESPONSE_HEADERS.contains(&name) || name.contains("token") || name.contains("secret")
+}
+
+/// noetl-tools' response `headers` map as the result's `headers` object:
+/// names lowercased, a sensitive header's value `[REDACTED]`
+/// ([`is_sensitive_response_header`]), every other value scrubbed of the
+/// run's secrets.  Missing or malformed headers are `{}`.
+fn redact_response_headers(headers: Option<&serde_json::Value>) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    if let Some(map) = headers.and_then(|h| h.as_object()) {
+        for (name, value) in map {
+            let name = name.to_ascii_lowercase();
+            let shown = if is_sensitive_response_header(&name) {
+                "[REDACTED]".to_string()
+            } else {
+                let text = match value {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                crate::secret_scrubber::scrub_str(&text).into_owned()
+            };
+            out.insert(name, serde_json::Value::String(shown));
+        }
+    }
+    serde_json::Value::Object(out)
 }
 
 /// Build a [`ToolConfig`] for a DuckDB query.
@@ -2708,27 +3127,35 @@ fn single_tool_registry<T: ToolsRegistryTool + 'static>(tool: T) -> (ToolRegistr
 /// after [`HTTP_POOL_IDLE`], shorter than common server keep-alive timeouts,
 /// so a step rarely writes to a connection the server is closing.
 fn shared_http_registry() -> (Arc<ToolRegistry>, &'static str) {
-    type Cache = HashMap<tokio::runtime::Id, (Arc<ToolRegistry>, &'static str)>;
+    shared_http_registry_for(true)
+}
+
+/// [`shared_http_registry`] for a step's `follow_redirects`: `false` gets a
+/// second shared tool, cached the same way, whose client does not follow
+/// redirects ([`shared_http_tool_for`]), so the 3xx response is the result.
+fn shared_http_registry_for(follow_redirects: bool) -> (Arc<ToolRegistry>, &'static str) {
+    type Cache = HashMap<(tokio::runtime::Id, bool), (Arc<ToolRegistry>, &'static str)>;
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
     let build = || {
-        let (registry, name) = single_tool_registry(shared_http_tool());
+        let (registry, name) = single_tool_registry(shared_http_tool_for(follow_redirects));
         (Arc::new(registry), name)
     };
     let Some(runtime) = tokio::runtime::Handle::try_current().ok().map(|h| h.id()) else {
         return build();
     };
+    let key = (runtime, follow_redirects);
     let mut cache = CACHE
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if let Some((registry, name)) = cache.get(&runtime) {
+    if let Some((registry, name)) = cache.get(&key) {
         return (registry.clone(), name);
     }
     if cache.len() >= HTTP_TOOL_CACHE_MAX {
         cache.clear();
     }
     let (registry, name) = build();
-    cache.insert(runtime, (registry.clone(), name));
+    cache.insert(key, (registry.clone(), name));
     (registry, name)
 }
 
@@ -2741,11 +3168,19 @@ const HTTP_POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(4);
 /// An `HttpTool` with the same 30 s client timeout as `HttpTool::new`, and
 /// [`HTTP_POOL_IDLE`].
 fn shared_http_tool() -> HttpTool {
-    match reqwest::Client::builder()
+    shared_http_tool_for(true)
+}
+
+/// [`shared_http_tool`]; with `follow_redirects == false` its client never
+/// follows a redirect (`reqwest::redirect::Policy::none()`).
+fn shared_http_tool_for(follow_redirects: bool) -> HttpTool {
+    let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
-        .pool_idle_timeout(HTTP_POOL_IDLE)
-        .build()
-    {
+        .pool_idle_timeout(HTTP_POOL_IDLE);
+    if !follow_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    match builder.build() {
         Ok(client) => HttpTool::with_client(client),
         Err(_) => HttpTool::new(),
     }
@@ -2798,7 +3233,15 @@ pub async fn dispatch_with_retry(
                 .map_err(|e| anyhow::anyhow!("rhai dispatch failed: {}", e))?;
             from_tools_result(result)
         }
-        Tool::Shell { command, cmds } => {
+        Tool::Shell {
+            command,
+            cmds,
+            cwd,
+            env,
+            timeout_seconds,
+            shell,
+            capture,
+        } => {
             // PR-2c-4: dispatch through noetl_tools::ShellTool.
             //
             // Processes per the noetl/tools#126 contract (see
@@ -2820,12 +3263,22 @@ pub async fn dispatch_with_retry(
             // body and on the executor-crate-architecture wiki
             // page's semantic-divergence table.
             let commands = shell_processes(command.as_deref(), cmds)?;
+            // `cwd` / `env` / `timeout_seconds` / `shell` / `capture` apply
+            // to each process (the runner rendered them and resolved a
+            // relative `cwd`).
+            let opts = ShellOptions {
+                cwd: cwd.clone(),
+                env: shell_env(env)?,
+                timeout_seconds: *timeout_seconds,
+                shell: shell.clone().filter(|s| !s.trim().is_empty()),
+                capture: *capture,
+            };
 
             let (registry, name) = single_tool_registry(ShellTool::new());
             let ctx = to_tools_context(bridge);
             let mut last_outcome = BridgeOutcome::empty();
             for command in commands {
-                let config = escape_prerendered(shell_command_config(&command));
+                let config = escape_prerendered(shell_command_config(&command, &opts));
                 let result = run_in_registry(&registry, name, config, retry, &ctx)
                     .await
                     .map_err(|e| anyhow::anyhow!("shell dispatch failed: {}", e))?;
@@ -2864,7 +3317,11 @@ pub async fn dispatch_with_retry(
             headers,
             params,
             body,
+            json,
+            form,
+            expose_response_headers,
             auth,
+            ..
         } => {
             // PR-2c-5: dispatch through noetl_tools::HttpTool.
             //
@@ -2885,27 +3342,26 @@ pub async fn dispatch_with_retry(
             //   when the string parses as JSON (adding Content-Type:
             //   application/json automatically), otherwise sends it
             //   verbatim.  See `http_body_value`.
+            http_check_body_fields(body.is_some(), json.is_some(), form.is_some())?;
+            let opts = HttpOptions::of(tool).expect("a Tool::Http");
             let auth_header = match auth {
                 Some(auth_cfg) => Some(resolve_http_auth_header_in(auth_cfg, bridge.keychain_auth).await?),
                 None => None,
             };
-            let config = escape_prerendered(http_tool_config(
-                method,
-                url,
-                headers,
-                params,
-                body.as_ref(),
-                auth_header,
-            ));
+            let mut config = http_tool_config(method, url, headers, params, body.as_ref(), auth_header);
+            apply_http_options(&mut config.config, &opts);
+            let config = escape_prerendered(config);
             let ctx = to_tools_context(bridge);
             // One HttpTool (one reqwest client and connection pool) per
             // tokio runtime, not one per step: building it costs about 1 ms,
-            // and a fresh client cannot reuse a kept-alive connection.
-            let (registry, name) = shared_http_registry();
+            // and a fresh client cannot reuse a kept-alive connection.  A
+            // `follow_redirects: false` step uses a second one whose client
+            // does not follow redirects (noetl-tools 6.4.0 ignores the key).
+            let (registry, name) = shared_http_registry_for(opts.follow_redirects);
             let result = run_in_registry(&registry, name, config, retry, &ctx)
                 .await
                 .map_err(|e| anyhow::anyhow!("http dispatch failed: {}", e))?;
-            reshape_http_result(result)
+            reshape_http_result_with(result, *expose_response_headers)
         }
         Tool::DuckDb {
             db,
@@ -3416,6 +3872,11 @@ mod tests {
         let tool = Tool::Shell {
             command: None,
             cmds: CmdsList::Single("ls -la".into()),
+            cwd: None,
+            env: HashMap::new(),
+            timeout_seconds: None,
+            shell: None,
+            capture: None,
         };
         let cfg = to_tools_config(&tool);
         assert_eq!(cfg.kind, "shell");
@@ -3755,6 +4216,11 @@ mod tests {
         let tool = Tool::Shell {
             command: None,
             cmds: CmdsList::Multiple(vec!["echo one".into(), "echo two".into()]),
+            cwd: None,
+            env: HashMap::new(),
+            timeout_seconds: None,
+            shell: None,
+            capture: None,
         };
         let cfg = to_tools_config(&tool);
         assert_eq!(cfg.kind, "shell");
@@ -3767,6 +4233,11 @@ mod tests {
         let tool = Tool::Shell {
             command: Some("X=1\necho \"$X\"".into()),
             cmds: CmdsList::default(),
+            cwd: None,
+            env: HashMap::new(),
+            timeout_seconds: None,
+            shell: None,
+            capture: None,
         };
         let cfg = to_tools_config(&tool);
         assert_eq!(cfg.config["command"], "X=1\necho \"$X\"");
@@ -3778,6 +4249,11 @@ mod tests {
         let tool = Tool::Shell {
             command: Some("echo a".into()),
             cmds: CmdsList::Multiple(vec!["echo b".into()]),
+            cwd: None,
+            env: HashMap::new(),
+            timeout_seconds: None,
+            shell: None,
+            capture: None,
         };
         let cfg = to_tools_config(&tool);
         assert_eq!(cfg.config["command"], "echo a");
@@ -3813,7 +4289,7 @@ mod tests {
 
     #[test]
     fn shell_command_config_emits_per_cmd_shape() {
-        let cfg = shell_command_config("echo hi");
+        let cfg = shell_command_config("echo hi", &ShellOptions::default());
         assert_eq!(cfg.kind, "shell");
         assert_eq!(cfg.config["command"], "echo hi");
         assert_eq!(cfg.config["shell"], "bash");
@@ -3828,6 +4304,12 @@ mod tests {
             headers: HashMap::new(),
             params: HashMap::new(),
             body: Some(r#"{"k":"v"}"#.into()),
+            json: None,
+            form: None,
+            timeout_seconds: None,
+            follow_redirects: None,
+            response_type: None,
+            expose_response_headers: false,
             auth: None,
         };
         let cfg = to_tools_config(&tool);
@@ -3850,6 +4332,12 @@ mod tests {
             headers: HashMap::new(),
             params: HashMap::new(),
             body: Some("not json at all".into()),
+            json: None,
+            form: None,
+            timeout_seconds: None,
+            follow_redirects: None,
+            response_type: None,
+            expose_response_headers: false,
             auth: None,
         };
         let cfg = to_tools_config(&tool);
@@ -3871,6 +4359,12 @@ mod tests {
                 headers: HashMap::new(),
                 params: HashMap::new(),
                 body: Some(body.clone()),
+                json: None,
+                form: None,
+                timeout_seconds: None,
+                follow_redirects: None,
+                response_type: None,
+                expose_response_headers: false,
                 auth: None,
             };
             assert_eq!(to_tools_config(&tool).config["body"], body);
@@ -3974,6 +4468,7 @@ mod tests {
             scopes: vec![],
             credential: None,
             header: None,
+            ..Default::default()
         };
         let err = resolve_auth_to_bearer(&cfg).await.unwrap_err();
         assert!(err.to_string().contains("unsupported auth provider"));
@@ -3985,6 +4480,7 @@ mod tests {
             scopes: vec![],
             credential: credential.map(Into::into),
             header: header.map(Into::into),
+            ..Default::default()
         }
     }
 
@@ -4063,6 +4559,12 @@ mod tests {
             headers: HashMap::new(),
             params: HashMap::new(),
             body: None,
+            json: None,
+            form: None,
+            timeout_seconds: None,
+            follow_redirects: None,
+            response_type: None,
+            expose_response_headers: false,
             auth: Some(http_auth("google_oauth", Some("http-test-gmail"), None)),
         };
         let vars = empty_vars();
@@ -4124,6 +4626,12 @@ mod tests {
                 headers: HashMap::new(),
                 params: HashMap::new(),
                 body: None,
+                json: None,
+                form: None,
+                timeout_seconds: None,
+                follow_redirects: None,
+                response_type: None,
+                expose_response_headers: false,
                 auth: None,
             };
             let outcome = dispatch_via_registry(&tool, &bridge_ctx(&vars)).await.unwrap();
@@ -4698,6 +5206,11 @@ mod tests {
         let tool = Tool::Shell {
             command: None,
             cmds: CmdsList::Single("echo bridged".into()),
+            cwd: None,
+            env: HashMap::new(),
+            timeout_seconds: None,
+            shell: None,
+            capture: None,
         };
         let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
         // The bridge trims the trailing newline that `echo` adds so
@@ -4716,6 +5229,11 @@ mod tests {
         let tool = Tool::Shell {
             command: None,
             cmds: CmdsList::Multiple(vec!["echo first".into(), "echo second".into(), "echo third".into()]),
+            cwd: None,
+            env: HashMap::new(),
+            timeout_seconds: None,
+            shell: None,
+            capture: None,
         };
         let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
         assert_eq!(outcome.result, Some("third".into()));
@@ -4728,6 +5246,11 @@ mod tests {
         let tool = Tool::Shell {
             command: None,
             cmds: CmdsList::Single("exit 7".into()),
+            cwd: None,
+            env: HashMap::new(),
+            timeout_seconds: None,
+            shell: None,
+            capture: None,
         };
         let err = dispatch_via_registry(&tool, &bridge).await.unwrap_err();
         // noetl-tools' shell tool reports non-zero exit codes by
@@ -4752,6 +5275,11 @@ mod tests {
         let tool = Tool::Shell {
             command: Some("X=from_line_one\necho \"x=$X\"".into()),
             cmds: CmdsList::default(),
+            cwd: None,
+            env: HashMap::new(),
+            timeout_seconds: None,
+            shell: None,
+            capture: None,
         };
         let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
         assert_eq!(outcome.result, Some("x=from_line_one".into()));
@@ -4766,6 +5294,11 @@ mod tests {
         let tool = Tool::Shell {
             command: Some("cd /\nA=$$\npwd\n[ \"$A\" = \"$$\" ] && echo same_shell".into()),
             cmds: CmdsList::default(),
+            cwd: None,
+            env: HashMap::new(),
+            timeout_seconds: None,
+            shell: None,
+            capture: None,
         };
         let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
         assert_eq!(outcome.result, Some("/\nsame_shell".into()));
@@ -4779,6 +5312,11 @@ mod tests {
         let tool = Tool::Shell {
             command: None,
             cmds: CmdsList::Single("X=from_line_one\necho \"x=$X\"".into()),
+            cwd: None,
+            env: HashMap::new(),
+            timeout_seconds: None,
+            shell: None,
+            capture: None,
         };
         let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
         assert_eq!(outcome.result, Some("x=from_line_one".into()));
@@ -4792,6 +5330,11 @@ mod tests {
         let tool = Tool::Shell {
             command: None,
             cmds: CmdsList::Multiple(vec!["X=from_entry_one".into(), "echo \"x=[$X]\"".into()]),
+            cwd: None,
+            env: HashMap::new(),
+            timeout_seconds: None,
+            shell: None,
+            capture: None,
         };
         let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
         assert_eq!(outcome.result, Some("x=[]".into()));
@@ -4804,6 +5347,11 @@ mod tests {
         let tool = Tool::Shell {
             command: Some("echo a".into()),
             cmds: CmdsList::Multiple(vec!["echo b".into()]),
+            cwd: None,
+            env: HashMap::new(),
+            timeout_seconds: None,
+            shell: None,
+            capture: None,
         };
         let err = dispatch_via_registry(&tool, &bridge).await.unwrap_err();
         assert!(err.to_string().contains("not both"), "{err}");
@@ -4978,6 +5526,11 @@ mod tests {
         let tool = Tool::Shell {
             command: None,
             cmds: CmdsList::Multiple(vec!["echo one".into(), "echo two".into()]),
+            cwd: None,
+            env: HashMap::new(),
+            timeout_seconds: None,
+            shell: None,
+            capture: None,
         };
         let outcome = dispatch_with_retry(&tool, &bridge, Some(&policy)).await.unwrap();
         assert_eq!(outcome.result, Some("two".into()));
@@ -5097,6 +5650,7 @@ mod tests {
             scopes: vec!["https://www.googleapis.com/auth/cloud-platform".into()],
             credential: None,
             header: None,
+            ..Default::default()
         };
     }
 
@@ -6844,6 +7398,11 @@ mod shell_error_and_alias_fallback_tests {
         let tool = Tool::Shell {
             command: Some("echo partial-stdout; echo oops-on-stderr >&2; exit 3".into()),
             cmds: CmdsList::default(),
+            cwd: None,
+            env: HashMap::new(),
+            timeout_seconds: None,
+            shell: None,
+            capture: None,
         };
         let err = dispatch_via_registry(&tool, &bridge(&vars))
             .await
@@ -6968,6 +7527,7 @@ mod shell_error_and_alias_fallback_tests {
             scopes: vec![],
             credential: Some("kcfb-http-alias".into()),
             header: None,
+            ..Default::default()
         };
         let kc = keychain_auth("kcfb-http-alias", "kc-bearer-tok-61f0");
         assert_eq!(
@@ -6977,5 +7537,673 @@ mod shell_error_and_alias_fallback_tests {
         // Without the resolved entries (the old entry point) the alias is
         // unresolved.
         assert!(resolve_http_auth_header(&cfg).await.is_err());
+    }
+}
+
+/// Local `kind: shell` / `kind: http` parity with the worker: shell `cwd` /
+/// `env` / `timeout_seconds` / `shell` / `capture`, http `json` / `form` /
+/// `timeout_seconds` / `follow_redirects` / `response_type` /
+/// `expose_response_headers`, http `basic` auth and the bare `auth: <alias>`.
+#[cfg(test)]
+mod shell_http_parity_tests {
+    use super::*;
+    use base64::Engine as _;
+
+    /// Runs `fut` on a fresh current-thread runtime while holding the
+    /// process-wide scrubber/env test lock (see
+    /// [`crate::secret_scrubber::test_lock`]).  These tests register secrets
+    /// (credential resolution, basic/bearer headers) or set
+    /// `NOETL_CREDENTIAL_*`, so they must not overlap other scrubber tests;
+    /// a sync test holding the guard across `block_on` keeps
+    /// `clippy::await_holding_lock` quiet.
+    fn locked<F: std::future::Future>(fut: F) -> F::Output {
+        let _l = crate::secret_scrubber::test_lock();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(fut)
+    }
+
+    fn bridge(vars: &HashMap<String, String>) -> BridgeContext<'_> {
+        BridgeContext {
+            execution_id: 0,
+            step: "t",
+            variables: vars,
+            server_url: String::new(),
+            worker_id: None,
+            command_id: None,
+            keychain_auth: None,
+        }
+    }
+
+    fn shell(command: &str, opts: ShellOptions) -> Tool {
+        let env = opts.env.into_iter().map(|(k, v)| (k, serde_json::Value::String(v)));
+        Tool::Shell {
+            command: Some(command.to_string()),
+            cmds: CmdsList::default(),
+            cwd: opts.cwd,
+            env: env.collect(),
+            timeout_seconds: opts.timeout_seconds,
+            shell: opts.shell,
+            capture: opts.capture,
+        }
+    }
+
+    /// What the runner hands over for an alias its root `keychain:` resolved.
+    fn kc_map(alias: &str, value: &str) -> HashMap<String, String> {
+        [(alias.to_string(), value.to_string())].into()
+    }
+
+    fn b64(text: &str) -> String {
+        base64::engine::general_purpose::STANDARD.encode(text)
+    }
+
+    fn block(kind: &str, credential: Option<&str>) -> CliAuthConfig {
+        CliAuthConfig {
+            provider: kind.into(),
+            credential: credential.map(Into::into),
+            ..Default::default()
+        }
+    }
+
+    fn basic_header(user: &str, password: &str) -> (String, String) {
+        (
+            "Authorization".to_string(),
+            format!("Basic {}", b64(&format!("{user}:{password}"))),
+        )
+    }
+
+    // ---- shell: config building ------------------------------------------
+
+    #[test]
+    fn shell_command_config_defaults_are_unchanged() {
+        let cfg = shell_command_config("echo hi", &ShellOptions::default());
+        assert_eq!(
+            cfg.config,
+            serde_json::json!({"command": "echo hi", "shell": "bash", "capture": true})
+        );
+    }
+
+    #[test]
+    fn shell_command_config_passes_every_option_through() {
+        let opts = ShellOptions {
+            cwd: Some("/tmp/work".into()),
+            env: [("FOO".to_string(), "bar".to_string())].into(),
+            timeout_seconds: Some(7),
+            shell: Some("sh".into()),
+            capture: Some(false),
+        };
+        let cfg = shell_command_config("echo hi", &opts);
+        assert_eq!(cfg.config["cwd"], "/tmp/work");
+        assert_eq!(cfg.config["env"], serde_json::json!({"FOO": "bar"}));
+        assert_eq!(cfg.config["timeout_seconds"], 7);
+        assert_eq!(cfg.config["shell"], "sh");
+        assert_eq!(cfg.config["capture"], false);
+    }
+
+    #[test]
+    fn to_tools_config_shell_carries_the_new_keys_and_keeps_bash() {
+        let plain = to_tools_config(&shell("echo a", ShellOptions::default()));
+        assert_eq!(plain.config["shell"], "bash");
+        assert_eq!(plain.config["capture"], true);
+        for key in ["cwd", "env", "timeout_seconds"] {
+            assert!(plain.config.get(key).is_none(), "{key} set by default");
+        }
+        let yaml = "kind: shell\ncommand: echo a\ncwd: /srv\nenv: {N: 3, B: true, Z: null, S: x}\n\
+                    timeout_seconds: 9\nshell: zsh\ncapture: false\n";
+        let tool: Tool = serde_yaml::from_str(yaml).unwrap();
+        let cfg = to_tools_config(&tool).config;
+        assert_eq!(cfg["cwd"], "/srv");
+        assert_eq!(cfg["env"], serde_json::json!({"N": 3, "B": true, "Z": null, "S": "x"}));
+        assert_eq!(cfg["timeout_seconds"], 9);
+        assert_eq!(cfg["shell"], "zsh");
+        assert_eq!(cfg["capture"], false);
+    }
+
+    #[test]
+    fn shell_keys_parse_and_default() {
+        let tool: Tool = serde_yaml::from_str("kind: shell\ncommand: echo a\n").unwrap();
+        match tool {
+            Tool::Shell {
+                cwd,
+                env,
+                timeout_seconds,
+                shell,
+                capture,
+                ..
+            } => {
+                assert!(cwd.is_none() && env.is_empty() && timeout_seconds.is_none());
+                assert!(shell.is_none() && capture.is_none());
+            }
+            other => panic!("expected shell, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shell_env_coerces_like_noetl_tools() {
+        let yaml = "{S: text, N: 42, F: 1.5, B: false, Z: null}";
+        let env: HashMap<String, serde_json::Value> = serde_yaml::from_str(yaml).unwrap();
+        let out = shell_env(&env).unwrap();
+        assert_eq!(out["S"], "text");
+        assert_eq!(out["N"], "42");
+        assert_eq!(out["F"], "1.5");
+        assert_eq!(out["B"], "false");
+        assert_eq!(out["Z"], "");
+    }
+
+    #[test]
+    fn shell_env_refuses_containers_without_printing_them() {
+        for (value, what) in [
+            (serde_json::json!({"secret": "env-obj-val-1"}), "object"),
+            (serde_json::json!(["env-arr-val-2"]), "array"),
+        ] {
+            let env: HashMap<String, serde_json::Value> = [("BAD".to_string(), value)].into();
+            let err = shell_env(&env).unwrap_err().to_string();
+            assert!(err.contains("env.BAD") && err.contains(what), "{err}");
+            assert!(!err.contains("env-obj-val-1"), "{err}");
+            assert!(!err.contains("env-arr-val-2"), "{err}");
+        }
+    }
+
+    // ---- shell: dispatch ---------------------------------------------------
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("noetl-shell-parity-{name}-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn shell_cwd_runs_the_process_there() {
+        locked(async {
+            let dir = scratch_dir("cwd");
+            let opts = ShellOptions {
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                ..ShellOptions::default()
+            };
+            let vars = HashMap::new();
+            let out = dispatch_via_registry(&shell("pwd -P", opts), &bridge(&vars))
+                .await
+                .unwrap();
+            let expected = dir.to_string_lossy().into_owned();
+            assert_eq!(out.result.as_deref(), Some(expected.as_str()));
+            std::fs::remove_dir_all(&dir).ok();
+        });
+    }
+
+    #[test]
+    fn shell_env_reaches_the_process() {
+        locked(async {
+            let yaml = "kind: shell\ncommand: 'echo \"$FOO-$NUM-$FLAG-[$NIL]\"'\n\
+                        env: {FOO: bar, NUM: 3, FLAG: true, NIL: null}\n";
+            let tool: Tool = serde_yaml::from_str(yaml).unwrap();
+            let vars = HashMap::new();
+            let out = dispatch_via_registry(&tool, &bridge(&vars)).await.unwrap();
+            assert_eq!(out.result.as_deref(), Some("bar-3-true-[]"));
+        });
+    }
+
+    #[test]
+    fn shell_env_object_fails_the_step() {
+        locked(async {
+            let tool: Tool = serde_yaml::from_str("kind: shell\ncommand: echo x\nenv: {BAD: {a: 1}}\n").unwrap();
+            let vars = HashMap::new();
+            let err = dispatch_via_registry(&tool, &bridge(&vars)).await.unwrap_err();
+            assert!(err.to_string().contains("env.BAD"), "{err}");
+        });
+    }
+
+    #[test]
+    fn shell_timeout_fails_fast_with_the_reason() {
+        locked(async {
+            let opts = ShellOptions {
+                timeout_seconds: Some(1),
+                ..ShellOptions::default()
+            };
+            let vars = HashMap::new();
+            let started = std::time::Instant::now();
+            let err = dispatch_via_registry(&shell("sleep 5", opts), &bridge(&vars))
+                .await
+                .unwrap_err()
+                .to_string();
+            let elapsed = started.elapsed();
+            assert!(elapsed < std::time::Duration::from_secs(4), "did not time out");
+            assert!(
+                err.starts_with("Command failed with exit code: unknown (Execution timed out after 1 seconds)"),
+                "{err}"
+            );
+        });
+    }
+
+    #[test]
+    fn shell_interpreter_defaults_to_bash_and_can_be_overridden() {
+        locked(async {
+            let vars = HashMap::new();
+            let default = dispatch_via_registry(&shell("echo \"$0\"", ShellOptions::default()), &bridge(&vars))
+                .await
+                .unwrap();
+            assert_eq!(default.result.as_deref(), Some("bash"));
+            let opts = ShellOptions {
+                shell: Some("sh".into()),
+                ..ShellOptions::default()
+            };
+            let sh = dispatch_via_registry(&shell("echo \"$0\"", opts), &bridge(&vars))
+                .await
+                .unwrap();
+            assert_eq!(sh.result.as_deref(), Some("sh"));
+        });
+    }
+
+    #[test]
+    fn shell_capture_false_returns_no_output() {
+        locked(async {
+            let opts = ShellOptions {
+                capture: Some(false),
+                ..ShellOptions::default()
+            };
+            let vars = HashMap::new();
+            let out = dispatch_via_registry(&shell("true", opts), &bridge(&vars))
+                .await
+                .unwrap();
+            assert_eq!(out.result.as_deref().unwrap_or(""), "");
+        });
+    }
+
+    // ---- http: config building ---------------------------------------------
+
+    fn http(yaml_extra: &str) -> Tool {
+        let yaml = format!("kind: http\nmethod: POST\nurl: https://example.com/x\n{yaml_extra}");
+        serde_yaml::from_str(&yaml).unwrap()
+    }
+
+    #[test]
+    fn to_tools_config_http_defaults_keep_the_old_shape() {
+        let cfg = to_tools_config(&http("")).config;
+        assert_eq!(cfg["follow_redirects"], true);
+        assert_eq!(cfg["response_type"], "json");
+        for key in ["json", "form", "timeout_seconds"] {
+            assert!(cfg.get(key).is_none(), "{key} set by default");
+        }
+    }
+
+    #[test]
+    fn to_tools_config_http_passes_the_new_keys_through() {
+        let tool = http("json: {a: 1, b: [x]}\ntimeout_seconds: 4\nfollow_redirects: false\nresponse_type: binary\n");
+        let cfg = to_tools_config(&tool).config;
+        assert_eq!(cfg["json"], serde_json::json!({"a": 1, "b": ["x"]}));
+        assert_eq!(cfg["timeout_seconds"], 4);
+        assert_eq!(cfg["follow_redirects"], false);
+        assert_eq!(cfg["response_type"], "binary");
+        let tool = http("form: {user: me, n: 2, on: true}\nresponse_type: text\n");
+        let form = to_tools_config(&tool).config;
+        assert_eq!(form["form"], serde_json::json!({"user": "me", "n": 2, "on": true}));
+        assert_eq!(form["response_type"], "text");
+    }
+
+    #[test]
+    fn http_response_type_rejects_an_unknown_value() {
+        let err = serde_yaml::from_str::<Tool>("kind: http\nurl: https://x\nresponse_type: xml\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("xml") && err.contains("binary"), "{err}");
+    }
+
+    #[test]
+    fn http_body_json_form_are_mutually_exclusive() {
+        assert!(http_check_body_fields(true, false, false).is_ok());
+        assert!(http_check_body_fields(false, false, false).is_ok());
+        let err = http_check_body_fields(true, true, false).unwrap_err().to_string();
+        assert!(err.contains("`body` and `json`"), "{err}");
+        let err = http_check_body_fields(false, true, true).unwrap_err().to_string();
+        assert!(err.contains("`json` and `form`"), "{err}");
+    }
+
+    #[test]
+    fn http_dispatch_refuses_two_bodies_before_sending() {
+        locked(async {
+            let tool = http("body: {a: 1}\nform: {b: 2}\n");
+            let vars = HashMap::new();
+            let err = dispatch_via_registry(&tool, &bridge(&vars)).await.unwrap_err();
+            assert!(err.to_string().contains("only one request body"), "{err}");
+        });
+    }
+
+    fn http_result(headers: serde_json::Value) -> ToolResult {
+        ToolResult::success(serde_json::json!({
+            "status_code": 200,
+            "headers": headers,
+            "body": {"ok": true},
+            "data": {"ok": true},
+        }))
+    }
+
+    #[test]
+    fn http_envelope_stays_status_and_body_by_default() {
+        let out = reshape_http_result_with(http_result(serde_json::json!({"set-cookie": "s=1"})), false).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out.result.unwrap()).unwrap();
+        assert_eq!(v, serde_json::json!({"status": 200, "body": {"ok": true}}));
+    }
+
+    #[test]
+    fn exposed_response_headers_are_redacted_and_scrubbed() {
+        let _l = crate::secret_scrubber::test_lock();
+        let _g = crate::secret_scrubber::begin_run();
+        crate::secret_scrubber::register("hdr-run-secret-7c21");
+        let headers = serde_json::json!({
+            "content-type": "application/json",
+            "set-cookie": "session=abc",
+            "Authorization": "Bearer x",
+            "www-authenticate": "Basic realm=x",
+            "x-api-key": "k",
+            "x-auth-token": "t",
+            "x-client-secret": "s",
+            "x-echo": "value hdr-run-secret-7c21",
+        });
+        let out = reshape_http_result_with(http_result(headers), true).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out.result.unwrap()).unwrap();
+        assert_eq!(v["status"], 200);
+        assert_eq!(v["body"], serde_json::json!({"ok": true}));
+        let h = &v["headers"];
+        assert_eq!(h["content-type"], "application/json");
+        for name in [
+            "set-cookie",
+            "authorization",
+            "www-authenticate",
+            "x-api-key",
+            "x-auth-token",
+            "x-client-secret",
+        ] {
+            assert_eq!(h[name], "[REDACTED]", "{name}");
+        }
+        assert!(h.get("Authorization").is_none(), "names are lowercased");
+        assert_eq!(h["x-echo"], "value [REDACTED]");
+    }
+
+    #[test]
+    fn http_keys_parse_with_bare_and_block_auth() {
+        match http("auth: my_api\nexpose_response_headers: true\n") {
+            Tool::Http {
+                auth: Some(a),
+                expose_response_headers,
+                ..
+            } => {
+                assert!(a.bare);
+                assert_eq!(a.credential.as_deref(), Some("my_api"));
+                assert!(expose_response_headers);
+            }
+            other => panic!("expected http, got {other:?}"),
+        }
+        match http("auth: {type: basic, username: u1, password: inline-pw-0b7e}\n") {
+            Tool::Http { auth: Some(a), .. } => {
+                assert!(!a.bare);
+                assert_eq!(a.provider, "basic");
+                assert_eq!(a.username.as_deref(), Some("u1"));
+                assert_eq!(a.password.as_ref().map(|p| p.expose()), Some("inline-pw-0b7e"));
+                assert!(!format!("{a:?}").contains("inline-pw-0b7e"), "Debug shows the password");
+            }
+            other => panic!("expected http, got {other:?}"),
+        }
+        let err = serde_yaml::from_str::<Tool>("kind: http\nurl: https://x\nauth: [a]\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("credential alias"), "{err}");
+    }
+
+    #[test]
+    fn keychain_fallback_covers_basic_and_bare_http_aliases() {
+        assert_eq!(
+            keychain_fallback_aliases(&http("auth: {type: basic, credential: basic_api}\n")),
+            vec!["basic_api".to_string()]
+        );
+        let bare = keychain_fallback_aliases(&http("auth: bare_api\n"));
+        assert_eq!(bare, vec!["bare_api".to_string()]);
+        let inline = http("auth: {type: basic, username: u, password: p}\n");
+        assert!(keychain_fallback_aliases(&inline).is_empty());
+    }
+
+    // ---- http basic auth -----------------------------------------------------
+
+    #[test]
+    fn basic_auth_from_a_user_colon_password_credential() {
+        locked(async {
+            std::env::set_var("NOETL_CREDENTIAL_PARITY_BASIC_PAIR", "svc-user:pair-pw-31d9");
+            let got = resolve_http_auth_header(&block("basic", Some("parity_basic_pair"))).await;
+            std::env::remove_var("NOETL_CREDENTIAL_PARITY_BASIC_PAIR");
+            assert_eq!(got.unwrap(), basic_header("svc-user", "pair-pw-31d9"));
+        });
+    }
+
+    #[test]
+    fn basic_auth_from_a_json_credential_and_username_override() {
+        locked(async {
+            std::env::set_var(
+                "NOETL_CREDENTIAL_PARITY_BASIC_JSON",
+                r#"{"type":"basic","data":{"username":"stored-u","password":"json-pw-58aa"}}"#,
+            );
+            let stored = resolve_http_auth_header(&block("basic", Some("parity_basic_json"))).await;
+            let mut cfg = block("basic", Some("parity_basic_json"));
+            cfg.username = Some("override-u".into());
+            let overridden = resolve_http_auth_header(&cfg).await;
+            std::env::remove_var("NOETL_CREDENTIAL_PARITY_BASIC_JSON");
+            assert_eq!(stored.unwrap(), basic_header("stored-u", "json-pw-58aa"));
+            assert_eq!(overridden.unwrap(), basic_header("override-u", "json-pw-58aa"));
+        });
+    }
+
+    #[test]
+    fn basic_auth_password_only_credential_needs_a_username() {
+        locked(async {
+            std::env::set_var("NOETL_CREDENTIAL_PARITY_BASIC_PW", "pw:with-colon-77");
+            let mut cfg = block("basic", Some("parity_basic_pw"));
+            cfg.username = Some("named-u".into());
+            let with_user = resolve_http_auth_header(&cfg).await;
+            std::env::remove_var("NOETL_CREDENTIAL_PARITY_BASIC_PW");
+            // With `username:` the whole stored string is the password.
+            assert_eq!(with_user.unwrap(), basic_header("named-u", "pw:with-colon-77"));
+
+            std::env::set_var("NOETL_CREDENTIAL_PARITY_BASIC_NOCOLON", "lonely-pw-9e3c");
+            let err = resolve_http_auth_header(&block("basic", Some("parity_basic_nocolon"))).await;
+            std::env::remove_var("NOETL_CREDENTIAL_PARITY_BASIC_NOCOLON");
+            let err = err.unwrap_err().to_string();
+            assert!(err.contains("username:"), "{err}");
+            assert!(!err.contains("lonely-pw-9e3c"), "secret in error: {err}");
+        });
+    }
+
+    #[test]
+    fn basic_auth_falls_back_to_the_keychain_binding() {
+        locked(async {
+            let stored = r#"{"username":"kc-user","password":"kc-basic-pw-2f60"}"#;
+            let kc = kc_map("parity-kc-basic", stored);
+            let cfg = block("basic", Some("parity-kc-basic"));
+            assert_eq!(
+                resolve_http_auth_header_in(&cfg, Some(&kc)).await.unwrap(),
+                basic_header("kc-user", "kc-basic-pw-2f60")
+            );
+            assert!(resolve_http_auth_header(&cfg).await.is_err());
+        });
+    }
+
+    #[test]
+    fn basic_auth_inline_username_and_password() {
+        locked(async {
+            let mut cfg = block("basic", None);
+            cfg.username = Some("inline-u".into());
+            cfg.password = Some("inline-pw-4c11".into());
+            assert_eq!(
+                resolve_http_auth_header(&cfg).await.unwrap(),
+                basic_header("inline-u", "inline-pw-4c11")
+            );
+        });
+    }
+
+    #[test]
+    fn basic_auth_errors_never_show_the_secret() {
+        locked(async {
+            // Nothing set.
+            let err = resolve_http_auth_header(&block("basic", None)).await.unwrap_err();
+            let err = err.to_string();
+            assert!(err.contains("username:"), "{err}");
+            assert!(err.contains("credential: <alias>"), "{err}");
+            // Password without a username.
+            let mut cfg = block("basic", None);
+            cfg.password = Some("orphan-pw-6d02".into());
+            let err = resolve_http_auth_header(&cfg).await.unwrap_err().to_string();
+            assert!(err.contains("username:"), "{err}");
+            assert!(!err.contains("orphan-pw-6d02"), "{err}");
+            // Both password and credential.
+            let mut cfg = block("basic", Some("whatever"));
+            cfg.username = Some("u".into());
+            cfg.password = Some("both-pw-1a1a".into());
+            let err = resolve_http_auth_header(&cfg).await.unwrap_err().to_string();
+            assert!(err.contains("not both"), "{err}");
+            assert!(!err.contains("both-pw-1a1a"), "{err}");
+            // A JSON credential without a password.
+            let kc = kc_map("parity-nopw", r#"{"username":"u"}"#);
+            let err = resolve_http_auth_header_in(&block("basic", Some("parity-nopw")), Some(&kc))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("no `password` field"), "{err}");
+        });
+    }
+
+    #[test]
+    fn basic_auth_refuses_a_google_oauth_document() {
+        locked(async {
+            let doc = r#"{"type":"google_oauth","client_id":"c","client_secret":"s","refresh_token":"rt-basic-9"}"#;
+            let kc = kc_map("parity-goog", doc);
+            let mut cfg = block("basic", Some("parity-goog"));
+            cfg.username = Some("u".into());
+            let err = resolve_http_auth_header_in(&cfg, Some(&kc))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("use `type: google_oauth`"), "{err}");
+            assert!(!err.contains("rt-basic-9"), "{err}");
+        });
+    }
+
+    #[test]
+    fn unsupported_http_auth_type_lists_basic() {
+        locked(async {
+            let err = resolve_http_auth_header(&block("digest", None)).await.unwrap_err();
+            let err = err.to_string();
+            assert!(err.contains("bearer, api_key, basic, google_oauth"), "{err}");
+        });
+    }
+
+    #[test]
+    fn basic_auth_registers_password_token_and_header() {
+        locked(async {
+            let _g = crate::secret_scrubber::begin_run();
+            let mut cfg = block("basic", None);
+            cfg.username = Some("scrub-user".into());
+            cfg.password = Some("scrub-basic-pw-8b41".into());
+            let (_, value) = resolve_http_auth_header(&cfg).await.unwrap();
+            let token = b64("scrub-user:scrub-basic-pw-8b41");
+            assert_eq!(value, format!("Basic {token}"));
+            for text in ["scrub-basic-pw-8b41", token.as_str(), value.as_str()] {
+                let out = crate::secret_scrubber::scrub_str(&format!("x {text} y")).into_owned();
+                assert!(!out.contains(text), "not scrubbed: {out}");
+                assert!(out.contains("[REDACTED]"), "{out}");
+            }
+        });
+    }
+
+    // ---- bare `auth: <alias>` ------------------------------------------------
+
+    #[test]
+    fn bare_alias_plain_string_is_a_bearer_token() {
+        let _l = crate::secret_scrubber::test_lock();
+        assert_eq!(
+            bare_alias_header("a", "  plain-tok-1  ").unwrap(),
+            ("Authorization".to_string(), "Bearer plain-tok-1".to_string())
+        );
+    }
+
+    #[test]
+    fn bare_alias_structured_values() {
+        let _l = crate::secret_scrubber::test_lock();
+        assert_eq!(
+            bare_alias_header("a", r#"{"type":"bearer","token":"struct-tok-2"}"#).unwrap(),
+            ("Authorization".to_string(), "Bearer struct-tok-2".to_string())
+        );
+        assert_eq!(
+            bare_alias_header("a", r#"{"type":"bearer","data":{"token":"env-tok-3"}}"#).unwrap(),
+            ("Authorization".to_string(), "Bearer env-tok-3".to_string())
+        );
+        assert_eq!(
+            bare_alias_header("a", r#"{"type":"basic","username":"bu","password":"bp-44"}"#).unwrap(),
+            basic_header("bu", "bp-44")
+        );
+        assert_eq!(
+            bare_alias_header("a", r#"{"username":"tu","password":"typeless-55"}"#).unwrap(),
+            basic_header("tu", "typeless-55")
+        );
+        assert_eq!(
+            bare_alias_header("a", r#"{"type":"api_key","header":"X-Key","value":"key-66"}"#).unwrap(),
+            ("X-Key".to_string(), "key-66".to_string())
+        );
+        assert_eq!(
+            bare_alias_header("a", r#"{"type":"api_key","key":"key-77"}"#).unwrap(),
+            ("X-API-Key".to_string(), "key-77".to_string())
+        );
+    }
+
+    #[test]
+    fn bare_alias_refusals_never_show_the_value() {
+        let _l = crate::secret_scrubber::test_lock();
+        let goog = r#"{"type":"google_oauth","client_id":"c","client_secret":"s","refresh_token":"rt-bare-8"}"#;
+        let err = bare_alias_header("gm", goog).unwrap_err().to_string();
+        assert!(err.contains("type: google_oauth"), "{err}");
+        assert!(!err.contains("rt-bare-8"), "{err}");
+        let err = bare_alias_header("pg", r#"{"type":"postgres","password":"pg-pw-99"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("type `postgres`"), "{err}");
+        assert!(!err.contains("pg-pw-99"), "{err}");
+        let err = bare_alias_header("o", r#"{"what":"obj-val-10"}"#).unwrap_err();
+        let err = err.to_string();
+        assert!(err.contains("without a `type`"), "{err}");
+        assert!(!err.contains("obj-val-10"), "{err}");
+    }
+
+    #[test]
+    fn bare_alias_resolves_from_the_store_then_the_keychain() {
+        locked(async {
+            std::env::set_var("NOETL_CREDENTIAL_PARITY_BARE_STORE", "bare-store-tok-11");
+            let stored = resolve_http_auth_header(&CliAuthConfig::bare_alias("parity_bare_store")).await;
+            std::env::remove_var("NOETL_CREDENTIAL_PARITY_BARE_STORE");
+            assert_eq!(
+                stored.unwrap(),
+                ("Authorization".to_string(), "Bearer bare-store-tok-11".to_string())
+            );
+            let stored = r#"{"username":"kc-bu","password":"kc-bare-pw-12"}"#;
+            let kc = kc_map("parity-bare-kc", stored);
+            let cfg = CliAuthConfig::bare_alias("parity-bare-kc");
+            assert_eq!(
+                resolve_http_auth_header_in(&cfg, Some(&kc)).await.unwrap(),
+                basic_header("kc-bu", "kc-bare-pw-12")
+            );
+            let err = resolve_http_auth_header(&cfg).await.unwrap_err().to_string();
+            assert!(err.contains("parity-bare-kc"), "{err}");
+        });
+    }
+
+    #[test]
+    fn bare_alias_registers_the_token() {
+        locked(async {
+            let _g = crate::secret_scrubber::begin_run();
+            let kc = kc_map("parity-bare-scrub", "bare-scrub-tok-13");
+            let cfg = CliAuthConfig::bare_alias("parity-bare-scrub");
+            resolve_http_auth_header_in(&cfg, Some(&kc)).await.unwrap();
+            let out = crate::secret_scrubber::scrub_str("t=bare-scrub-tok-13").into_owned();
+            assert_eq!(out, "t=[REDACTED]");
+        });
     }
 }

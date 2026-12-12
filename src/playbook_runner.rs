@@ -2163,7 +2163,15 @@ impl PlaybookRunner {
             crate::bundle::caps::check(b, crate::bundle::caps::kind_of(tool), None)?;
         }
         match tool {
-            Tool::Shell { command, cmds } => {
+            Tool::Shell {
+                command,
+                cmds,
+                cwd,
+                env,
+                timeout_seconds,
+                shell,
+                capture,
+            } => {
                 // R-1.1 PR-2c-4: dispatch through the noetl-tools
                 // bridge instead of CLI's inline execute_shell_command.
                 // `command:` (or a `cmds:` string) is one process, a
@@ -2197,9 +2205,48 @@ impl PlaybookRunner {
                     Some(c) => Some(self.render_template(c, context)?),
                     None => None,
                 };
+                // `cwd` renders, then resolves against the playbook's
+                // directory when relative (as DuckDB / sink paths do).
+                let rendered_cwd = match cwd {
+                    Some(dir) => {
+                        let dir = self.render_template(dir, context)?;
+                        match dir.trim() {
+                            "" => None,
+                            dir => Some(self.resolve_shell_cwd(dir)?.to_string_lossy().into_owned()),
+                        }
+                    }
+                    None => None,
+                };
+                // Env values render like other string fields; numbers, bools
+                // and null pass through (the bridge coerces them to text and
+                // refuses objects / arrays).  A value from a credential or
+                // the keychain was registered with the scrubber when it
+                // resolved; the env map itself is never printed.
+                let mut rendered_env = HashMap::with_capacity(env.len());
+                for (k, v) in env {
+                    let value = match v {
+                        serde_json::Value::String(text) => {
+                            serde_json::Value::String(self.render_template(text, context)?)
+                        }
+                        other => other.clone(),
+                    };
+                    rendered_env.insert(self.render_template(k, context)?, value);
+                }
+                let rendered_shell = match shell {
+                    Some(sh) => {
+                        let sh = self.render_template(sh, context)?;
+                        Some(sh.trim().to_string()).filter(|s| !s.is_empty())
+                    }
+                    None => None,
+                };
                 let rendered_tool = Tool::Shell {
                     command: rendered_command,
                     cmds: rendered_cmds,
+                    cwd: rendered_cwd,
+                    env: rendered_env,
+                    timeout_seconds: *timeout_seconds,
+                    shell: rendered_shell,
+                    capture: *capture,
                 };
                 let bridge_ctx = noetl_executor::tools_bridge::BridgeContext {
                     execution_id: 0,
@@ -2225,6 +2272,12 @@ impl PlaybookRunner {
                 headers,
                 params,
                 body,
+                json,
+                form,
+                timeout_seconds,
+                follow_redirects,
+                response_type,
+                expose_response_headers,
                 auth,
             } => {
                 // R-1.1 PR-2c-5: dispatch through the noetl-tools
@@ -2280,19 +2333,63 @@ impl PlaybookRunner {
                     None => None,
                 };
 
+                // `json:` renders like `body:`; `form:` keys and string
+                // values render like headers (numbers / bools / null pass
+                // through, noetl-tools coerces them).
+                let rendered_json = match json {
+                    Some(j) => Some(noetl_executor::template::render_value(
+                        j,
+                        &context.variables,
+                        &context.step_results,
+                    )?),
+                    None => None,
+                };
+                let rendered_form = match form {
+                    Some(f) => {
+                        let mut out = HashMap::with_capacity(f.len());
+                        for (k, v) in f {
+                            let value = match v {
+                                serde_json::Value::String(text) => {
+                                    serde_json::Value::String(self.render_template(text, context)?)
+                                }
+                                other => other.clone(),
+                            };
+                            out.insert(self.render_template(k, context)?, value);
+                        }
+                        Some(out)
+                    }
+                    None => None,
+                };
+
                 let rendered_tool = Tool::Http {
                     method: method.clone(),
                     url: rendered_url,
                     headers: rendered_headers,
                     params: rendered_params,
                     body: rendered_body,
-                    // Only the credential alias is templated (e.g.
+                    json: rendered_json,
+                    form: rendered_form,
+                    timeout_seconds: *timeout_seconds,
+                    follow_redirects: *follow_redirects,
+                    response_type: *response_type,
+                    expose_response_headers: *expose_response_headers,
+                    // The credential alias is templated (e.g.
                     // `gmail-{{ workload.account }}`); it is validated as an
-                    // alias before any lookup, so it cannot name a path.
+                    // alias before any lookup, so it cannot name a path.  A
+                    // `basic` block's `username` / `password` render too
+                    // (`password: "{{ keychain.api.password }}"`).
                     auth: match auth {
                         Some(a) => Some(noetl_executor::playbook::AuthConfig {
                             credential: match &a.credential {
                                 Some(c) => Some(self.render_template(c, context)?),
+                                None => None,
+                            },
+                            username: match &a.username {
+                                Some(u) => Some(self.render_template(u, context)?),
+                                None => None,
+                            },
+                            password: match &a.password {
+                                Some(p) => Some(self.render_template(p.expose(), context)?.into()),
                                 None => None,
                             },
                             ..a.clone()
@@ -2613,8 +2710,7 @@ impl PlaybookRunner {
                 let auth_cfg = noetl_executor::playbook::AuthConfig {
                     provider: provider.clone(),
                     scopes: scopes.clone(),
-                    credential: None,
-                    header: None,
+                    ..Default::default()
                 };
                 let token = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current()
@@ -3429,6 +3525,17 @@ impl PlaybookRunner {
         } else {
             // Relative to playbook directory
             Ok(self.data_dir()?.join(db_path))
+        }
+    }
+
+    /// A shell step's `cwd:`: absolute or `~` as written (tilde expanded),
+    /// anything else relative to the playbook's directory, like DuckDB and
+    /// sink paths ([`Self::data_dir`]).
+    fn resolve_shell_cwd(&self, dir: &str) -> Result<PathBuf> {
+        if dir.starts_with('/') || dir.starts_with('~') {
+            Ok(PathBuf::from(shellexpand::tilde(dir).as_ref()))
+        } else {
+            Ok(self.data_dir()?.join(dir))
         }
     }
 
