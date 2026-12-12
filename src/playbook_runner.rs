@@ -1018,6 +1018,7 @@ impl PlaybookRunner {
         // from the same value, so they can never disagree (Codex r4 #4).
         let mut context = ExecutionContext::new();
         context.step_names = Arc::new(playbook.core.workflow.iter().map(|s| s.step.clone()).collect());
+        context.keychain_specs = Arc::new(crate::dsl::keychain_specs(&playbook.core));
         for (k, v) in &self.inherited {
             context.set_variable(k.clone(), v.clone());
         }
@@ -1237,13 +1238,76 @@ impl PlaybookRunner {
             return Ok(());
         }
         let specs = crate::dsl::keychain_specs(&playbook.core);
-        for alias in pending {
-            let value = {
-                let ctx: &ExecutionContext = context;
-                let render = |t: &str| self.render_template(t, ctx);
-                noetl_executor::keychain::resolve(&specs, &alias, &render)
+        self.resolve_keychain_aliases(&specs, pending, context)
+    }
+
+    /// The root `keychain:` fallback of a tool's credential alias
+    /// (noetl/cli#186): each alias the rendered `tool` names through `auth:` /
+    /// `credential:` ([`noetl_executor::tools_bridge::keychain_fallback_aliases`])
+    /// that is not in the local credential store but names one of this
+    /// playbook's own root `keychain:` entries is resolved through that entry
+    /// (once per run, also bound as `keychain.<alias>`).  The values are
+    /// returned (alias -> value) for the bridge's `keychain_auth`, the only
+    /// place its `resolve_credential_alias` looks: a `keychain.<alias>`
+    /// variable inherited from a parent playbook or set by the workload is
+    /// never sent as a credential.  The local store still wins; an alias in
+    /// neither is left for the bridge's error.
+    fn resolve_auth_keychain(&self, tool: &Tool, context: &mut ExecutionContext) -> Result<HashMap<String, String>> {
+        let aliases: Vec<String> = noetl_executor::tools_bridge::keychain_fallback_aliases(tool)
+            .into_iter()
+            .filter(|a| !noetl_executor::local_credentials::is_set(a))
+            .filter(|a| context.keychain_specs.iter().any(|s| s.name == **a))
+            .collect();
+        if aliases.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let specs = Arc::clone(&context.keychain_specs);
+        self.resolve_keychain_aliases(&specs, aliases.clone(), context)?;
+        let cache = context.keychain_cache();
+        let resolved: HashMap<String, String> = aliases
+            .into_iter()
+            .filter_map(|a| {
+                let text = match cache.get(&a)? {
+                    serde_json::Value::String(s) => s.clone(),
+                    v => v.to_string(),
+                };
+                Some((a, text))
+            })
+            .collect();
+        Ok(resolved)
+    }
+
+    /// Resolve `aliases` through the root `keychain:` entries `specs`
+    /// ([`noetl_executor::keychain::resolve`]) and bind each as
+    /// `keychain.<alias>` (plus `keychain.<alias>.<field>` for an object).
+    ///
+    /// An alias is resolved once per run: the value is kept in the run's
+    /// keychain cache ([`ExecutionContext::keychain_cache`]), which every
+    /// fan-out branch of the run shares, and a branch (or the run after a
+    /// branch) that has not bound it yet binds the cached value.  The value
+    /// was registered with the scrubber when it resolved.
+    fn resolve_keychain_aliases(
+        &self,
+        specs: &[noetl_executor::keychain::KeychainSpec],
+        aliases: Vec<String>,
+        context: &mut ExecutionContext,
+    ) -> Result<()> {
+        for alias in aliases {
+            if context.keychain_resolved.contains(&alias) {
+                continue;
             }
-            .map_err(noetl_executor::secret_scrubber::scrub_error)?;
+            let cached = context.keychain_cache().get(&alias).cloned();
+            let value = match cached {
+                Some(v) => v,
+                None => {
+                    let ctx: &ExecutionContext = context;
+                    let render = |t: &str| self.render_template(t, ctx);
+                    let v = noetl_executor::keychain::resolve(specs, &alias, &render)
+                        .map_err(noetl_executor::secret_scrubber::scrub_error)?;
+                    context.keychain_cache().insert(alias.clone(), v.clone());
+                    v
+                }
+            };
             let key = format!("keychain.{alias}");
             let text = match &value {
                 serde_json::Value::String(s) => s.clone(),
@@ -2144,6 +2208,7 @@ impl PlaybookRunner {
                     server_url: String::new(),
                     worker_id: None,
                     command_id: None,
+                    keychain_auth: None,
                 };
                 let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
@@ -2235,6 +2300,9 @@ impl PlaybookRunner {
                         None => None,
                     },
                 };
+                // A `bearer` / `api_key` alias not in the local store falls
+                // back to the root `keychain:` entry of its name (#186).
+                let keychain_auth = self.resolve_auth_keychain(&rendered_tool, context)?;
                 let bridge_ctx = noetl_executor::tools_bridge::BridgeContext {
                     execution_id: 0,
                     step: "<cli-local>",
@@ -2242,6 +2310,7 @@ impl PlaybookRunner {
                     server_url: String::new(),
                     worker_id: None,
                     command_id: None,
+                    keychain_auth: Some(&keychain_auth),
                 };
                 let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
@@ -2379,6 +2448,7 @@ impl PlaybookRunner {
                     server_url: String::new(),
                     worker_id: None,
                     command_id: None,
+                    keychain_auth: None,
                 };
                 let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
@@ -2493,6 +2563,9 @@ impl PlaybookRunner {
                     schema: opt(schema)?,
                     as_objects: rendered_as_objects,
                 };
+                // `auth:` / `credential:` not in the local store falls back to
+                // the root `keychain:` entry of its name (#186).
+                let keychain_auth = self.resolve_auth_keychain(&rendered_tool, context)?;
                 let bridge_ctx = noetl_executor::tools_bridge::BridgeContext {
                     execution_id: 0,
                     step: "<cli-local>",
@@ -2500,6 +2573,7 @@ impl PlaybookRunner {
                     server_url: String::new(),
                     worker_id: None,
                     command_id: None,
+                    keychain_auth: Some(&keychain_auth),
                 };
                 let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
@@ -2668,6 +2742,7 @@ impl PlaybookRunner {
                     server_url: String::new(),
                     worker_id: None,
                     command_id: None,
+                    keychain_auth: None,
                 };
                 let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
@@ -2775,6 +2850,7 @@ impl PlaybookRunner {
                     server_url: String::new(),
                     worker_id: None,
                     command_id: None,
+                    keychain_auth: None,
                 };
                 let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
@@ -2892,6 +2968,7 @@ impl PlaybookRunner {
                     server_url: String::new(),
                     worker_id: None,
                     command_id: None,
+                    keychain_auth: None,
                 };
                 let mut session = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::start_agent_session(
@@ -2996,6 +3073,7 @@ impl PlaybookRunner {
                         }
                     );
                 }
+                let keychain_auth = self.resolve_auth_keychain(&rendered_tool, context)?;
                 let bridge_ctx = noetl_executor::tools_bridge::BridgeContext {
                     execution_id: 0,
                     step: "<cli-local>",
@@ -3003,6 +3081,7 @@ impl PlaybookRunner {
                     server_url: String::new(),
                     worker_id: None,
                     command_id: None,
+                    keychain_auth: Some(&keychain_auth),
                 };
                 let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
@@ -3104,6 +3183,7 @@ impl PlaybookRunner {
                         );
                     }
                 }
+                let keychain_auth = self.resolve_auth_keychain(&rendered_tool, context)?;
                 let bridge_ctx = noetl_executor::tools_bridge::BridgeContext {
                     execution_id: 0,
                     step: "<cli-local>",
@@ -3111,6 +3191,7 @@ impl PlaybookRunner {
                     server_url: String::new(),
                     worker_id: None,
                     command_id: None,
+                    keychain_auth: Some(&keychain_auth),
                 };
                 let outcome = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
@@ -4080,6 +4161,14 @@ struct ExecutionContext {
     /// Root `keychain:` aliases this run has resolved and bound as
     /// `keychain.<alias>` (resolved once, when a step first references them).
     keychain_resolved: HashSet<String>,
+    /// The playbook's root `keychain:` entries, for the credential-alias
+    /// fallback of `auth:` / `credential:` (noetl/cli#186).
+    keychain_specs: Arc<Vec<noetl_executor::keychain::KeychainSpec>>,
+    /// Root `keychain:` values this run resolved, by alias: shared by every
+    /// [`fork`](Self::fork) of the run's context (fan-out branches), so an
+    /// entry resolves once per run, not once per branch.  A sub-playbook runs
+    /// on a new context, with its own cache and its own `keychain:`.
+    keychain_cache: Arc<Mutex<HashMap<String, serde_json::Value>>>,
     step_results: HashMap<String, String>,
     /// Insertion-ordered list of step names that have been executed.
     /// `step_results` is a HashMap (no stable order); this Vec gives
@@ -4137,6 +4226,8 @@ impl ExecutionContext {
         Self {
             variables: HashMap::new(),
             keychain_resolved: HashSet::new(),
+            keychain_specs: Arc::default(),
+            keychain_cache: Arc::default(),
             step_results: HashMap::new(),
             executed_steps: Vec::new(),
             last_result_step: None,
@@ -4184,6 +4275,8 @@ impl ExecutionContext {
         Self {
             variables: self.variables.clone(),
             keychain_resolved: self.keychain_resolved.clone(),
+            keychain_specs: Arc::clone(&self.keychain_specs),
+            keychain_cache: Arc::clone(&self.keychain_cache),
             step_results: self.step_results.clone(),
             executed_steps: self.executed_steps.clone(),
             last_result_step: self.last_result_step.clone(),
@@ -4226,6 +4319,11 @@ impl ExecutionContext {
             self.last_result_step = branch.last_result_step;
         }
         self.completions += branch.completions - base.completions;
+    }
+
+    /// The run's resolved root `keychain:` values (see `keychain_cache`).
+    fn keychain_cache(&self) -> std::sync::MutexGuard<'_, HashMap<String, serde_json::Value>> {
+        self.keychain_cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Result of the most recently completed step, if any.
@@ -6018,5 +6116,67 @@ workflow:
         for key in ["b.id", "b.data.id"] {
             assert_eq!(bound(&join, key).as_deref(), Some("3"), "{key}");
         }
+    }
+
+    /// Codex review P2: fan-out branches fork from one snapshot but share the
+    /// run's keychain cache, so a root `keychain:` entry resolves once per
+    /// run (for `{{ keychain.* }}` and the `auth:` fallback alike); a
+    /// sub-playbook's new context has its own cache.  P1: only this
+    /// playbook's entries reach the bridge's `keychain_auth`, never a
+    /// `keychain.<alias>` variable.
+    #[test]
+    fn keychain_entries_resolve_once_per_run_across_branches() {
+        let _l = noetl_executor::secret_scrubber::test_lock();
+        let _g = noetl_executor::secret_scrubber::begin_run();
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let spec = noetl_executor::keychain::KeychainSpec {
+            name: "kcrun_api".into(),
+            provider: None,
+            credential: Some("kcrun_stored".into()),
+            map: None,
+            region: None,
+            residency: "none".into(),
+            allowed_regions: Vec::new(),
+        };
+        const PG: &str = "kind: postgres\ncommand: select 1\n";
+        let kc = || vec!["kcrun_api".to_string()];
+        let mut parent = ExecutionContext::new();
+        parent.keychain_specs = Arc::new(vec![spec]);
+        let specs = Arc::clone(&parent.keychain_specs);
+        let snapshot = parent.fork();
+
+        // The first branch resolves the entry while the store has its value.
+        let env = noetl_executor::local_credentials::env_var("kcrun_stored");
+        std::env::set_var(&env, "run-once-value-8d21");
+        let mut first = snapshot.fork();
+        let got = runner.resolve_keychain_aliases(&specs, kc(), &mut first);
+        std::env::remove_var(&env);
+        got.unwrap();
+        assert_eq!(first.variables["keychain.kcrun_api"], "run-once-value-8d21");
+
+        // Sibling branches from the same snapshot: the store no longer has the
+        // value, so it can only come from the run's cache.
+        let mut second = snapshot.fork();
+        runner.resolve_keychain_aliases(&specs, kc(), &mut second).unwrap();
+        assert_eq!(second.variables["keychain.kcrun_api"], "run-once-value-8d21");
+        let tool: Tool = serde_yaml::from_str(&format!("{PG}auth: kcrun_api")).unwrap();
+        let mut third = snapshot.fork();
+        let auth = runner.resolve_auth_keychain(&tool, &mut third).unwrap();
+        assert_eq!(auth.get("kcrun_api").map(String::as_str), Some("run-once-value-8d21"));
+        let scrubbed = noetl_executor::secret_scrubber::scrub_str("x run-once-value-8d21");
+        assert_eq!(scrubbed, "x [REDACTED]");
+
+        // A sub-playbook runs on a new context: nothing cached, so it resolves
+        // (and here fails) on its own.
+        let mut sub = ExecutionContext::new();
+        sub.keychain_specs = Arc::clone(&specs);
+        assert!(runner.resolve_keychain_aliases(&specs, kc(), &mut sub).is_err());
+
+        // P1: a `keychain.<alias>` variable (inherited, or a workload key)
+        // with no root entry of that name is not handed to the bridge.
+        let mut child = ExecutionContext::new();
+        child.set_variable("keychain.kcrun_other".into(), "parent-value-0c4f".into());
+        let tool: Tool = serde_yaml::from_str(&format!("{PG}auth: kcrun_other")).unwrap();
+        assert!(runner.resolve_auth_keychain(&tool, &mut child).unwrap().is_empty());
     }
 }

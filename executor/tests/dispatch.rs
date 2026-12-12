@@ -36,6 +36,7 @@ fn ctx<'a>(vars: &'a HashMap<String, String>) -> BridgeContext<'a> {
         server_url: String::new(),
         worker_id: None,
         command_id: None,
+        keychain_auth: None,
     }
 }
 

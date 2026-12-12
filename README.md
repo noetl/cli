@@ -249,7 +249,9 @@ CLI resolves only the connection:
    `auth:` key (the worker reads `auth` first, by key: an empty `auth: ""` is
    an error and does not fall back to `credential:`). The alias is read from
    `NOETL_CREDENTIAL_<ALIAS>` and then the credentials file (`noetl credential
-   set <alias>`). The value is one of:
+   set <alias>`); when it is in neither, the playbook's root `keychain:` entry
+   of the same name resolves it (see [docs/keychain.md](docs/keychain.md)).
+   The value is one of:
    - a JSON object with the worker's field names: `db_host`/`host`,
      `db_port`/`port` (a number or a string), `db_user`/`user`,
      `db_password`/`password`, `db_name`/`database`/`dbname`, and the TLS
