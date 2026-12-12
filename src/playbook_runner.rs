@@ -2217,21 +2217,13 @@ impl PlaybookRunner {
                     }
                     None => None,
                 };
-                // Env values render like other string fields; numbers, bools
-                // and null pass through (the bridge coerces them to text and
-                // refuses objects / arrays).  A value from a credential or
-                // the keychain was registered with the scrubber when it
-                // resolved; the env map itself is never printed.
-                let mut rendered_env = HashMap::with_capacity(env.len());
-                for (k, v) in env {
-                    let value = match v {
-                        serde_json::Value::String(text) => {
-                            serde_json::Value::String(self.render_template(text, context)?)
-                        }
-                        other => other.clone(),
-                    };
-                    rendered_env.insert(self.render_template(k, context)?, value);
-                }
+                // Env keys and string values render without the trim (see
+                // `render_string_map`); numbers, bools and null pass through
+                // (the bridge coerces them to text and refuses objects /
+                // arrays).  A value from a credential or the keychain was
+                // registered with the scrubber when it resolved; the env map
+                // itself is never printed.
+                let rendered_env = self.render_string_map(env, context);
                 let rendered_shell = match shell {
                     Some(sh) => {
                         let sh = self.render_template(sh, context)?;
@@ -2333,33 +2325,13 @@ impl PlaybookRunner {
                     None => None,
                 };
 
-                // `json:` renders like `body:`; `form:` keys and string
-                // values render like headers (numbers / bools / null pass
-                // through, noetl-tools coerces them).
-                let rendered_json = match json {
-                    Some(j) => Some(noetl_executor::template::render_value(
-                        j,
-                        &context.variables,
-                        &context.step_results,
-                    )?),
-                    None => None,
-                };
-                let rendered_form = match form {
-                    Some(f) => {
-                        let mut out = HashMap::with_capacity(f.len());
-                        for (k, v) in f {
-                            let value = match v {
-                                serde_json::Value::String(text) => {
-                                    serde_json::Value::String(self.render_template(text, context)?)
-                                }
-                                other => other.clone(),
-                            };
-                            out.insert(self.render_template(k, context)?, value);
-                        }
-                        Some(out)
-                    }
-                    None => None,
-                };
+                // `json:` is typed like `body:` but its strings keep their
+                // surrounding whitespace, as the worker's command builder
+                // leaves them; `form:` keys and string values render without
+                // the trim too (numbers / bools / null pass through,
+                // noetl-tools coerces them).
+                let rendered_json = json.as_ref().map(|j| self.render_value_verbatim(j, context));
+                let rendered_form = form.as_ref().map(|f| self.render_string_map(f, context));
 
                 let rendered_tool = Tool::Http {
                     method: method.clone(),
@@ -3627,6 +3599,43 @@ impl PlaybookRunner {
             }),
             ..a.clone()
         })
+    }
+
+    /// Render without the trim [`Self::render_template`] applies: a string
+    /// holding no `{{` is returned as written, otherwise its tokens are
+    /// substituted and the surrounding whitespace (literal or substituted)
+    /// is kept, as the distributed config renderer keeps it.
+    fn render_verbatim(&self, template: &str, context: &ExecutionContext) -> String {
+        noetl_executor::template::render_template_verbatim(template, &context.variables, &context.step_results)
+    }
+
+    /// A tool-config structure typed like [`noetl_executor::template::render_value`]
+    /// (strings become numbers / booleans / null / JSON containers where
+    /// they read as such, keys are rendered, containers recurse), but every
+    /// string is rendered with [`Self::render_verbatim`], so `"  padded  "`
+    /// stays `"  padded  "`.  Used for http `json:`.
+    fn render_value_verbatim(&self, value: &serde_json::Value, context: &ExecutionContext) -> serde_json::Value {
+        noetl_executor::template::render_value_with(value, &|s| Ok(self.render_verbatim(s, context)))
+            .expect("the verbatim renderer never fails")
+    }
+
+    /// A string-keyed map (shell `env:`, http `form:`): keys and string
+    /// values render with [`Self::render_verbatim`]; numbers, bools and null
+    /// pass through for the bridge to coerce.
+    fn render_string_map(
+        &self,
+        map: &HashMap<String, serde_json::Value>,
+        context: &ExecutionContext,
+    ) -> HashMap<String, serde_json::Value> {
+        map.iter()
+            .map(|(k, v)| {
+                let value = match v {
+                    serde_json::Value::String(text) => serde_json::Value::String(self.render_verbatim(text, context)),
+                    other => other.clone(),
+                };
+                (self.render_verbatim(k, context), value)
+            })
+            .collect()
     }
 
     fn render_template(&self, template: &str, context: &ExecutionContext) -> Result<String> {
@@ -4995,6 +5004,85 @@ mod tests {
             serde_yaml::from_str("{type: basic, username: bob, password: \" {{ pw }} \"}").unwrap();
         let r = runner.render_http_auth(&auth, &ctx).unwrap();
         assert_eq!(r.password.as_ref().unwrap().expose(), "   s3cret \t ");
+    }
+
+    /// The tool from a one-step playbook's `tool:` block.
+    fn parity_tool(yaml: &str) -> Tool {
+        let step: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        serde_yaml::from_value(step["tool"].clone()).unwrap()
+    }
+
+    fn padded_ctx() -> ExecutionContext {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_variable("pad".into(), "  sub  ".into());
+        ctx.set_variable("key".into(), " K ".into());
+        ctx
+    }
+
+    #[test]
+    fn shell_env_keys_and_values_keep_surrounding_whitespace() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let ctx = padded_ctx();
+        let Tool::Shell { env, .. } = parity_tool(
+            "tool: {kind: shell, command: 'true', env: {LIT: \"  padded  \", TPL: \" {{ pad }} \", \
+             \"{{ key }}\": x, N: 7}}",
+        ) else {
+            panic!("not a shell tool")
+        };
+        let r = runner.render_string_map(&env, &ctx);
+        assert_eq!(r["LIT"], serde_json::json!("  padded  "));
+        assert_eq!(r["TPL"], serde_json::json!("   sub   "));
+        assert_eq!(r[" K "], serde_json::json!("x"), "keys render verbatim too");
+        assert_eq!(r["N"], serde_json::json!(7), "scalars pass through");
+    }
+
+    #[test]
+    fn http_json_strings_keep_surrounding_whitespace() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let ctx = padded_ctx();
+        let Tool::Http { json: Some(json), .. } = parity_tool(
+            "tool: {kind: http, url: 'http://x', json: {lit: \"  padded  \", tpl: \" {{ pad }} \", \
+             nested: {list: [\"  a  \", \" {{ pad }}\", 3]}, n: \" 3 \"}}",
+        ) else {
+            panic!("not an http tool with json")
+        };
+        let r = runner.render_value_verbatim(&json, &ctx);
+        assert_eq!(
+            r,
+            serde_json::json!({
+                "lit": "  padded  ",
+                "tpl": "   sub   ",
+                "nested": {"list": ["  a  ", "   sub  ", 3]},
+                "n": 3,
+            }),
+            "strings keep their whitespace; numeric text is still typed"
+        );
+        // A top-level string body, literal and templated.
+        assert_eq!(
+            runner.render_value_verbatim(&serde_json::json!("  top  "), &ctx),
+            serde_json::json!("  top  ")
+        );
+        assert_eq!(
+            runner.render_value_verbatim(&serde_json::json!("{{ pad }}"), &ctx),
+            serde_json::json!("  sub  ")
+        );
+    }
+
+    #[test]
+    fn http_form_keys_and_values_keep_surrounding_whitespace() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let ctx = padded_ctx();
+        let Tool::Http { form: Some(form), .. } = parity_tool(
+            "tool: {kind: http, url: 'http://x', form: {lit: \"  padded  \", tpl: \"{{ pad }}\", \
+             \"{{ key }}\": v, n: 2}}",
+        ) else {
+            panic!("not an http tool with form")
+        };
+        let r = runner.render_string_map(&form, &ctx);
+        assert_eq!(r["lit"], serde_json::json!("  padded  "));
+        assert_eq!(r["tpl"], serde_json::json!("  sub  "));
+        assert_eq!(r[" K "], serde_json::json!("v"));
+        assert_eq!(r["n"], serde_json::json!(2));
     }
 
     #[test]

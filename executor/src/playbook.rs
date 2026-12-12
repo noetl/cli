@@ -704,7 +704,8 @@ pub enum Tool {
         #[serde(default)]
         cwd: Option<String>,
         /// Extra environment variables (noetl-tools `ShellConfig.env`), set
-        /// after the inherited environment.  Values are rendered; a string,
+        /// after the inherited environment.  Keys and values are rendered,
+        /// keeping surrounding whitespace (no trim); a string,
         /// number or bool becomes its text, null becomes `""`, an object or
         /// array is an error (`tools_bridge::shell_env`).
         #[serde(default)]
@@ -739,12 +740,13 @@ pub enum Tool {
         #[serde(default)]
         body: Option<serde_json::Value>,
         /// Any JSON shape, sent as a JSON body (noetl-tools `HttpConfig.json`).
-        /// Rendered like `body:`.  At most one of `body` / `json` / `form`.
+        /// Typed like `body:`, but strings keep their surrounding whitespace
+        /// (no trim).  At most one of `body` / `json` / `form`.
         #[serde(default)]
         json: Option<serde_json::Value>,
         /// Form fields, sent `application/x-www-form-urlencoded`
         /// (noetl-tools `HttpConfig.form`).  Keys and string values are
-        /// rendered; numbers and bools are sent as their text, null drops the
+        /// rendered, keeping surrounding whitespace (no trim); numbers and bools are sent as their text, null drops the
         /// field.
         #[serde(default)]
         form: Option<HashMap<String, serde_json::Value>>,
