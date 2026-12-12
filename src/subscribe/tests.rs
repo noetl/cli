@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use noetl_events::{EventSink, ExecutorEvent};
 use noetl_tools::spool::SpoolSpec;
-use noetl_tools::tools::source::{DispatchPlan, PollOptions, PollOutcome, PolledMessage, SourceClient};
+use noetl_tools::tools::source::{
+    AckDisposition, AckReport, DispatchPlan, PollOptions, PollOutcome, PolledMessage, SourceClient,
+};
 use noetl_tools::ToolError;
 
 use super::dispatch::{DispatchResult, Dispatcher};
@@ -27,13 +29,32 @@ use super::spool::{LocalSpoolRuntime, Routing};
 /// A source that yields one fixed batch, then is empty forever.
 struct VecSource {
     batches: Mutex<VecDeque<Vec<PolledMessage>>>,
+    /// The redacted reason an in-drain ack failed (noetl-tools 6.4.0), if any.
+    ack_error: Option<String>,
+    /// The ack handles the loop disposed out of band, in order.
+    acks: Arc<Mutex<Vec<Vec<String>>>>,
+    /// Whether the out-of-band ack fails.
+    ack_fails: bool,
 }
 
 impl VecSource {
     fn new(batch: Vec<PolledMessage>) -> Self {
         let mut q = VecDeque::new();
         q.push_back(batch);
-        Self { batches: Mutex::new(q) }
+        Self {
+            batches: Mutex::new(q),
+            ack_error: None,
+            acks: Arc::default(),
+            ack_fails: false,
+        }
+    }
+
+    /// Every poll reports a failed in-drain acknowledge; the out-of-band
+    /// retry then succeeds, or fails when `ack_fails`.
+    fn with_ack_error(mut self, reason: &str, ack_fails: bool) -> Self {
+        self.ack_error = Some(reason.to_string());
+        self.ack_fails = ack_fails;
+        self
     }
 }
 
@@ -44,10 +65,22 @@ impl SourceClient for VecSource {
     }
     async fn poll(&self, _opts: &PollOptions) -> Result<PollOutcome, ToolError> {
         let batch = self.batches.lock().unwrap().pop_front().unwrap_or_default();
+        let failed = self.ack_error.is_some();
         Ok(PollOutcome {
             messages: batch,
-            acked: true,
-            ack_ids: Vec::new(),
+            acked: !failed,
+            ack_ids: if failed { vec!["ack-1".into()] } else { Vec::new() },
+            ack_error: self.ack_error.clone(),
+        })
+    }
+    async fn ack(&self, ack_ids: &[String], _disposition: AckDisposition) -> Result<AckReport, ToolError> {
+        self.acks.lock().unwrap().push(ack_ids.to_vec());
+        if self.ack_fails {
+            return Err(ToolError::Http("acknowledge HTTP 503 Service Unavailable".into()));
+        }
+        Ok(AckReport {
+            disposed: ack_ids.len(),
+            errors: Vec::new(),
         })
     }
 }
@@ -180,6 +213,70 @@ async fn full_loop_emits_event_sourced_trail_to_filesink() {
     // Two messages → two playbook.completed.
     assert_eq!(types.iter().filter(|t| **t == "playbook.completed").count(), 2);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// noetl-tools 6.4.0: a failed in-drain acknowledge no longer fails the poll;
+/// the batch comes back un-acked with its `ack_ids` and an `ack_error`. The
+/// loop acknowledges it once more and still processes every message. The
+/// warning says which way it went (and never fails the loop).
+async fn run_with_ack_error(ack_fails: bool) -> (String, Vec<Vec<String>>, super::runtime::RunSummary, Vec<String>) {
+    let _scrub = crate::test_env::EnvScope::set(&[]);
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let _default = tracing::subscriber::set_default(subscriber);
+    let dir = tmp(if ack_fails { "ackerr-fail" } else { "ackerr-ok" });
+    let sink: Arc<dyn EventSink> = Arc::new(FileEventSink::create(dir.join("trail.jsonl"), false).unwrap());
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "kind: Subscription\nspec:\n  source: nats\n  url: nats://x\n  stream: S\n  consumer: C\n  dispatch: { playbook: ./p.yaml }\n",
+    )
+    .unwrap();
+    let spec = parse_spec(&yaml, "subs/orders", None).unwrap();
+    let rt = super::runtime::LocalRuntime::new(
+        spec,
+        sink,
+        dispatcher.clone(),
+        Arc::new(LocalIdGen::new()),
+        None,
+        super::runtime::StopWhen::OneDrain,
+    );
+    let source = VecSource::new(vec![msg("m1", serde_json::json!({"order_id": 1}))])
+        .with_ack_error("acknowledge HTTP 503 Service Unavailable", ack_fails);
+    let acks = source.acks.clone();
+    let summary = rt.run_with_source(Box::new(source), futures_pending()).await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    let logged = String::from_utf8_lossy(&capture.0.lock().unwrap()).to_string();
+    let acks = acks.lock().unwrap().clone();
+    (logged, acks, summary, dispatcher.dispatched())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_in_drain_ack_is_retried_and_the_batch_still_processed() {
+    let (logged, acks, summary, dispatched) = run_with_ack_error(false).await;
+    assert_eq!(
+        acks,
+        vec![vec!["ack-1".to_string()]],
+        "the loop acked the handles once more"
+    );
+    assert_eq!((summary.received, summary.dispatched, summary.failed), (1, 1, 0));
+    assert_eq!(dispatched, vec!["m1"]);
+    assert!(logged.contains("in-drain ack failed"), "{logged}");
+    assert!(logged.contains("acknowledged on the retry"), "{logged}");
+    assert!(logged.contains("503"), "the redacted reason is logged: {logged}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_retry_of_the_ack_warns_and_the_batch_is_still_processed() {
+    let (logged, acks, summary, dispatched) = run_with_ack_error(true).await;
+    assert_eq!(acks.len(), 1, "one retry, no loop: {acks:?}");
+    assert_eq!((summary.received, summary.dispatched, summary.failed), (1, 1, 0));
+    assert_eq!(dispatched, vec!["m1"]);
+    assert!(logged.contains("so did the retry"), "{logged}");
+    assert!(logged.contains("will be redelivered"), "{logged}");
 }
 
 // ---------------------------------------------------------------------------

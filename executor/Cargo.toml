@@ -242,10 +242,16 @@ name = "noetl-executor"
 # replaces _prev/_results injection with explicit set:/input: forward-
 # only data binding.  Bumped from noetl-tools "2.21" → "3" so both the
 # CLI and noetl-worker resolve to the same major version.
+# 0.26.0 — `Tool::Subscription` gains the Pub/Sub `publish` / `extend` fields
+# (`project`, `data`, `data_encoding`, `attributes`, `ordering_key`,
+# `messages`, `ack_id`, `ack_deadline_seconds`): new fields on a public enum
+# variant, a 0.x MINOR. Built against noetl-tools 6.4.0 (`publish` / `extend`,
+# and `ToolError::AmbiguousSideEffect`, which the registry's retry engine never
+# retries).
 # 0.25.0 — `Tool::Wasm` (`kind: wasm`, a 0.x MINOR: a new enum variant and
 # a new kind in `RuntimeCapabilities::local()`). The CLI runs it with
 # noetl-wasm-host; the tools bridge refuses it.
-version = "0.25.0"
+version = "0.26.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
@@ -310,7 +316,7 @@ rhai = { version = "1.18", features = ["sync"] }
 # Subsequent sub-PRs (PR-2c-2 onwards per Strategy B) replace one
 # inline tool implementation in playbook_runner.rs at a time so
 # semantic differences surface incrementally instead of all at once.
-noetl-tools = "6.3.0"
+noetl-tools = "6.4.0"
 
 # GCS uploads in `tools_bridge::gcs_upload` (R-3 GCS sink migration,
 # noetl/ai-meta#31).  The `gcp` feature pulls in

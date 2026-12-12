@@ -2991,6 +2991,14 @@ impl PlaybookRunner {
                 every,
                 immediate,
                 payload,
+                project,
+                data,
+                data_encoding,
+                attributes,
+                ordering_key,
+                messages,
+                ack_id,
+                ack_deadline_seconds,
             } => {
                 let opt = |v: &Option<String>| -> Result<Option<String>> {
                     v.as_ref().map(|s| self.render_template(s, context)).transpose()
@@ -3033,6 +3041,14 @@ impl PlaybookRunner {
                     every: yaml(every)?,
                     immediate: yaml(immediate)?,
                     payload: yaml(payload)?,
+                    project: opt(project)?,
+                    data: yaml(data)?,
+                    data_encoding: opt(data_encoding)?,
+                    attributes: yaml(attributes)?,
+                    ordering_key: opt(ordering_key)?,
+                    messages: yaml(messages)?,
+                    ack_id: opt(ack_id)?,
+                    ack_deadline_seconds: yaml(ack_deadline_seconds)?,
                 };
                 if self.chatty() {
                     if let Tool::Subscription { source, operation, .. } = &rendered_tool {
@@ -3058,6 +3074,23 @@ impl PlaybookRunner {
                         retry,
                     ))
                 })?;
+                // noetl-tools 6.4.0: a Pub/Sub poll whose own acknowledge
+                // failed still succeeds, with `acked: false`, the `ack_ids`
+                // and an `ack_error`; a step `retry:` does not cover it.
+                if let Some(reason) = outcome
+                    .result
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                    .and_then(|v| v.get("ack_error").and_then(|e| e.as_str().map(str::to_string)))
+                {
+                    let reason = noetl_executor::secret_scrubber::scrub_string(reason);
+                    tracing::warn!(error = %reason, "subscription poll: in-drain ack failed; the messages are un-acked and will be redelivered");
+                    if self.chatty() {
+                        scrubbed_eprintln!(
+                            "   ⚠ Subscription poll: the in-drain ack failed ({reason}); the messages are un-acked and will be redelivered"
+                        );
+                    }
+                }
                 Ok(outcome.result)
             }
             Tool::Noop { message, result } => {

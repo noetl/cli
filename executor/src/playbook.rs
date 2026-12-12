@@ -1040,7 +1040,9 @@ pub enum Tool {
         /// `nats` | `pubsub` | `kafka` | `timer`.
         source: String,
         /// `poll` (default): a bounded fetch; `ack` / `nack` / `term`: dispose the
-        /// `ack_ids` of an earlier `ack: defer` poll.
+        /// `ack_ids` of an earlier `ack: defer` poll. `source: pubsub` also takes
+        /// `publish` (`topics:publish`) and `extend` (aliases
+        /// `modify_ack_deadline`, `lease_extend`: renew those leases).
         #[serde(default)]
         operation: Option<String>,
         /// Credential alias, resolved from the local credential store (env var,
@@ -1100,6 +1102,41 @@ pub enum Tool {
         #[serde(default)]
         #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
         payload: Option<serde_yaml::Value>,
+        /// `source: pubsub`: the GCP project for a short `topic` /
+        /// `subscription` name (a full `projects/<p>/topics/<t>` path needs none).
+        #[serde(default)]
+        project: Option<String>,
+        /// `pubsub` `publish`: the message body, encoded per `data_encoding`
+        /// (exclusive with `messages`).
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        data: Option<serde_yaml::Value>,
+        /// `pubsub` `publish`: `utf8` (default; `text`, `utf-8`), `json` or
+        /// `base64`.
+        #[serde(default)]
+        data_encoding: Option<String>,
+        /// `pubsub` `publish`: message attributes (string values, at most 100).
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        attributes: Option<serde_yaml::Value>,
+        /// `pubsub` `publish`: the ordering key (delivered in order only to
+        /// subscriptions with message ordering enabled).
+        #[serde(default)]
+        ordering_key: Option<String>,
+        /// `pubsub` `publish`: a batch of 1 to 1000 `{data, attributes,
+        /// ordering_key, data_encoding}` entries (exclusive with `data`).
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        messages: Option<serde_yaml::Value>,
+        /// `pubsub` `extend` / `ack` / `nack` / `term`: one handle, merged
+        /// with `ack_ids`.
+        #[serde(default)]
+        ack_id: Option<String>,
+        /// `pubsub` `extend`: the new lease in seconds, `0..=600` (`0` releases
+        /// the messages for redelivery).
+        #[serde(default)]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        ack_deadline_seconds: Option<serde_yaml::Value>,
     },
     /// `kind: noop`, with the worker's semantics (noetl-tools `NoopTool`):
     /// the step's result is the rendered `result`, else
