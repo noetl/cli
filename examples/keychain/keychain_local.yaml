@@ -1,0 +1,28 @@
+# Root keychain: in local mode.
+#   noetl credential set api_dev   # e.g. {"type":"bearer","data":{"token":"..."}}
+#   noetl run -r local examples/keychain/keychain_local.yaml
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: keychain_local
+workload:
+  env: dev
+keychain:
+  # Indirects to the local credential "api_<env>".
+  - name: api
+    credential: "api_{{ workload.env }}"
+  # Google Secret Manager through Application Default Credentials (uncomment).
+  # - name: openai
+  #   provider: gcp
+  #   map:
+  #     api_key: "projects/my-project/secrets/openai-key"
+workflow:
+  - step: start
+    next: [ { step: call } ]
+  - step: call
+    tool:
+      kind: http
+      method: GET
+      url: "https://httpbin.org/bearer"
+      headers:
+        Authorization: "Bearer {{ keychain.api.token }}"

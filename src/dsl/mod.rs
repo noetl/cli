@@ -1063,20 +1063,23 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
         ));
     }
 
-    // Root `keychain:` (review r5 #1): canonical, but the local runtime has no
-    // keychain resolver, so a silent ignore would leave its templates as text.
-    if let Some(n) = core.keychain.as_ref().map(Vec::len).filter(|n| *n > 0) {
-        warnings.push(Finding {
-            rule: RULE_LOCAL_RUNTIME,
-            step: None,
-            path: "keychain".to_string(),
-            message: format!(
-                "`keychain:` ({n} entr{}) is not implemented by the local runtime: nothing is fetched, and \
-                 templates such as `{{{{ keychain.<name>.<field> }}}}` stay unresolved text. Pass the values in \
-                 through `workload:` / `--set`, or run it with `--runtime distributed`",
-                if n == 1 { "y" } else { "ies" }
-            ),
-        });
+    // Root `keychain:` is resolved locally (`noetl_executor::keychain`); an
+    // entry the local runtime cannot resolve is a finding (`--strict` refuses
+    // it before any step), so it never fails only once a step references it.
+    for (i, spec) in keychain_specs(&core).iter().enumerate() {
+        // A credential stored under the entry's name wins at run time (the
+        // server's stored-credential lookup comes first), so it is no finding.
+        if noetl_executor::local_credentials::is_set(&spec.name) {
+            continue;
+        }
+        if let Some(reason) = noetl_executor::keychain::unsupported_reason(spec) {
+            warnings.push(Finding {
+                rule: RULE_LOCAL_RUNTIME,
+                step: None,
+                path: format!("keychain[{i}]"),
+                message: format!("`keychain:` entry `{}`: {reason}", spec.name),
+            });
+        }
     }
 
     if !errors.is_empty() {
@@ -2274,6 +2277,27 @@ fn check_next_shape(value: &Value) -> Result<(), String> {
             describe_yaml(other)
         )),
     }
+}
+
+/// The root `keychain:` entries of `core` in the shape the local resolver
+/// reads ([`noetl_executor::keychain::KeychainSpec`]).
+pub(crate) fn keychain_specs(core: &CorePlaybook) -> Vec<noetl_executor::keychain::KeychainSpec> {
+    core.keychain
+        .iter()
+        .flatten()
+        .map(|k| noetl_executor::keychain::KeychainSpec {
+            name: k.name.clone(),
+            provider: k.provider.clone(),
+            credential: k.credential.clone(),
+            map: k
+                .map
+                .as_ref()
+                .map(|m| m.iter().map(|(a, b)| (a.clone(), b.clone())).collect()),
+            region: k.region.clone(),
+            residency: k.residency.as_label().to_string(),
+            allowed_regions: k.allowed_regions.clone(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
