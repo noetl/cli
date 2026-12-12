@@ -131,6 +131,74 @@ async fn publish_sends_a_batch_with_per_message_encodings() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The values of `data` are rendered once and typed like the worker's command
+/// builder, literals included: a numeric-looking string is published as a
+/// number, and a string that looks like JSON is re-serialised. `data_encoding:
+/// base64` keeps the bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_strings_are_typed_like_the_worker_and_base64_keeps_the_bytes() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/projects/proj-a/topics/orders:publish"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"messageIds": ["1", "2", "3"]})))
+        .mount(&server)
+        .await;
+    let (dir, file) = write(
+        "typing",
+        &format!(
+            "{HEAD}  - step: emit\n    tool:\n      kind: subscription\n      source: pubsub\n      operation: publish\n      endpoint: \"{{{{ workload.endpoint }}}}\"\n      topic: projects/proj-a/topics/orders\n      messages:\n        - data: \"007\"\n        - data: \"{{{{ workload.zip }}}}\"\n        - data: \"MDA3\"\n          data_encoding: base64\n"
+        ),
+    );
+    let outcome = run(file, &server.uri(), &[("zip", "02134")]).expect("publish runs");
+    assert_eq!(result(&outcome, "emit")["published_count"], 3);
+    let sent = bodies(&server, ":publish").await;
+    let msgs = sent[0]["messages"].as_array().unwrap();
+    assert_eq!(decode(&msgs[0]["data"]), b"7", "\"007\" is typed to the number 7");
+    assert_eq!(decode(&msgs[1]["data"]), b"2134", "a templated zip is typed too");
+    assert_eq!(decode(&msgs[2]["data"]), b"007", "base64 keeps the bytes");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// noetl-tools 6.4.0: a poll whose own acknowledge fails still succeeds, with
+/// `acked: false`, the `ack_ids` and an `ack_error` (a step `retry:` does not
+/// cover it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_poll_whose_in_drain_ack_fails_succeeds_with_an_ack_error() {
+    let server = MockServer::start().await;
+    let sub = "/v1/projects/proj-a/subscriptions/orders-sub";
+    Mock::given(method("POST"))
+        .and(path(format!("{sub}:pull")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "receivedMessages": [
+                {"ackId": "ack-1", "message": {"data": "eyJhIjoxfQ==", "messageId": "11", "attributes": {}}}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{sub}:acknowledge")))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (dir, file) = write(
+        "ackerr",
+        &format!(
+            "{HEAD}  - step: drain\n    tool:\n      kind: subscription\n      source: pubsub\n      endpoint: \"{{{{ workload.endpoint }}}}\"\n      subscription: projects/proj-a/subscriptions/orders-sub\n      ack: on_success\n      timeout_ms: 500\n{RETRY}"
+        ),
+    );
+    let outcome = run(file, &server.uri(), &[]).expect("the step succeeds");
+    let drain = result(&outcome, "drain");
+    assert_eq!(drain["count"], 1, "{drain:#}");
+    assert_eq!(drain["acked"], false, "{drain:#}");
+    assert_eq!(drain["ack_ids"], serde_json::json!(["ack-1"]));
+    assert!(
+        drain["ack_error"].as_str().is_some_and(|e| e.contains("403")),
+        "{drain:#}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn poll_extend_and_ack_carry_the_ack_ids_from_step_to_step() {
     let server = MockServer::start().await;
@@ -222,8 +290,8 @@ async fn an_ambiguous_publish_failure_is_never_retried_by_the_step_retry_block()
         let n = server.received_requests().await.unwrap().len();
         assert_eq!(n, 1, "HTTP {status} ({why}) was retried {n} times: {err}");
         assert!(
-            err.contains("may"),
-            "the error says the message may have been published: {err}"
+            err.contains("may still have been published"),
+            "the error says the message may still have been published: {err}"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -252,7 +320,10 @@ async fn a_definitive_publish_rejection_keeps_its_usual_retry_classification() {
         "1 try + max_retries 3: {err}"
     );
     assert!(err.contains("404"), "{err}");
-    assert!(!err.contains("may have been published"), "{err}");
+    assert!(
+        !err.contains("may still have been published"),
+        "a definitive rejection is not ambiguous: {err}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 

@@ -3074,6 +3074,23 @@ impl PlaybookRunner {
                         retry,
                     ))
                 })?;
+                // noetl-tools 6.4.0: a Pub/Sub poll whose own acknowledge
+                // failed still succeeds, with `acked: false`, the `ack_ids`
+                // and an `ack_error`; a step `retry:` does not cover it.
+                if let Some(reason) = outcome
+                    .result
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                    .and_then(|v| v.get("ack_error").and_then(|e| e.as_str().map(str::to_string)))
+                {
+                    let reason = noetl_executor::secret_scrubber::scrub_string(reason);
+                    tracing::warn!(error = %reason, "subscription poll: in-drain ack failed; the messages are un-acked and will be redelivered");
+                    if self.chatty() {
+                        scrubbed_eprintln!(
+                            "   ⚠ Subscription poll: the in-drain ack failed ({reason}); the messages are un-acked and will be redelivered"
+                        );
+                    }
+                }
                 Ok(outcome.result)
             }
             Tool::Noop { message, result } => {

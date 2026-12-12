@@ -55,10 +55,27 @@ ignored locally (a `--strict` run refuses it).
 | `timeout_ms` | `publish` (default 30 s) and `extend` (default 10 s), each capped at 600 s; `poll` is capped at 5 s |
 | `endpoint`, `auth` | as for `poll`; see below |
 
-String values are rendered once and typed like the worker's command builder, so
-`ack_ids: "{{ drain.ack_ids }}"` becomes an array. A numeric-looking string
-becomes a number (`attributes: { k: "007" }` sends `7` and is rejected, because
-attributes must be strings).
+String values are rendered once and typed like the worker's command builder
+(the same rule the server applies), so `ack_ids: "{{ drain.ack_ids }}"` becomes
+an array. The typing reaches every string in `data`, `messages` and
+`attributes`, literals included:
+
+- `"007"` or `"{{ workload.zip }}"` holding `02134` becomes the number `7` /
+  `2134`; `"1.50"` becomes `1.5`; `"true"` becomes `true`; `""` and `"null"`
+  become `null`;
+- a string that looks like a JSON object or array is parsed, and its spacing and
+  key order change when it is published;
+- `attributes: { k: "007" }` therefore sends `7` and is rejected, because
+  attributes must be strings.
+
+When the bytes of a message must not change, send them as `data_encoding:
+base64` (a base64 text that is not all digits is left alone) or build the value
+with structured `data`. The string-only keys (`project`, `topic`,
+`subscription`, `data_encoding`, `ordering_key`, `ack_id`) are rendered as plain
+text locally, while the worker types them too: an `ordering_key` of
+`"{{ workload.customer_id }}"` holding `7` is the string `7` here and the number
+`7` there, which the tool rejects. Keep such values non-numeric (`customer-7`) so
+the playbook behaves the same in both runtimes.
 
 ## Connection and auth
 
@@ -91,13 +108,20 @@ deduplicating on an attribute.
 check is by tool kind only: the topic, subscription and endpoint are not
 host-checked (see [bundle-capabilities.md](bundle-capabilities.md)).
 
-## `noetl subscribe` and a failed in-drain ack
+## A failed in-drain ack
 
 noetl-tools 6.4.0 no longer fails a Pub/Sub `poll` when its own acknowledge
-fails: the batch comes back un-acked with `ack_ids` and an `ack_error`. A
-`noetl subscribe` loop still processes those messages and logs a warning
-(`in-drain ack failed`); they will be delivered again, so keep the dispatched
-playbook idempotent.
+fails (`ack: auto` / `on_success`): the step **succeeds** with `acked: false`,
+the `ack_ids` and an `ack_error` string. A step `retry:` therefore does not
+cover it, and the messages will be delivered again.
+
+- In a playbook, the step logs a warning (`in-drain ack failed`). Check
+  `{{ <step>.ack_error }}` or `{{ <step>.acked }}` and `ack` the `ack_ids` yourself,
+  or keep the downstream steps idempotent.
+- `noetl subscribe` acknowledges the handles once more before it dispatches the
+  batch. Whether that retry works or not, the batch is processed (a warning says
+  which), and a batch that stays un-acked is delivered again, so keep the
+  dispatched playbook idempotent.
 
 ## Testing
 
@@ -108,9 +132,9 @@ playbook idempotent.
   set; the module docs show how to start one with podman:
 
 ```sh
-podman run -d --rm --name noetl-pubsub-emu -p 127.0.0.1:8681:8085 \\
-  gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators \\
-  gcloud beta emulators pubsub start --host-port=0.0.0.0:8085 --project=noetl-test
+podman run -d --rm --name noetl-pubsub-emu -p 127.0.0.1:8681:8085 \
+  gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators \
+  gcloud beta emulators pubsub start --host-port=0.0.0.0:8085 --project=noetl-cli-test
 PUBSUB_EMULATOR_HOST=127.0.0.1:8681 cargo test --test pubsub_emulator_local -- --nocapture
 podman stop noetl-pubsub-emu
 ```

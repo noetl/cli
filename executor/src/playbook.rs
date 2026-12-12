@@ -1119,8 +1119,8 @@ pub enum Tool {
         #[serde(default)]
         #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
         attributes: Option<serde_yaml::Value>,
-        /// `pubsub` `publish`: the ordering key (the topic's subscription needs
-        /// message ordering enabled).
+        /// `pubsub` `publish`: the ordering key (delivered in order only to
+        /// subscriptions with message ordering enabled).
         #[serde(default)]
         ordering_key: Option<String>,
         /// `pubsub` `publish`: a batch of 1 to 1000 `{data, attributes,

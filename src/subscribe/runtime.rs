@@ -20,7 +20,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use noetl_events::{EventSink, ExecutorEvent};
 use noetl_tools::tools::build_source;
-use noetl_tools::tools::source::{AckMode, DispatchPlan, PollOptions, PolledMessage, SourceClient};
+use noetl_tools::tools::source::{AckDisposition, AckMode, DispatchPlan, PollOptions, PolledMessage, SourceClient};
 use noetl_tools::ExecutionContext;
 
 use crate::subscribe::dispatch::Dispatcher;
@@ -232,15 +232,12 @@ impl LocalRuntime {
             };
             let received = outcome.count() as u64;
             // noetl-tools 6.4.0: a failed in-drain acknowledge no longer fails
-            // the poll. The messages come back un-acked with an `ack_error`,
-            // so they are processed here and may be delivered again.
+            // the poll. The messages come back un-acked with an `ack_error`
+            // and their `ack_ids`. The loop acks on fetch, so acknowledge them
+            // once more before dispatching; if that fails too they are still
+            // processed, and will be delivered again.
             if let Some(reason) = outcome.ack_error.as_deref() {
-                tracing::warn!(
-                    source = source_name,
-                    received,
-                    error = %noetl_executor::secret_scrubber::scrub_string(reason.to_string()),
-                    "in-drain ack failed: the batch is processed but will be redelivered (keep the playbook idempotent)"
-                );
+                self.reacknowledge(source, source_name, reason, &outcome.ack_ids).await;
             }
             if received == 0 {
                 if matches!(self.stop, StopWhen::OneDrain) && summary.received > 0 {
@@ -300,6 +297,42 @@ impl LocalRuntime {
             }
         }
         Ok(())
+    }
+
+    /// Retry the acknowledge of a batch whose in-drain ack failed
+    /// ([`PollOutcome::ack_error`]). Never fails the loop: a batch that stays
+    /// un-acked is dispatched anyway and redelivered, so the dispatched
+    /// playbook must be idempotent.
+    async fn reacknowledge(&self, source: &dyn SourceClient, source_name: &str, reason: &str, ack_ids: &[String]) {
+        use noetl_executor::secret_scrubber::scrub_string;
+        let reason = scrub_string(reason.to_string());
+        match source.ack(ack_ids, AckDisposition::Ack).await {
+            Ok(report) if report.is_clean() => {
+                tracing::warn!(
+                    source = source_name,
+                    acked = report.disposed,
+                    error = %reason,
+                    "in-drain ack failed; the batch was acknowledged on the retry"
+                );
+            }
+            Ok(report) => {
+                tracing::warn!(
+                    source = source_name,
+                    acked = report.disposed,
+                    failed = report.errors.len(),
+                    error = %reason,
+                    "in-drain ack failed and the retry acked only part of the batch: the rest is processed but will be redelivered (keep the playbook idempotent)"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    source = source_name,
+                    error = %reason,
+                    retry_error = %scrub_string(e.to_string()),
+                    "in-drain ack failed and so did the retry: the batch is processed but will be redelivered (keep the playbook idempotent)"
+                );
+            }
+        }
     }
 
     fn reached_stop(&self, summary: &RunSummary) -> bool {

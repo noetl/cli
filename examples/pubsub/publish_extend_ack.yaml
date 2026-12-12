@@ -3,12 +3,12 @@
 #
 # Against a Pub/Sub emulator (no credentials are sent to an http endpoint):
 #
-#   podman run -d --rm --name noetl-pubsub-emu -p 127.0.0.1:8085:8085 \\
-#     gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators \\
+#   podman run -d --rm --name noetl-pubsub-emu -p 127.0.0.1:8085:8085 \
+#     gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators \
 #     gcloud beta emulators pubsub start --host-port=0.0.0.0:8085 --project=demo
 #   # create the topic and the subscription once (REST, no gcloud needed):
 #   curl -X PUT localhost:8085/v1/projects/demo/topics/orders -d '{}'
-#   curl -X PUT localhost:8085/v1/projects/demo/subscriptions/orders-worker \\
+#   curl -X PUT localhost:8085/v1/projects/demo/subscriptions/orders-worker \
 #     -d '{"topic":"projects/demo/topics/orders","ackDeadlineSeconds":10}'
 #   PUBSUB_EMULATOR_HOST=localhost:8085 noetl run examples/pubsub/publish_extend_ack.yaml -r local
 #
@@ -45,11 +45,13 @@ workflow:
       topic: "{{ workload.topic }}"
       data: { order_id: 42, status: created }
       attributes: { kind: order.created }
-      ordering_key: customer-7        # only if the subscription enables message ordering
+      ordering_key: customer-7        # delivered in order to subscriptions with message ordering enabled
       timeout_ms: 10000
     next: [ { step: drain } ]
 
-  # `ack: defer` returns the messages un-acked, with their `ack_ids`.
+  # `ack: defer` returns the messages un-acked, with their `ack_ids`. A poll can
+  # return nothing right after a publish (`drain.count` is 0); then `extend`
+  # has no `ack_ids` and fails, so guard the arc in a real playbook.
   - step: drain
     tool:
       kind: subscription

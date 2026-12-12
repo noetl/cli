@@ -5,9 +5,9 @@
 //! `cargo test` never needs a container. To run it:
 //!
 //! ```sh
-//! podman run -d --rm --name noetl-pubsub-emu -p 127.0.0.1:8681:8085 \\
-//!   gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators \\
-//!   gcloud beta emulators pubsub start --host-port=0.0.0.0:8085 --project=noetl-test
+//! podman run -d --rm --name noetl-pubsub-emu -p 127.0.0.1:8681:8085 \
+//!   gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators \
+//!   gcloud beta emulators pubsub start --host-port=0.0.0.0:8085 --project=noetl-cli-test
 //! PUBSUB_EMULATOR_HOST=127.0.0.1:8681 cargo test --test pubsub_emulator_local -- --nocapture
 //! podman stop noetl-pubsub-emu
 //! ```
@@ -23,14 +23,14 @@ const PROJECT: &str = "noetl-cli-test";
 
 /// One request to the emulator's REST API; returns (status, body). The test
 /// is synchronous (it runs the `noetl` binary), so each call gets its own
-/// small runtime.
-fn emulator(host: &str, verb: &str, path: &str, body: &str) -> (u16, String) {
+/// small runtime. An error is a value, so cleanup can ignore it.
+fn try_emulator(host: &str, verb: &str, path: &str, body: &str) -> Result<(u16, String), String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .unwrap();
+        .map_err(|e| e.to_string())?;
     rt.block_on(async {
-        let method = reqwest::Method::from_bytes(verb.as_bytes()).unwrap();
+        let method = reqwest::Method::from_bytes(verb.as_bytes()).map_err(|e| e.to_string())?;
         let resp = reqwest::Client::new()
             .request(method, format!("http://{host}{path}"))
             .header("content-type", "application/json")
@@ -38,12 +38,18 @@ fn emulator(host: &str, verb: &str, path: &str, body: &str) -> (u16, String) {
             .timeout(std::time::Duration::from_secs(10))
             .send()
             .await
-            .unwrap_or_else(|e| panic!("emulator at {host}: {e}"));
-        (resp.status().as_u16(), resp.text().await.unwrap_or_default())
+            .map_err(|e| format!("emulator at {host}: {e}"))?;
+        Ok((resp.status().as_u16(), resp.text().await.unwrap_or_default()))
     })
 }
 
-/// A topic and a subscription on the emulator, removed on drop.
+fn emulator(host: &str, verb: &str, path: &str, body: &str) -> (u16, String) {
+    try_emulator(host, verb, path, body).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// A topic and a subscription on the emulator, removed on drop. The guard
+/// exists before the first resource does, so a failed setup still cleans up,
+/// and its cleanup never panics (it may run while another panic unwinds).
 struct Fixture {
     host: String,
     topic: String,
@@ -77,13 +83,13 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        emulator(
+        let _ = try_emulator(
             &self.host,
             "DELETE",
             &format!("/v1/projects/{PROJECT}/subscriptions/{}", self.sub),
             "",
         );
-        emulator(
+        let _ = try_emulator(
             &self.host,
             "DELETE",
             &format!("/v1/projects/{PROJECT}/topics/{}", self.topic),
@@ -266,19 +272,29 @@ fn publish_poll_extend_ack_through_noetl_run_against_a_real_emulator() {
     let released = step(&v, "release");
     assert_eq!(released["operation"], "extend", "{released:#}");
     assert_eq!(released["ack_deadline_seconds"], 0);
-    // The messages are still pending (never acked): a fresh poll sees them.
-    let (st, body) = emulator(
-        &host,
-        "POST",
-        &format!("/v1/projects/{PROJECT}/subscriptions/{}:pull", fx.sub),
-        r#"{"maxMessages": 10, "returnImmediately": true}"#,
-    );
-    assert_eq!(st, 200, "{body}");
-    let pulled: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(
-        pulled["receivedMessages"].as_array().map_or(0, Vec::len),
-        2,
-        "both released and unpolled messages are pending: {body}"
-    );
+    // The released message is available again (the emulator may hold the second
+    // one under its own lease, so only the first is asserted). A pull can
+    // return early or empty, so ask until it shows up.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let (released_again, last) = loop {
+        let (st, body) = emulator(
+            &host,
+            "POST",
+            &format!("/v1/projects/{PROJECT}/subscriptions/{}:pull", fx.sub),
+            r#"{"maxMessages": 10, "returnImmediately": true}"#,
+        );
+        assert_eq!(st, 200, "{body}");
+        let pulled: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let seen = pulled["receivedMessages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|m| m["message"]["data"] == "b25l"); // base64("one")
+        if seen || std::time::Instant::now() > deadline {
+            break (seen, body);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    };
+    assert!(released_again, "extend by 0 released the first message: {last}");
     eprintln!("pubsub emulator e2e ran against {host}: publish -> poll -> extend -> ack OK");
 }
