@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.22.0](https://github.com/noetl/cli/compare/v9.21.0...v9.22.0) (2026-12-12)
+
+### Features
+
+* root playbook keychain: resolution in local mode ([#184](https://github.com/noetl/cli/issues/184)) ([c909017](https://github.com/noetl/cli/commit/c9090173b8e87852e6794ea5ccd9116cc383a9ae))
+
 ## [9.21.0](https://github.com/noetl/cli/compare/v9.20.0...v9.21.0) (2026-12-12)
 
 ### Features
