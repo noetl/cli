@@ -78,7 +78,55 @@ impl Fixture {
             &sub.to_string(),
         );
         assert_eq!(st, 200, "create subscription: {body}");
+        f.warm_up();
         f
+    }
+
+    /// A cold emulator can answer the first pull late and empty, which would
+    /// make the playbook's poll (one bounded call) see nothing right after its
+    /// publish. Push one message through publish -> pull -> ack first.
+    fn warm_up(&self) {
+        let publish = serde_json::json!({"messages": [{"data": "d2FybQ=="}]}); // "warm"
+        let (st, body) = emulator(
+            &self.host,
+            "POST",
+            &format!("/v1/projects/{PROJECT}/topics/{}:publish", self.topic),
+            &publish.to_string(),
+        );
+        assert_eq!(st, 200, "warm-up publish: {body}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let (st, body) = emulator(
+                &self.host,
+                "POST",
+                &format!("/v1/projects/{PROJECT}/subscriptions/{}:pull", self.sub),
+                r#"{"maxMessages": 10, "returnImmediately": true}"#,
+            );
+            assert_eq!(st, 200, "warm-up pull: {body}");
+            let pulled: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let ack_ids: Vec<&str> = pulled["receivedMessages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m["ackId"].as_str())
+                .collect();
+            if !ack_ids.is_empty() {
+                let ack = serde_json::json!({ "ackIds": ack_ids });
+                let (st, body) = emulator(
+                    &self.host,
+                    "POST",
+                    &format!("/v1/projects/{PROJECT}/subscriptions/{}:acknowledge", self.sub),
+                    &ack.to_string(),
+                );
+                assert_eq!(st, 200, "warm-up ack: {body}");
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the emulator never delivered the warm-up message"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
     }
 }
 
@@ -263,6 +311,11 @@ fn publish_poll_extend_ack_through_noetl_run_against_a_real_emulator() {
 
     let done = step(&v, "done");
     assert_eq!(done["operation"], "ack", "{done:#}");
+    assert_eq!(
+        (done["requested"].clone(), done["disposed"].clone()),
+        (1.into(), 1.into()),
+        "{done:#}"
+    );
     assert_eq!(step(&v, "again")["count"], 0, "an acked message is not redelivered");
 
     // Release for redelivery: extend by 0 puts the first message back.
@@ -283,7 +336,6 @@ fn publish_poll_extend_ack_through_noetl_run_against_a_real_emulator() {
         .expect("a text payload")
         .to_string();
     let wanted = base64::engine::general_purpose::STANDARD.encode(&drained_data);
-    let started = std::time::Instant::now();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let (released_again, last) = loop {
         let (st, body) = emulator(
@@ -305,7 +357,7 @@ fn publish_poll_extend_ack_through_noetl_run_against_a_real_emulator() {
         std::thread::sleep(std::time::Duration::from_millis(300));
     };
     assert!(
-        released_again && started.elapsed() < std::time::Duration::from_secs(30),
+        released_again,
         "extend by 0 released {drained_data:?} for redelivery: {last}"
     );
     eprintln!("pubsub emulator e2e ran against {host}: publish -> poll -> extend -> ack OK");
