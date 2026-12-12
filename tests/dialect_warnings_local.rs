@@ -244,8 +244,8 @@ fn step_timeout_and_on_error_are_reported_once_each() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// A root `keychain:` is one `local_runtime` finding (the local runtime has
-/// no keychain resolver), and `--strict` refuses it before any step runs
+/// A root `keychain:` entry the local runtime cannot resolve is one
+/// `local_runtime` finding, and `--strict` refuses it before any step runs
 /// (review r5 #1).
 #[test]
 fn a_root_keychain_is_one_local_runtime_finding() {
@@ -263,8 +263,7 @@ fn a_root_keychain_is_one_local_runtime_finding() {
     let lines = dialect_lines(&stderr);
     assert_eq!(lines.len(), 1, "dialect lines:\n{}", lines.join("\n"));
     assert!(
-        lines[0].contains("`keychain:` (1 entry) is not implemented by the local runtime")
-            && lines[0].contains("{{ keychain.<name>.<field> }}"),
+        lines[0].contains("`keychain:` entry `api`: the entry has neither `provider:` nor `credential:`"),
         "{}",
         lines[0]
     );
@@ -278,6 +277,22 @@ fn a_root_keychain_is_one_local_runtime_finding() {
         "{stderr}"
     );
     assert!(!dir.join("STARTED").exists(), "a step ran before the strict check");
+
+    // A resolvable entry (`provider: gcp`, `credential:`) is nothing to report.
+    std::fs::write(
+        &pb,
+        yaml.split("keychain:").next().unwrap().to_string()
+            + "keychain:
+  - name: g
+    provider: gcp
+  - name: c
+    credential: x
+",
+    )
+    .unwrap();
+    let out = noetl_run(&dir, &pb, &["--strict"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && dialect_lines(&stderr).is_empty(), "{stderr}");
 
     // An empty `keychain: []` is nothing to report.
     std::fs::write(

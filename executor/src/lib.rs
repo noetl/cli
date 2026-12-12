@@ -66,6 +66,7 @@ pub mod capabilities;
 pub mod condition;
 pub mod events;
 pub mod gsm_credentials;
+pub mod keychain;
 pub mod local_credentials;
 pub mod playbook;
 pub mod postgres_pools;

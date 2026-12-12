@@ -1221,6 +1221,41 @@ impl PlaybookRunner {
         }
     }
 
+    /// Resolve every root `keychain:` alias `src` references as
+    /// `keychain.<alias>` and not yet resolved by this run, and bind it as
+    /// `keychain.<alias>` (plus `keychain.<alias>.<field>` for an object), as
+    /// the worker injects the `keychain` namespace before a command renders.
+    /// The values are registered with the scrubber
+    /// ([`noetl_executor::keychain`]); an alias that does not resolve fails
+    /// the step with an error naming it (never its value).
+    fn resolve_keychain_refs(&self, playbook: &LocalPlaybook, src: &str, context: &mut ExecutionContext) -> Result<()> {
+        let pending: Vec<String> = noetl_executor::keychain::referenced_aliases(src)
+            .into_iter()
+            .filter(|a| !context.keychain_resolved.contains(a))
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let specs = crate::dsl::keychain_specs(&playbook.core);
+        for alias in pending {
+            let value = {
+                let ctx: &ExecutionContext = context;
+                let render = |t: &str| self.render_template(t, ctx);
+                noetl_executor::keychain::resolve(&specs, &alias, &render)
+            }
+            .map_err(noetl_executor::secret_scrubber::scrub_error)?;
+            let key = format!("keychain.{alias}");
+            let text = match &value {
+                serde_json::Value::String(s) => s.clone(),
+                v => v.to_string(),
+            };
+            context.bind_children(&key, &value, 0);
+            context.set_variable(key, text);
+            context.keychain_resolved.insert(alias);
+        }
+        Ok(())
+    }
+
     fn execute_step(&self, playbook: &LocalPlaybook, step_name: &str, context: &mut ExecutionContext) -> Result<()> {
         // A defined `end` step (aggregator / cleanup) runs like any other
         // step, as on the server (orchestrate-core `orchestrator.rs`: "If
@@ -1234,6 +1269,8 @@ impl PlaybookRunner {
 
         // Evaluate step.when enablement guard (canonical v2)
         if let Some(when_guard) = &step.when {
+            // A guard naming `keychain.<alias>` resolves that alias first.
+            self.resolve_keychain_refs(playbook, when_guard, context)?;
             let is_enabled = self.evaluate_guard(when_guard, context)?;
 
             if !is_enabled {
@@ -1277,6 +1314,14 @@ impl PlaybookRunner {
                 scrubbed_eprintln!("   Description: {}", desc);
             }
         }
+
+        // Root `keychain:` aliases this step references (tool, loop, `set`,
+        // `next`, deprecated `case:`), resolved before anything renders.
+        let mut keychain_src = serde_json::to_string(step).unwrap_or_default();
+        if let Some(cases) = playbook.cases.get(step_name) {
+            keychain_src.push_str(&format!("{cases:?}"));
+        }
+        self.resolve_keychain_refs(playbook, &keychain_src, context)?;
 
         // Run the step body: once, or once per loop item.
         let step_result: Option<String> = match &step.r#loop {
@@ -4032,6 +4077,9 @@ fn flatten_task_sequence_data(data: &serde_json::Value) -> serde_json::Value {
 
 struct ExecutionContext {
     variables: HashMap<String, String>,
+    /// Root `keychain:` aliases this run has resolved and bound as
+    /// `keychain.<alias>` (resolved once, when a step first references them).
+    keychain_resolved: HashSet<String>,
     step_results: HashMap<String, String>,
     /// Insertion-ordered list of step names that have been executed.
     /// `step_results` is a HashMap (no stable order); this Vec gives
@@ -4088,6 +4136,7 @@ impl ExecutionContext {
     fn new() -> Self {
         Self {
             variables: HashMap::new(),
+            keychain_resolved: HashSet::new(),
             step_results: HashMap::new(),
             executed_steps: Vec::new(),
             last_result_step: None,
@@ -4134,6 +4183,7 @@ impl ExecutionContext {
     fn fork(&self) -> Self {
         Self {
             variables: self.variables.clone(),
+            keychain_resolved: self.keychain_resolved.clone(),
             step_results: self.step_results.clone(),
             executed_steps: self.executed_steps.clone(),
             last_result_step: self.last_result_step.clone(),

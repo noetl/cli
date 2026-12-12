@@ -391,6 +391,22 @@ pub fn is_sensitive_key(key: &str) -> bool {
     WORDS.iter().any(|w| has(w)) || (has("connection") && has("string")) || (has("conn") && has("str"))
 }
 
+/// Whether `alias` is set in the local store (a non-blank
+/// `NOETL_CREDENTIAL_<ALIAS>`, or an existing credentials file), without
+/// reading the value.  An invalid alias is never set.
+pub fn is_set(alias: &str) -> bool {
+    if validate_alias(alias).is_err() {
+        return false;
+    }
+    if std::env::var(env_var(alias))
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    credentials_dir().map(|d| d.join(alias).exists()).unwrap_or(false)
+}
+
 /// The stored value of `alias` (trimmed), before any `gsm://` dereference.
 fn lookup(alias: &str) -> Result<String> {
     validate_alias(alias)?;
