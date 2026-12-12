@@ -296,6 +296,137 @@ workflow:
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// noetl/cli#186: `auth: {type: bearer, credential: <alias>}` on `kind: http`
+/// falls back to the root `keychain:` entry named `<alias>` (its `credential:`
+/// rendered against the workload) when the alias is not in the local store;
+/// a credential stored under the alias itself still wins.  The token reaches
+/// the server and never the output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_bearer_alias_falls_back_to_keychain_entry_and_local_store_wins() {
+    const KC_TOKEN: &str = "kc-auth-fallback-tok-4d91";
+    const LOCAL_TOKEN: &str = "local-store-wins-tok-5521";
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/data"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+        .mount(&server)
+        .await;
+    let dir = scratch("authfb");
+    let file = dir.join("p.yaml");
+    std::fs::write(
+        &file,
+        format!(
+            r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: {{ name: kc_auth_fallback }}
+workload: {{ env: prod }}
+keychain:
+  - name: api_auth
+    credential: "tok_{{{{ workload.env }}}}"
+workflow:
+  - step: start
+    tool:
+      kind: http
+      method: GET
+      url: "{}/data"
+      auth: {{ type: bearer, credential: api_auth }}
+"#,
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let last_auth = |reqs: &[wiremock::Request]| -> String {
+        let r = reqs.last().expect("a request reached the server");
+        r.headers.get("authorization").unwrap().to_str().unwrap().to_string()
+    };
+
+    // Not in the local store: the keychain entry resolves it (via tok_prod).
+    let out = noetl_bin(
+        &dir,
+        &["run", "-r", "local", "--json", "--verbose", file.to_str().unwrap()],
+        &[("NOETL_CREDENTIAL_TOK_PROD", KC_TOKEN)],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(last_auth(&reqs), format!("Bearer {KC_TOKEN}"));
+    assert!(
+        !stdout.contains(KC_TOKEN) && !stderr.contains(KC_TOKEN),
+        "leaked:\n{stdout}\n{stderr}"
+    );
+
+    // A credential stored under the alias itself wins over the entry.
+    let out = noetl_bin(
+        &dir,
+        &["run", "-r", "local", "--json", file.to_str().unwrap()],
+        &[
+            ("NOETL_CREDENTIAL_TOK_PROD", KC_TOKEN),
+            ("NOETL_CREDENTIAL_API_AUTH", LOCAL_TOKEN),
+        ],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(last_auth(&reqs), format!("Bearer {LOCAL_TOKEN}"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// noetl/cli#186: `auth: tenant_db` on `kind: postgres` resolves through the
+/// entry `credential: "pg_{{ workload.tenant_code }}"` (no database here: the
+/// DSN points at a closed port, so the step gets as far as connecting, which
+/// it only does once the alias resolved).  An alias in neither the store nor
+/// the keychain fails naming both.
+#[test]
+fn postgres_auth_alias_resolves_through_per_tenant_keychain_entry() {
+    const PG_PASSWORD: &str = "pg-tenant-pass-8a3f";
+    let dir = scratch("pgtenant");
+    let file = dir.join("p.yaml");
+    let playbook = |alias: &str| {
+        format!(
+            r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: {{ name: kc_pg_tenant }}
+workload: {{ tenant_code: acme }}
+keychain:
+  - name: tenant_db
+    credential: "pg_{{{{ workload.tenant_code }}}}"
+workflow:
+  - step: start
+    tool:
+      kind: postgres
+      auth: {alias}
+      command: SELECT 1
+"#
+        )
+    };
+    let dsn = format!("postgresql://app:{PG_PASSWORD}@127.0.0.1:1/acme");
+    let env = [("NOETL_CREDENTIAL_PG_ACME", dsn.as_str())];
+
+    std::fs::write(&file, playbook("tenant_db")).unwrap();
+    let out = noetl_bin(&dir, &["run", "-r", "local", file.to_str().unwrap()], &env);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "nothing listens on port 1:\n{stderr}");
+    assert!(
+        !stderr.contains("is not set or empty") && !stderr.contains("no root"),
+        "the alias did not resolve:\n{stderr}"
+    );
+    assert!(stderr.contains("postgres"), "{stderr}");
+    assert!(!stderr.contains(PG_PASSWORD), "password leaked:\n{stderr}");
+
+    std::fs::write(&file, playbook("nowhere_db")).unwrap();
+    let out = noetl_bin(&dir, &["run", "-r", "local", file.to_str().unwrap()], &env);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("NOETL_CREDENTIAL_NOWHERE_DB"), "{stderr}");
+    assert!(
+        stderr.contains("no root \u{60}keychain:\u{60} entry named \u{60}nowhere_db\u{60}"),
+        "{stderr}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A credential stored under an unsupported entry's name wins, so `--strict`
 /// accepts the playbook and the step sees the stored value.
 #[test]

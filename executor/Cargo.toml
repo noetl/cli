@@ -253,7 +253,11 @@ name = "noetl-executor"
 # noetl-wasm-host; the tools bridge refuses it.
 # 0.27.0 — `keychain` module: root `keychain:` resolution for the local runtime;
 # `local_credentials::is_set`.
-version = "0.27.0"
+# 0.28.0 — `BridgeContext::keychain_auth` (a 0.x MINOR: a new field on a
+# public struct; pass `keychain_auth: None` outside the CLI local runtime):
+# the aliases a playbook's own root `keychain:` resolved, the only source of
+# the `auth:` / `credential:` fallback (`tools_bridge::resolve_credential_alias`).
+version = "0.28.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
