@@ -846,6 +846,143 @@ fn shell_command_config(command: &str, opts: &ShellOptions) -> ToolConfig {
     }
 }
 
+/// One shell process of a step with `timeout_seconds:`, run so that a timeout
+/// kills every descendant (Codex r5 #2).
+///
+/// noetl-tools 6.4.0's `ShellTool` kills only its direct child on timeout, so
+/// `sleep 60 & wait` (or a pipeline) leaves the rest running.  This tool
+/// spawns the process the same way (`<shell> -c <command>`, `cwd`, the
+/// filtered inherited environment then the step `env:`, `capture`) and
+/// returns the same results (`ToolResult::from_shell` /
+/// `ToolResult::timeout`), but the shell leads a new process group and the
+/// whole group gets `SIGKILL` when the limit passes.  The limit also covers
+/// reading captured output after the shell exits, so a background process
+/// holding the pipes open cannot keep the step running past it.  It is
+/// registered like any noetl-tools tool, so a `retry:` block applies as
+/// before.  The command is not rendered as a template: the bridge passes
+/// rendered values.
+#[cfg(unix)]
+struct ProcessGroupShellTool {
+    command: String,
+    opts: ShellOptions,
+    limit: std::time::Duration,
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl ToolsRegistryTool for ProcessGroupShellTool {
+    fn name(&self) -> &'static str {
+        "shell"
+    }
+
+    async fn execute(
+        &self,
+        _config: &ToolConfig,
+        _ctx: &ToolsExecutionContext,
+    ) -> std::result::Result<ToolResult, ToolError> {
+        run_shell_in_process_group(&self.command, &self.opts, self.limit).await
+    }
+}
+
+/// A one-tool registry running `command` with a [`ProcessGroupShellTool`]
+/// when `opts` sets a timeout; `None` (use noetl-tools' `ShellTool`)
+/// otherwise.
+#[cfg(unix)]
+fn process_group_shell_registry(command: &str, opts: &ShellOptions) -> Option<ToolRegistry> {
+    let tool = ProcessGroupShellTool {
+        command: command.to_string(),
+        opts: opts.clone(),
+        limit: std::time::Duration::from_secs(opts.timeout_seconds?),
+    };
+    Some(single_tool_registry(tool).0)
+}
+
+/// Not unix: no process groups; every process runs through `ShellTool`.
+#[cfg(not(unix))]
+fn process_group_shell_registry(_command: &str, _opts: &ShellOptions) -> Option<ToolRegistry> {
+    None
+}
+
+/// Run `command` per `opts` in its own process group, killing the group if it
+/// has not finished (and closed its output) within `limit`.
+#[cfg(unix)]
+async fn run_shell_in_process_group(
+    command: &str,
+    opts: &ShellOptions,
+    limit: std::time::Duration,
+) -> std::result::Result<ToolResult, ToolError> {
+    // As `ShellTool`: no time left means a timeout without spawning.
+    if limit.is_zero() {
+        return Ok(ToolResult::timeout(0).with_duration(0));
+    }
+    let start = Instant::now();
+    let capture = opts.capture.unwrap_or(true);
+    let mut cmd = tokio::process::Command::new(opts.shell.as_deref().unwrap_or(DEFAULT_LOCAL_SHELL));
+    cmd.arg("-c").arg(command);
+    if let Some(dir) = &opts.cwd {
+        cmd.current_dir(dir);
+    }
+    // As noetl-tools: the filtered environment first (env_clear must come
+    // before any other env call), the step `env:` last.
+    cmd.env_clear();
+    cmd.envs(noetl_tools::subprocess_env::filtered_process_env());
+    cmd.envs(&opts.env);
+    if capture {
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+    }
+    // pgid = the shell's pid, inherited by every descendant that does not
+    // move itself to another group or session.
+    cmd.process_group(0);
+    cmd.kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| ToolError::Process(format!("Failed to spawn process: {e}")))?;
+    let pgid = child.id().and_then(|id| i32::try_from(id).ok());
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let finished = tokio::time::timeout(limit, async {
+        tokio::join!(child.wait(), read_shell_stream(stdout), read_shell_stream(stderr))
+    })
+    .await;
+    match finished {
+        Ok((status, stdout, stderr)) => {
+            let status = status.map_err(|e| ToolError::Process(format!("Failed to wait for process: {e}")))?;
+            let exit_code = status.code().unwrap_or(-1);
+            let duration_ms = start.elapsed().as_millis() as u64;
+            Ok(ToolResult::from_shell(exit_code, stdout, stderr).with_duration(duration_ms))
+        }
+        Err(_) => {
+            if let Some(pgid) = pgid {
+                use nix::sys::signal::{killpg, Signal};
+                // ESRCH (the group is already gone) is fine.
+                let _ = killpg(nix::unistd::Pid::from_raw(pgid), Signal::SIGKILL);
+            }
+            // Reaps the shell (and kills it, had it left the group).
+            let _ = child.kill().await;
+            let duration_ms = start.elapsed().as_millis() as u64;
+            Ok(ToolResult::timeout(limit.as_secs()).with_duration(duration_ms))
+        }
+    }
+}
+
+/// A captured stream read the way noetl-tools' `ShellTool` reads it: line by
+/// line, each line followed by `\n`; empty when not captured.
+#[cfg(unix)]
+async fn read_shell_stream<R: tokio::io::AsyncRead + Unpin>(stream: Option<R>) -> String {
+    use tokio::io::AsyncBufReadExt;
+    let mut output = String::new();
+    if let Some(stream) = stream {
+        let mut lines = tokio::io::BufReader::new(stream).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            output.push_str(&line);
+            output.push('\n');
+        }
+    }
+    output
+}
+
 /// Most bytes of each captured stream a failed shell step's error shows.
 const SHELL_ERROR_TAIL_BYTES: usize = 4096;
 /// Most lines of each captured stream a failed shell step's error shows.
@@ -1216,6 +1353,8 @@ pub fn basic_credentials(alias: &str, value: &str, username: Option<&str>) -> Re
 ///   (`value` or `key`, optional `header`, default `X-API-Key`);
 /// - a JSON object without `type`: `username` + `password` is basic, `token`
 ///   is bearer; anything else is refused;
+/// - anything else starting with `{` or `[` (an array, or object-looking
+///   text that does not parse, e.g. a truncated document): refused;
 /// - any other string: `Authorization: Bearer <value>`.
 ///
 /// Secrets are registered with the scrubber; no error names a value.
@@ -1236,6 +1375,19 @@ pub fn bare_alias_header(alias: &str, value: &str) -> Result<(String, String)> {
         Ok(("Authorization".to_string(), value))
     };
     let Some(obj) = credential_object(value) else {
+        // A value that looks like a JSON document (`{` / `[`) but did not
+        // parse as a credential object, such as a truncated google_oauth
+        // document or an array, is refused: sending it as a bearer token
+        // would put a client secret or refresh token on the wire.  The
+        // value is neither registered nor named.
+        let trimmed = value.trim_start();
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            anyhow::bail!(
+                "credential `{alias}` looks like a JSON document but is not a valid credential object (a JSON \
+                 object with `type` bearer / basic / api_key, `token`, or `username` + `password`); a bare http \
+                 `auth: {alias}` will not send it as a bearer token"
+            );
+        }
         return bearer(value.trim().to_string());
     };
     let kind = credential_field(&obj, "type").map(|t| t.to_ascii_lowercase());
@@ -3326,7 +3478,10 @@ pub async fn dispatch_with_retry(
             let mut last_outcome = BridgeOutcome::empty();
             for command in commands {
                 let config = escape_prerendered(shell_command_config(&command, &opts));
-                let result = run_in_registry(&registry, name, config, retry, &ctx)
+                // With a timeout (unix), the process runs in its own process
+                // group so the timeout kills its descendants too.
+                let group = process_group_shell_registry(&command, &opts);
+                let result = run_in_registry(group.as_ref().unwrap_or(&registry), name, config, retry, &ctx)
                     .await
                     .map_err(|e| anyhow::anyhow!("shell dispatch failed: {}", e))?;
 
@@ -7826,6 +7981,52 @@ mod shell_http_parity_tests {
         });
     }
 
+    /// Codex r5 #2: a timeout kills the process's descendants (its whole
+    /// process group), not just the shell.
+    #[cfg(unix)]
+    #[test]
+    fn shell_timeout_kills_background_descendants() {
+        locked(async {
+            let pid_file = std::env::temp_dir().join(format!("noetl-shell-pgroup-{}.pid", std::process::id()));
+            let _ = std::fs::remove_file(&pid_file);
+            let opts = ShellOptions {
+                timeout_seconds: Some(1),
+                ..ShellOptions::default()
+            };
+            let command = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+            let vars = HashMap::new();
+            let started = std::time::Instant::now();
+            let err = dispatch_via_registry(&shell(&command, opts), &bridge(&vars))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(4),
+                "did not time out"
+            );
+            assert!(
+                err.starts_with("Command failed with exit code: unknown (Execution timed out after 1 seconds)"),
+                "{err}"
+            );
+            let pid = std::fs::read_to_string(&pid_file).expect("pid file").trim().to_string();
+            let _ = std::fs::remove_file(&pid_file);
+            assert!(!pid.is_empty(), "no pid recorded");
+            let alive = || {
+                std::process::Command::new("kill")
+                    .args(["-0", pid.as_str()])
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            };
+            // The killed `sleep` is reparented and reaped; allow for that.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while alive() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert!(!alive(), "background process {pid} survived the timeout");
+        });
+    }
+
     #[test]
     fn shell_interpreter_defaults_to_bash_and_can_be_overridden() {
         locked(async {
@@ -8378,6 +8579,50 @@ mod shell_http_parity_tests {
         let err = err.to_string();
         assert!(err.contains("without a `type`"), "{err}");
         assert!(!err.contains("obj-val-10"), "{err}");
+    }
+
+    /// Codex r5 #1: object-looking text that does not parse (a truncated
+    /// google_oauth document) and JSON arrays are refused, never sent as a
+    /// bearer token, and neither the error nor the scrubber holds the value.
+    #[test]
+    fn bare_alias_refuses_malformed_json_documents() {
+        locked(async {
+            let _g = crate::secret_scrubber::begin_run();
+            let truncated = r#"{"type":"google_oauth","client_secret":"cs-trunc-14","refresh_token":"rt-trunc-15"#;
+            let array = r#"["arr-secret-16", "arr-secret-17"]"#;
+            let padded = "  \n{\"token\": \"pad-secret-18\"";
+            for value in [truncated, array, padded] {
+                let err = bare_alias_header("doc", value).unwrap_err().to_string();
+                assert!(err.contains("credential `doc` looks like a JSON document"), "{err}");
+                assert!(!err.contains("Bearer"), "{err}");
+                for secret in [
+                    "cs-trunc-14",
+                    "rt-trunc-15",
+                    "arr-secret-16",
+                    "arr-secret-17",
+                    "pad-secret-18",
+                ] {
+                    assert!(!err.contains(secret), "{err}");
+                }
+            }
+            // Refused values are not registered with the scrubber either.
+            let out = crate::secret_scrubber::scrub_str("x rt-trunc-15 y").into_owned();
+            assert_eq!(out, "x rt-trunc-15 y");
+        });
+    }
+
+    #[test]
+    fn bare_alias_plain_and_jwt_tokens_stay_bearer() {
+        let _l = crate::secret_scrubber::test_lock();
+        assert_eq!(
+            bare_alias_header("a", "plain-tok-19").unwrap(),
+            ("Authorization".to_string(), "Bearer plain-tok-19".to_string())
+        );
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnLTIw";
+        assert_eq!(
+            bare_alias_header("a", jwt).unwrap(),
+            ("Authorization".to_string(), format!("Bearer {jwt}"))
+        );
     }
 
     #[test]

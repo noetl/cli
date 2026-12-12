@@ -3696,6 +3696,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "nix 0.29.0",
  "noetl-events",
  "noetl-tools",
  "object_store",

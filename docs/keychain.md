@@ -138,6 +138,7 @@ A bare `auth: <alias>` lets the stored value pick the header:
 | `{"token": ..}` without `type` | `Authorization: Bearer <token>` |
 | a `google_oauth` document | refused: use `auth: {type: google_oauth, credential: <alias>}` |
 | any other JSON object or `type` | refused |
+| other text starting with `{` or `[` (a JSON array, or a truncated / malformed document) | refused, never sent as a bearer token |
 
 A `{"type": .., "data": {..}}` envelope is read as its `data` object with the
 outer `type`. Both forms resolve through the store-then-keychain order above.
