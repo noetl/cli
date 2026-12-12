@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.22.1](https://github.com/noetl/cli/compare/v9.22.0...v9.22.1) (2026-12-12)
+
+### Bug Fixes
+
+* surface scrubbed shell output on failure; bare auth aliases fall back to root keychain ([#187](https://github.com/noetl/cli/issues/187)) ([5ca4bdd](https://github.com/noetl/cli/commit/5ca4bdd1f64da1fc9d96046a61674c3dbcd9a59c)), closes [#185](https://github.com/noetl/cli/issues/185) [#186](https://github.com/noetl/cli/issues/186)
+
 ## [9.22.0](https://github.com/noetl/cli/compare/v9.21.0...v9.22.0) (2026-12-12)
 
 ### Features
