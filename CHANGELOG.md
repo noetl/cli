@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.21.0](https://github.com/noetl/cli/compare/v9.20.0...v9.21.0) (2026-12-12)
+
+### Features
+
+* Pub/Sub publish and extend in kind: subscription (noetl-tools 6.4.0) ([#183](https://github.com/noetl/cli/issues/183)) ([7419f71](https://github.com/noetl/cli/commit/7419f71197040b2000cc33702ab4c5e7c8a85153)), closes [#182](https://github.com/noetl/cli/issues/182)
+* signed bundles, capability enforcement, local kind: wasm and the wasm module cache ([#181](https://github.com/noetl/cli/issues/181)) ([e81c6a6](https://github.com/noetl/cli/commit/e81c6a6114af31ba1470be3461f963f2ae1eae44)), closes [#175](https://github.com/noetl/cli/issues/175) [#176](https://github.com/noetl/cli/issues/176) [#179](https://github.com/noetl/cli/issues/179) [#180](https://github.com/noetl/cli/issues/180)
+
 ## [9.20.0](https://github.com/noetl/cli/compare/v9.19.0...v9.20.0) (2026-12-11)
 
 ### Features
