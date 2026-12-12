@@ -767,6 +767,7 @@ pub enum Tool {
         /// An auth block, or a bare credential alias (`auth: my_api`) whose
         /// stored value decides the header (`tools_bridge::resolve_http_auth_header_in`).
         #[serde(default, deserialize_with = "http_auth")]
+        #[cfg_attr(feature = "json-schema", schemars(with = "Option<HttpAuthSchema>"))]
         auth: Option<AuthConfig>,
     },
     Playbook {
@@ -1309,6 +1310,19 @@ fn http_auth<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<AuthConfig
              string (`auth: <alias>`)",
         )),
     }
+}
+
+/// Schema of a `kind: http` `auth:` ([`http_auth`]): a credential alias
+/// string or an auth block.
+#[cfg(feature = "json-schema")]
+#[derive(schemars::JsonSchema)]
+#[schemars(untagged)]
+#[allow(dead_code)]
+pub enum HttpAuthSchema {
+    /// A bare credential alias (`auth: my_api`).
+    Alias(String),
+    /// An auth block (`{type: bearer, credential: <alias>}`).
+    Block(AuthConfig),
 }
 
 /// `kind: http` `response_type:` (noetl-tools `ResponseType`).

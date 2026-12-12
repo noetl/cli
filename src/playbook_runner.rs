@@ -2373,27 +2373,8 @@ impl PlaybookRunner {
                     follow_redirects: *follow_redirects,
                     response_type: *response_type,
                     expose_response_headers: *expose_response_headers,
-                    // The credential alias is templated (e.g.
-                    // `gmail-{{ workload.account }}`); it is validated as an
-                    // alias before any lookup, so it cannot name a path.  A
-                    // `basic` block's `username` / `password` render too
-                    // (`password: "{{ keychain.api.password }}"`).
                     auth: match auth {
-                        Some(a) => Some(noetl_executor::playbook::AuthConfig {
-                            credential: match &a.credential {
-                                Some(c) => Some(self.render_template(c, context)?),
-                                None => None,
-                            },
-                            username: match &a.username {
-                                Some(u) => Some(self.render_template(u, context)?),
-                                None => None,
-                            },
-                            password: match &a.password {
-                                Some(p) => Some(self.render_template(p.expose(), context)?.into()),
-                                None => None,
-                            },
-                            ..a.clone()
-                        }),
+                        Some(a) => Some(self.render_http_auth(a, context)?),
                         None => None,
                     },
                 };
@@ -3615,6 +3596,37 @@ impl PlaybookRunner {
             db_path.display(),
             table
         )
+    }
+
+    /// Render a `kind: http` `auth:` block.  The credential alias is templated
+    /// (e.g. `gmail-{{ workload.account }}`); it is validated as an alias
+    /// before any lookup, so it cannot name a path.  A `basic` block's
+    /// `username` renders like other fields; its `password` is data to its
+    /// last byte, rendered without the trim (noetl/cli#145).
+    fn render_http_auth(
+        &self,
+        a: &noetl_executor::playbook::AuthConfig,
+        context: &ExecutionContext,
+    ) -> Result<noetl_executor::playbook::AuthConfig> {
+        Ok(noetl_executor::playbook::AuthConfig {
+            credential: match &a.credential {
+                Some(c) => Some(self.render_template(c, context)?),
+                None => None,
+            },
+            username: match &a.username {
+                Some(u) => Some(self.render_template(u, context)?),
+                None => None,
+            },
+            password: a.password.as_ref().map(|p| {
+                noetl_executor::template::render_template_verbatim(
+                    p.expose(),
+                    &context.variables,
+                    &context.step_results,
+                )
+                .into()
+            }),
+            ..a.clone()
+        })
     }
 
     fn render_template(&self, template: &str, context: &ExecutionContext) -> Result<String> {
@@ -4968,6 +4980,22 @@ impl ExecutionContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_basic_auth_password_keeps_surrounding_whitespace() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let mut ctx = ExecutionContext::new();
+        ctx.set_variable("pw".into(), "  s3cret \t".into());
+        let auth: noetl_executor::playbook::AuthConfig =
+            serde_yaml::from_str("{type: basic, username: \" bob \", password: \"  lit pw  \"}").unwrap();
+        let r = runner.render_http_auth(&auth, &ctx).unwrap();
+        assert_eq!(r.password.as_ref().unwrap().expose(), "  lit pw  ");
+        assert_eq!(r.username.as_deref(), Some("bob"), "username renders like other fields");
+        let auth: noetl_executor::playbook::AuthConfig =
+            serde_yaml::from_str("{type: basic, username: bob, password: \" {{ pw }} \"}").unwrap();
+        let r = runner.render_http_auth(&auth, &ctx).unwrap();
+        assert_eq!(r.password.as_ref().unwrap().expose(), "   s3cret \t ");
+    }
 
     #[test]
     fn defang_template_markers_table() {
