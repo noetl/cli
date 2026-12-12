@@ -592,6 +592,14 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
             every,
             immediate,
             payload,
+            project,
+            data,
+            data_encoding,
+            attributes,
+            ordering_key,
+            messages,
+            ack_id,
+            ack_deadline_seconds,
         } => {
             let mut cfg = serde_json::Map::new();
             let mut put = |k: &str, v: Option<serde_json::Value>| {
@@ -621,6 +629,14 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
             put("every", every.as_ref().map(yaml_to_json));
             put("immediate", immediate.as_ref().map(yaml_to_json));
             put("payload", payload.as_ref().map(yaml_to_json));
+            put("project", project.as_ref().map(|v| serde_json::json!(v)));
+            put("data", data.as_ref().map(yaml_to_json));
+            put("data_encoding", data_encoding.as_ref().map(|v| serde_json::json!(v)));
+            put("attributes", attributes.as_ref().map(yaml_to_json));
+            put("ordering_key", ordering_key.as_ref().map(|v| serde_json::json!(v)));
+            put("messages", messages.as_ref().map(yaml_to_json));
+            put("ack_id", ack_id.as_ref().map(|v| serde_json::json!(v)));
+            put("ack_deadline_seconds", ack_deadline_seconds.as_ref().map(yaml_to_json));
             ("subscription", serde_json::Value::Object(cfg))
         }
         Tool::Noop { message, result } => (
@@ -4750,6 +4766,66 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
+    /// A tool whose failure is [`ToolError::AmbiguousSideEffect`] (noetl-tools
+    /// 6.4.0: a Pub/Sub `publish` that timed out or got a 5xx may already have
+    /// been committed), counting its runs.
+    struct AmbiguousTool {
+        runs: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolsRegistryTool for AmbiguousTool {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+
+        async fn execute(
+            &self,
+            _config: &ToolConfig,
+            _ctx: &ToolsExecutionContext,
+        ) -> std::result::Result<ToolResult, ToolError> {
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(ToolError::AmbiguousSideEffect(
+                "publish timed out; it may have been committed".into(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_side_effect_is_never_retried_whatever_the_retry_block_says() {
+        // The registry's retry engine (noetl-tools) owns the loop and
+        // classifies the error; the bridge must not add one of its own that
+        // would retry what the engine refused to.
+        assert!(
+            !ToolError::AmbiguousSideEffect("x".into()).is_retryable(),
+            "AmbiguousSideEffect is not retryable"
+        );
+        let ctx = ToolsExecutionContext::default();
+        for policy in [
+            serde_json::json!({"max_retries": 5, "initial_delay_ms": 1, "max_delay_ms": 1}),
+            // Even a policy that names its category (`execution`, the one an
+            // ordinary `ExecutionFailed` shares) and every transient one.
+            serde_json::json!({"max_retries": 5, "initial_delay_ms": 1, "max_delay_ms": 1,
+                "retry_on": ["execution", "http", "timeout", "io"]}),
+        ] {
+            let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let err = run_registered(
+                AmbiguousTool { runs: runs.clone() },
+                recording_config(),
+                Some(&retry_policy(policy.clone())),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, ToolError::AmbiguousSideEffect(_)), "{err}");
+            assert_eq!(
+                runs.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "retried under {policy}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn dispatch_with_retry_runs_shell_with_a_retry_block() {
         let vars = empty_vars();
@@ -5039,6 +5115,57 @@ mod tests {
             assert!(
                 !crate::secret_scrubber::scrub_str(&text).contains(secret),
                 "{secret} is scrubbed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pubsub_publish_tool_maps_every_publish_and_extend_field() {
+        let vars = empty_vars();
+        let publish: Tool = serde_yaml::from_str(
+            "kind: subscription\nsource: pubsub\noperation: publish\nproject: p1\ntopic: orders\n\
+             data: {id: 1}\ndata_encoding: json\nattributes: {kind: order.created}\nordering_key: c-7\n\
+             timeout_ms: 5000\nendpoint: http://localhost:8085\n",
+        )
+        .unwrap();
+        let (cfg, _ctx) = subscription_tool_config(&publish, &bridge_ctx(&vars)).unwrap();
+        assert_eq!(cfg.kind, "subscription");
+        assert_eq!(
+            cfg.config,
+            serde_json::json!({
+                "source": "pubsub", "operation": "publish", "project": "p1", "topic": "orders",
+                "data": {"id": 1}, "data_encoding": "json", "attributes": {"kind": "order.created"},
+                "ordering_key": "c-7", "timeout_ms": 5000, "endpoint": "http://localhost:8085"
+            })
+        );
+        // `subscription` is not required (and not invented) for a publish.
+        assert!(cfg.config.get("subscription").is_none());
+
+        let batch: Tool = serde_yaml::from_str(
+            "kind: subscription\nsource: pubsub\noperation: publish\ntopic: projects/p/topics/t\n\
+             messages: [{data: a}, {data: b, attributes: {k: v}}]\n",
+        )
+        .unwrap();
+        let (cfg, _ctx) = subscription_tool_config(&batch, &bridge_ctx(&vars)).unwrap();
+        assert_eq!(
+            cfg.config["messages"],
+            serde_json::json!([{"data": "a"}, {"data": "b", "attributes": {"k": "v"}}])
+        );
+        assert!(cfg.config.get("data").is_none(), "unset fields are left out");
+
+        for alias in ["extend", "modify_ack_deadline", "lease_extend"] {
+            let extend: Tool = serde_yaml::from_str(&format!(
+                "kind: subscription\nsource: pubsub\noperation: {alias}\nproject: p1\nsubscription: s\n\
+                 ack_ids: [a1, a2]\nack_id: a3\nack_deadline_seconds: 120\ntimeout_ms: 2000\n"
+            ))
+            .unwrap();
+            let (cfg, _ctx) = subscription_tool_config(&extend, &bridge_ctx(&vars)).unwrap();
+            assert_eq!(
+                cfg.config,
+                serde_json::json!({
+                    "source": "pubsub", "operation": alias, "project": "p1", "subscription": "s",
+                    "ack_ids": ["a1", "a2"], "ack_id": "a3", "ack_deadline_seconds": 120, "timeout_ms": 2000
+                })
             );
         }
     }

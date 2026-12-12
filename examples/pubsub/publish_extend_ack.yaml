@@ -1,0 +1,86 @@
+# Pub/Sub publish -> poll -> extend -> ack in one local playbook
+# (noetl-tools 6.4.0).
+#
+# Against a Pub/Sub emulator (no credentials are sent to an http endpoint):
+#
+#   podman run -d --rm --name noetl-pubsub-emu -p 127.0.0.1:8085:8085 \\
+#     gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators \\
+#     gcloud beta emulators pubsub start --host-port=0.0.0.0:8085 --project=demo
+#   # create the topic and the subscription once (REST, no gcloud needed):
+#   curl -X PUT localhost:8085/v1/projects/demo/topics/orders -d '{}'
+#   curl -X PUT localhost:8085/v1/projects/demo/subscriptions/orders-worker \\
+#     -d '{"topic":"projects/demo/topics/orders","ackDeadlineSeconds":10}'
+#   PUBSUB_EMULATOR_HOST=localhost:8085 noetl run examples/pubsub/publish_extend_ack.yaml -r local
+#
+# Against Google Pub/Sub, drop PUBSUB_EMULATOR_HOST and set `--set project=<id>`:
+# the tool uses Application Default Credentials, or `auth: <alias>` naming a
+# stored `{"token": ...}` credential.
+#
+# A `publish` that times out or gets a 5xx / 408 / 499 may have reached
+# Pub/Sub, so a step `retry:` block never repeats it (noetl-tools'
+# `AmbiguousSideEffect`). Make consumers idempotent, for example by
+# deduplicating on an attribute.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: pubsub_publish_extend_ack
+  path: examples/pubsub/publish_extend_ack
+workload:
+  project: demo
+  topic: orders
+  subscription: orders-worker
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next: [ { step: emit } ]
+
+  # `publish` needs a `topic` and no `subscription`. A short name takes
+  # `project`; a full `projects/<p>/topics/<t>` path needs none.
+  - step: emit
+    tool:
+      kind: subscription
+      source: pubsub
+      operation: publish
+      project: "{{ workload.project }}"
+      topic: "{{ workload.topic }}"
+      data: { order_id: 42, status: created }
+      attributes: { kind: order.created }
+      ordering_key: customer-7        # only if the subscription enables message ordering
+      timeout_ms: 10000
+    next: [ { step: drain } ]
+
+  # `ack: defer` returns the messages un-acked, with their `ack_ids`.
+  - step: drain
+    tool:
+      kind: subscription
+      source: pubsub
+      operation: poll
+      project: "{{ workload.project }}"
+      subscription: "{{ workload.subscription }}"
+      ack: defer
+      batch: 10
+      timeout_ms: 5000
+    next: [ { step: keep_lease } ]
+
+  # Long processing: renew the lease (`ack_deadline_seconds`: 0..=600; 0 releases
+  # the messages for redelivery). Aliases: modify_ack_deadline, lease_extend.
+  - step: keep_lease
+    tool:
+      kind: subscription
+      source: pubsub
+      operation: extend
+      project: "{{ workload.project }}"
+      subscription: "{{ workload.subscription }}"
+      ack_ids: "{{ drain.ack_ids }}"
+      ack_deadline_seconds: 120
+    next: [ { step: done } ]
+
+  - step: done
+    tool:
+      kind: subscription
+      source: pubsub
+      operation: ack
+      project: "{{ workload.project }}"
+      subscription: "{{ workload.subscription }}"
+      ack_ids: "{{ drain.ack_ids }}"
+

@@ -2991,6 +2991,14 @@ impl PlaybookRunner {
                 every,
                 immediate,
                 payload,
+                project,
+                data,
+                data_encoding,
+                attributes,
+                ordering_key,
+                messages,
+                ack_id,
+                ack_deadline_seconds,
             } => {
                 let opt = |v: &Option<String>| -> Result<Option<String>> {
                     v.as_ref().map(|s| self.render_template(s, context)).transpose()
@@ -3033,6 +3041,14 @@ impl PlaybookRunner {
                     every: yaml(every)?,
                     immediate: yaml(immediate)?,
                     payload: yaml(payload)?,
+                    project: opt(project)?,
+                    data: yaml(data)?,
+                    data_encoding: opt(data_encoding)?,
+                    attributes: yaml(attributes)?,
+                    ordering_key: opt(ordering_key)?,
+                    messages: yaml(messages)?,
+                    ack_id: opt(ack_id)?,
+                    ack_deadline_seconds: yaml(ack_deadline_seconds)?,
                 };
                 if self.chatty() {
                     if let Tool::Subscription { source, operation, .. } = &rendered_tool {

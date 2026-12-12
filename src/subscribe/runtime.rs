@@ -231,6 +231,17 @@ impl LocalRuntime {
                 }
             };
             let received = outcome.count() as u64;
+            // noetl-tools 6.4.0: a failed in-drain acknowledge no longer fails
+            // the poll. The messages come back un-acked with an `ack_error`,
+            // so they are processed here and may be delivered again.
+            if let Some(reason) = outcome.ack_error.as_deref() {
+                tracing::warn!(
+                    source = source_name,
+                    received,
+                    error = %noetl_executor::secret_scrubber::scrub_string(reason.to_string()),
+                    "in-drain ack failed: the batch is processed but will be redelivered (keep the playbook idempotent)"
+                );
+            }
             if received == 0 {
                 if matches!(self.stop, StopWhen::OneDrain) && summary.received > 0 {
                     break;

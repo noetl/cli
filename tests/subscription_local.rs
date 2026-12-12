@@ -63,7 +63,8 @@ async fn an_unknown_source_and_a_missing_credential_fail_the_step() {
         "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: { name: b }\nworkflow:\n  - step: start\n    tool: { kind: subscription, source: carrier_pigeon }\n",
     );
     let msg = format!("{:#}", run(path).unwrap_err());
-    assert!(msg.contains("carrier_pigeon"), "{msg}");
+    // noetl-tools 6.4.0 names no value in this error, so the source is not echoed.
+    assert!(msg.contains("Unknown or unavailable subscription source"), "{msg}");
     std::fs::remove_dir_all(&dir).ok();
 
     let (dir, path) = write(

@@ -27,13 +27,24 @@ use super::spool::{LocalSpoolRuntime, Routing};
 /// A source that yields one fixed batch, then is empty forever.
 struct VecSource {
     batches: Mutex<VecDeque<Vec<PolledMessage>>>,
+    /// The redacted reason an in-drain ack failed (noetl-tools 6.4.0), if any.
+    ack_error: Option<String>,
 }
 
 impl VecSource {
     fn new(batch: Vec<PolledMessage>) -> Self {
         let mut q = VecDeque::new();
         q.push_back(batch);
-        Self { batches: Mutex::new(q) }
+        Self {
+            batches: Mutex::new(q),
+            ack_error: None,
+        }
+    }
+
+    /// Every poll reports a failed in-drain acknowledge.
+    fn with_ack_error(mut self, reason: &str) -> Self {
+        self.ack_error = Some(reason.to_string());
+        self
     }
 }
 
@@ -44,10 +55,12 @@ impl SourceClient for VecSource {
     }
     async fn poll(&self, _opts: &PollOptions) -> Result<PollOutcome, ToolError> {
         let batch = self.batches.lock().unwrap().pop_front().unwrap_or_default();
+        let failed = self.ack_error.is_some();
         Ok(PollOutcome {
             messages: batch,
-            acked: true,
-            ack_ids: Vec::new(),
+            acked: !failed,
+            ack_ids: if failed { vec!["ack-1".into()] } else { Vec::new() },
+            ack_error: self.ack_error.clone(),
         })
     }
 }
@@ -179,6 +192,39 @@ async fn full_loop_emits_event_sourced_trail_to_filesink() {
     assert!(types.contains(&"playbook.completed"));
     // Two messages → two playbook.completed.
     assert_eq!(types.iter().filter(|t| **t == "playbook.completed").count(), 2);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// noetl-tools 6.4.0: a failed in-drain acknowledge no longer fails the poll;
+/// the batch comes back un-acked with an `ack_error`. The loop still processes
+/// every message (they may be delivered again, which the warning says).
+#[tokio::test]
+async fn a_failed_in_drain_ack_still_processes_the_batch() {
+    let _scrub = crate::test_env::EnvScope::set(&[]);
+    let dir = tmp("ackerr");
+    let events = dir.join("trail.jsonl");
+    let sink: Arc<dyn EventSink> = Arc::new(FileEventSink::create(&events, false).unwrap());
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "kind: Subscription\nspec:\n  source: nats\n  url: nats://x\n  stream: S\n  consumer: C\n  dispatch: { playbook: ./p.yaml }\n",
+    )
+    .unwrap();
+    let spec = parse_spec(&yaml, "subs/orders", None).unwrap();
+    let rt = super::runtime::LocalRuntime::new(
+        spec,
+        sink,
+        dispatcher.clone(),
+        Arc::new(LocalIdGen::new()),
+        None,
+        super::runtime::StopWhen::OneDrain,
+    );
+    let source = Box::new(
+        VecSource::new(vec![msg("m1", serde_json::json!({"order_id": 1}))])
+            .with_ack_error("acknowledge HTTP 503 Service Unavailable"),
+    );
+    let summary = rt.run_with_source(source, futures_pending()).await.unwrap();
+    assert_eq!((summary.received, summary.dispatched, summary.failed), (1, 1, 0));
+    assert_eq!(dispatcher.dispatched(), vec!["m1"]);
     std::fs::remove_dir_all(&dir).ok();
 }
 

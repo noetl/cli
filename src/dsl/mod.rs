@@ -1364,6 +1364,15 @@ pub fn local_tool_keys(kind: &str) -> Option<&'static [&'static str]> {
             "every",
             "immediate",
             "payload",
+            // Pub/Sub `publish` / `extend` (noetl-tools 6.4.0).
+            "project",
+            "data",
+            "data_encoding",
+            "attributes",
+            "ordering_key",
+            "messages",
+            "ack_id",
+            "ack_deadline_seconds",
         ],
         "agent" => &[
             "framework",
