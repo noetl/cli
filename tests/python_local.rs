@@ -338,6 +338,49 @@ fn env_and_cwd_apply() {
     assert_eq!(got["cwd"], serde_json::json!(want.display().to_string()));
 }
 
+/// `cwd:` is typed like the server renders it: one that is (or renders)
+/// `null` / `None` is no working directory, not `<playbook>/null`.
+#[test]
+fn null_cwd_is_no_working_directory() {
+    if !have_python() {
+        return;
+    }
+    for value in ["\"null\"", "\"None\"", "\"{{ first.d }}\""] {
+        let dir = scratch("nullcwd");
+        let body = format!(
+            "workflow:\n  - step: first\n    tool: {{ kind: python, code: \"result = {{'d': None}}\" }}\n    next: [ \
+             {{ step: second }} ]\n  - step: second\n    tool:\n      kind: python\n      cwd: {value}\n      code: \
+             \"import os\\nresult = {{'cwd': os.getcwd()}}\"\n"
+        );
+        let run = run_in(&dir, &body, &[]);
+        std::fs::remove_dir_all(&dir).ok();
+        run.assert_ok();
+        let cwd = run.result("second")["cwd"].as_str().unwrap_or_default().to_string();
+        assert!(!cwd.ends_with("null") && !cwd.ends_with("None"), "{value}: {cwd}");
+    }
+}
+
+/// A `cwd:` that is (or renders) a number or boolean fails the step, as the
+/// worker's string `PythonConfig.cwd` refuses it, before the script runs.
+#[test]
+fn non_string_cwd_is_refused() {
+    for value in ["\"7\"", "\"{{ workload.factor }}\"", "\"true\""] {
+        let dir = scratch("numcwd");
+        std::fs::create_dir_all(dir.join("pb").join("7")).unwrap();
+        std::fs::create_dir_all(dir.join("pb").join("3")).unwrap();
+        std::fs::create_dir_all(dir.join("pb").join("true")).unwrap();
+        let body = format!(
+            "workflow:\n  - step: start\n    tool:\n      kind: python\n      cwd: {value}\n      code: \
+             \"print('ran-the-script')\"\n"
+        );
+        let out = run_in(&dir, &body, &[]);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(!out.ok, "{value}: {}", out.all());
+        assert!(out.all().contains("`cwd:` must be a directory path"), "{value}: {}", out.all());
+        assert!(!out.all().contains("ran-the-script"), "{value}: {}", out.all());
+    }
+}
+
 /// The worker's python `env:` is a string map: a number, literal or rendered
 /// from a template, fails the step locally too, before the script runs.
 #[test]

@@ -2342,14 +2342,18 @@ impl PlaybookRunner {
                 if let Some(bindings) = &context.loop_args {
                     rendered_args.extend(bindings.iter().map(|(k, v)| (k.clone(), v.clone())));
                 }
+                // Typed like the server renders it before `PythonConfig`
+                // deserialization: blank / `null` / `None` is no working
+                // directory, and a number, boolean or structure is refused
+                // instead of resolving to `<playbook>/null` or `<playbook>/7`.
                 let rendered_cwd = match cwd {
-                    Some(dir) => {
-                        let dir = self.render_template(dir, context)?;
-                        match dir.trim() {
-                            "" => None,
-                            dir => Some(self.resolve_shell_cwd(dir)?.to_string_lossy().into_owned()),
+                    Some(dir) => match noetl_executor::template::typed_value(&self.render_template(dir, context)?) {
+                        serde_json::Value::Null => None,
+                        serde_json::Value::String(dir) => {
+                            Some(self.resolve_shell_cwd(dir.trim())?.to_string_lossy().into_owned())
                         }
-                    }
+                        other => anyhow::bail!("python tool: `cwd:` must be a directory path; got {other}"),
+                    },
                     None => None,
                 };
                 // Typed like the server renders it: blank or `null` is null,
