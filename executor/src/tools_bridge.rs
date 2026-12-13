@@ -1211,8 +1211,8 @@ pub async fn python_load_code(code: Option<&str>, script: Option<&PythonScript>)
     // noetl-tools' `PythonConfig` is not nameable from here (its module is
     // private): the loader's parameter type decides what `from_value` builds.
     let config = serde_json::json!({ "script": script });
-    let config = serde_json::from_value(config)
-        .map_err(|e| anyhow::anyhow!("python tool: invalid `script:` block: {e}"))?;
+    let config =
+        serde_json::from_value(config).map_err(|e| anyhow::anyhow!("python tool: invalid `script:` block: {e}"))?;
     let tool = noetl_tools::tools::PythonTool::new();
     match tool.load_script_code(&config).await {
         Ok(code) => Ok(code),
@@ -9479,7 +9479,6 @@ mod shell_http_parity_tests {
     }
 }
 
-
 /// `kind: python` (noetl-tools 6.4.0 `PythonTool` semantics, run locally).
 /// Each test that spawns python returns early, with a note, when the
 /// interpreter is missing.
@@ -9589,9 +9588,7 @@ mod python_tests {
                     .execute_code(code, &args, &no_env, &default_python(), None, None, &ctx)
                     .await
                     .expect("noetl-tools runs it");
-                let ours = run_python_process(code, &opts, &ctx)
-                    .await
-                    .expect("the bridge runs it");
+                let ours = run_python_process(code, &opts, &ctx).await.expect("the bridge runs it");
                 assert_eq!(ours.status, theirs.status, "{code}");
                 assert_eq!(ours.data, theirs.data, "{code}");
                 assert_eq!(ours.exit_code, theirs.exit_code, "{code}");
