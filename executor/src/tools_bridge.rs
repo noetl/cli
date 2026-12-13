@@ -1221,6 +1221,37 @@ pub fn python_source_kind(code: Option<&str>, script: Option<&PythonScript>) -> 
     }
 }
 
+/// `script` with its `source.timeout` typed the way noetl-tools reads it
+/// after the server rendered the config ([`option_source_timeout`]): a
+/// number, or unset when it rendered null / blank.  A value that is not a
+/// whole number of seconds fails here, before the step runs, as the worker
+/// fails to deserialize its `PythonConfig`.
+pub fn python_script_typed(script: &PythonScript) -> Result<PythonScript> {
+    use crate::playbook::option_source_timeout;
+    let mut script = script.clone();
+    if let Some(source) = script.source.as_mut() {
+        let secs = tool_option("python", option_source_timeout(source.timeout.as_ref()))?;
+        source.timeout = secs.map(serde_json::Value::from);
+    }
+    Ok(script)
+}
+
+/// The interpreter of a `kind: python` step: [`default_python`] only when
+/// `python:` is absent.  An explicit value that is blank (or rendered blank)
+/// is refused, as on the worker: the server types a blank rendering as null
+/// and noetl-tools' required `PythonConfig.python` string refuses it, so the
+/// code never runs under an interpreter the author did not pick.
+pub fn python_interpreter(python: Option<&str>) -> Result<String> {
+    match python {
+        None => Ok(default_python()),
+        Some(p) if p.trim().is_empty() => anyhow::bail!(
+            "python tool: `python:` is blank; set an interpreter path, or remove `python:` to use \
+             $PYTHON_PATH / python3"
+        ),
+        Some(p) => Ok(p.trim().to_string()),
+    }
+}
+
 /// The code of a `kind: python` step.  Inline code is returned as is; a
 /// `file` / `gcs` / `http` source is loaded by noetl-tools'
 /// `PythonTool::load_script_code`, the worker's loaders (a `gcs` fetch uses
@@ -1243,6 +1274,12 @@ pub async fn python_load_code(
         Ok(_) => {}
         Err(e) => return Err(ToolError::Configuration(e.to_string())),
     }
+    // `source.timeout` as a number, as noetl-tools' `PythonScriptSource`
+    // reads it (dispatch typed it already; a direct caller may not have).
+    let script = script
+        .map(python_script_typed)
+        .transpose()
+        .map_err(|e| ToolError::Configuration(e.to_string()))?;
     // noetl-tools' `PythonConfig` is not nameable from here (its module is
     // private): the loader's parameter type decides what `from_value` builds.
     let config = serde_json::json!({ "script": script });
@@ -4176,10 +4213,11 @@ pub async fn dispatch_with_retry(
             // source happens inside each attempt ([`LocalPythonTool`]), so
             // `retry:` covers a transient fetch failure like on the worker.
             python_source_kind(code.as_deref(), script.as_ref())?;
+            let script = script.as_ref().map(python_script_typed).transpose()?;
             let opts = PythonOptions {
                 args: args.clone(),
                 env: python_env(env)?,
-                python: python.clone().unwrap_or_default().trim().to_string(),
+                python: python_interpreter(python.as_deref())?,
                 cwd: cwd.clone(),
                 timeout_seconds: tool_option("python", option_timeout_seconds(timeout_seconds.as_ref()))?,
             };
@@ -4193,7 +4231,7 @@ pub async fn dispatch_with_retry(
             let ctx = to_tools_context(bridge);
             let tool = LocalPythonTool {
                 code: code.clone(),
-                script: script.clone(),
+                script,
                 opts,
             };
             let result = run_registered(tool, config, retry, &ctx)
@@ -10084,6 +10122,67 @@ mod python_tests {
         assert!(unknown.contains("`source.type: s3` is unknown"), "{unknown}");
         let empty = err(Some(script(None, source("inline"))));
         assert!(empty.contains("has no `code`"), "{empty}");
+    }
+
+    /// `script.source.timeout` is template-capable like the server's
+    /// rendered config: a template is kept at load, a bad literal fails at
+    /// load, and the bridge types the rendered value for the loader (text
+    /// `"45"` is 45, blank is unset) or refuses it before the step runs.
+    #[test]
+    fn source_timeout_is_typed_after_rendering() {
+        let parsed = |yaml: &str| serde_yaml::from_str::<PythonScriptSource>(yaml);
+        let templated = parsed("{ type: http, timeout: '{{ workload.fetch_timeout }}' }");
+        let templated = templated.unwrap();
+        assert_eq!(templated.timeout, Some(json!("{{ workload.fetch_timeout }}")));
+        assert_eq!(parsed("{ timeout: 12 }").unwrap().timeout, Some(json!(12)));
+        assert_eq!(parsed("{ timeout: ~ }").unwrap().timeout, None);
+        let bad = parsed("{ timeout: soon }").unwrap_err().to_string();
+        assert!(bad.contains("`script.source.timeout:`"), "{bad}");
+
+        let script = |timeout: serde_json::Value| PythonScript {
+            uri: Some("https://h/s.py".to_string()),
+            source: Some(PythonScriptSource {
+                source_type: Some("http".to_string()),
+                timeout: Some(timeout),
+                ..Default::default()
+            }),
+        };
+        let typed = |v: serde_json::Value| python_script_typed(&script(v)).map(|s| s.source.unwrap().timeout);
+        assert_eq!(typed(json!("45")).unwrap(), Some(json!(45)));
+        assert_eq!(typed(json!(" 7 ")).unwrap(), Some(json!(7)));
+        assert_eq!(typed(json!(9)).unwrap(), Some(json!(9)));
+        assert_eq!(typed(json!("")).unwrap(), None);
+        let err = typed(json!("later")).unwrap_err().to_string();
+        assert!(err.contains("python tool: `script.source.timeout:`"), "{err}");
+        // The typed block is what noetl-tools' loader config accepts.
+        let typed_script = python_script_typed(&script(json!("45"))).unwrap();
+        let loader = serde_json::to_value(typed_script).unwrap();
+        assert_eq!(loader["source"]["timeout"], json!(45));
+    }
+
+    /// Only an absent `python:` defaults; an explicit blank is refused, as
+    /// the worker refuses the null the server renders it to.
+    #[test]
+    fn interpreter_defaults_only_when_absent() {
+        assert_eq!(python_interpreter(None).unwrap(), default_python());
+        assert_eq!(python_interpreter(Some(" /usr/bin/python3 ")).unwrap(), "/usr/bin/python3");
+        for blank in ["", "   "] {
+            let err = python_interpreter(Some(blank)).unwrap_err().to_string();
+            assert!(err.contains("`python:` is blank"), "{blank:?}: {err}");
+        }
+    }
+
+    /// A blank `python:` fails the step before any interpreter runs.
+    #[test]
+    fn blank_interpreter_fails_the_step() {
+        locked(async {
+            let mut tool = python("print('ran-the-script')");
+            if let Tool::Python { python, .. } = &mut tool {
+                *python = Some(String::new());
+            }
+            let err = run(&tool).await.unwrap_err().to_string();
+            assert!(err.contains("`python:` is blank"), "{err}");
+        });
     }
 
     #[test]

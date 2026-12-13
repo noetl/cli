@@ -950,11 +950,14 @@ pub enum Tool {
         script: Option<PythonScript>,
         /// Arguments (`input:` is the DSL's spelling, `args:` the legacy
         /// alias; the worker aliases them the same way).  Values render typed,
-        /// structures are kept.
+        /// structures are kept.  In a loop body the iteration's `<iterator>`,
+        /// `_index` and `_total` are added (over authored keys), like the
+        /// server's iteration command.
         #[serde(default, alias = "input")]
         args: HashMap<String, serde_json::Value>,
-        /// Interpreter.  Unset: `$PYTHON_PATH`, else `python3` (the worker's
-        /// default).  Rendered.
+        /// Interpreter.  Absent: `$PYTHON_PATH`, else `python3` (the worker's
+        /// default).  Rendered; a value that is or renders blank / `null` is
+        /// refused, as the worker refuses the null the server types it to.
         #[serde(default)]
         python: Option<String>,
         /// Extra environment variables, set after the filtered inherited
@@ -1428,6 +1431,10 @@ fn template_timeout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ser
     template_scalar(d, &|v| option_timeout_seconds(Some(v)).map(drop))
 }
 
+fn template_source_timeout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    template_scalar(d, &|v| option_source_timeout(Some(v)).map(drop))
+}
+
 fn template_capture<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
     template_scalar(d, &|v| option_bool(Some(v), "capture").map(drop))
 }
@@ -1454,11 +1461,23 @@ fn typed_option(value: &serde_json::Value) -> serde_json::Value {
 /// template renders).  Null or blank is unset; `0` is kept (noetl-tools
 /// applies a zero-second limit).
 pub fn option_timeout_seconds(value: Option<&serde_json::Value>) -> Result<Option<u64>, String> {
+    whole_seconds(value, "timeout_seconds")
+}
+
+/// A rendered `kind: python` `script.source.timeout:` as noetl-tools'
+/// `PythonScriptSource.timeout` reads it after the server rendered the
+/// config: a whole number of seconds, as a number or as text (`"30"`).  Null
+/// or blank is unset (the loader's 30 seconds).
+pub fn option_source_timeout(value: Option<&serde_json::Value>) -> Result<Option<u64>, String> {
+    whole_seconds(value, "script.source.timeout")
+}
+
+fn whole_seconds(value: Option<&serde_json::Value>, key: &str) -> Result<Option<u64>, String> {
     match value.map(typed_option) {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::Number(n)) if n.as_u64().is_some() => Ok(n.as_u64()),
         Some(other) => Err(format!(
-            "`timeout_seconds:` must be a whole number of seconds (0 or more) or a template \
+            "`{key}:` must be a whole number of seconds (0 or more) or a template \
              (`\"{{{{ workload.timeout }}}}\"`) rendering to one; got {other}"
         )),
     }
@@ -1532,9 +1551,15 @@ pub struct PythonScriptSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
     /// Fetch timeout in seconds of an `http` source (default 30; a `gcs`
-    /// fetch always has 30, as on the worker).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout: Option<u64>,
+    /// fetch always has 30, as on the worker).  A whole number or a template
+    /// (`"{{ workload.fetch_timeout }}"`): the server renders the python
+    /// config before noetl-tools types it, so the runner renders it and the
+    /// bridge types and checks it ([`option_source_timeout`]) before the
+    /// loader sees it.
+    #[serde(default, deserialize_with = "template_source_timeout")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<TemplateOr<u64>>"))]
+    pub timeout: Option<serde_json::Value>,
 }
 
 /// `kind: http` `response_type:` (noetl-tools `ResponseType`).

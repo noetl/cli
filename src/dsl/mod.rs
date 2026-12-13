@@ -1528,6 +1528,26 @@ pub fn python_script_keys(block: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// `script` with each optional string that the server would type as null
+/// (blank, `null`, `None`) unset, as at dispatch, so the load-time source
+/// check sees what the worker sees (`source.type: ""` is the default
+/// `inline`; a blank `source.endpoint` falls back to `script.uri`).
+fn python_script_literal_typed(
+    script: &noetl_executor::playbook::PythonScript,
+) -> noetl_executor::playbook::PythonScript {
+    use noetl_executor::template::typed_value;
+    let typed = |v: &Option<String>| v.clone().filter(|s| !typed_value(s).is_null());
+    let mut out = script.clone();
+    out.uri = typed(&script.uri);
+    if let Some(src) = out.source.as_mut() {
+        src.source_type = typed(&src.source_type);
+        src.endpoint = typed(&src.endpoint);
+        src.method = typed(&src.method);
+        src.auth = typed(&src.auth);
+    }
+    out
+}
+
 /// Whether a `kind: python` `script:` block names its source with a template
 /// (then only the run can tell whether it loads).
 fn python_script_templated(script: &noetl_executor::playbook::PythonScript) -> bool {
@@ -1965,7 +1985,8 @@ fn decode_tool(label: &str, path: &str, spec: &Value, errors: &mut Vec<String>) 
             // A python source that cannot load (no code, an unknown
             // `source.type`, a missing `uri`), unless a template decides it.
             if let Tool::Python { code, script, .. } = &t {
-                let checked = noetl_executor::tools_bridge::python_source_kind(code.as_deref(), script.as_ref());
+                let typed = script.as_ref().map(python_script_literal_typed);
+                let checked = noetl_executor::tools_bridge::python_source_kind(code.as_deref(), typed.as_ref());
                 let templated = script.as_ref().is_some_and(python_script_templated);
                 if let (Err(e), false) = (checked, templated) {
                     errors.push(format!("step '{label}': {path}: {e}"));

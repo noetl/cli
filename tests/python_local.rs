@@ -468,3 +468,181 @@ fn bad_sources_are_refused_at_load() {
     std::fs::remove_dir_all(&dir).ok();
     assert!(all.contains("script.source.endpiont"), "{all}");
 }
+
+/// A python tool as a loop body sees the iteration's bindings as globals
+/// (and in `input_data`), like the server's `build_iteration_command`, which
+/// writes `<iterator>`, `_index` and `_total` into the tool's `args` over
+/// any authored key of the same name.
+#[test]
+fn loop_bindings_are_python_globals() {
+    if !have_python() {
+        return;
+    }
+    let run = run(
+        "loopargs",
+        r#"workflow:
+  - step: start
+    loop:
+      in: '[{"id": 7}, "b"]'
+      iterator: row
+    tool:
+      kind: python
+      args: { row: authored, keep: "{{ workload.factor }}" }
+      code: |
+        result = {"row": row, "i": _index, "n": _total, "keep": keep, "same": input_data["row"]}
+"#,
+        &[],
+    );
+    run.assert_ok();
+    assert_eq!(
+        run.result("start"),
+        serde_json::json!([
+            {"row": {"id": 7}, "i": 0, "n": 2, "keep": 3, "same": {"id": 7}},
+            {"row": "b", "i": 1, "n": 2, "keep": 3, "same": "b"},
+        ])
+    );
+}
+
+/// `script.source.timeout` may be a template, as on the distributed path
+/// (the server renders the python config before noetl-tools types it); one
+/// that renders to something other than whole seconds fails before the
+/// script runs, and a bad literal fails at load.
+#[test]
+fn templated_source_timeout() {
+    if !have_python() {
+        return;
+    }
+    let ok = run(
+        "srctimeout",
+        r#"workflow:
+  - step: start
+    tool:
+      kind: python
+      script:
+        uri: inline
+        source: { type: inline, code: "result = 'ran'", timeout: "{{ workload.factor }}" }
+"#,
+        &[],
+    );
+    ok.assert_ok();
+    assert_eq!(ok.result("start"), serde_json::json!("ran"));
+
+    let bad = run(
+        "srctimeoutbad",
+        r#"workflow:
+  - step: start
+    tool:
+      kind: python
+      script:
+        uri: inline
+        source: { type: inline, code: "print('ran-the-script')", timeout: "{{ workload.greeting }}" }
+"#,
+        &[],
+    );
+    assert!(!bad.ok, "{}", bad.all());
+    assert!(bad.all().contains("`script.source.timeout:`"), "{}", bad.all());
+    assert!(!bad.all().contains("ran-the-script"), "{}", bad.all());
+
+    let literal = run(
+        "srctimeoutlit",
+        r#"workflow:
+  - step: start
+    tool:
+      kind: python
+      script: { uri: inline, source: { type: inline, code: "print('ran-the-script')", timeout: soon } }
+"#,
+        &[],
+    );
+    let all = literal.all();
+    assert!(!literal.ok, "{all}");
+    assert!(all.contains("`script.source.timeout:`"), "{all}");
+    assert!(!all.contains("ran-the-script"), "{all}");
+}
+
+/// An explicit `python:` that is (or renders) blank or `null` is refused,
+/// as on the worker, instead of silently running under `$PYTHON_PATH` /
+/// `python3`; only an absent `python:` defaults.
+#[test]
+fn blank_interpreter_is_refused() {
+    if !have_python() {
+        return;
+    }
+    for value in ["\"\"", "\"   \"", "\"null\"", "\"{{ first.py }}\""] {
+        let body = format!(
+            "workflow:\n  - step: first\n    tool: {{ kind: python, code: \"result = {{'py': ''}}\" }}\n    next: [ {{ \
+             step: second }} ]\n  - step: second\n    tool:\n      kind: python\n      python: {value}\n      code: \
+             \"print('ran-the-script')\"\n"
+        );
+        let out = run("blankpy", &body, &[]);
+        assert!(!out.ok, "{value}: {}", out.all());
+        assert!(out.all().contains("`python:` is blank"), "{value}: {}", out.all());
+        assert!(!out.all().contains("ran-the-script"), "{value}: {}", out.all());
+    }
+}
+
+/// Serves `body` over HTTP on 127.0.0.1 for each of `n` connections; the
+/// URL of the server.
+fn serve(body: &'static str, n: usize) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(n) {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(k) => buf.extend_from_slice(&chunk[..k]),
+                }
+            }
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// An `http` source whose `endpoint` renders blank is unset, as the server
+/// types it, so noetl-tools' loader falls back to `script.uri`.
+#[test]
+fn http_source_blank_endpoint_falls_back_to_uri() {
+    if !have_python() {
+        return;
+    }
+    let url = serve("result = {'fetched': x}\n", 1);
+    let body = format!(
+        "workflow:\n  - step: first\n    tool: {{ kind: python, code: \"result = {{'ep': ''}}\" }}\n    next: [ {{ step: \
+         second }} ]\n  - step: second\n    tool:\n      kind: python\n      args: {{ x: 5 }}\n      script:\n        uri: \
+         {url}/s.py\n        source: {{ type: http, endpoint: \"{{{{ first.ep }}}}\", timeout: \"5\" }}\n"
+    );
+    let no_proxy = [("NO_PROXY", "127.0.0.1"), ("no_proxy", "127.0.0.1")];
+    let out = run("blankendpoint", &body, &no_proxy);
+    out.assert_ok();
+    assert_eq!(out.result("second"), serde_json::json!({"fetched": 5}));
+}
+
+/// A literal blank `source.type` is the default `inline` at load and at
+/// dispatch, as the server types blank as null before noetl-tools reads it.
+#[test]
+fn blank_literal_source_type_is_inline() {
+    if !have_python() {
+        return;
+    }
+    let run = run(
+        "blanktype",
+        r#"workflow:
+  - step: start
+    tool:
+      kind: python
+      script: { uri: "", source: { type: "", code: "result = 'inline'" } }
+"#,
+        &[],
+    );
+    run.assert_ok();
+    assert_eq!(run.result("start"), serde_json::json!("inline"));
+}
