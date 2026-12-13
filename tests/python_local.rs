@@ -848,7 +848,11 @@ fn non_string_code_is_refused() {
         &[],
     );
     assert!(!templated.ok, "{}", templated.all());
-    assert!(templated.all().contains("`code:` must be a string"), "{}", templated.all());
+    assert!(
+        templated.all().contains("`code:` must be a string"),
+        "{}",
+        templated.all()
+    );
 }
 
 /// The `script:` strings keep their surrounding whitespace, as the
@@ -890,5 +894,9 @@ fn script_strings_keep_surrounding_whitespace() {
     );
     std::fs::remove_dir_all(&dir).ok();
     assert!(!padded_type.ok, "{}", padded_type.all());
-    assert!(padded_type.all().contains("`source.type:  file ` is unknown"), "{}", padded_type.all());
+    assert!(
+        padded_type.all().contains("`source.type:  file ` is unknown"),
+        "{}",
+        padded_type.all()
+    );
 }

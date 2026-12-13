@@ -5351,13 +5351,20 @@ mod tests {
                 panic!("not a python tool")
             };
             let script = runner.render_python_script(&script.expect("script"), &ctx).unwrap();
-            assert_eq!(script.source.expect("source").code, None, "{code}: blank / null code is unset");
+            assert_eq!(
+                script.source.expect("source").code,
+                None,
+                "{code}: blank / null code is unset"
+            );
         }
         let tool = parity_tool("tool: {kind: python, script: {source: {code: '{{ secs }}'}}}");
         let Tool::Python { script, .. } = tool else {
             panic!("not a python tool")
         };
-        let err = runner.render_python_script(&script.expect("script"), &ctx).unwrap_err().to_string();
+        let err = runner
+            .render_python_script(&script.expect("script"), &ctx)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("`script.source.code:` must be a string"), "{err}");
 
         let tool = parity_tool("tool: {kind: python, script: {uri: x, source: {type: http, endpoint: '{{ secs }}'}}}");
