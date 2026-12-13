@@ -955,7 +955,9 @@ mod tests {
 
     #[test]
     fn subscript_tails_and_dotted_rewrites() {
-        let tail = |expr: &str, at: usize| subscript_tail(expr, at).map(|end| &expr[..end]);
+        fn tail(expr: &str, at: usize) -> Option<&str> {
+            subscript_tail(expr, at).map(move |end| &expr[..end])
+        }
         assert_eq!(tail("steps.each[0].status == 1", 10), Some("steps.each[0].status"));
         assert_eq!(tail("steps[a[0]].x ", 5), Some("steps[a[0]].x"));
         assert_eq!(tail("steps['a]'][1]", 5), Some("steps['a]'][1]"));
