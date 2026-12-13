@@ -376,7 +376,11 @@ fn non_string_cwd_is_refused() {
         let out = run_in(&dir, &body, &[]);
         std::fs::remove_dir_all(&dir).ok();
         assert!(!out.ok, "{value}: {}", out.all());
-        assert!(out.all().contains("`cwd:` must be a directory path"), "{value}: {}", out.all());
+        assert!(
+            out.all().contains("`cwd:` must be a directory path"),
+            "{value}: {}",
+            out.all()
+        );
         assert!(!out.all().contains("ran-the-script"), "{value}: {}", out.all());
     }
 }
