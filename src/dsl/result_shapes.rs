@@ -19,26 +19,35 @@
 //! and that has no `loop:` (a loop step's result is the loop's, not one
 //! tool call's).
 //!
-//! A reference is not a finding where the runtime resolves it from another
-//! binding instead of the step result, in the referencing step's scope (the
-//! names each construct binds, as the runner binds them):
+//! The warnings are advisory: renaming the referencing step's binding (or
+//! the shaped step) always avoids them. Suppression is sound and
+//! conservative: a reference is not a finding only where a binding of that
+//! exact reference path is guaranteed to exist whenever the referencing
+//! expression is evaluated, so the runtime resolves it from that binding
+//! instead of the step result. Anything order- or path-dependent keeps the
+//! warning. The guaranteed bindings, each for a reference that is a lone
+//! token (`{{ <path> }}` or `{{ <path> | <filter> }}`, which the renderer
+//! looks up as one flat variable key) outside a `when:` guard (where the
+//! step's result replaces its whole root):
 //!
-//! - a workload key `k` binds `k` (and `k.<field>`) for every step;
-//! - a step-level `set:` key binds its name with only a `ctx.` / `iter.` /
-//!   `step.` prefix stripped (`apply_set`; `vars.x` stays the key `vars.x`),
-//!   durably, so for every step;
-//! - a transition (arc) binds, in its target step only, each `args:` key as
-//!   written (and `ctx.<key>`) and each `set:` key like a step `set:`; it
-//!   binds no `args` / `input` namespace;
-//! - step-level `args:` is handed to the tool and binds no template name;
-//!   the CLI-only step-level `input:` binds `input.<key>` in that step;
-//! - a loop step binds its iterator; a pipeline step binds, in its tool,
-//!   each task's label, `input:` keys and `set:` roots.
+//! - a workload key spelled exactly as the reference (`cmd` for `{{ cmd }}`,
+//!   a literal dotted key `cmd.order_id` for `{{ cmd.order_id }}`): bound
+//!   for every step, and not rewritten by the step result, except below
+//!   `<step>.result` / `<step>.data` and an http step's `status`, which the
+//!   result binds (so those are never suppressed). Fields nested in a
+//!   workload value do not count (an override can replace the value);
+//! - in the step's own `tool:`, its CLI-only step-level `input:` key `k`,
+//!   for exactly `input.k`;
+//! - in the step's own `tool:`, its loop iterator, for exactly that name.
 //!
-//! A bound name shadows the reference that is that name or a dotted path
-//! below it. A plain `{{ <step>.result }}` token is never shadowed:
-//! `noetl_executor::template::resolve_plain` reads `<step>.result` from the
-//! step results before any variable.
+//! Nothing else suppresses: a `set:` (its values render before it applies,
+//! and it runs only on the paths through its step), an arc's `args:` /
+//! `set:` (a step can be entered by another arc, or directly), a pipeline
+//! task's label / `input:` / `set:` (available only from that task on), or
+//! a binding of an ancestor path (`cmd` does not bind `cmd.order_id`: the
+//! renderer looks up the flat key). A plain `{{ <step>.result }}` token is
+//! never shadowed: `noetl_executor::template::resolve_plain` reads
+//! `<step>.result` from the step results before any variable.
 //!
 //! A bracket-form result alias (`<step>['data']...`) is not checked here: the
 //! local runtime leaves it unresolved, and [`super::aliases::alias_findings`]
@@ -79,18 +88,19 @@ pub(super) fn result_shape_findings(
     if shaped.is_empty() {
         return Vec::new();
     }
-    let global = global_names(workload, workflow);
-    let targeted = transition_names(workflow);
-    let none = HashSet::new();
+    let workload_keys = workload_keys(workload);
     let mut out = Vec::new();
     for (i, step) in workflow.iter().enumerate() {
         let Some(label) = step.get("step").and_then(Value::as_str) else {
             continue;
         };
         let base = format!("workflow[{i}]");
-        let local = step_local_names(step);
-        let overlay = targeted.get(label).unwrap_or(&none);
-        let shadowed = |reference: &str| [&global, &local, overlay].iter().any(|names| binds(names, reference));
+        let tool_field = format!("{base}.tool");
+        let input_keys = step_input_keys(step);
+        let iterator = step
+            .get("loop")
+            .and_then(|lp| lp.get("iterator"))
+            .and_then(Value::as_str);
         // Fields evaluated after the step completed, where its own result is
         // bound (review P2).
         let after_completion = ["set", "next", "case"].map(|f| format!("{base}.{f}"));
@@ -99,6 +109,8 @@ pub(super) fn result_shape_findings(
         strings(step, &base, &mut leaves);
         for (path, text) in leaves {
             let completed = after_completion.iter().any(|f| under_path(&path, f));
+            let in_tool = under_path(&path, &tool_field);
+            let in_guard = is_guard(&path);
             for expr in expressions(text) {
                 for (folded, raw) in references(expr) {
                     let Some((owner, rest)) = owning_step(&folded, step_names) else {
@@ -117,10 +129,15 @@ pub(super) fn result_shape_findings(
                     }
                     // `resolve_plain` reads a plain `{{ <step>.result }}` from
                     // the step results first; nothing shadows it (review P2).
-                    // Any other reference reads the variables, where a
-                    // binding of the name wins.
+                    // Otherwise only a binding of this exact path that is
+                    // guaranteed to exist here does (see the module docs).
                     let plain_result = rest == "result" && raw == folded && expr == format!(" {raw} ");
-                    if !plain_result && shadowed(&folded) {
+                    let guaranteed = !plain_result
+                        && !in_guard
+                        && lone_token(expr, raw, &folded)
+                        && ((workload_keys.contains(folded.as_str()) && !result_binds(*shape, rest))
+                            || (in_tool && (input_keys.contains(&folded) || iterator == Some(folded.as_str()))));
+                    if guaranteed {
                         continue;
                     }
                     let index = index_after(expr, raw).filter(|_| rest.is_empty());
@@ -150,110 +167,58 @@ fn under_path(path: &str, field: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
 }
 
-/// Whether one of `names` binds `reference`: the reference is the name or a
-/// dotted path below it.
-fn binds(names: &HashSet<String>, reference: &str) -> bool {
-    names.iter().any(|name| {
-        reference
-            .strip_prefix(name.as_str())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-    })
+/// Whether leaf `path` is in a `when:` guard (a step's, an arc's or a legacy
+/// `case:` entry's), where a completed step's result replaces its whole root
+/// in the guard context.
+fn is_guard(path: &str) -> bool {
+    path.split('.')
+        .any(|segment| segment == "when" || segment.starts_with("when["))
 }
 
-/// Names bound for every step: workload keys and every step-level `set:`
-/// key's name ([`set_name`]; a step's own `set:` is durable).
-fn global_names(workload: Option<&Value>, workflow: &[Value]) -> HashSet<String> {
-    let mut out = HashSet::new();
-    if let Some(Value::Mapping(m)) = workload {
-        out.extend(m.keys().filter_map(Value::as_str).map(str::to_string));
+/// Whether `expr` is the lone dotted token `raw` (`{{ a.b }}` /
+/// `{{a.b}}`), optionally with one filter (`{{ a.b | trim }}`): the forms the
+/// renderer resolves by looking up `raw` as one flat variable key.
+fn lone_token(expr: &str, raw: &str, folded: &str) -> bool {
+    if raw != folded {
+        return false;
     }
-    for step in workflow {
-        if let Some(Value::Mapping(keys)) = step.get("set") {
-            out.extend(keys.keys().filter_map(Value::as_str).map(set_name));
-        }
-    }
-    out
+    let (head, filter) = match expr.split_once('|') {
+        Some((head, filter)) => (head, Some(filter.trim())),
+        None => (expr, None),
+    };
+    head.trim() == raw
+        && filter.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
 }
 
-/// The name a step or arc `set:` key binds, as `apply_set` does: only a
-/// `ctx.` / `iter.` / `step.` prefix is stripped (`ctx.x.y` -> `x.y`;
-/// `vars.x` stays `vars.x`).
-fn set_name(key: &str) -> String {
-    match key.split_once('.') {
-        Some(("ctx" | "iter" | "step", rest)) => rest.to_string(),
-        _ => key.to_string(),
+/// Whether the local runtime's result binding of a `shape` step writes (or
+/// drops) the variable `<step>.<rest>`, so a workload key of that spelling
+/// does not survive the step: `<step>.result`, everything below
+/// `<step>.data`, and an http step's fields (`status` among them).
+fn result_binds(shape: Shape, rest: &str) -> bool {
+    let field = rest.split('.').next().unwrap_or_default();
+    shape == Shape::Http || field == "result" || field == "data"
+}
+
+/// The workload's top-level keys, as written: each binds exactly that flat
+/// variable name for every step.
+fn workload_keys(workload: Option<&Value>) -> HashSet<&str> {
+    match workload {
+        Some(Value::Mapping(m)) => m.keys().filter_map(Value::as_str).collect(),
+        _ => HashSet::new(),
     }
 }
 
-/// The names a step binds in its own scope: its loop iterator, the
-/// `input.<key>` names of its CLI-only step-level `input:` (step `args:` binds
-/// none), and for a pipeline each task's label, `input:` keys and `set:`
-/// roots (`a.b` writes into the object `a`).
-fn step_local_names(step: &Value) -> HashSet<String> {
-    let mut out = HashSet::new();
-    let iterator = step.get("loop").and_then(|lp| lp.get("iterator"));
-    if let Some(iterator) = iterator.and_then(Value::as_str) {
-        out.insert(iterator.to_string());
+/// The `input.<key>` names a step's CLI-only step-level `input:` binds
+/// before its tool runs (step-level `args:` binds none).
+fn step_input_keys(step: &Value) -> HashSet<String> {
+    match step.get("input") {
+        Some(Value::Mapping(input)) => input
+            .keys()
+            .filter_map(Value::as_str)
+            .map(|k| format!("input.{k}"))
+            .collect(),
+        _ => HashSet::new(),
     }
-    if let Some(Value::Mapping(input)) = step.get("input") {
-        out.extend(input.keys().filter_map(Value::as_str).map(|k| format!("input.{k}")));
-    }
-    if let Some(Value::Sequence(tasks)) = step.get("tool") {
-        for task in tasks {
-            for field in ["name", "label"] {
-                if let Some(name) = task.get(field).and_then(Value::as_str) {
-                    out.insert(name.to_string());
-                }
-            }
-            if let Some(Value::Mapping(input)) = task.get("input") {
-                out.extend(input.keys().filter_map(Value::as_str).map(str::to_string));
-            }
-            if let Some(Value::Mapping(set)) = task.get("set") {
-                out.extend(
-                    set.keys()
-                        .filter_map(Value::as_str)
-                        .map(|k| k.split('.').next().unwrap_or(k).to_string()),
-                );
-            }
-        }
-    }
-    out
-}
-
-/// Per target step, the names its incoming transitions bind there: each arc
-/// `args:` key as written (`apply_transition`; also `ctx.<key>`, a namespace
-/// no shaped step has) and each arc `set:` key's [`set_name`]. Transitions are
-/// the mappings with a `step:` target under a step's `next:` or legacy
-/// `case:`, never the step definitions themselves.
-fn transition_names(workflow: &[Value]) -> HashMap<String, HashSet<String>> {
-    let mut out: HashMap<String, HashSet<String>> = HashMap::new();
-    fn walk(v: &Value, out: &mut HashMap<String, HashSet<String>>) {
-        match v {
-            Value::Mapping(m) => {
-                if let Some(target) = m.get(Value::from("step")).and_then(Value::as_str) {
-                    let names = out.entry(target.to_string()).or_default();
-                    if let Some(Value::Mapping(args)) = m.get(Value::from("args")) {
-                        names.extend(args.keys().filter_map(Value::as_str).map(str::to_string));
-                    }
-                    if let Some(Value::Mapping(set)) = m.get(Value::from("set")) {
-                        names.extend(set.keys().filter_map(Value::as_str).map(set_name));
-                    }
-                }
-                m.values().for_each(|child| walk(child, out));
-            }
-            Value::Sequence(items) => items.iter().for_each(|i| walk(i, out)),
-            Value::Tagged(t) => walk(&t.value, out),
-            _ => {}
-        }
-    }
-    for step in workflow {
-        for field in ["next", "case"] {
-            if let Some(routes) = step.get(field) {
-                walk(routes, &mut out);
-            }
-        }
-    }
-    out
 }
 
 /// Names that are also template namespaces; a step so named is not checked.
@@ -321,19 +286,30 @@ fn message(shape: Shape, step: &str, rest: &str, shown: &str) -> Option<String> 
                  Read `{step}.stdout` (or `{step}.stderr` / `{step}.exit_code`), or run it with `--runtime \
                  distributed`"
             )),
-            "stdout" | "stderr" | "exit_code" => None,
-            // `data` is an alias of the result object: only its own fields
-            // (review P2).
-            "data" => match rest.split('.').nth(1) {
-                None => None,
-                Some(child) if SHELL_FIELDS.contains(&child) => None,
-                Some(child) => Some(format!(
-                    "`{shown}`: step `{step}` (kind: shell) now returns the worker's result object `{{exit_code, \
-                     stdout, stderr}}` (noetl/cli#133), and `{step}.data` is an alias of that object, which has no \
-                     field `{child}`: the command's JSON output is no longer parsed into `{step}.data` (the server \
-                     never did). Read `{step}.stdout`, or run it with `--runtime distributed`"
-                )),
-            },
+            // A scalar field itself reads the new shape; a path below it read
+            // the former parsed JSON stdout (review P2).
+            "stdout" | "stderr" | "exit_code" => rest
+                .split('.')
+                .nth(1)
+                .map(|child| shell_scalar_message(step, field, child, shown)),
+            // `data` is an alias of the result object: only its own scalar
+            // fields themselves (review P2).
+            "data" => {
+                let mut below = rest.split('.').skip(1);
+                match (below.next(), below.next()) {
+                    (None, _) => None,
+                    (Some(child), None) if SHELL_FIELDS.contains(&child) => None,
+                    (Some(child), Some(grandchild)) if SHELL_FIELDS.contains(&child) => {
+                        Some(shell_scalar_message(step, &format!("data.{child}"), grandchild, shown))
+                    }
+                    (Some(child), _) => Some(format!(
+                        "`{shown}`: step `{step}` (kind: shell) now returns the worker's result object `{{exit_code, \
+                         stdout, stderr}}` (noetl/cli#133), and `{step}.data` is an alias of that object, which has \
+                         no field `{child}`: the command's JSON output is no longer parsed into `{step}.data` (the \
+                         server never did). Read `{step}.stdout`, or run it with `--runtime distributed`"
+                    )),
+                }
+            }
             other => Some(format!(
                 "`{shown}`: step `{step}` (kind: shell) now returns the worker's result object `{{exit_code, \
                  stdout, stderr}}` (noetl/cli#133), which has no field `{other}`: the command's JSON output is \
@@ -361,6 +337,18 @@ fn message(shape: Shape, step: &str, rest: &str, shown: &str) -> Option<String> 
         )),
         Shape::Http => None,
     }
+}
+
+/// A shell reference below the scalar field `field` (`stdout`, `stderr`,
+/// `exit_code`, or the same under `data.`): `child` read the former parsed
+/// JSON stdout's field, but the field is now a plain value.
+fn shell_scalar_message(step: &str, field: &str, child: &str, shown: &str) -> String {
+    format!(
+        "`{shown}`: step `{step}` (kind: shell) now returns the worker's result object `{{exit_code, stdout, \
+         stderr}}` (noetl/cli#133), where `{step}.{field}` is a plain value (the command's raw output text or \
+         exit status) with no field `{child}`: the command's JSON output is no longer parsed (the server never \
+         did). Read `{step}.{field}` itself, or run it with `--runtime distributed`"
+    )
 }
 
 /// A duckdb reference that reads the former rows array (`Q`, `Q[0]`,
@@ -592,14 +580,15 @@ mod tests {
 
     /// Codex P2 (unshadowable `.result`): `resolve_plain` reads a plain
     /// `{{ <step>.result }}` from the step results before any variable, so no
-    /// workload / `set:` / args / iterator binding of the root hides it.
+    /// binding hides it, not even a workload key spelled `cmd.result`.
     #[test]
     fn plain_result_tokens_are_never_shadowed() {
-        let got = findings_with(
-            Some("{ cmd: x }"),
-            &shadow_yaml("\n      args: { cmd: 1 }", "  set: { cmd: 2 }\n"),
+        let got = findings_with(Some("{ cmd: x, cmd.result: y }"), &shadow_yaml("", ""));
+        assert_eq!(
+            quoted(&got),
+            in_use(&["cmd.result", "cmd.order_id", "input.k"]),
+            "{got:#?}"
         );
-        assert_eq!(quoted(&got), in_use(&["cmd.result", "input.k"]), "{got:#?}");
         // The loop iterator neither.
         let got = findings(
             r#"
@@ -618,11 +607,12 @@ mod tests {
     }
 
     /// Codex P2 (unshadowable `.result`): the other forms of `<step>.result`
-    /// (a filter, an expression, an unspaced or bracket token) read the
-    /// variables, where a binding of the root wins; unbound, they are
-    /// findings.
+    /// (a filter, an expression, an unspaced or bracket token) are findings
+    /// whatever the workload binds: the result binding writes
+    /// `<step>.result` over a workload key of that spelling, and a binding of
+    /// the root `cmd` is not one of `cmd.result`.
     #[test]
-    fn non_plain_result_forms_follow_the_bindings() {
+    fn non_plain_result_forms_are_reported_whatever_the_workload() {
         for message in [
             "{{ cmd.result | trim }}",
             "{{ cmd.result == 'hi' }}",
@@ -637,164 +627,140 @@ mod tests {
   tool: {{ kind: noop, message: \"{message}\" }}
 "
             );
-            let got = findings_with(Some("{ cmd: x }"), &yaml);
-            assert!(got.is_empty(), "{message}: {got:#?}");
-            let got = findings(&yaml);
-            assert_eq!(got.len(), 1, "{message}: {got:#?}");
+            for workload in [None, Some("{ cmd: x }"), Some("{ cmd.result: x }")] {
+                let got = findings_with(workload, &yaml);
+                assert_eq!(got.len(), 1, "{message} {workload:?}: {got:#?}");
+            }
         }
     }
 
-    /// Codex P2 (scopes): an arc's `args:` binds each key as written, in the
-    /// target step only, and no `args` / `input` namespace.
+    /// Codex P2 round 3 (concrete paths): a workload key binds exactly the
+    /// flat variable spelled like it. `cmd` binds `{{ cmd }}` only, never
+    /// `cmd.order_id` (the renderer looks up the flat key `cmd.order_id`,
+    /// which a scalar `cmd` does not provide), and a field nested in a
+    /// workload value does not count either.
     #[test]
-    fn arc_args_bind_their_keys_in_the_target_only() {
-        let got = findings(&shadow_yaml("\n      args: { cmd: true }", ""));
-        assert_eq!(quoted(&got), in_use(&["cmd.result", "input.k"]), "{got:#?}");
-        // `args: {k: ..}` binds `k`, not `input.k` / `args.k`.
-        let got = findings(&shadow_yaml("\n      args: { k: 1 }", ""));
+    fn workload_keys_bind_only_their_exact_path() {
+        let got = findings_with(Some("{ cmd: x, input: { k: 1 } }"), &shadow_yaml("", ""));
+        assert_eq!(
+            quoted(&got),
+            in_use(&["cmd.result", "cmd.order_id", "input.k"]),
+            "{got:#?}"
+        );
+        // Literal dotted keys bind exactly those paths.
+        let got = findings_with(Some("{ cmd.order_id: 1, input.k: 2 }"), &shadow_yaml("", ""));
+        assert_eq!(quoted(&got), in_use(&["cmd", "cmd.result"]), "{got:#?}");
+        let got = findings_with(Some("{ cmd.order_id: 1 }"), &shadow_yaml("", ""));
+        assert_eq!(quoted(&got), in_use(&["cmd", "cmd.result", "input.k"]), "{got:#?}");
+        // An unrelated workload key does not.
+        let got = findings_with(Some("{ other: x }"), &shadow_yaml("", ""));
         assert_eq!(quoted(&got), in_use(ALL), "{got:#?}");
-        // A key is bound as written: `ctx.cmd` does not bind `cmd`.
-        let got = findings(&shadow_yaml("\n      args: { ctx.cmd: 1 }", ""));
+    }
+
+    /// The workload binding suppresses only a lone token outside a guard,
+    /// and never a path the step's result binds (`<step>.data.*`, an http
+    /// step's `status`).
+    #[test]
+    fn workload_keys_do_not_bind_guards_expressions_or_result_paths() {
+        let got = findings_with(
+            Some("{ cmd.order_id: 1, cmd.data.order_id: 2, req.status: 3 }"),
+            r#"
+- step: cmd
+  tool: { kind: shell, command: echo hi }
+  next:
+    - step: use
+      when: "{{ cmd.order_id }}"
+- step: req
+  tool: { kind: http, method: GET, url: "http://example.test" }
+- step: use
+  tool:
+    kind: noop
+    ok: "{{ cmd.order_id }} {{ cmd.order_id | trim }}"
+    expr: "{{ cmd.order_id == 1 }}"
+    data: "{{ cmd.data.order_id }}"
+    http: "{{ req.status }}"
+"#,
+        );
+        assert_eq!(
+            quoted(&got),
+            vec![
+                pair("workflow[0].next[0].when", "cmd.order_id"),
+                pair("workflow[2].tool.expr", "cmd.order_id"),
+                pair("workflow[2].tool.data", "cmd.data.order_id"),
+                pair("workflow[2].tool.http", "req.status"),
+            ],
+            "{got:#?}"
+        );
+    }
+
+    /// Codex P2 round 3 (set ordering): a `set:` key never suppresses, a
+    /// step's or an arc's, earlier or in the referencing step: its values
+    /// render before it applies, and it runs only on the paths through its
+    /// step.
+    #[test]
+    fn set_keys_never_shadow() {
+        let got = findings(
+            r#"
+- step: cmd
+  tool: { kind: shell, command: echo hi }
+- step: use
+  tool: { kind: noop }
+  set: { cmd.order_id: 2, copy: "{{ cmd.order_id }}" }
+"#,
+        );
+        assert_eq!(
+            quoted(&got),
+            vec![pair("workflow[1].set.copy", "cmd.order_id")],
+            "{got:#?}"
+        );
+        for (arc, extra) in [
+            ("", "  set: { cmd: 1, cmd.order_id: 2, input.k: 3, ctx.input: 4 }\n"),
+            ("\n      set: { cmd: 1, cmd.order_id: 2, input.k: 3 }", ""),
+        ] {
+            let got = findings(&shadow_yaml(arc, extra));
+            assert_eq!(quoted(&got), in_use(ALL), "{arc}{extra}: {got:#?}");
+        }
+        // Nor a `set:` of an earlier step.
+        let got = findings(
+            r#"
+- step: cmd
+  tool: { kind: shell, command: echo hi }
+- step: setter
+  set: { cmd.order_id: 1 }
+  tool: { kind: noop }
+- step: last
+  tool: { kind: noop, message: "{{ cmd.order_id }}" }
+"#,
+        );
+        assert_eq!(
+            quoted(&got),
+            vec![pair("workflow[2].tool.message", "cmd.order_id")],
+            "{got:#?}"
+        );
+    }
+
+    /// Codex P2 round 3 (incoming transitions): an arc's `args:` never
+    /// suppresses, even of the exact path: the target can be entered by
+    /// another arc without it, or directly (`--target`).
+    #[test]
+    fn arc_args_never_shadow() {
+        let got = findings(&shadow_yaml(
+            "\n      args: { cmd: 1, cmd.order_id: 2, input.k: 3 }",
+            "",
+        ));
         assert_eq!(quoted(&got), in_use(ALL), "{got:#?}");
-        // Mapping-form arcs (`next: {arcs: [...]}`) too.
         let got = findings(
             r#"
 - step: cmd
   tool: { kind: shell, command: echo hi }
   next:
     arcs:
-      - { step: use, args: { cmd: 1 } }
-- step: use
-  tool: { kind: noop, message: "{{ cmd.order_id }}" }
-"#,
-        );
-        assert!(got.is_empty(), "{got:#?}");
-        // Only in their target step.
-        let got = findings(
-            r#"
-- step: cmd
-  tool: { kind: shell, command: echo hi }
-  next:
-    - { step: other, args: { cmd: 1 } }
-    - { step: use }
+      - { step: use, args: { cmd.order_id: 1 } }
 - step: other
   tool: { kind: noop }
-- step: use
-  tool: { kind: noop, message: "{{ cmd.order_id }}" }
-"#,
-        );
-        assert_eq!(
-            quoted(&got),
-            vec![pair("workflow[2].tool.message", "cmd.order_id")],
-            "{got:#?}"
-        );
-    }
-
-    /// Codex P2 (scopes): step-level `args:` goes to the tool and binds no
-    /// template name; the CLI-only step-level `input:` binds `input.<key>`
-    /// only, not the key's root.
-    #[test]
-    fn step_level_args_bind_nothing_and_input_binds_input_keys() {
-        for extra in ["  args: { cmd: 1, k: 2, input: 3 }\n", "  input: { cmd: 1 }\n"] {
-            let got = findings(&shadow_yaml("", extra));
-            assert_eq!(quoted(&got), in_use(ALL), "{extra}: {got:#?}");
-        }
-        let got = findings(&shadow_yaml("", "  input: { k: 1 }\n"));
-        assert_eq!(quoted(&got), in_use(&["cmd", "cmd.result", "cmd.order_id"]), "{got:#?}");
-        // A step definition is not a transition: its `args:` / `input:` keys
-        // bind nothing in another step either.
-        let got = findings(
-            r#"
-- step: cmd
-  tool: { kind: shell, command: echo hi }
-- step: use
-  args: { cmd: 1 }
-  input: { cmd: 1 }
-  tool: { kind: noop }
-- step: later
-  tool: { kind: noop, message: "{{ cmd.order_id }}" }
-"#,
-        );
-        assert_eq!(
-            quoted(&got),
-            vec![pair("workflow[2].tool.message", "cmd.order_id")],
-            "{got:#?}"
-        );
-    }
-
-    /// Codex P2 (`vars.`): a `set:` key binds its name with only `ctx.` /
-    /// `iter.` / `step.` stripped, like `apply_set`; `vars.cmd` stays the key
-    /// `vars.cmd` and binds nothing under `cmd`.
-    #[test]
-    fn set_keys_bind_their_names_like_apply_set() {
-        let got = findings(&shadow_yaml("", "  set: { vars.cmd: 1, vars.input: 2 }\n"));
-        assert_eq!(quoted(&got), in_use(ALL), "{got:#?}");
-        for (arc, extra) in [
-            ("\n      set: { ctx.cmd: 1, input: 2 }", ""),
-            ("", "  set: { iter.cmd: 1, step.input.k: 2 }\n"),
-            ("", "  set: { cmd: 1, ctx.input: 2 }\n"),
-        ] {
-            let got = findings(&shadow_yaml(arc, extra));
-            assert_eq!(quoted(&got), in_use(&["cmd.result"]), "{arc}{extra}: {got:#?}");
-        }
-        // A dotted key binds that path, not its root.
-        let got = findings(&shadow_yaml("", "  set: { cmd.order_id: 1 }\n"));
-        assert_eq!(quoted(&got), in_use(&["cmd", "cmd.result", "input.k"]), "{got:#?}");
-    }
-
-    /// A step's own `set:` is durable (every step), an arc's `set:` only
-    /// overlays its target.
-    #[test]
-    fn arc_set_binds_in_the_target_only() {
-        let got = findings(
-            r#"
-- step: cmd
-  tool: { kind: shell, command: echo hi }
   next:
-    - { step: other, set: { cmd: 1 } }
     - { step: use }
-- step: other
-  tool: { kind: noop, message: "{{ cmd.order_id }}" }
 - step: use
-  tool: { kind: noop, message: "{{ cmd.order_id }}" }
-- step: setter
-  set: { input: 1 }
-  tool: { kind: noop }
-- step: input
-  tool: { kind: shell, command: echo hi }
-- step: last
-  tool: { kind: noop, message: "{{ input.k }}" }
-"#,
-        );
-        assert_eq!(
-            quoted(&got),
-            vec![pair("workflow[2].tool.message", "cmd.order_id")],
-            "{got:#?}"
-        );
-    }
-
-    /// A workload key binds its name for every step.
-    #[test]
-    fn workload_keys_shadow_the_step_result() {
-        let got = findings_with(Some("{ cmd: x, input: { k: 1 } }"), &shadow_yaml("", ""));
-        assert_eq!(quoted(&got), in_use(&["cmd.result"]), "{got:#?}");
-        // An unrelated workload key does not.
-        let got = findings_with(Some("{ other: x }"), &shadow_yaml("", ""));
-        assert_eq!(quoted(&got), in_use(ALL), "{got:#?}");
-    }
-
-    /// The referencing step's own loop iterator binds its name there, and
-    /// only there.
-    #[test]
-    fn loop_iterator_shadows_the_step_result() {
-        let got = findings(
-            r#"
-- step: cmd
-  tool: { kind: shell, command: echo hi }
-- step: use
-  loop: { in: "{{ workload.items }}", iterator: cmd }
-  tool: { kind: noop, message: "{{ cmd.order_id }}" }
-- step: later
   tool: { kind: noop, message: "{{ cmd.order_id }}" }
 "#,
         );
@@ -805,10 +771,11 @@ mod tests {
         );
     }
 
-    /// A pipeline task's label, `input:` keys and `set:` roots bind in that
-    /// step's tool only.
+    /// Codex P2 round 3 (pipeline scope): a pipeline task's label, `input:`
+    /// keys and `set:` keys never suppress, in an earlier task (not yet
+    /// bound) or a later one.
     #[test]
-    fn pipeline_task_bindings_are_local_to_the_step() {
+    fn pipeline_task_bindings_never_shadow() {
         let got = findings(
             r#"
 - step: cmd
@@ -817,18 +784,135 @@ mod tests {
   tool:
     - name: a
       kind: noop
-      input: { q: 1 }
-      set: { cmd.x: 1 }
-    - name: b
-      kind: noop
       message: "{{ cmd.order_id }}"
-- step: later
-  tool: { kind: noop, message: "{{ cmd.order_id }}" }
+    - name: cmd
+      kind: noop
+      input: { cmd.order_id: 1 }
+      set: { cmd.order_id: 1 }
 "#,
         );
         assert_eq!(
             quoted(&got),
-            vec![pair("workflow[2].tool.message", "cmd.order_id")],
+            vec![pair("workflow[1].tool[0].message", "cmd.order_id")],
+            "{got:#?}"
+        );
+        let got = findings(
+            r#"
+- step: cmd
+  tool: { kind: shell, command: echo hi }
+- step: piped
+  tool:
+    - name: a
+      kind: noop
+      input: { cmd.order_id: 1 }
+      set: { cmd.order_id: 1 }
+    - name: b
+      kind: noop
+      message: "{{ cmd.order_id }}"
+"#,
+        );
+        assert_eq!(
+            quoted(&got),
+            vec![pair("workflow[1].tool[1].message", "cmd.order_id")],
+            "{got:#?}"
+        );
+    }
+
+    /// The CLI-only step-level `input:` key `k` binds exactly `input.k`, in
+    /// that step's own `tool:` only; step-level `args:` binds nothing.
+    #[test]
+    fn step_input_binds_its_exact_keys_in_its_tool_only() {
+        let got = findings(&shadow_yaml("", "  input: { k: 1 }\n"));
+        assert_eq!(quoted(&got), in_use(&["cmd", "cmd.result", "cmd.order_id"]), "{got:#?}");
+        for extra in [
+            "  args: { cmd: 1, k: 2, input: 3 }\n",
+            "  input: { cmd: 1, order_id: 2 }\n",
+        ] {
+            let got = findings(&shadow_yaml("", extra));
+            assert_eq!(quoted(&got), in_use(ALL), "{extra}: {got:#?}");
+        }
+        // Outside the step's tool, and in any other step, it binds nothing.
+        let got = findings(
+            r#"
+- step: input
+  tool: { kind: shell, command: echo hi }
+- step: use
+  input: { k: 1 }
+  tool: { kind: noop, message: "{{ input.k }}" }
+  set: { out: "{{ input.k }}" }
+- step: later
+  tool: { kind: noop, message: "{{ input.k }}" }
+"#,
+        );
+        assert_eq!(
+            quoted(&got),
+            vec![
+                pair("workflow[1].set.out", "input.k"),
+                pair("workflow[2].tool.message", "input.k"),
+            ],
+            "{got:#?}"
+        );
+    }
+
+    /// The referencing step's own loop iterator binds exactly its name, in
+    /// that step's `tool:` only.
+    #[test]
+    fn loop_iterator_binds_its_exact_name_in_its_tool_only() {
+        let got = findings(
+            r#"
+- step: cmd
+  tool: { kind: shell, command: echo hi }
+- step: use
+  when: "{{ cmd }}"
+  loop: { in: "{{ workload.items }}", iterator: cmd }
+  tool: { kind: noop, message: "{{ cmd }} {{ cmd | trim }} {{ cmd.order_id }}" }
+- step: later
+  tool: { kind: noop, message: "{{ cmd }}" }
+"#,
+        );
+        assert_eq!(
+            quoted(&got),
+            vec![
+                pair("workflow[1].when", "cmd"),
+                pair("workflow[1].tool.message", "cmd.order_id"),
+                pair("workflow[2].tool.message", "cmd"),
+            ],
+            "{got:#?}"
+        );
+    }
+
+    /// Codex P2 round 3 (scalar descendants): `stdout`, `stderr` and
+    /// `exit_code` (and the same under `data.`) are plain values; a path
+    /// below one read the former parsed JSON stdout (`{"stdout": {"id": 1}}`)
+    /// and is a finding.
+    #[test]
+    fn paths_below_shell_scalar_fields_are_reported() {
+        let got = findings(
+            r#"
+- step: cmd
+  tool: { kind: shell, command: echo hi }
+- step: use
+  tool:
+    kind: noop
+    ok: "{{ cmd.stdout }} {{ cmd.stderr }} {{ cmd.exit_code }} {{ cmd.data.stdout }} {{ cmd.data.exit_code }}"
+    old: "{{ cmd.stdout.id }} {{ cmd.stderr.x.y }} {{ cmd.exit_code.code }} {{ cmd.data.stdout.id }}"
+"#,
+        );
+        assert_eq!(
+            quoted(&got),
+            vec![
+                pair("workflow[1].tool.old", "cmd.stdout.id"),
+                pair("workflow[1].tool.old", "cmd.stderr.x.y"),
+                pair("workflow[1].tool.old", "cmd.exit_code.code"),
+                pair("workflow[1].tool.old", "cmd.data.stdout.id"),
+            ],
+            "{got:#?}"
+        );
+        assert!(got[0].message.contains("`cmd.stdout` is a plain value"), "{got:#?}");
+        assert!(got[0].message.contains("no field `id`"), "{got:#?}");
+        assert!(got[1].message.contains("no field `x`"), "{got:#?}");
+        assert!(
+            got[3].message.contains("`cmd.data.stdout` is a plain value"),
             "{got:#?}"
         );
     }
