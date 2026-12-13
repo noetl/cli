@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 const HEADER: &str = "apiVersion: noetl.io/v2
 kind: Playbook
 metadata: { name: python_local }
-workload: { greeting: hello, factor: 3 }
+workload: { greeting: hello, factor: 3, rows: [{ id: 7 }, b] }
 ";
 
 fn have_python() -> bool {
@@ -483,7 +483,7 @@ fn loop_bindings_are_python_globals() {
         r#"workflow:
   - step: start
     loop:
-      in: '[{"id": 7}, "b"]'
+      in: "{{ workload.rows }}"
       iterator: row
     tool:
       kind: python

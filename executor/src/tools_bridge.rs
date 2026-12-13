@@ -10165,7 +10165,10 @@ mod python_tests {
     #[test]
     fn interpreter_defaults_only_when_absent() {
         assert_eq!(python_interpreter(None).unwrap(), default_python());
-        assert_eq!(python_interpreter(Some(" /usr/bin/python3 ")).unwrap(), "/usr/bin/python3");
+        assert_eq!(
+            python_interpreter(Some(" /usr/bin/python3 ")).unwrap(),
+            "/usr/bin/python3"
+        );
         for blank in ["", "   "] {
             let err = python_interpreter(Some(blank)).unwrap_err().to_string();
             assert!(err.contains("`python:` is blank"), "{blank:?}: {err}");

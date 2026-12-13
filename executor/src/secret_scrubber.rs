@@ -264,18 +264,6 @@ const DFA_MAX_BYTES: usize = 4 * 1024;
 /// their percent-encoded and base64 forms (see the module docs).
 pub const ENCODED_FORMS_MAX_LEN: usize = 512;
 
-/// How many matchers have been built (tests assert that re-registration does
-/// not rebuild).
-#[cfg(any(test, feature = "test-util"))]
-static BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Number of matcher builds so far in this process.  Test helper.
-#[cfg(any(test, feature = "test-util"))]
-#[doc(hidden)]
-pub fn matcher_builds() -> u64 {
-    BUILDS.load(Ordering::SeqCst)
-}
-
 fn build_snapshot(poisoned: bool, forms: &[Zeroizing<String>]) -> Snapshot {
     use aho_corasick::AhoCorasickKind;
     if poisoned || forms.is_empty() {
@@ -284,8 +272,6 @@ fn build_snapshot(poisoned: bool, forms: &[Zeroizing<String>]) -> Snapshot {
             matcher: None,
         };
     }
-    #[cfg(any(test, feature = "test-util"))]
-    BUILDS.fetch_add(1, Ordering::SeqCst);
     let total: usize = forms.iter().map(|f| f.len()).sum();
     let kind = if total <= DFA_MAX_BYTES {
         AhoCorasickKind::DFA
@@ -933,6 +919,15 @@ mod tests {
         registry().entries.len()
     }
 
+    /// The matcher scrubs use now.  It is built lazily by whichever thread
+    /// scrubs first after a change, which may be a parallel test that never
+    /// takes `test_lock` (any `scrub_str` on an error path), so "no rebuild"
+    /// is checked by the identity of the cached snapshot, not by counting
+    /// builds.
+    fn matcher() -> Arc<Snapshot> {
+        snapshot()
+    }
+
     #[test]
     fn replaces_a_registered_value_everywhere() {
         let _l = test_lock();
@@ -1349,14 +1344,14 @@ mod tests {
         run.register(TOKEN);
         run.register_basic_auth("svc-user", "hunter22pw");
         assert_eq!(scrub_str(TOKEN), REDACTED);
-        let builds = matcher_builds();
+        let built = matcher();
         // Every credential resolve registers again: owners only.
         for _ in 0..50 {
             run.register(TOKEN);
             run.register_basic_auth("svc-user", "hunter22pw");
             assert_eq!(scrub_str(&format!("x {TOKEN}")), "x [REDACTED]");
         }
-        assert_eq!(matcher_builds(), builds, "re-registration rebuilt the matcher");
+        assert!(Arc::ptr_eq(&matcher(), &built), "re-registration rebuilt the matcher");
         // A second, overlapping run re-registering the same value: still no
         // rebuild, and dropping it evicts nothing (the first run owns it too).
         {
@@ -1365,15 +1360,14 @@ mod tests {
             assert_eq!(scrub_str(TOKEN), REDACTED);
         }
         assert_eq!(scrub_str(TOKEN), REDACTED);
-        assert_eq!(
-            matcher_builds(),
-            builds,
+        assert!(
+            Arc::ptr_eq(&matcher(), &built),
             "a guard drop without eviction rebuilt the matcher"
         );
         // A new value does rebuild.
         run.register("brand-new-secret");
         assert_eq!(scrub_str("brand-new-secret"), REDACTED);
-        assert_eq!(matcher_builds(), builds + 1);
+        assert!(!Arc::ptr_eq(&matcher(), &built), "a new value kept the old matcher");
         drop(run);
         assert_eq!(entries(), 0);
     }
@@ -1418,14 +1412,19 @@ mod tests {
         assert!(text.len() > 38 * 1024, "{}", text.len());
         let private_key = doc["private_key"].as_str().unwrap().to_string();
         let start = std::time::Instant::now();
-        let builds = matcher_builds();
+        let mut built: Option<Arc<Snapshot>> = None;
         for _ in 0..100 {
             g.register(&text);
             g.register(&private_key);
             let out = scrub_str(&format!("leaked: {private_key} / {text}")).into_owned();
             assert_eq!(out, "leaked: [REDACTED] / [REDACTED]");
+            // Built once (on the first pass), then reused.
+            let now = matcher();
+            if let Some(first) = &built {
+                assert!(Arc::ptr_eq(first, &now), "re-registration rebuilt the matcher");
+            }
+            built = Some(now);
         }
-        assert_eq!(matcher_builds(), builds + 1, "re-registration rebuilt the matcher");
         let took = start.elapsed();
         assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
         // The document keeps plain + JSON-escaped forms only; the key (1.6 KB)
