@@ -675,8 +675,7 @@ pub(super) fn omitted_envelope_field(reference: &str, async_calls: &AsyncCalls) 
         // there; any other path below the entry
         // (`steps.each.0.context.result.reference`) is undefined on both
         // runtimes (codex r7 #1).
-        return (index && rest[1..].starts_with(LOOP_ENTRY_OMITTED_FIELD))
-            .then(|| LOOP_ENTRY_OMITTED_FIELD.join("."));
+        return (index && rest[1..].starts_with(LOOP_ENTRY_OMITTED_FIELD)).then(|| LOOP_ENTRY_OMITTED_FIELD.join("."));
     }
     if index {
         return None;

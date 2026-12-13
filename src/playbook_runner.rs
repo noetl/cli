@@ -7409,10 +7409,7 @@ workflow:
         assert_eq!(bound(&ctx, "steps.a").as_deref(), Some(r#"{"mine":1}"#));
         assert_eq!(bound(&ctx, "steps.a.mine").as_deref(), Some("1"));
         assert_eq!(bound(&ctx, "steps.b.status").as_deref(), Some("mine"));
-        assert_eq!(
-            bound(&ctx, "steps.b.context.result.status").as_deref(),
-            Some("success")
-        );
+        assert_eq!(bound(&ctx, "steps.b.context.result.status").as_deref(), Some("success"));
         assert!(runner.evaluate_guard("{{ steps.a.mine == 1 }}", &ctx).unwrap());
         assert!(runner.evaluate_guard("{{ steps.b.status == 'mine' }}", &ctx).unwrap());
 
@@ -7423,10 +7420,7 @@ workflow:
         ctx.immediate.clear();
         assert_eq!(bound(&ctx, "steps.a.mine").as_deref(), Some("1"));
         assert_eq!(bound(&ctx, "steps.b.status").as_deref(), Some("mine"));
-        assert_eq!(
-            bound(&ctx, "steps.b.context.result.status").as_deref(),
-            Some("success")
-        );
+        assert_eq!(bound(&ctx, "steps.b.context.result.status").as_deref(), Some("success"));
     }
 
     /// Fan-out isolation: a branch's envelope reaches the parent through
