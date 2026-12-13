@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.24.0](https://github.com/noetl/cli/compare/v9.23.0...v9.24.0) (2026-12-13)
+
+### Features
+
+* local tool results carry the worker's canonical shape ([#189](https://github.com/noetl/cli/issues/189)) ([d5d6ecc](https://github.com/noetl/cli/commit/d5d6ecc2e38b3744775162b05b47efaed6f2adeb)), closes [#133](https://github.com/noetl/cli/issues/133)
+
 ## [9.23.0](https://github.com/noetl/cli/compare/v9.22.1...v9.23.0) (2026-12-13)
 
 ### Features
