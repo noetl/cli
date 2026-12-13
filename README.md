@@ -232,6 +232,68 @@ each reference to an old form as a `local_runtime` finding, once per
 referencing step and reference, for steps whose `tool:` is one shell,
 duckdb or http tool without `loop:`; `--strict` refuses them. A loop step's
 result is the list of iteration results, so its references are not checked.
+Neither are `steps.<step>` references: they read the envelope below, which
+has the server's shape.
+
+#### Step result aliases (noetl/cli#131)
+
+A completed step's result is reachable the three ways the server's template
+and guard context offers (orchestrate-core `build_context`), in templates,
+`when:` guards, `next:` arc conditions, `loop.in`, `set:`, arc `set:` and
+tool fields alike:
+
+- `<step>.<field>`: the step's user data (the tool's data, a pipeline's
+  `{label: result}` map flattened as on the server);
+- `<step>.data.<field>`: the same data, for an object without its own `data`
+  field (an object with one keeps it);
+- `steps.<step>`: the envelope the server stores for the step, the worker's
+  `call.done` result:
+
+  ```json
+  {"status": "COMPLETED",
+   "context": {"result": {"status": "success",
+                          "context": {"status": "success", "data": <tool data>,
+                                      "stdout": "...", "stderr": "...", "exit_code": 0}}}}
+  ```
+
+  So `{{ steps.fetch.status }}` is `COMPLETED` (the envelope's, not a user
+  field), `{{ steps.fetch.context.result.status }}` is `success`, and
+  `{{ steps.fetch.context.result.context.data.id }}` is the raw tool data's
+  `id`. `{{ steps.fetch.id }}` has no value on either runtime (a guard on it
+is false; locally a plain template leaves it as literal text, like any name
+nothing binds). The innermost
+  `context` is the worker's `ToolResult`: `data` is the tool's data as the
+  worker returns it (for http without the local `status` alias, with the
+  same redacted header values as `<step>.headers`; for `kind: noop` its
+  `result`; a python string result stays a string), and `stdout` / `stderr` /
+  `exit_code` sit beside it for the tools whose worker result sets them
+  (shell; python, with the script's printed output; http, with `exit_code: 0`
+  and, for a JSON or text response, the response text as `stdout`; a
+  pipeline, with its last task's). A
+  step whose tool has no worker `ToolResult` locally (`kind: playbook`,
+  `wasm`, `agent`, `auth`, `sink`) gets `{"status": "success", "data":
+  <step result>}`. Left out, because they differ on every run: the
+  envelope's `context.command_id` and `context.call_index`, and the tool's
+  `duration_ms`.
+- A loop step's `steps.<step>` is the list the server stores, one
+  `{"status": "success", "context": {"status": "success"}}` per iteration
+  (the per-iteration `command_id` left out), without the iterations' data:
+  `{{ steps.each.0.status }}`; the results themselves are `<step>`
+  (`{{ each.0.<field> }}` in a guard).
+
+Precedence follows the server's context: the `steps` namespace (present even
+before any step completes) wins over a step named `steps` (or `steps.<x>`),
+over a workload key `steps` (only `{{ workload.steps }}` reads it) and over
+a parent playbook's steps in a sub-playbook; a `set:` key `steps` (`set:
+{ctx.steps: ...}`, the server's persisted context, laid over everything) wins
+over the namespace, and so do a transition's arc `set:` / target `args` key
+`steps` until the target completes. A step with a dot in its name has no
+`steps.<a.b>` binding (the server's `steps.a.b` reads step `a`'s envelope).
+Plain templates reach `steps.<step>.context.result.context.data` as deep as
+`<step>.data` (four levels below `data`); a guard reaches any depth,
+array indexes included. The whole map, a bare `{{ steps }}`, is bound in
+guards (and in the whole `{{ ctx }}`) only; a plain template leaves it as
+literal text.
 
 What the server rejects but the local runtime still runs prints a
 `warning[dialect]:` line to stderr, naming the file and the step:
@@ -871,11 +933,13 @@ key of the shared grammar and is accepted without a warning.
 #### Known differences
 
 Most of these are tracked as follow-ups: template parity ([#130](https://github.com/noetl/cli/issues/130)),
-the `steps.<name>` / `<step>.data` aliases ([#131](https://github.com/noetl/cli/issues/131)), names the server
-binds in guards ([#132](https://github.com/noetl/cli/issues/132)) and the `case:` `else` routing
+names the server binds in guards ([#132](https://github.com/noetl/cli/issues/132)) and the `case:` `else` routing
 ([#129](https://github.com/noetl/cli/issues/129)). Tool result shapes match the worker since
 [#133](https://github.com/noetl/cli/issues/133) (see [Result shapes](#result-shapes-noetlcli133)), except
-for the http `status` alias and the redacted sensitive header values.
+for the http `status` alias and the redacted sensitive header values. The server's result aliases,
+`<step>.data` and the `steps.<name>` envelope, are bound since
+[#131](https://github.com/noetl/cli/issues/131) (see [Step result aliases](#step-result-aliases-noetlcli131)),
+without the envelope's nondeterministic fields.
 
 - Templates are rendered by the CLI's own `{{ ... }}` renderer, not
   minijinja. Filters and expressions beyond plain lookups, comparisons and
@@ -887,16 +951,12 @@ for the http `status` alias and the redacted sensitive header values.
   `<step>.data.<field>`. As on the server, an object result whose values
   are all objects (a pipeline's `{label: result}` map) also exposes each
   value's fields directly (`{t: {x: 1}}` gives `<step>.x` and
-  `<step>.data.x`). `<step>.data` is bound in dotted form only: a bracket
-  form (`fetch['data'].id`) is a `local_runtime` warning, and `--strict`
-  refuses it. The server's `steps.<name>` is the worker's result envelope,
-  which the local runtime does not produce: every `steps.<name>` reference
-  is a `local_runtime` warning (`--strict` refuses it). A step named `steps`
-  keeps its own fields as `steps.<field>` locally, where the server's
-  `steps` namespace wins, so it is a `local_runtime` warning too, as is a
-  step named `<other>.data` (or `steps.<x>`): locally its own fields win
-  over `<other>`'s `data` alias in any completion order. A name it
-  does not
+  `<step>.data.x`). `steps.<step>` is the server's stored envelope (see
+  [Step result aliases](#step-result-aliases-noetlcli131)). Both aliases are
+  bound in dotted form only: a bracket form (`fetch['data'].id`,
+  `steps['fetch'].status`) is a `local_runtime` warning, and `--strict`
+  refuses it. So is a step named `<other>.data`: locally its own fields win
+  over `<other>`'s `data` alias in any completion order. A name it does not
   bind is left as literal text, not an error, except in a `when:` guard:
   there `{{ name }}` / `{{ a.b }}` that nothing binds is undefined and renders
   empty, so the guard is false, as on the server. A guard also sees what the

@@ -1020,6 +1020,11 @@ impl PlaybookRunner {
         context.step_names = Arc::new(playbook.core.workflow.iter().map(|s| s.step.clone()).collect());
         context.keychain_specs = Arc::new(crate::dsl::keychain_specs(&playbook.core));
         for (k, v) in &self.inherited {
+            // The parent's `steps` namespace is not the child's: a child
+            // execution's `steps` holds its own steps only (noetl/cli#131).
+            if under_root(k, "steps") {
+                continue;
+            }
             context.set_variable(k.clone(), v.clone());
         }
         let workload = effective_workload(playbook.core.workload.as_ref(), &self.workload_overrides);
@@ -1029,21 +1034,7 @@ impl PlaybookRunner {
         if matches!(playbook.core.workload, Some(serde_json::Value::Object(_))) || !self.workload_overrides.is_empty() {
             context.workload_text = Some(serde_json::Value::Object(workload.clone()).to_string());
         }
-        for (key, value) in &workload {
-            // Scalars as plain strings; nested values keep their historical
-            // YAML text form, and their fields are also reachable as
-            // `<name>.<field>`.
-            let value_str = workload_value_text(value)?;
-            for k in [key.clone(), format!("workload.{key}"), format!("ctx.{key}")] {
-                context.bind_children(&k, value, 0);
-                if value.is_array() || value.is_object() {
-                    context
-                        .collections
-                        .insert(k.clone(), (value_str.clone(), value.clone()));
-                }
-                context.set_variable(k, value_str.clone());
-            }
-        }
+        bind_workload_keys(&mut context, &workload)?;
 
         // Entry step: --target > a step named `start` >
         // executor.spec.entry_step > workflow[0].
@@ -1392,6 +1383,13 @@ impl PlaybookRunner {
             None => self.run_step_body(playbook, step, context, None)?,
             Some(lp) => self.run_loop(playbook, step, lp, context)?,
         };
+        // The server's `steps.<name>` for this completion (noetl/cli#131): a
+        // loop step's is one entry per iteration, whatever its body's tool.
+        let tool_result = context.tool_result.take();
+        let envelope = step_result.as_deref().map(|result| match &step.r#loop {
+            Some(_) => loop_envelope(result),
+            None => step_envelope(tool_result, result),
+        });
         // The server builds a fresh guard context for this completion: what
         // the previous transition wrote no longer outranks it, and is gone
         // (review r6 #2): a value it overlaid is the one later guards see
@@ -1399,8 +1397,8 @@ impl PlaybookRunner {
         // an overlay named like this step does not wipe its result.
         context.restore_overlaid();
         context.immediate.clear();
-        if let Some(result_json) = &step_result {
-            context.set_step_result(step_name.to_string(), result_json.clone());
+        if let (Some(result_json), Some(envelope)) = (&step_result, envelope) {
+            context.record_step_result(step_name.to_string(), result_json.clone(), envelope);
         }
         {
             let mut st = self.join_state();
@@ -1710,6 +1708,11 @@ impl PlaybookRunner {
         let mut labeled = serde_json::Map::new();
         let mut saved = Saved::default();
         let mut outcome: Result<()> = Ok(());
+        // The worker's `task_sequence` result carries the last task's
+        // streams and exit code at top level (`build_pipeline_result`): a
+        // task that sets no stream keeps the previous one, a task without an
+        // exit code counts as 0.
+        let (mut last_stdout, mut last_stderr, mut last_exit_code) = (String::new(), String::new(), 0i64);
         for (j, task) in tasks.iter().enumerate() {
             // An unnamed task (absent or empty label, as the core parser
             // allows) is shown by position.
@@ -1735,6 +1738,15 @@ impl PlaybookRunner {
                     break;
                 }
             };
+            let task_result = context.tool_result.take();
+            let field = |k: &str| task_result.as_ref().and_then(|t| t.get(k));
+            if let Some(out) = field("stdout").and_then(serde_json::Value::as_str) {
+                last_stdout = out.to_string();
+            }
+            if let Some(err) = field("stderr").and_then(serde_json::Value::as_str) {
+                last_stderr = err.to_string();
+            }
+            last_exit_code = field("exit_code").and_then(serde_json::Value::as_i64).unwrap_or(0);
             // Later tasks see an object result without its own `data` with a
             // synthetic `data` self-reference too (`{{ <label>.data.x }}`),
             // like the worker's sibling binding; the step result keeps the
@@ -1761,7 +1773,15 @@ impl PlaybookRunner {
         }
         context.restore(saved);
         outcome?;
-        Ok(Some(serde_json::Value::Object(labeled).to_string()))
+        let labeled = serde_json::Value::Object(labeled);
+        context.tool_result = Some(serde_json::json!({
+            "status": "success",
+            "data": labeled.clone(),
+            "stdout": last_stdout,
+            "stderr": last_stderr,
+            "exit_code": last_exit_code,
+        }));
+        Ok(Some(labeled.to_string()))
     }
 
     /// Bind a pipeline task's `input:` (worker `task_sequence`): every value
@@ -2181,6 +2201,10 @@ impl PlaybookRunner {
         if let Some(b) = &self.bundle {
             crate::bundle::caps::check(b, crate::bundle::caps::kind_of(tool), None)?;
         }
+        // Set again by a kind whose call has a worker `ToolResult` (the
+        // bridged kinds, `noop`); any other kind leaves the server envelope
+        // to [`step_envelope`]'s fallback (noetl/cli#131).
+        context.tool_result = None;
         match tool {
             Tool::Shell {
                 command,
@@ -2276,6 +2300,7 @@ impl PlaybookRunner {
                         retry,
                     ))
                 })?;
+                context.tool_result = outcome.worker_result;
                 Ok(outcome.result)
             }
             Tool::Python {
@@ -2400,6 +2425,7 @@ impl PlaybookRunner {
                         retry,
                     ))
                 })?;
+                context.tool_result = outcome.worker_result;
                 Ok(outcome.result)
             }
             Tool::Http {
@@ -2522,6 +2548,7 @@ impl PlaybookRunner {
                         scrubbed_eprintln!("   Response: {}", preview);
                     }
                 }
+                context.tool_result = outcome.worker_result;
                 Ok(outcome.result)
             }
             Tool::Playbook {
@@ -2651,6 +2678,7 @@ impl PlaybookRunner {
                         retry,
                     ))
                 })?;
+                context.tool_result = outcome.worker_result;
                 Ok(outcome.result)
             }
             Tool::Postgres {
@@ -2776,6 +2804,7 @@ impl PlaybookRunner {
                         retry,
                     ))
                 })?;
+                context.tool_result = outcome.worker_result;
                 Ok(outcome.result)
             }
             Tool::Auth {
@@ -2944,6 +2973,7 @@ impl PlaybookRunner {
                         retry,
                     ))
                 })?;
+                context.tool_result = outcome.worker_result;
                 Ok(outcome.result)
             }
             Tool::Provider {
@@ -3059,6 +3089,7 @@ impl PlaybookRunner {
                 if let (Some(out), Some(data_str)) = (&self.facts_out, outcome.result.as_ref()) {
                     write_facts_out(out, data_str)?;
                 }
+                context.tool_result = outcome.worker_result;
                 Ok(outcome.result)
             }
             Tool::Agent {
@@ -3283,6 +3314,7 @@ impl PlaybookRunner {
                         retry,
                     ))
                 })?;
+                context.tool_result = outcome.worker_result;
                 Ok(outcome.result)
             }
             Tool::Subscription {
@@ -3410,6 +3442,7 @@ impl PlaybookRunner {
                         );
                     }
                 }
+                context.tool_result = outcome.worker_result;
                 Ok(outcome.result)
             }
             Tool::Noop { message, result } => {
@@ -3420,12 +3453,14 @@ impl PlaybookRunner {
                     Some(r) => Some(serde_json::to_value(self.render_yaml_typed(r, context)?)?),
                     None => None,
                 };
-                Ok(
-                    match noetl_executor::tools_bridge::noop_result(message.as_deref(), result) {
-                        serde_json::Value::String(s) => Some(s),
-                        other => Some(other.to_string()),
-                    },
-                )
+                // The worker's `ToolResult::success(<noop result>)`: no
+                // streams, and a string result stays a string in `data`.
+                let value = noetl_executor::tools_bridge::noop_result(message.as_deref(), result);
+                context.tool_result = Some(serde_json::json!({"status": "success", "data": value.clone()}));
+                Ok(match value {
+                    serde_json::Value::String(s) => Some(s),
+                    other => Some(other.to_string()),
+                })
             }
             Tool::Wasm {
                 module,
@@ -4239,6 +4274,81 @@ fn bind_children_into(vars: &mut HashMap<String, String>, key: &str, value: &ser
     }
 }
 
+/// The server's `steps.<name>` for a plain (non-loop) step (noetl/cli#131):
+/// the worker's `call.done` result as orchestrate-core stores it,
+///
+/// ```text
+/// {"status": "COMPLETED", "context": {"result": {"status": "success",
+///   "context": <the worker's serialized ToolResult>}}}
+/// ```
+///
+/// where the `ToolResult` is `tool_result` (`BridgeOutcome::worker_result`:
+/// `status`, the raw tool `data`, and the top-level `stdout` / `stderr` /
+/// `exit_code` of the tools that set them), or, for a call without one
+/// (`kind: playbook`, `wasm`, `auth`, `sink`, `agent`), `{"status":
+/// "success", "data": <the step result>}`.  The nondeterministic fields
+/// (`context.command_id`, `context.call_index`, the tool's `duration_ms`)
+/// are left out.
+fn step_envelope(tool_result: Option<serde_json::Value>, result: &str) -> serde_json::Value {
+    let tool_result = tool_result.unwrap_or_else(|| {
+        let data = serde_json::from_str(result).unwrap_or_else(|_| serde_json::Value::String(result.to_string()));
+        serde_json::json!({"status": "success", "data": data})
+    });
+    serde_json::json!({
+        "status": "COMPLETED",
+        "context": {"result": {"status": "success", "context": tool_result}},
+    })
+}
+
+/// The server's `steps.<name>` for a loop step (noetl/cli#131): one
+/// `command.completed` result per iteration, `{"status": "success",
+/// "context": {"status": "success"}}` (the per-iteration `command_id` left
+/// out), without the iterations' data.  `result` is the loop's result list.
+fn loop_envelope(result: &str) -> serde_json::Value {
+    let iterations = serde_json::from_str::<Vec<serde_json::Value>>(result).map_or(0, |items| items.len());
+    let entry = serde_json::json!({"status": "success", "context": {"status": "success"}});
+    serde_json::Value::Array(vec![entry; iterations])
+}
+
+/// Bind a `steps.<name>` envelope under `key`: the key itself (the whole
+/// envelope's text); for an object envelope, every wrapper level
+/// (`status`, `context`, `context.result`, `context.result.status`,
+/// `context.result.context`) and the tool result's fields, each as deep as
+/// `<step>.data` (`<key>.context.result.context.data.a.b.c.d`); for a loop
+/// step's list, each entry by index (`<key>.0.status`).
+fn bind_envelope_into(vars: &mut HashMap<String, String>, key: &str, envelope: &serde_json::Value) {
+    vars.insert(key.to_string(), json_to_text(envelope));
+    if let serde_json::Value::Array(items) = envelope {
+        for (i, item) in items.iter().enumerate() {
+            let child = format!("{key}.{i}");
+            vars.insert(child.clone(), json_to_text(item));
+            bind_children_into(vars, &child, item, 0);
+        }
+        return;
+    }
+    let mut level_key = key.to_string();
+    let mut level = envelope;
+    for wrapper in ["context", "result", "context"] {
+        let Some(map) = level.as_object() else { return };
+        for (k, v) in map.iter().filter(|(k, _)| k.as_str() != wrapper) {
+            let child = format!("{level_key}.{k}");
+            vars.insert(child.clone(), json_to_text(v));
+            bind_children_into(vars, &child, v, 0);
+        }
+        let Some(next) = map.get(wrapper) else { return };
+        level_key = format!("{level_key}.{wrapper}");
+        vars.insert(level_key.clone(), json_to_text(next));
+        level = next;
+    }
+    if let serde_json::Value::Object(map) = level {
+        for (k, v) in map {
+            let child = format!("{level_key}.{k}");
+            vars.insert(child.clone(), json_to_text(v));
+            bind_children_into(vars, &child, v, 0);
+        }
+    }
+}
+
 /// Whether `key` (below `<step>.data`) belongs to another step named
 /// `<step>.data` or `<step>.data.<x>`: the explicit step's binding wins over
 /// `<step>`'s `data` alias (review r7 #2).
@@ -4357,6 +4467,38 @@ fn replace_root(
         clear_root(vars, root);
         vars.extend(fresh);
     }
+}
+
+/// Bind the effective workload the way the server's `state::build_context`
+/// exposes it: every key bare (`{{ k }}`), as `{{ workload.k }}` and, through
+/// the server's render-time `ctx` shim (the whole context), as `{{ ctx.k }}`.
+/// Scalars as plain strings; nested values keep their historical YAML text
+/// form, and their fields are also reachable as `<name>.<field>`.
+///
+/// A key `steps` is bound only as `workload.steps`: the server's `steps`
+/// result namespace (always present, empty before any step completes)
+/// replaces it in its context, and so in its whole-context `ctx`
+/// (noetl/cli#131).
+fn bind_workload_keys(
+    context: &mut ExecutionContext,
+    workload: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    for (key, value) in workload {
+        let value_str = workload_value_text(value)?;
+        for k in [key.clone(), format!("workload.{key}"), format!("ctx.{key}")] {
+            if k == "steps" || k == "ctx.steps" {
+                continue;
+            }
+            context.bind_children(&k, value, 0);
+            if value.is_array() || value.is_object() {
+                context
+                    .collections
+                    .insert(k.clone(), (value_str.clone(), value.clone()));
+            }
+            context.set_variable(k, value_str.clone());
+        }
+    }
+    Ok(())
 }
 
 /// A workload value as the context holds it: scalars as plain strings,
@@ -4571,6 +4713,14 @@ struct ExecutionContext {
     /// its `args`, like the server's `build_iteration_command`.  Set only
     /// around a loop body's single tool ([`PlaybookRunner::run_step_body`]).
     loop_args: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Each completed step's server `steps.<name>` envelope
+    /// ([`step_envelope`], [`loop_envelope`]), recorded with its result and
+    /// carried with it through fan-out merges (noetl/cli#131).
+    envelopes: HashMap<String, serde_json::Value>,
+    /// The worker's serialized `ToolResult` of the tool call that just
+    /// finished (`BridgeOutcome::worker_result`; set by `execute_tool`, a
+    /// pipeline's by `run_pipeline`), taken when the step completes.
+    tool_result: Option<serde_json::Value>,
 }
 
 impl ExecutionContext {
@@ -4593,6 +4743,8 @@ impl ExecutionContext {
             result_owner: HashMap::new(),
             step_names: Arc::default(),
             loop_args: None,
+            envelopes: HashMap::new(),
+            tool_result: None,
         }
     }
 
@@ -4643,6 +4795,8 @@ impl ExecutionContext {
             result_owner: self.result_owner.clone(),
             step_names: Arc::clone(&self.step_names),
             loop_args: self.loop_args.clone(),
+            envelopes: self.envelopes.clone(),
+            tool_result: None,
         }
     }
 
@@ -4664,7 +4818,11 @@ impl ExecutionContext {
         let mut results: Vec<(String, String)> = branch.step_results.into_iter().collect();
         results.sort();
         for (name, value) in results {
-            if base.step_results.get(&name) != Some(&value) {
+            let envelope = branch.envelopes.get(&name);
+            if base.step_results.get(&name) != Some(&value) || base.envelopes.get(&name) != envelope {
+                if let Some(envelope) = envelope {
+                    self.envelopes.insert(name.clone(), envelope.clone());
+                }
                 self.bind_result(&name, &value);
                 self.step_results.insert(name, value);
             }
@@ -4737,7 +4895,9 @@ impl ExecutionContext {
     /// the names it added), latest overlay first so an earlier, wider one
     /// wins.  Result ownership comes back with the keys.
     fn restore_overlaid(&mut self) {
+        let mut namespace = false;
         while let Some(overlay) = self.overlaid.pop() {
+            namespace |= overlay.name == "steps";
             clear_root_owned(self, &overlay.name);
             clear_root_owned(self, &format!("ctx.{}", overlay.name));
             for binding in overlay.saved {
@@ -4751,6 +4911,13 @@ impl ExecutionContext {
                     }
                 }
             }
+        }
+        // A transition's `steps` overlay is over: the namespace comes back
+        // with every result recorded meanwhile (a fan-out merge), unless a
+        // durable `set:` key `steps` still wins.
+        if namespace {
+            self.immediate.remove("steps");
+            self.rebind_namespace();
         }
     }
 
@@ -4859,7 +5026,17 @@ impl ExecutionContext {
         }
     }
 
+    /// [`Self::record_step_result`] with the envelope of a step whose tool
+    /// call left no worker `ToolResult` ([`step_envelope`]'s fallback).
+    #[cfg(test)]
     fn set_step_result(&mut self, step_name: String, result: String) {
+        let envelope = step_envelope(None, &result);
+        self.record_step_result(step_name, result, envelope);
+    }
+
+    /// Record a step's completion: its result and its server `steps.<name>`
+    /// envelope, bound by [`Self::bind_result`].
+    fn record_step_result(&mut self, step_name: String, result: String, envelope: serde_json::Value) {
         // Track the first-time execution of this step. set_step_result
         // is called per-step at most once in normal flow; if it gets
         // re-called (loop re-entry) we keep the first occurrence for the
@@ -4867,6 +5044,7 @@ impl ExecutionContext {
         if !self.executed_steps.iter().any(|s| s == &step_name) {
             self.executed_steps.push(step_name.clone());
         }
+        self.envelopes.insert(step_name.clone(), envelope);
         self.bind_result(&step_name, &result);
         self.step_results.insert(step_name.clone(), result);
         self.last_result_step = Some(step_name);
@@ -4890,11 +5068,20 @@ impl ExecutionContext {
     ///   alias (the guard check's depth for `<step>.data`); a non-object
     ///   result (text, array, scalar) has no alias.
     ///
-    /// The server's `steps.<step>` is the worker's result envelope, which the
-    /// local runtime does not produce, so it is not bound: the DSL reports
-    /// every `steps.<x>` reference (noetl/cli#131 review r4 #1).  Only
-    /// `<step>.*` keys are written, so steps never overwrite each other's
-    /// keys, whatever order they complete or merge in.
+    /// - `steps.<step>` is the step's server envelope (`envelopes`, see
+    ///   [`step_envelope`] / [`loop_envelope`]): `steps.<step>.status`
+    ///   (`COMPLETED`), `steps.<step>.context.result.status` (`success`),
+    ///   `steps.<step>.context.result.context.data` (the raw tool data, as
+    ///   deep as `<step>.data`) and so on ([`bind_envelope_into`]).  As on
+    ///   the server, `steps` is a namespace that wins over a step named
+    ///   `steps` (or `steps.<x>`), which binds no `steps.*` key of its own,
+    ///   and loses only to a `set:` / transition key `steps`
+    ///   ([`Self::steps_overridden`]).  A dotted step name (`a.b`) has no
+    ///   `steps.a.b` binding: the server's `steps.a.b` reads step `a`'s
+    ///   envelope, never `steps["a.b"]`.
+    ///
+    /// Only `<step>.*` and `steps.<step>.*` keys are written, so steps never
+    /// overwrite each other's keys, whatever order they complete or merge in.
     ///
     /// Every binding, the first one included, starts by dropping whatever was
     /// below `<step>.data` (an earlier result of another shape, a workload key
@@ -4911,6 +5098,15 @@ impl ExecutionContext {
     /// that step's own fields win in any completion or merge order (review r7
     /// #2; the DSL reports the collision as a `local_runtime` finding).
     fn bind_result(&mut self, step_name: &str, result: &str) {
+        if !self.envelopes.contains_key(step_name) {
+            self.envelopes
+                .insert(step_name.to_string(), step_envelope(None, result));
+        }
+        self.bind_envelope(step_name);
+        if under_root(step_name, "steps") {
+            // The `steps` namespace wins over a step so named (above).
+            return;
+        }
         let object = result_object(result).map(|o| flatten_task_sequence_data(&o));
         self.unbind_previous_result(step_name);
         let data = format!("{step_name}.data");
@@ -4953,6 +5149,51 @@ impl ExecutionContext {
             }
         }
         self.put(format!("{step_name}.result"), result.to_string());
+    }
+
+    /// Whether a `set:` (durable, or a transition's) or a transition's
+    /// target `args` wrote `steps`: the server lays those over its context
+    /// after the `steps` namespace, so they win over it.
+    fn steps_overridden(&self) -> bool {
+        self.persisted.contains("steps") || self.immediate.contains("steps")
+    }
+
+    /// Bind `steps.<step>` to the step's recorded envelope, replacing what
+    /// was there (see [`Self::bind_result`]); nothing while a `set:` key
+    /// `steps` wins, or for a dotted step name.
+    fn bind_envelope(&mut self, step_name: &str) {
+        if self.steps_overridden() || step_name.contains('.') {
+            return;
+        }
+        let Some(envelope) = self.envelopes.get(step_name) else {
+            return;
+        };
+        let key = format!("steps.{step_name}");
+        let mut fresh = HashMap::new();
+        bind_envelope_into(&mut fresh, &key, envelope);
+        clear_root_owned(self, &key);
+        self.variables.extend(fresh);
+    }
+
+    /// Rebind the whole `steps` namespace from the recorded envelopes (after
+    /// a transition's `steps` overlay is restored), unless a `set:` key
+    /// `steps` wins.
+    fn rebind_namespace(&mut self) {
+        if self.steps_overridden() {
+            return;
+        }
+        clear_root_owned(self, "steps");
+        let mut names: Vec<String> = self.envelopes.keys().cloned().collect();
+        names.sort();
+        for name in names {
+            self.bind_envelope(&name);
+        }
+    }
+
+    /// The server's whole `steps` namespace: every completed step's
+    /// envelope by name.
+    fn namespace_value(&self) -> serde_json::Value {
+        serde_json::Value::Object(self.envelopes.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
     }
 
     /// Remove the `<step>.<field>` keys (and their children) the step's
@@ -4999,6 +5240,10 @@ impl ExecutionContext {
     ///   inherited) binding of the name and over the `ctx` / `workload`
     ///   namespace for a step so named; a top-level array result is bound
     ///   as the bare root, so an index path (`loop_step.0.ok`) reaches it;
+    /// - `steps`: the server's result namespace (noetl/cli#131), the map of
+    ///   every completed step's envelope and each `steps.<step>.*` path as
+    ///   [`Self::bind_result`] binds it, over a step or workload key so named
+    ///   (only a `set:` / transition key `steps`, above, wins over it);
     /// - `workload`: the effective workload object, over a workload key of
     ///   that name;
     /// - `event` / `event.name` (`loop.done`), only when `loop_done`,
@@ -5048,6 +5293,16 @@ impl ExecutionContext {
                 fresh.insert("path".to_string(), path.clone());
                 replace_root(&self.variables, &mut owned, root, fresh);
                 continue;
+            } else if root == "steps" {
+                // The server's `steps` namespace (noetl/cli#131), over a step
+                // or workload key so named: the whole map, and each step's
+                // envelope as the templates bind it.
+                fresh.insert("steps".to_string(), self.namespace_value().to_string());
+                for (name, envelope) in &self.envelopes {
+                    if !name.contains('.') {
+                        bind_envelope_into(&mut fresh, &format!("steps.{name}"), envelope);
+                    }
+                }
             } else if let Some(result) = self.step_results.get(root).cloned() {
                 // Any step name, `ctx` and `workload` included (review r2 #1).
                 // The same `<step>.data` alias the template context binds
@@ -5121,6 +5376,11 @@ impl ExecutionContext {
     /// The server's value for a guard name `vars` leaves unbound (see
     /// [`Self::guard_variables`]), as context text.
     fn server_guard_value(&self, vars: &HashMap<String, String>, name: &str) -> Option<String> {
+        // `steps` was settled by the overlay; a path below the bind depth
+        // reads the envelopes ([`Self::deep_value`]), never a step so named.
+        if under_root(name, "steps") {
+            return self.deep_value(vars, name);
+        }
         // A step result first: it replaces the `ctx` / `workload` namespace of
         // the same name (review r2 #1); `path` was settled by the overlay.
         if let Some(result) = self.step_results.get(name) {
@@ -5172,7 +5432,8 @@ impl ExecutionContext {
         None
     }
 
-    /// The whole context for `{{ ctx }}`: the bare names and `steps`.
+    /// The whole context for `{{ ctx }}`: the bare names and `steps` (the
+    /// envelopes, unless a `set:` key `steps` wins).
     fn whole_context_text(&self) -> String {
         let mut map: serde_json::Map<String, serde_json::Value> = self
             .variables
@@ -5180,15 +5441,9 @@ impl ExecutionContext {
             .filter(|(k, _)| !k.contains('.'))
             .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
             .collect();
-        let steps = self
-            .step_results
-            .iter()
-            .map(|(k, v)| {
-                let value = serde_json::from_str(v).unwrap_or_else(|_| serde_json::Value::String(v.clone()));
-                (k.clone(), value)
-            })
-            .collect();
-        map.insert("steps".to_string(), serde_json::Value::Object(steps));
+        if !self.steps_overridden() {
+            map.insert("steps".to_string(), self.namespace_value());
+        }
         serde_json::Value::Object(map).to_string()
     }
 
@@ -5201,7 +5456,11 @@ impl ExecutionContext {
         let mut results: Vec<(&String, &String)> = run.step_results.iter().collect();
         results.sort();
         for (name, value) in results {
-            if self.step_results.get(name) != Some(value) {
+            let envelope = run.envelopes.get(name);
+            if self.step_results.get(name) != Some(value) || self.envelopes.get(name) != envelope {
+                if let Some(envelope) = envelope {
+                    self.envelopes.insert(name.clone(), envelope.clone());
+                }
                 self.bind_result(name, value);
                 self.step_results.insert(name.clone(), value.clone());
             }
@@ -6361,17 +6620,9 @@ workflow:
         ctx.variables.get(key).cloned()
     }
 
-    /// No key of the `steps` namespace, which on the server holds the
-    /// worker's result envelope (review r4 #1).
-    fn namespace_keys(ctx: &ExecutionContext) -> Vec<&String> {
-        ctx.variables
-            .keys()
-            .filter(|k| *k == "steps" || k.starts_with("steps."))
-            .collect()
-    }
-
     /// A flat object result: the synthetic `<step>.data` is the whole
-    /// result, so `a.x` and `a.data.x` agree.  `steps.a` is not bound.
+    /// result, so `a.x` and `a.data.x` agree.  `steps.a` is the envelope,
+    /// not the user's fields (noetl/cli#131).
     #[test]
     fn a_flat_object_result_gets_the_synthetic_data_alias() {
         let mut ctx = ExecutionContext::new();
@@ -6383,7 +6634,12 @@ workflow:
         for key in ["a.n.m", "a.data.n.m"] {
             assert_eq!(bound(&ctx, key).as_deref(), Some("1"), "{key}");
         }
-        assert!(namespace_keys(&ctx).is_empty(), "{:?}", namespace_keys(&ctx));
+        assert_eq!(bound(&ctx, "steps.a.status").as_deref(), Some("COMPLETED"));
+        assert_eq!(
+            bound(&ctx, "steps.a.context.result.context.data.id").as_deref(),
+            Some("7")
+        );
+        assert_eq!(bound(&ctx, "steps.a.id"), None, "a user field is not an envelope field");
         let data: serde_json::Value = serde_json::from_str(&ctx.variables["a.data"]).unwrap();
         assert_eq!(data, serde_json::from_str::<serde_json::Value>(result).unwrap());
     }
@@ -6421,7 +6677,7 @@ workflow:
             ctx.set_step_result("a".into(), result.into());
             assert_eq!(bound(&ctx, "a.result").as_deref(), Some(result), "{result}");
             assert_eq!(bound(&ctx, "a.data"), None, "{result}");
-            let keys: Vec<&String> = ctx.variables.keys().collect();
+            let keys: Vec<&String> = ctx.variables.keys().filter(|k| !under_root(k, "steps")).collect();
             assert_eq!(keys, vec!["a.result"], "{result}: no fields");
         }
     }
@@ -6575,13 +6831,13 @@ workflow:
         assert!(!ctx.variables.contains_key("a.data.k.x.y.z.w"));
     }
 
-    /// Review r2 #3 / r4 #3: every key a step literally named `steps` owns
-    /// (`steps.<field>`, the synthetic `steps.data`, `steps.result`) is its
-    /// own, whatever order it and the steps named `a` / `data` / `result`
+    /// noetl/cli#131: as on the server, the `steps` namespace wins over a
+    /// step literally named `steps` (which binds no `steps.*` key of its
+    /// own), whatever order it and the steps named `a` / `data` / `result`
     /// complete in, and whatever order fan-out branches holding them are
-    /// absorbed in.  The DSL reports the playbook as ambiguous.
+    /// absorbed in.
     #[test]
-    fn a_step_named_steps_keeps_its_own_keys_in_any_order() {
+    fn the_steps_namespace_wins_over_a_step_named_steps_in_any_order() {
         let named_steps = r#"{"a":{"q":2},"own":3}"#;
         let results = [
             ("steps", named_steps),
@@ -6590,15 +6846,31 @@ workflow:
             ("result", r#"{"x":2}"#),
         ];
         let check = |ctx: &ExecutionContext, how: &str| {
-            assert_eq!(bound(ctx, "steps.a").as_deref(), Some(r#"{"q":2}"#), "{how}");
-            assert_eq!(bound(ctx, "steps.a.q").as_deref(), Some("2"), "{how}");
+            assert_eq!(bound(ctx, "steps.a.status").as_deref(), Some("COMPLETED"), "{how}");
+            assert_eq!(
+                bound(ctx, "steps.a.context.result.context.data.p").as_deref(),
+                Some("1"),
+                "{how}"
+            );
+            assert_eq!(bound(ctx, "steps.a.q"), None, "{how}");
             assert_eq!(bound(ctx, "steps.a.p"), None, "{how}");
-            assert_eq!(bound(ctx, "steps.own").as_deref(), Some("3"), "{how}");
-            assert_eq!(bound(ctx, "steps.data").as_deref(), Some(named_steps), "{how}");
-            assert_eq!(bound(ctx, "steps.data.own").as_deref(), Some("3"), "{how}");
-            assert_eq!(bound(ctx, "steps.data.d"), None, "{how}");
-            assert_eq!(bound(ctx, "steps.result").as_deref(), Some(named_steps), "{how}");
-            assert_eq!(bound(ctx, "steps.result.x"), None, "{how}");
+            assert_eq!(bound(ctx, "steps.own"), None, "{how}");
+            assert_eq!(
+                bound(ctx, "steps.data.context.result.context.data.d").as_deref(),
+                Some("1"),
+                "{how}"
+            );
+            assert_eq!(bound(ctx, "steps.data.own"), None, "{how}");
+            assert_eq!(
+                bound(ctx, "steps.result.context.result.context.data.x").as_deref(),
+                Some("2"),
+                "{how}"
+            );
+            assert_eq!(
+                bound(ctx, "steps.steps.context.result.context.data.own").as_deref(),
+                Some("3"),
+                "{how}: the step named `steps` is in the namespace like any other"
+            );
             assert_eq!(bound(ctx, "a.p").as_deref(), Some("1"), "{how}");
             assert_eq!(bound(ctx, "data.d").as_deref(), Some("1"), "{how}");
             assert_eq!(bound(ctx, "result.x").as_deref(), Some("2"), "{how}");
@@ -6644,11 +6916,11 @@ workflow:
         assert_eq!(parent.variables, merged_first.variables);
     }
 
-    /// Review r3: `steps.result`, the whole result of a step named `steps`,
-    /// survives a step named `result` in either completion order, as read
-    /// by a filter and by an expression guard.
+    /// noetl/cli#131: `steps.result` is the namespace's (step `result`'s
+    /// envelope), never the whole result of a step named `steps`, in either
+    /// completion order, as read by a plain token, a filter and a guard.
     #[test]
-    fn a_step_named_steps_keeps_steps_result_across_a_result_step() {
+    fn steps_result_is_the_namespace_not_a_step_named_steps() {
         let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
         let named_steps = r#"{"result":"field","k":1}"#;
         let result_step = r#"{"x":2}"#;
@@ -6660,24 +6932,329 @@ workflow:
         };
         let steps_first = run(("steps", named_steps), ("result", result_step));
         let result_first = run(("result", result_step), ("steps", named_steps));
+        let envelope = step_envelope(None, result_step).to_string();
         for ctx in [&steps_first, &result_first] {
+            assert_eq!(runner.render_template("{{ steps.result }}", ctx).unwrap(), envelope);
             assert_eq!(
                 runner.render_template("{{ steps.result | trim }}", ctx).unwrap(),
-                named_steps
+                envelope
             );
-            assert_eq!(bound(ctx, "steps.result.x"), None);
+            assert!(runner
+                .evaluate_guard("{{ steps.result.context.result.context.data.x == 2 }}", ctx)
+                .unwrap());
             assert_eq!(bound(ctx, "result.x").as_deref(), Some("2"));
         }
         assert_eq!(steps_first.variables, result_first.variables);
 
-        // A text result, through an expression guard.
+        // A text result of the step named `steps` is not `steps.result`.
         for (first, second) in [
             (("steps", "kept"), ("result", "other")),
             (("result", "other"), ("steps", "kept")),
         ] {
             let ctx = run(first, second);
-            assert!(runner.evaluate_condition("{{ steps.result == 'kept' }}", &ctx).unwrap());
+            assert!(!runner.evaluate_guard("{{ steps.result == 'kept' }}", &ctx).unwrap());
+            assert!(runner
+                .evaluate_guard("{{ steps.result.context.result.context.data == 'other' }}", &ctx)
+                .unwrap());
         }
+    }
+
+    // noetl/cli#131: `steps.<name>`, the server's stored envelope, per tool
+    // kind (the worker `ToolResult` each local call reports through
+    // `BridgeOutcome::worker_result`).
+
+    /// A step recorded as `execute_step` records it: the plain envelope from
+    /// the tool's worker `ToolResult` (`None`: the fallback).
+    fn record(ctx: &mut ExecutionContext, name: &str, result: &str, tool: Option<serde_json::Value>) {
+        ctx.record_step_result(name.into(), result.into(), step_envelope(tool, result));
+    }
+
+    /// The tool-result level of `steps.<name>`.
+    const TOOL: &str = "context.result.context";
+
+    fn tool_field(ctx: &ExecutionContext, name: &str, path: &str) -> Option<String> {
+        bound(ctx, &format!("steps.{name}.{TOOL}.{path}"))
+    }
+
+    #[test]
+    fn the_envelope_wraps_the_worker_tool_result() {
+        let envelope = step_envelope(
+            Some(serde_json::json!({"status": "success", "data": {"id": 1}, "exit_code": 0})),
+            r#"{"id":1}"#,
+        );
+        assert_eq!(
+            envelope,
+            serde_json::json!({
+                "status": "COMPLETED",
+                "context": {"result": {"status": "success", "context": {
+                    "status": "success", "data": {"id": 1}, "exit_code": 0
+                }}}
+            })
+        );
+        assert!(
+            envelope["context"].get("command_id").is_none() && envelope["context"].get("call_index").is_none(),
+            "nondeterministic fields are left out"
+        );
+        // No worker `ToolResult`: the step result is the data, a string one
+        // kept a string.
+        assert_eq!(
+            step_envelope(None, "plain text")["context"]["result"]["context"],
+            serde_json::json!({"status": "success", "data": "plain text"})
+        );
+    }
+
+    #[test]
+    fn a_shell_step_envelope_has_data_and_top_level_streams() {
+        let mut ctx = ExecutionContext::new();
+        let data = serde_json::json!({"exit_code": 0, "stdout": "hi\n", "stderr": ""});
+        let tool = serde_json::json!({
+            "status": "success", "data": data, "stdout": "hi\n", "stderr": "", "exit_code": 0
+        });
+        record(&mut ctx, "sh", &data.to_string(), Some(tool));
+        assert_eq!(bound(&ctx, "steps.sh.status").as_deref(), Some("COMPLETED"));
+        assert_eq!(
+            bound(&ctx, "steps.sh.context.result.status").as_deref(),
+            Some("success")
+        );
+        assert_eq!(
+            bound(&ctx, &format!("steps.sh.{TOOL}.status")).as_deref(),
+            Some("success")
+        );
+        assert_eq!(tool_field(&ctx, "sh", "data.stdout").as_deref(), Some("hi\n"));
+        assert_eq!(tool_field(&ctx, "sh", "stdout").as_deref(), Some("hi\n"));
+        assert_eq!(tool_field(&ctx, "sh", "stderr").as_deref(), Some(""));
+        assert_eq!(tool_field(&ctx, "sh", "exit_code").as_deref(), Some("0"));
+        assert_eq!(tool_field(&ctx, "sh", "duration_ms"), None);
+        // The user's view is unchanged.
+        assert_eq!(bound(&ctx, "sh.stdout").as_deref(), Some("hi\n"));
+        assert_eq!(bound(&ctx, "sh.data.exit_code").as_deref(), Some("0"));
+    }
+
+    /// The worker's http `data` (no local `status` alias) with the response's
+    /// own `data` key: `steps.h...data.data` is the parsed body, while
+    /// `h.data` is that same body (the result has its own `data`).
+    #[test]
+    fn an_http_step_envelope_has_the_worker_data_with_its_own_data_key() {
+        let mut ctx = ExecutionContext::new();
+        let local = r#"{"status_code":200,"headers":{},"data":{"id":5},"body":{"id":5},"status":200}"#;
+        let tool = serde_json::json!({
+            "status": "success",
+            "data": {"status_code": 200, "headers": {}, "data": {"id": 5}, "body": {"id": 5}},
+            "exit_code": 0,
+        });
+        record(&mut ctx, "h", local, Some(tool));
+        assert_eq!(tool_field(&ctx, "h", "data.status_code").as_deref(), Some("200"));
+        assert_eq!(tool_field(&ctx, "h", "data.data.id").as_deref(), Some("5"));
+        assert_eq!(tool_field(&ctx, "h", "data.status"), None, "no local alias");
+        assert_eq!(tool_field(&ctx, "h", "exit_code").as_deref(), Some("0"));
+        assert_eq!(bound(&ctx, "h.data.id").as_deref(), Some("5"));
+        assert_eq!(bound(&ctx, "h.status").as_deref(), Some("200"));
+    }
+
+    #[test]
+    fn a_duckdb_step_envelope_has_the_rowset() {
+        let mut ctx = ExecutionContext::new();
+        let data = serde_json::json!({"columns": ["a"], "rows": [{"a": "x"}], "row_count": 1});
+        record(
+            &mut ctx,
+            "q",
+            &data.to_string(),
+            Some(serde_json::json!({"status": "success", "data": data})),
+        );
+        assert_eq!(tool_field(&ctx, "q", "data.row_count").as_deref(), Some("1"));
+        assert_eq!(tool_field(&ctx, "q", "data.rows").as_deref(), Some(r#"[{"a":"x"}]"#));
+        assert_eq!(tool_field(&ctx, "q", "stdout"), None);
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        assert!(runner
+            .evaluate_guard(&format!("{{{{ steps.q.{TOOL}.data.rows.0.a == 'x' }}}}"), &ctx)
+            .unwrap());
+    }
+
+    /// A python step's `data` is the captured `result` as the worker keeps
+    /// it (a string `"42"` stays a string, unlike the local step result
+    /// text), with the streams of the run at top level.
+    #[test]
+    fn python_step_envelopes_keep_scalar_list_and_map_data() {
+        let mut ctx = ExecutionContext::new();
+        let streams = |data: serde_json::Value| {
+            serde_json::json!({
+                "status": "success", "data": data, "stdout": "log\n", "stderr": "", "exit_code": 0
+            })
+        };
+        record(&mut ctx, "scalar", "42", Some(streams(serde_json::json!("42"))));
+        record(&mut ctx, "list", "[1,2]", Some(streams(serde_json::json!([1, 2]))));
+        record(
+            &mut ctx,
+            "map",
+            r#"{"k":{"v":1}}"#,
+            Some(streams(serde_json::json!({"k": {"v": 1}}))),
+        );
+        let data = |name: &str| -> serde_json::Value {
+            let envelope: serde_json::Value = serde_json::from_str(&ctx.variables[&format!("steps.{name}")]).unwrap();
+            envelope["context"]["result"]["context"]["data"].clone()
+        };
+        assert_eq!(data("scalar"), serde_json::json!("42"));
+        assert_eq!(data("list"), serde_json::json!([1, 2]));
+        assert_eq!(tool_field(&ctx, "list", "data").as_deref(), Some("[1,2]"));
+        assert_eq!(tool_field(&ctx, "map", "data.k.v").as_deref(), Some("1"));
+        assert_eq!(tool_field(&ctx, "map", "stdout").as_deref(), Some("log\n"));
+        assert_eq!(bound(&ctx, "map.k.v").as_deref(), Some("1"));
+        assert_eq!(bound(&ctx, "map.data.k.v").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn a_noop_step_envelope_has_its_result_as_data() {
+        let mut ctx = ExecutionContext::new();
+        record(
+            &mut ctx,
+            "n",
+            r#"{"x":1}"#,
+            Some(serde_json::json!({"status": "success", "data": {"x": 1}})),
+        );
+        assert_eq!(tool_field(&ctx, "n", "data.x").as_deref(), Some("1"));
+        assert_eq!(tool_field(&ctx, "n", "stdout"), None);
+        // `set_step_result` (no worker `ToolResult`) gives the same.
+        let mut other = ExecutionContext::new();
+        other.set_step_result("n".into(), r#"{"x":1}"#.into());
+        assert_eq!(other.variables, ctx.variables);
+    }
+
+    /// A loop step's `steps.<name>` is one `{status, context: {status}}` per
+    /// iteration, without data; `<name>` stays the list of results.
+    #[test]
+    fn a_loop_step_envelope_is_one_entry_per_iteration() {
+        let mut ctx = ExecutionContext::new();
+        let result = r#"[{"ok":true},{"ok":false}]"#;
+        ctx.record_step_result("each".into(), result.into(), loop_envelope(result));
+        let entry = serde_json::json!({"status": "success", "context": {"status": "success"}});
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&ctx.variables["steps.each"]).unwrap(),
+            serde_json::json!([entry.clone(), entry])
+        );
+        assert_eq!(bound(&ctx, "steps.each.1.status").as_deref(), Some("success"));
+        assert_eq!(bound(&ctx, "steps.each.0.context.status").as_deref(), Some("success"));
+        assert_eq!(bound(&ctx, "steps.each.2"), None);
+        assert_eq!(loop_envelope("[]"), serde_json::json!([]));
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        assert!(runner
+            .evaluate_guard("{{ steps.each.1.status == 'success' }}", &ctx)
+            .unwrap());
+        assert!(runner.evaluate_guard("{{ each.0.ok }}", &ctx).unwrap());
+    }
+
+    /// A re-run replaces the whole envelope: no key of the old one survives.
+    #[test]
+    fn a_rerun_replaces_the_envelope() {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"x":{"y":1}}"#.into());
+        assert_eq!(tool_field(&ctx, "a", "data.x.y").as_deref(), Some("1"));
+        ctx.set_step_result("a".into(), r#"{"z":2}"#.into());
+        assert_eq!(tool_field(&ctx, "a", "data.x.y"), None);
+        assert_eq!(tool_field(&ctx, "a", "data.x"), None);
+        assert_eq!(tool_field(&ctx, "a", "data.z").as_deref(), Some("2"));
+    }
+
+    /// A workload key `steps` is only `workload.steps`: the namespace
+    /// replaces it, in templates and guards, before and after a step
+    /// completes.
+    #[test]
+    fn the_steps_namespace_wins_over_a_workload_key_steps() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let mut ctx = ExecutionContext::new();
+        let workload = serde_json::json!({"steps": {"a": "workload"}});
+        ctx.workload_text = Some(workload.to_string());
+        bind_workload_keys(&mut ctx, workload.as_object().unwrap()).unwrap();
+        assert_eq!(bound(&ctx, "workload.steps.a").as_deref(), Some("workload"));
+        for key in ["steps", "steps.a", "ctx.steps", "ctx.steps.a"] {
+            assert_eq!(bound(&ctx, key), None, "{key}");
+        }
+        assert!(runner.evaluate_guard("{{ steps }}", &ctx).is_ok());
+        assert!(!runner.evaluate_guard("{{ steps.a == 'workload' }}", &ctx).unwrap());
+        ctx.set_step_result("a".into(), r#"{"id":1}"#.into());
+        assert_eq!(bound(&ctx, "steps.a.status").as_deref(), Some("COMPLETED"));
+        assert!(runner
+            .evaluate_guard("{{ steps.a.status == 'COMPLETED' }}", &ctx)
+            .unwrap());
+        assert!(runner
+            .evaluate_guard("{{ workload.steps.a == 'workload' }}", &ctx)
+            .unwrap());
+    }
+
+    /// A durable `set:` key `steps` (the server's persisted `ctx`, laid over
+    /// its context last) wins over the namespace, also for steps completing
+    /// later; a transition's `steps` overlay wins until its target completes,
+    /// then the namespace comes back with every result.
+    #[test]
+    fn a_set_key_steps_wins_over_the_namespace() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"id":1}"#.into());
+        apply_set(&mut ctx, &[("steps".into(), r#"{"mine":1}"#.into())], true);
+        assert_eq!(bound(&ctx, "steps.mine").as_deref(), Some("1"));
+        assert_eq!(bound(&ctx, "steps.a.status"), None);
+        ctx.immediate.clear();
+        ctx.set_step_result("b".into(), r#"{"id":2}"#.into());
+        assert_eq!(bound(&ctx, "steps.b.status"), None);
+        assert!(runner.evaluate_guard("{{ steps.mine == 1 }}", &ctx).unwrap());
+        assert!(!runner
+            .evaluate_guard("{{ steps.b.status == 'COMPLETED' }}", &ctx)
+            .unwrap());
+
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"id":1}"#.into());
+        apply_set(&mut ctx, &[("steps".into(), "over".into())], false);
+        assert_eq!(bound(&ctx, "steps").as_deref(), Some("over"));
+        assert_eq!(bound(&ctx, "steps.a.status"), None);
+        assert!(runner.evaluate_guard("{{ steps == 'over' }}", &ctx).unwrap());
+        // A result recorded during the overlay window (a fan-out merge).
+        let mut branch = ctx.fork();
+        let snapshot = ctx.fork();
+        branch.set_step_result("b".into(), r#"{"id":2}"#.into());
+        ctx.absorb_outcome(&snapshot, branch);
+        ctx.restore_overlaid();
+        ctx.immediate.clear();
+        assert_eq!(bound(&ctx, "steps"), None);
+        assert_eq!(bound(&ctx, "steps.a.status").as_deref(), Some("COMPLETED"));
+        assert_eq!(bound(&ctx, "steps.b.status").as_deref(), Some("COMPLETED"));
+    }
+
+    /// Fan-out isolation: a branch's envelope reaches the parent through
+    /// `absorb_outcome` (a `final_step` sees it), a join through
+    /// `adopt_results`, and a later sibling forked from the snapshot does
+    /// not see an earlier one's.
+    #[test]
+    fn envelopes_follow_results_through_fan_out_merges() {
+        let mut parent = ExecutionContext::new();
+        let snapshot = parent.fork();
+        let mut first = snapshot.fork();
+        record(
+            &mut first,
+            "a",
+            "{}",
+            Some(serde_json::json!({"status": "success", "data": {}, "stdout": "a\n"})),
+        );
+        parent.absorb_outcome(&snapshot, first);
+        let second = snapshot.fork();
+        assert_eq!(bound(&second, "steps.a.status"), None);
+        assert_eq!(tool_field(&parent, "a", "stdout").as_deref(), Some("a\n"));
+        let mut join = snapshot.fork();
+        join.adopt_results(&parent);
+        assert_eq!(tool_field(&join, "a", "stdout").as_deref(), Some("a\n"));
+        assert_eq!(join.envelopes, parent.envelopes);
+    }
+
+    /// A step named with a dot gets no `steps.<a.b>` keys (the server's
+    /// `steps.a.b` reads step `a`'s envelope), and its result never writes
+    /// under step `a`'s envelope.
+    #[test]
+    fn a_dotted_step_name_is_not_bound_in_the_namespace() {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"x":1}"#.into());
+        ctx.set_step_result("a.b".into(), r#"{"y":2}"#.into());
+        assert_eq!(bound(&ctx, "steps.a.b"), None);
+        assert_eq!(tool_field(&ctx, "a", "data.x").as_deref(), Some("1"));
+        ctx.set_step_result("a".into(), r#"{"x":3}"#.into());
+        assert_eq!(bound(&ctx, "a.b.y").as_deref(), Some("2"));
     }
 
     /// Review r2 #2: the FIRST binding drops alias keys already present (a

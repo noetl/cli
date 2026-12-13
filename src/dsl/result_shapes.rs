@@ -53,6 +53,12 @@
 //! local runtime leaves it unresolved, and [`super::aliases::alias_findings`]
 //! already reports it ("only in dotted form").
 //!
+//! Nor is `steps.<step>...`: it reads the server's stored envelope (the
+//! worker's `ToolResult` under `context.result.context`), which the local
+//! runtime binds with the server's shape (noetl/cli#131), not the step's
+//! user data, so no former local shape applies.  It is never owned by
+//! `<step>` here (a step named `steps` is a namespace name, never shaped).
+//!
 //! A step's own result exists only after it completes, so a reference to
 //! the step's own label is checked only in its `set:`, `next:` and legacy
 //! `case:` (evaluated after the tool ran); in its `when:`, `loop:`, `tool:`,
@@ -388,6 +394,33 @@ mod tests {
 
     fn pair(p: &str, r: &str) -> (String, String) {
         (p.to_string(), r.to_string())
+    }
+
+    /// noetl/cli#131: `steps.<step>` reads the envelope, bound with the
+    /// server's shape, so no reference to it is an old-shape finding, even
+    /// one spelled like a former shape (`steps.cmd.result`, `steps.q.0`).
+    #[test]
+    fn steps_namespace_references_are_not_shape_findings() {
+        let got = findings(
+            r#"
+- step: cmd
+  tool: { kind: shell, command: echo hi }
+- step: q
+  tool: { kind: duckdb, query: "select 1" }
+- step: h
+  tool: { kind: http, url: "http://example.invalid" }
+- step: use
+  tool:
+    kind: noop
+    message: "{{ steps.cmd.result }} {{ steps.cmd.context.result.context.stdout }} {{ steps.q.0 }} {{ steps.h.status }}"
+  next:
+    - step: end
+      when: "{{ steps.cmd.status == 'COMPLETED' and steps.h.context.result.context.data.status_code == 200 }}"
+- step: end
+  tool: { kind: noop }
+"#,
+        );
+        assert!(got.is_empty(), "{got:#?}");
     }
 
     #[test]

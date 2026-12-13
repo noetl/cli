@@ -236,6 +236,10 @@ fn resolve_filter(variables: &HashMap<String, String>, var_name: &str, filter_na
 /// Resolve a plain `{{ key }}` token with the same precedence as the
 /// previous replace passes: `workload.*`, `vars.*`, `<step>.result`,
 /// then a direct key lookup.  `None` leaves the token untouched.
+///
+/// `steps.result` / `steps.<x>.result` is never a step named `steps` /
+/// `steps.<x>`: on the server `steps` is the result namespace, which wins
+/// over a step so named (noetl/cli#131), so the key is looked up as is.
 fn resolve_plain<'a>(
     variables: &'a HashMap<String, String>,
     step_results: &'a HashMap<String, String>,
@@ -246,7 +250,10 @@ fn resolve_plain<'a>(
             return Some(value);
         }
     }
-    if let Some(step_name) = key.strip_suffix(".result") {
+    if let Some(step_name) = key
+        .strip_suffix(".result")
+        .filter(|name| *name != "steps" && !name.starts_with("steps."))
+    {
         if let Some(value) = step_results.get(step_name) {
             return Some(value);
         }
@@ -533,6 +540,25 @@ mod tests {
                 "x {{ workload.secret }} {{ vars.c }} {{ workload.secret }} {{ WORKLOAD.SECRET }}"
             );
         }
+    }
+
+    /// noetl/cli#131: a step named `steps` does not answer `steps.result`;
+    /// the variable of that name (the namespace's `steps.result`, a step
+    /// named `result`) does.
+    #[test]
+    fn steps_result_is_the_namespace_not_a_step_named_steps() {
+        let mut step_results = HashMap::new();
+        step_results.insert("steps".to_string(), "named".to_string());
+        step_results.insert("fetch".to_string(), "fetched".to_string());
+        let variables = vars(&[("steps.result", "envelope")]);
+        let render = |t: &str| render_template(t, &variables, &step_results).unwrap();
+        assert_eq!(render("{{ steps.result }}"), "envelope");
+        assert_eq!(render("{{ fetch.result }}"), "fetched");
+        let empty = HashMap::new();
+        assert_eq!(
+            render_template("{{ steps.result }}", &empty, &step_results).unwrap(),
+            "{{ steps.result }}"
+        );
     }
 
     #[test]

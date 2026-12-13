@@ -92,12 +92,46 @@ use crate::playbook::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgeOutcome {
     pub result: Option<String>,
+    /// The worker's serialized `ToolResult` of this call, deterministic
+    /// fields only ([`worker_tool_result`]): what the server's
+    /// `steps.<name>` envelope carries as `context.result.context`
+    /// (noetl/cli#131).  `None` when the call produced no `ToolResult`.
+    pub worker_result: Option<serde_json::Value>,
 }
 
 impl BridgeOutcome {
     pub fn empty() -> Self {
-        Self { result: None }
+        Self {
+            result: None,
+            worker_result: None,
+        }
     }
+}
+
+/// A successful call's `ToolResult` as the worker serializes it into its
+/// `call.done` event (noetl-tools `ToolResult`, `skip_serializing_if` on the
+/// optional fields), with the deterministic fields only: `status`
+/// (`"success"`), `data` (here the given value, absent when `None`), and the
+/// top-level `stdout` / `stderr` / `exit_code` the tool sets (shell, python,
+/// a pipeline).  `duration_ms` is left out (it differs on every run), and so
+/// are `error` / `pending_callback` / `child_execution_id`, which a
+/// successful local call does not carry.
+pub fn worker_tool_result(result: &ToolResult, data: Option<serde_json::Value>) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert("status".to_string(), serde_json::json!("success"));
+    if let Some(data) = data {
+        map.insert("data".to_string(), data);
+    }
+    if let Some(stdout) = &result.stdout {
+        map.insert("stdout".to_string(), serde_json::json!(stdout));
+    }
+    if let Some(stderr) = &result.stderr {
+        map.insert("stderr".to_string(), serde_json::json!(stderr));
+    }
+    if let Some(exit_code) = result.exit_code {
+        map.insert("exit_code".to_string(), serde_json::json!(exit_code));
+    }
+    serde_json::Value::Object(map)
 }
 
 // ---------------------------------------------------------------------------
@@ -1136,8 +1170,10 @@ fn shell_step_result(result: ToolResult) -> Result<BridgeOutcome> {
             shell_failure_message(exit_code, result.error.as_deref(), field("stdout"), field("stderr"))
         );
     }
+    let data = shell_result_data(&result);
     Ok(BridgeOutcome {
-        result: Some(shell_result_data(&result).to_string()),
+        result: Some(data.to_string()),
+        worker_result: Some(worker_tool_result(&result, Some(data))),
     })
 }
 
@@ -2205,9 +2241,19 @@ fn http_step_result(result: ToolResult) -> Result<BridgeOutcome> {
         return from_tools_result(result);
     };
     match result.status {
-        ToolStatus::Success => Ok(BridgeOutcome {
-            result: Some(http_result_value(data).to_string()),
-        }),
+        ToolStatus::Success => {
+            let local = http_result_value(data);
+            // The worker's `data` has no `status` alias (its headers are not
+            // redacted either; the local values stay redacted).
+            let mut worker = local.clone();
+            if let Some(map) = worker.as_object_mut() {
+                map.remove("status");
+            }
+            Ok(BridgeOutcome {
+                result: Some(local.to_string()),
+                worker_result: Some(worker_tool_result(&result, Some(worker))),
+            })
+        }
         ToolStatus::Error => {
             let status_code = data.get("status_code").and_then(|v| v.as_u64()).unwrap_or(0);
             let reason = result
@@ -3871,6 +3917,7 @@ fn target_to_value(target: &crate::playbook::SinkTarget) -> serde_json::Value {
 pub fn from_tools_result(result: ToolResult) -> Result<BridgeOutcome> {
     match result.status {
         ToolStatus::Success => {
+            let worker_result = Some(worker_tool_result(&result, result.data.clone()));
             let payload = result
                 .data
                 .map(|v| match v {
@@ -3878,7 +3925,10 @@ pub fn from_tools_result(result: ToolResult) -> Result<BridgeOutcome> {
                     other => other.to_string(),
                 })
                 .or(result.stdout);
-            Ok(BridgeOutcome { result: payload })
+            Ok(BridgeOutcome {
+                result: payload,
+                worker_result,
+            })
         }
         ToolStatus::Error => Err(anyhow::anyhow!(
             "tool execution failed: {}",
@@ -6207,6 +6257,64 @@ mod tests {
         let result = ToolResult::success(serde_json::Value::String("hello".into()));
         let outcome = from_tools_result(result).unwrap();
         assert_eq!(outcome.result, Some("hello".into()));
+    }
+
+    /// noetl/cli#131: the outcome carries the worker's serialized
+    /// `ToolResult` (deterministic fields): `status`, the raw `data` (a
+    /// string stays a JSON string), and the top-level streams / exit code
+    /// only where the tool set them; never `duration_ms`.
+    #[test]
+    fn outcomes_carry_the_worker_tool_result() {
+        let outcome = from_tools_result(ToolResult::success(serde_json::json!("42")).with_duration(9)).unwrap();
+        assert_eq!(outcome.result.as_deref(), Some("42"));
+        assert_eq!(
+            outcome.worker_result,
+            Some(serde_json::json!({"status": "success", "data": "42"}))
+        );
+
+        let mut python = ToolResult::success(serde_json::json!({"n": 1}));
+        python.stdout = Some("printed\n".into());
+        python.stderr = Some(String::new());
+        let python = python.with_exit_code(0).with_duration(3);
+        assert_eq!(
+            from_tools_result(python).unwrap().worker_result,
+            Some(serde_json::json!({
+                "status": "success", "data": {"n": 1}, "stdout": "printed\n", "stderr": "", "exit_code": 0
+            }))
+        );
+
+        let shell = shell_step_result(ToolResult::from_shell(0, "out\n".into(), "warn\n".into())).unwrap();
+        let streams = serde_json::json!({"exit_code": 0, "stdout": "out\n", "stderr": "warn\n"});
+        assert_eq!(
+            shell.worker_result,
+            Some(serde_json::json!({
+                "status": "success", "data": streams, "stdout": "out\n", "stderr": "warn\n", "exit_code": 0
+            }))
+        );
+
+        let mut http = ToolResult::success(serde_json::json!({
+            "status_code": 200,
+            "headers": {"Content-Type": "application/json"},
+            "data": {"ok": true},
+            "body": {"ok": true},
+        }));
+        http.exit_code = Some(0);
+        let http = http_step_result(http).unwrap();
+        assert_eq!(
+            http.worker_result,
+            Some(serde_json::json!({
+                "status": "success",
+                "data": {
+                    "status_code": 200,
+                    "headers": {"content-type": "application/json"},
+                    "data": {"ok": true},
+                    "body": {"ok": true},
+                },
+                "exit_code": 0,
+            })),
+            "no local `status` alias in the worker's data"
+        );
+        assert_eq!(BridgeOutcome::empty().worker_result, None);
     }
 
     #[test]

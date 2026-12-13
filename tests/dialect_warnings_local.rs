@@ -328,8 +328,8 @@ fn a_root_keychain_is_one_local_runtime_finding() {
 /// replacing the review r5 #2 findings): for a flat object result,
 /// `{{ a.data.x }}` and `{{ a.x }}` are the same value, in a shell command
 /// and in a `when:`; a result with its own `data` field keeps it.  No dialect
-/// warning, and `--strict` runs it.  (`steps.<name>` is the server's result
-/// envelope, not bound locally: see the findings test below.)
+/// warning, and `--strict` runs it.  (`steps.<name>`, the server's result
+/// envelope, renders too: tests/step_result_aliases_local.rs.)
 #[test]
 fn server_result_aliases_render_locally() {
     let dir = scratch("aliases");
@@ -479,14 +479,12 @@ fn fan_out_result_aliases_reach_the_final_step() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// noetl/cli#131 review r1 #1 / r4 #1: the local renderer binds `<step>.data`
-/// in dotted form only, so a bracket-form `start['data'].id` is one
-/// `local_runtime` finding; `steps.<name>` is the server's result envelope,
-/// which the local runtime does not produce, so every `steps` reference,
-/// dotted or bracket, is one too (the server's `steps.start.id` would read
-/// the envelope, not the user's `id`).  For `run` and `dsl validate --runtime
-/// local`; `--strict` refuses them before any step runs.  The dotted
-/// `<step>.data` stays quiet (test above).
+/// noetl/cli#131: the local renderer binds `<step>.data` and `steps.<name>`
+/// in dotted form only, so a bracket-form `start['data'].id` or
+/// `steps['start']` is one `local_runtime` finding each, for `run` and `dsl
+/// validate --runtime local`; `--strict` refuses them before any step runs.
+/// The dotted forms stay quiet (`steps.start.id` reads the envelope, which
+/// has no `id`, on both runtimes).
 #[test]
 fn bracket_form_result_aliases_are_findings() {
     let dir = scratch("bracket-aliases");
@@ -508,17 +506,16 @@ fn bracket_form_result_aliases_are_findings() {
     std::fs::write(&pb, yaml).unwrap();
     let pb_s = pb.to_str().unwrap();
     let wanted = [
-        ("`steps['start']`", "result envelope"),
-        ("`steps[\"start\"].id`", "result envelope"),
+        ("`steps['start']`", "only in dotted form"),
+        ("`steps[\"start\"].id`", "only in dotted form"),
         ("`start['data'].id`", "only in dotted form"),
-        ("`steps.start.id`", "result envelope"),
     ];
 
     let out = noetl_run(&dir, &pb, &[], &[]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "run failed:\n{stderr}");
     let lines = dialect_lines(&stderr);
-    assert_eq!(lines.len(), 4, "{stderr}");
+    assert_eq!(lines.len(), 3, "{stderr}");
     for (line, (want, why)) in lines.iter().zip(wanted) {
         assert!(line.contains(want) && line.contains(why), "{want}: {stderr}");
     }
@@ -527,7 +524,7 @@ fn bracket_form_result_aliases_are_findings() {
     let out = noetl_run(&dir, &pb, &["--strict"], &[]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
-    assert!(stderr.contains("refuses 4 construct(s)"), "{stderr}");
+    assert!(stderr.contains("refuses 3 construct(s)"), "{stderr}");
     assert!(!dir.join("STARTED").exists(), "a step ran before the strict check");
 
     let val = noetl_validate(&dir, &["--json", pb_s]);
@@ -540,7 +537,7 @@ fn bracket_form_result_aliases_are_findings() {
         .filter(|w| w["rule"] == "local_runtime")
         .map(|w| w["message"].as_str().unwrap())
         .collect();
-    assert_eq!(messages.len(), 4, "{v:#}");
+    assert_eq!(messages.len(), 3, "{v:#}");
     for (message, (want, why)) in messages.iter().zip(wanted) {
         assert!(message.contains(want) && message.contains(why), "{want}: {v:#}");
     }
@@ -548,7 +545,7 @@ fn bracket_form_result_aliases_are_findings() {
     let val = noetl_validate(&dir, &["--strict", pb_s]);
     let val_out = String::from_utf8_lossy(&val.stdout);
     assert!(!val.status.success(), "validate --strict accepted it:\n{val_out}");
-    assert!(val_out.contains("strict mode refuses 4 warning(s)"), "{val_out}");
+    assert!(val_out.contains("strict mode refuses 3 warning(s)"), "{val_out}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
