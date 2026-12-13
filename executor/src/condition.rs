@@ -133,8 +133,11 @@ fn is_undefined_path(token: &str, variables: &HashMap<String, String>, step_resu
     if !is_path || matches!(inner, "true" | "True" | "false" | "False" | "none" | "None") {
         return false;
     }
+    // `steps.result` / `steps.<x>.result` is the server's result namespace,
+    // never a step so named (as in `resolve_plain`, noetl/cli#131).
     let bound_result = inner
         .strip_suffix(".result")
+        .filter(|step| *step != "steps" && !step.starts_with("steps."))
         .is_some_and(|step| step_results.contains_key(step));
     !variables.contains_key(inner) && !bound_result
 }
@@ -1333,6 +1336,25 @@ mod tests {
         for guard in ["{{ a }}", "  {{ a == 'b' }} ", "a == 'b'"] {
             assert!(!is_mixed_template_guard(guard), "{guard}");
         }
+    }
+
+    /// Review r12 #1: a completed step named `steps` / `steps.x` does not bind
+    /// `steps.result` / `steps.x.result`; with no namespace entry the guard
+    /// is undefined (false), as on the server.
+    #[test]
+    fn steps_namespace_guard_is_not_bound_by_a_step_named_steps() {
+        let none = vars(&[]);
+        let results = vars(&[("steps", "done"), ("steps.x", "done")]);
+        for guard in [
+            "{{ steps.result }}",
+            "{{ steps.x.result }}",
+            "{{ steps.result }}{{ steps.x.result }}",
+        ] {
+            assert!(!evaluate_guard(guard, &none, &results).unwrap(), "{guard}");
+        }
+        // The namespace entry, when present, still wins.
+        let v = vars(&[("steps.result", "yes")]);
+        assert!(evaluate_guard("{{ steps.result }}", &v, &results).unwrap());
     }
 
     /// Review r11 #1 (owner decision): an unbound name in a guard is undefined,

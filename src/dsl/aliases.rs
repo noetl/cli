@@ -466,11 +466,14 @@ pub(super) fn async_playbook_calls(workflow: &[Value]) -> AsyncCalls {
             Some(Value::Sequence(items)) => {
                 // The result map holds the LAST task under each label (codex
                 // r8 #3): a label is async, or never an object, only by that
-                // task.
+                // task.  An empty label (`name: ""`, which the parser
+                // accepts) is still tracked: its async call makes the
+                // flattened `<pipe>.execution_id` read the child id (codex
+                // r12 #2).
                 let last = last_task_by_label(items);
                 let labels: HashSet<String> = last
                     .iter()
-                    .filter(|(label, spec)| !label.is_empty() && is_async_call(spec))
+                    .filter(|(_, spec)| is_async_call(spec))
                     .map(|(label, _)| label.to_string())
                     .collect();
                 let scalar = last.values().any(|spec| never_object_result(spec));
@@ -1814,6 +1817,49 @@ mod tests {
                 ("workflow[1].tool[2].command", "go.execution_id"),
                 ("workflow[2].tool.command", "async_last.go.execution_id"),
                 ("workflow[2].tool.command", "async_last.execution_id"),
+            ],
+            "{got:#?}"
+        );
+    }
+
+    /// Codex r12 #2: a non-loop pipeline's async task with an empty label is
+    /// tracked, so the flattened `<pipe>.execution_id` and the step's
+    /// `output.execution_id` are reported when every final task value is an
+    /// object.
+    #[test]
+    fn an_empty_labelled_async_pipeline_task_is_tracked() {
+        let steps: Vec<Value> = serde_yaml::from_str(
+            r#"
+- step: pipe
+  tool:
+    - name: ""
+      kind: playbook
+      path: child.yaml
+  set: { ctx.id: "{{ output.execution_id }}" }
+- step: s
+  tool:
+    kind: shell
+    command: "{{ pipe.execution_id }}"
+"#,
+        )
+        .unwrap();
+        let calls = async_playbook_calls(&steps);
+        assert_eq!(
+            calls.tasks,
+            HashMap::from([("pipe".to_string(), HashSet::from([String::new()]))]),
+            "{calls:?}"
+        );
+        assert!(calls.unflattened.is_empty(), "{calls:?}");
+        let got = alias_findings(&steps, &names_of(&steps));
+        let at: Vec<(&str, &str)> = got
+            .iter()
+            .map(|f| (f.path.as_str(), f.message.split('`').nth(1).unwrap()))
+            .collect();
+        assert_eq!(
+            at,
+            vec![
+                ("workflow[0].set.ctx.id", "output.execution_id"),
+                ("workflow[1].tool.command", "pipe.execution_id"),
             ],
             "{got:#?}"
         );
