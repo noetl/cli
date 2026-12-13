@@ -1,0 +1,683 @@
+//! Local-runtime parity of `kind: shell` and `kind: http` with the worker's
+//! noetl-tools configs: shell `cwd` / `env` / `timeout_seconds` / `shell` /
+//! `capture`; http `json` / `form` / `timeout_seconds` / `follow_redirects` /
+//! `response_type` / `expose_response_headers`; http `type: basic` auth and
+//! the bare `auth: <alias>`.  Secrets reach the server, never the output.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use wiremock::matchers::{body_json, body_string, body_string_contains, header, method, path};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+const HEADER: &str = "apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: parity }
+workload: { greeting: hello-from-workload, env: prod }
+";
+
+fn noetl_bin(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_noetl"));
+    cmd.args(args)
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("NOETL_LOCAL_DIR", dir.join("local"))
+        .env("NOETL_CREDENTIALS_DIR", dir.join("creds"))
+        .env_remove("NOETL_LOCAL_STRICT")
+        .env_remove("RUST_LOG");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("noetl binary runs")
+}
+
+/// One playbook run through the binary.
+struct Run {
+    ok: bool,
+    stdout: String,
+    stderr: String,
+    elapsed: Duration,
+}
+
+impl Run {
+    fn all(&self) -> String {
+        format!("{}\n{}", self.stdout, self.stderr)
+    }
+
+    /// The `--json` envelope.
+    fn envelope(&self) -> serde_json::Value {
+        serde_json::from_str(&self.stdout).unwrap_or_else(|e| panic!("not one JSON envelope ({e}):\n{}", self.all()))
+    }
+
+    /// A step's result string ("" when the step stored none).
+    fn step(&self, name: &str) -> String {
+        let v = self.envelope();
+        v["step_results"][name].as_str().unwrap_or_default().to_string()
+    }
+
+    /// An http step's result envelope.
+    fn http(&self, name: &str) -> serde_json::Value {
+        let text = self.step(name);
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("step {name} is not JSON ({e}): {text}"))
+    }
+
+    fn assert_ok(&self) {
+        assert!(self.ok, "run failed:\n{}", self.all());
+    }
+
+    fn assert_clean(&self, secret: &str) {
+        assert!(!self.stdout.contains(secret), "stdout leaks:\n{}", self.stdout);
+        assert!(!self.stderr.contains(secret), "stderr leaks:\n{}", self.stderr);
+    }
+}
+
+/// A fresh scratch directory owned by one test: the tests run in parallel in
+/// one process, so the name carries the pid, the caller's label and a
+/// process-wide sequence number, and no two tests ever share (or delete) a
+/// directory, credential store or working directory.
+fn scratch(name: &str) -> PathBuf {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noetl-parity-{}-{}-{}", name, std::process::id(), seq));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("pb")).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+/// Writes `HEADER` + `body` to `<scratch>/pb/p.yaml` and runs it from
+/// `<scratch>` (so the CLI's working directory is not the playbook's).
+fn run_in(dir: &Path, body: &str, flags: &[&str], env: &[(&str, &str)]) -> Run {
+    let file = dir.join("pb").join("p.yaml");
+    std::fs::write(&file, format!("{HEADER}{body}")).unwrap();
+    let mut args = vec!["run", "-r", "local"];
+    args.extend_from_slice(flags);
+    let file = file.to_string_lossy().into_owned();
+    args.push(&file);
+    let started = Instant::now();
+    let out = noetl_bin(dir, &args, env);
+    Run {
+        ok: out.status.success(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        elapsed: started.elapsed(),
+    }
+}
+
+fn run(name: &str, body: &str, env: &[(&str, &str)]) -> Run {
+    let dir = scratch(name);
+    let run = run_in(&dir, body, &["--json"], env);
+    std::fs::remove_dir_all(&dir).ok();
+    run
+}
+
+/// [`run`] with workload overrides (`--set key=value`).
+fn run_set(name: &str, body: &str, sets: &[&str]) -> Run {
+    let dir = scratch(name);
+    let mut flags = vec!["--json"];
+    for set in sets {
+        flags.extend(["--set", *set]);
+    }
+    let run = run_in(&dir, body, &flags, &[]);
+    std::fs::remove_dir_all(&dir).ok();
+    run
+}
+
+/// `yaml` with every `BASE` replaced by the mock server's URL.
+fn with_base(server: &MockServer, yaml: &str) -> String {
+    yaml.replace("BASE", &server.uri())
+}
+
+fn basic(user: &str, password: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
+}
+
+// ---- kind: shell ---------------------------------------------------------
+
+#[test]
+fn shell_cwd_relative_to_the_playbook_and_absolute() {
+    let dir = scratch("cwd");
+    std::fs::create_dir_all(dir.join("pb").join("work")).unwrap();
+    let abs = dir.join("abs");
+    std::fs::create_dir_all(&abs).unwrap();
+    let body = format!(
+        r#"workflow:
+  - step: start
+    tool: {{ kind: shell, command: "pwd -P", cwd: work }}
+    next: [ {{ step: absolute }} ]
+  - step: absolute
+    tool: {{ kind: shell, command: "pwd -P", cwd: "{}" }}
+"#,
+        abs.display()
+    );
+    let run = run_in(&dir, &body, &["--json"], &[]);
+    run.assert_ok();
+    assert_eq!(run.step("start"), dir.join("pb").join("work").to_string_lossy());
+    assert_eq!(run.step("absolute"), abs.to_string_lossy());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn shell_env_renders_templates_and_scalars() {
+    let run = run(
+        "env",
+        r#"workflow:
+  - step: start
+    tool:
+      kind: shell
+      command: 'echo "$GREETING $N $FLAG [$NIL]"'
+      env:
+        GREETING: "{{ workload.greeting }}"
+        N: 7
+        FLAG: true
+        NIL: null
+"#,
+        &[],
+    );
+    run.assert_ok();
+    assert_eq!(run.step("start"), "hello-from-workload 7 true []");
+}
+
+/// An env value resolved from the credential store reaches the process and is
+/// masked in everything the run prints.
+#[test]
+fn shell_env_secret_is_scrubbed() {
+    let secret = "shell-env-secret-4a9c71";
+    let run = run(
+        "envsecret",
+        r#"workflow:
+  - step: start
+    tool:
+      kind: shell
+      command: 'echo "tok=$TOKEN"; test "$TOKEN" = "$EXPECT" && echo matched'
+      env:
+        TOKEN: "{{ keychain.shellenv }}"
+        EXPECT: "{{ keychain.shellenv }}"
+"#,
+        &[("NOETL_CREDENTIAL_SHELLENV", secret)],
+    );
+    run.assert_ok();
+    let out = run.step("start");
+    assert!(out.contains("tok=[REDACTED]") && out.ends_with("matched"), "{out}");
+    run.assert_clean(secret);
+}
+
+#[test]
+fn shell_timeout_fails_fast_with_the_reason() {
+    let run = run(
+        "timeout",
+        r#"workflow:
+  - step: start
+    tool: { kind: shell, command: "sleep 5", timeout_seconds: 1 }
+"#,
+        &[],
+    );
+    assert!(!run.ok, "the step must fail:\n{}", run.all());
+    assert!(run.elapsed < Duration::from_secs(4), "took {:?}", run.elapsed);
+    let all = run.all();
+    assert!(
+        all.contains("Command failed with exit code: unknown (Execution timed out after 1 seconds)"),
+        "{all}"
+    );
+}
+
+#[test]
+fn shell_interpreter_defaults_to_bash_and_can_be_sh() {
+    let run = run(
+        "interp",
+        r#"workflow:
+  - step: start
+    tool: { kind: shell, command: 'echo "$0"' }
+    next: [ { step: posix } ]
+  - step: posix
+    tool: { kind: shell, command: 'echo "$0"', shell: sh }
+"#,
+        &[],
+    );
+    run.assert_ok();
+    assert_eq!(run.step("start"), "bash");
+    assert_eq!(run.step("posix"), "sh");
+}
+
+/// `capture: false`: the process writes to the CLI's own streams (stderr
+/// here, so the `--json` envelope on stdout stays valid) and the step result
+/// is empty.
+#[test]
+fn shell_capture_false_returns_an_empty_result() {
+    let run = run(
+        "capture",
+        r#"workflow:
+  - step: start
+    tool: { kind: shell, command: "echo uncaptured-marker-58 >&2", capture: false }
+"#,
+        &[],
+    );
+    run.assert_ok();
+    assert_eq!(run.step("start"), "");
+    assert!(run.stderr.contains("uncaptured-marker-58"), "{}", run.stderr);
+}
+
+/// Codex r3 #1: `timeout_seconds:` / `capture:` may be templates, rendered
+/// before they are checked (the distributed runtime accepts them too).
+#[test]
+fn shell_timeout_and_capture_from_templates() {
+    let body = r#"workflow:
+  - step: start
+    tool: { kind: shell, command: "sleep 5", timeout_seconds: "{{ workload.timeout }}" }
+"#;
+    let run = run_set("tpltimeout", body, &["timeout=1"]);
+    assert!(!run.ok, "the step must fail:\n{}", run.all());
+    assert!(run.elapsed < Duration::from_secs(4), "took {:?}", run.elapsed);
+    let all = run.all();
+    assert!(
+        all.contains("Command failed with exit code: unknown (Execution timed out after 1 seconds)"),
+        "{all}"
+    );
+
+    let run = run_set("tplbadtimeout", body, &["timeout=soon"]);
+    assert!(!run.ok, "the step must fail:\n{}", run.all());
+    assert!(run.all().contains("shell tool: `timeout_seconds:`"), "{}", run.all());
+
+    let body = r#"workflow:
+  - step: start
+    tool: { kind: shell, command: "echo uncaptured-marker-71 >&2", capture: "{{ workload.capture }}" }
+"#;
+    let run = run_set("tplcapture", body, &["capture=false"]);
+    run.assert_ok();
+    assert_eq!(run.step("start"), "");
+    assert!(run.stderr.contains("uncaptured-marker-71"), "{}", run.stderr);
+}
+
+// ---- kind: http: request keys ----------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_json_body_is_rendered_and_sent_as_json() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .and(header("content-type", "application/json"))
+        .and(body_json(serde_json::json!({"name": "hello-from-workload", "n": 3})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"ok": true})))
+        .mount(&server)
+        .await;
+    let body = with_base(
+        &server,
+        r#"workflow:
+  - step: start
+    tool:
+      kind: http
+      method: POST
+      url: "BASE/json"
+      json: { name: "{{ workload.greeting }}", n: 3 }
+"#,
+    );
+    let run = run("json", &body, &[]);
+    run.assert_ok();
+    assert_eq!(
+        run.http("start"),
+        serde_json::json!({"status": 201, "body": {"ok": true}})
+    );
+}
+
+/// A `json:` that renders to null (a quoted `"null"`, a blank string) sends
+/// the JSON body `null` as `application/json`, not an empty request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_json_null_sends_a_json_null_body() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/null"))
+        .and(header("content-type", "application/json"))
+        .and(body_string("null"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"got": "null"})))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let body = with_base(
+        &server,
+        r#"workflow:
+  - step: start
+    tool:
+      kind: http
+      method: POST
+      url: "BASE/null"
+      json: "null"
+    next:
+      - step: blank
+  - step: blank
+    tool:
+      kind: http
+      method: POST
+      url: "BASE/null"
+      json: ""
+"#,
+    );
+    let run = run("json_null", &body, &[]);
+    run.assert_ok();
+    let want = serde_json::json!({"status": 200, "body": {"got": "null"}});
+    assert_eq!(run.http("start"), want);
+    assert_eq!(run.http("blank"), want);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_form_body_is_urlencoded() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/form"))
+        .and(header("content-type", "application/x-www-form-urlencoded"))
+        .and(body_string_contains("user=hello-from-workload"))
+        .and(body_string_contains("n=2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+        .mount(&server)
+        .await;
+    let body = with_base(
+        &server,
+        r#"workflow:
+  - step: start
+    tool:
+      kind: http
+      method: POST
+      url: "BASE/form"
+      form: { user: "{{ workload.greeting }}", n: 2 }
+"#,
+    );
+    let run = run("form", &body, &[]);
+    run.assert_ok();
+    assert_eq!(run.http("start")["status"], 200, "{}", run.all());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_two_bodies_fail_before_sending() {
+    let server = MockServer::start().await;
+    let body = with_base(
+        &server,
+        r#"workflow:
+  - step: start
+    tool:
+      kind: http
+      method: POST
+      url: "BASE/x"
+      body: { a: 1 }
+      json: { b: 2 }
+"#,
+    );
+    let run = run("twobodies", &body, &[]);
+    assert!(!run.ok, "{}", run.all());
+    assert!(run.all().contains("only one request body"), "{}", run.all());
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_timeout_seconds_fails_fast() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/slow"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(6)))
+        .mount(&server)
+        .await;
+    let body = with_base(
+        &server,
+        r#"workflow:
+  - step: start
+    tool: { kind: http, method: GET, url: "BASE/slow", timeout_seconds: 1 }
+"#,
+    );
+    let run = run("httptimeout", &body, &[]);
+    assert!(!run.ok, "{}", run.all());
+    assert!(run.elapsed < Duration::from_secs(5), "took {:?}", run.elapsed);
+    assert!(run.all().contains("http dispatch failed"), "{}", run.all());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_follow_redirects_false_returns_the_3xx() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/old"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", format!("{}/new", server.uri())))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/new"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"landed": true})))
+        .mount(&server)
+        .await;
+    let body = with_base(
+        &server,
+        r#"workflow:
+  - step: start
+    tool: { kind: http, method: GET, url: "BASE/old" }
+    next: [ { step: stay } ]
+  - step: stay
+    tool: { kind: http, method: GET, url: "BASE/old", follow_redirects: false, response_type: text }
+"#,
+    );
+    let run = run("redirect", &body, &[]);
+    run.assert_ok();
+    assert_eq!(
+        run.http("start"),
+        serde_json::json!({"status": 200, "body": {"landed": true}})
+    );
+    assert_eq!(run.http("stay")["status"], 302, "{}", run.all());
+}
+
+/// Codex r3 #1: `follow_redirects:` / `response_type:` /
+/// `timeout_seconds:` from templates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_options_from_templates() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/old"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", format!("{}/new", server.uri())))
+        .mount(&server)
+        .await;
+    let body = with_base(
+        &server,
+        r#"workflow:
+  - step: start
+    tool:
+      kind: http
+      method: GET
+      url: "BASE/old"
+      follow_redirects: "{{ workload.follow }}"
+      response_type: "{{ workload.rtype }}"
+      timeout_seconds: "{{ workload.timeout }}"
+"#,
+    );
+    let run = run_set("tplhttp", &body, &["follow=false", "rtype=text", "timeout=10"]);
+    run.assert_ok();
+    assert_eq!(run.http("start")["status"], 302, "{}", run.all());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_response_type_text_keeps_the_body_a_string() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/doc"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"a": 1})))
+        .mount(&server)
+        .await;
+    let body = with_base(
+        &server,
+        r#"workflow:
+  - step: start
+    tool: { kind: http, method: GET, url: "BASE/doc" }
+    next: [ { step: text } ]
+  - step: text
+    tool: { kind: http, method: GET, url: "BASE/doc", response_type: text }
+"#,
+    );
+    let run = run("restype", &body, &[]);
+    run.assert_ok();
+    assert_eq!(run.http("start")["body"], serde_json::json!({"a": 1}));
+    let text = run.http("text");
+    let raw = text["body"].as_str().expect("a text body is a string");
+    let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
+    assert_eq!(parsed, serde_json::json!({"a": 1}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_exposed_response_headers_are_redacted() {
+    let cookie = "session=cookie-secret-6b1d";
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/h"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", cookie)
+                .insert_header("x-auth-token", "hdr-token-8e2f")
+                .insert_header("x-trace", "trace-abc")
+                .set_body_json(serde_json::json!({"ok": true})),
+        )
+        .mount(&server)
+        .await;
+    let body = with_base(
+        &server,
+        r#"workflow:
+  - step: start
+    tool: { kind: http, method: GET, url: "BASE/h" }
+    next: [ { step: exposed } ]
+  - step: exposed
+    tool: { kind: http, method: GET, url: "BASE/h", expose_response_headers: true }
+"#,
+    );
+    let run = run("headers", &body, &[]);
+    run.assert_ok();
+    let plain = run.http("start");
+    assert!(plain.get("headers").is_none(), "headers exposed by default: {plain}");
+    let exposed = run.http("exposed");
+    let headers = &exposed["headers"];
+    assert_eq!(headers["set-cookie"], "[REDACTED]", "{exposed}");
+    assert_eq!(headers["x-auth-token"], "[REDACTED]", "{exposed}");
+    assert_eq!(headers["x-trace"], "trace-abc", "{exposed}");
+    run.assert_clean("cookie-secret-6b1d");
+    run.assert_clean("hdr-token-8e2f");
+}
+
+// ---- kind: http: auth ------------------------------------------------------
+
+/// Answers with the request's `Authorization` header in the body, so a run
+/// that does not scrub it would print it.
+struct EchoAuth;
+
+impl wiremock::Respond for EchoAuth {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let auth = req
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({"echo": auth}))
+    }
+}
+
+/// A server whose `/auth` route answers only `expected` (anything else is a
+/// 404) and echoes it back.
+async fn auth_server(expected: &str) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/auth"))
+        .and(header("authorization", expected))
+        .respond_with(EchoAuth)
+        .mount(&server)
+        .await;
+    server
+}
+
+fn auth_body(server: &MockServer, root: &str, auth: &str) -> String {
+    format!(
+        "{root}workflow:\n  - step: start\n    tool:\n      kind: http\n      method: GET\n      \
+         url: \"{}/auth\"\n      auth: {auth}\n",
+        server.uri()
+    )
+}
+
+/// The request was authorized (the route only answers the expected header),
+/// the echoed header is masked, and neither the secret nor its base64 form is
+/// in any output, `--json` or verbose.
+async fn assert_authorized(label: &str, server: &MockServer, body: &str, env: &[(&str, &str)], secrets: &[&str]) {
+    let dir = scratch(label);
+    let run = run_in(&dir, body, &["--json"], env);
+    run.assert_ok();
+    let result = run.http("start");
+    assert_eq!(result["status"], 200, "the server refused the header: {}", run.all());
+    assert_eq!(result["body"]["echo"], "[REDACTED]", "{result}");
+    let verbose = run_in(&dir, body, &["--verbose"], env);
+    verbose.assert_ok();
+    for secret in secrets {
+        run.assert_clean(secret);
+        verbose.assert_clean(secret);
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_basic_auth_from_the_credential_store() {
+    let password = "basic-store-secret-71c3";
+    let token = basic("svc-user", password);
+    let server = auth_server(&format!("Basic {token}")).await;
+    let body = auth_body(&server, "", "{ type: basic, credential: basic_api }");
+    let pair = format!("svc-user:{password}");
+    let env = [("NOETL_CREDENTIAL_BASIC_API", pair.as_str())];
+    assert_authorized("auth-store", &server, &body, &env, &[password, token.as_str()]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_basic_auth_falls_back_to_the_root_keychain() {
+    let password = "basic-kc-secret-9d2e";
+    let token = basic("kc-user", password);
+    let server = auth_server(&format!("Basic {token}")).await;
+    let root = "keychain:\n  - name: basic_kc\n    credential: \"basic_{{ workload.env }}\"\n";
+    let body = auth_body(&server, root, "{ type: basic, credential: basic_kc }");
+    let stored = format!(r#"{{"username":"kc-user","password":"{password}"}}"#);
+    let env = [("NOETL_CREDENTIAL_BASIC_PROD", stored.as_str())];
+    assert_authorized("auth-kc", &server, &body, &env, &[password, token.as_str()]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_basic_auth_inline_username_and_templated_password() {
+    let password = "basic-inline-secret-5b8a";
+    let token = basic("svc", password);
+    let server = auth_server(&format!("Basic {token}")).await;
+    let auth = "{ type: basic, username: svc, password: \"{{ keychain.inl.password }}\" }";
+    let body = auth_body(&server, "", auth);
+    let stored = format!(r#"{{"password":"{password}"}}"#);
+    let env = [("NOETL_CREDENTIAL_INL", stored.as_str())];
+    assert_authorized("auth-inline", &server, &body, &env, &[password, token.as_str()]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_bare_auth_alias_is_a_bearer_token() {
+    let secret = "bare-bearer-secret-3f7a";
+    let server = auth_server(&format!("Bearer {secret}")).await;
+    let body = auth_body(&server, "", "bare_tok");
+    let env = [("NOETL_CREDENTIAL_BARE_TOK", secret)];
+    assert_authorized("auth-bare-tok", &server, &body, &env, &[secret]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_bare_auth_alias_with_a_basic_document() {
+    let password = "bare-basic-secret-0c4d";
+    let token = basic("doc-user", password);
+    let server = auth_server(&format!("Basic {token}")).await;
+    let body = auth_body(&server, "", "bare_basic");
+    let stored = format!(r#"{{"type":"basic","username":"doc-user","password":"{password}"}}"#);
+    let env = [("NOETL_CREDENTIAL_BARE_BASIC", stored.as_str())];
+    assert_authorized("auth-bare-basic", &server, &body, &env, &[password, token.as_str()]).await;
+}
+
+/// A basic credential with neither `user:password` nor `username:` fails with
+/// an error that never shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_basic_auth_error_never_shows_the_secret() {
+    let secret = "lonely-basic-secret-2e6b";
+    let server = MockServer::start().await;
+    let body = auth_body(&server, "", "{ type: basic, credential: basic_lonely }");
+    let run = run("basicerr", &body, &[("NOETL_CREDENTIAL_BASIC_LONELY", secret)]);
+    assert!(!run.ok, "{}", run.all());
+    assert!(run.all().contains("username:"), "{}", run.all());
+    run.assert_clean(secret);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

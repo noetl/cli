@@ -2163,7 +2163,15 @@ impl PlaybookRunner {
             crate::bundle::caps::check(b, crate::bundle::caps::kind_of(tool), None)?;
         }
         match tool {
-            Tool::Shell { command, cmds } => {
+            Tool::Shell {
+                command,
+                cmds,
+                cwd,
+                env,
+                timeout_seconds,
+                shell,
+                capture,
+            } => {
                 // R-1.1 PR-2c-4: dispatch through the noetl-tools
                 // bridge instead of CLI's inline execute_shell_command.
                 // `command:` (or a `cmds:` string) is one process, a
@@ -2197,9 +2205,40 @@ impl PlaybookRunner {
                     Some(c) => Some(self.render_template(c, context)?),
                     None => None,
                 };
+                // `cwd` renders, then resolves against the playbook's
+                // directory when relative (as DuckDB / sink paths do).
+                let rendered_cwd = match cwd {
+                    Some(dir) => {
+                        let dir = self.render_template(dir, context)?;
+                        match dir.trim() {
+                            "" => None,
+                            dir => Some(self.resolve_shell_cwd(dir)?.to_string_lossy().into_owned()),
+                        }
+                    }
+                    None => None,
+                };
+                // Env keys and string values render without the trim and are
+                // typed like the server's (see `render_string_map`); the
+                // bridge coerces numbers / bools / null to text and refuses
+                // objects / arrays.  A value from a credential or the
+                // keychain was registered with the scrubber when it resolved;
+                // the env map itself is never printed.
+                let rendered_env = self.render_string_map(env, context);
+                let rendered_shell = match shell {
+                    Some(sh) => {
+                        let sh = self.render_template(sh, context)?;
+                        Some(sh.trim().to_string()).filter(|s| !s.is_empty())
+                    }
+                    None => None,
+                };
                 let rendered_tool = Tool::Shell {
                     command: rendered_command,
                     cmds: rendered_cmds,
+                    cwd: rendered_cwd,
+                    env: rendered_env,
+                    timeout_seconds: self.render_scalar_option(timeout_seconds, context),
+                    shell: rendered_shell,
+                    capture: self.render_scalar_option(capture, context),
                 };
                 let bridge_ctx = noetl_executor::tools_bridge::BridgeContext {
                     execution_id: 0,
@@ -2225,6 +2264,12 @@ impl PlaybookRunner {
                 headers,
                 params,
                 body,
+                json,
+                form,
+                timeout_seconds,
+                follow_redirects,
+                response_type,
+                expose_response_headers,
                 auth,
             } => {
                 // R-1.1 PR-2c-5: dispatch through the noetl-tools
@@ -2280,23 +2325,28 @@ impl PlaybookRunner {
                     None => None,
                 };
 
+                // `json:` is typed like `body:` but its strings keep their
+                // surrounding whitespace, as the worker's command builder
+                // leaves them; `form:` keys and string values render the same
+                // way (a value typed to null drops the field, noetl-tools
+                // coerces numbers / bools to text).
+                let rendered_json = json.as_ref().map(|j| self.render_value_verbatim(j, context));
+                let rendered_form = form.as_ref().map(|f| self.render_string_map(f, context));
+
                 let rendered_tool = Tool::Http {
                     method: method.clone(),
                     url: rendered_url,
                     headers: rendered_headers,
                     params: rendered_params,
                     body: rendered_body,
-                    // Only the credential alias is templated (e.g.
-                    // `gmail-{{ workload.account }}`); it is validated as an
-                    // alias before any lookup, so it cannot name a path.
+                    json: rendered_json,
+                    form: rendered_form,
+                    timeout_seconds: self.render_scalar_option(timeout_seconds, context),
+                    follow_redirects: self.render_scalar_option(follow_redirects, context),
+                    response_type: self.render_scalar_option(response_type, context),
+                    expose_response_headers: *expose_response_headers,
                     auth: match auth {
-                        Some(a) => Some(noetl_executor::playbook::AuthConfig {
-                            credential: match &a.credential {
-                                Some(c) => Some(self.render_template(c, context)?),
-                                None => None,
-                            },
-                            ..a.clone()
-                        }),
+                        Some(a) => Some(self.render_http_auth(a, context)?),
                         None => None,
                     },
                 };
@@ -2613,8 +2663,7 @@ impl PlaybookRunner {
                 let auth_cfg = noetl_executor::playbook::AuthConfig {
                     provider: provider.clone(),
                     scopes: scopes.clone(),
-                    credential: None,
-                    header: None,
+                    ..Default::default()
                 };
                 let token = tool_io_block_in_place(|| {
                     tokio::runtime::Handle::current()
@@ -3432,6 +3481,17 @@ impl PlaybookRunner {
         }
     }
 
+    /// A shell step's `cwd:`: absolute or `~` as written (tilde expanded),
+    /// anything else relative to the playbook's directory, like DuckDB and
+    /// sink paths ([`Self::data_dir`]).
+    fn resolve_shell_cwd(&self, dir: &str) -> Result<PathBuf> {
+        if dir.starts_with('/') || dir.starts_with('~') {
+            Ok(PathBuf::from(shellexpand::tilde(dir).as_ref()))
+        } else {
+            Ok(self.data_dir()?.join(dir))
+        }
+    }
+
     /// Resolve sink file path relative to playbook or as absolute
     fn resolve_sink_path(&self, file_path: &str) -> Result<PathBuf> {
         if file_path.starts_with('/') || file_path.starts_with('~') {
@@ -3508,6 +3568,87 @@ impl PlaybookRunner {
             db_path.display(),
             table
         )
+    }
+
+    /// Render a `kind: http` `auth:` block.  The credential alias is templated
+    /// (e.g. `gmail-{{ workload.account }}`); it is validated as an alias
+    /// before any lookup, so it cannot name a path.  A `basic` block's
+    /// `username` renders like other fields; its `password` is data to its
+    /// last byte, rendered without the trim (noetl/cli#145).
+    fn render_http_auth(
+        &self,
+        a: &noetl_executor::playbook::AuthConfig,
+        context: &ExecutionContext,
+    ) -> Result<noetl_executor::playbook::AuthConfig> {
+        Ok(noetl_executor::playbook::AuthConfig {
+            credential: match &a.credential {
+                Some(c) => Some(self.render_template(c, context)?),
+                None => None,
+            },
+            username: match &a.username {
+                Some(u) => Some(self.render_template(u, context)?),
+                None => None,
+            },
+            password: a.password.as_ref().map(|p| {
+                noetl_executor::template::render_template_verbatim(
+                    p.expose(),
+                    &context.variables,
+                    &context.step_results,
+                )
+                .into()
+            }),
+            ..a.clone()
+        })
+    }
+
+    /// Render without the trim [`Self::render_template`] applies: a string
+    /// holding no `{{` is returned as written, otherwise its tokens are
+    /// substituted and the surrounding whitespace (literal or substituted)
+    /// is kept, as the distributed config renderer keeps it.
+    fn render_verbatim(&self, template: &str, context: &ExecutionContext) -> String {
+        noetl_executor::template::render_template_verbatim(template, &context.variables, &context.step_results)
+    }
+
+    /// A tool-config structure typed like [`noetl_executor::template::render_value`]
+    /// (strings become numbers / booleans / null / JSON containers where
+    /// they read as such, keys are rendered, containers recurse), but every
+    /// string is rendered with [`Self::render_verbatim`], so `"  padded  "`
+    /// stays `"  padded  "`.  Used for http `json:`.
+    fn render_value_verbatim(&self, value: &serde_json::Value, context: &ExecutionContext) -> serde_json::Value {
+        noetl_executor::template::render_value_with(value, &|s| Ok(self.render_verbatim(s, context)))
+            .expect("the verbatim renderer never fails")
+    }
+
+    /// A string-keyed map (shell `env:`, http `form:`), rendered like the
+    /// server's command builder: keys render as text, each string value is
+    /// rendered with [`Self::render_verbatim`] and typed by
+    /// [`noetl_executor::template::typed_value`] (`"null"` or blank is null,
+    /// `" 3 "` the number 3, a JSON object text the object; a value that stays
+    /// a string keeps its surrounding whitespace).  Numbers, bools and null
+    /// pass through; the bridge / noetl-tools coerce or refuse the values.
+    fn render_string_map(
+        &self,
+        map: &HashMap<String, serde_json::Value>,
+        context: &ExecutionContext,
+    ) -> HashMap<String, serde_json::Value> {
+        map.iter()
+            .map(|(k, v)| (self.render_verbatim(k, context), self.render_value_verbatim(v, context)))
+            .collect()
+    }
+
+    /// A template-capable scalar option (shell / http `timeout_seconds:`,
+    /// `capture:`, `follow_redirects:`, `response_type:`): a string is
+    /// rendered, anything else kept.  The bridge types and checks the result
+    /// (`noetl_executor::playbook::option_timeout_seconds` and friends).
+    fn render_scalar_option(
+        &self,
+        value: &Option<serde_json::Value>,
+        context: &ExecutionContext,
+    ) -> Option<serde_json::Value> {
+        match value {
+            Some(serde_json::Value::String(s)) => Some(serde_json::Value::String(self.render_verbatim(s, context))),
+            other => other.clone(),
+        }
     }
 
     fn render_template(&self, template: &str, context: &ExecutionContext) -> Result<String> {
@@ -4861,6 +5002,170 @@ impl ExecutionContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_basic_auth_password_keeps_surrounding_whitespace() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let mut ctx = ExecutionContext::new();
+        ctx.set_variable("pw".into(), "  s3cret \t".into());
+        let auth: noetl_executor::playbook::AuthConfig =
+            serde_yaml::from_str("{type: basic, username: \" bob \", password: \"  lit pw  \"}").unwrap();
+        let r = runner.render_http_auth(&auth, &ctx).unwrap();
+        assert_eq!(r.password.as_ref().unwrap().expose(), "  lit pw  ");
+        assert_eq!(r.username.as_deref(), Some("bob"), "username renders like other fields");
+        let auth: noetl_executor::playbook::AuthConfig =
+            serde_yaml::from_str("{type: basic, username: bob, password: \" {{ pw }} \"}").unwrap();
+        let r = runner.render_http_auth(&auth, &ctx).unwrap();
+        assert_eq!(r.password.as_ref().unwrap().expose(), "   s3cret \t ");
+    }
+
+    /// The tool from a one-step playbook's `tool:` block.
+    fn parity_tool(yaml: &str) -> Tool {
+        let step: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        serde_yaml::from_value(step["tool"].clone()).unwrap()
+    }
+
+    fn padded_ctx() -> ExecutionContext {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_variable("pad".into(), "  sub  ".into());
+        ctx.set_variable("key".into(), " K ".into());
+        ctx
+    }
+
+    #[test]
+    fn shell_env_keys_and_values_keep_surrounding_whitespace() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let ctx = padded_ctx();
+        let Tool::Shell { env, .. } = parity_tool(
+            "tool: {kind: shell, command: 'true', env: {LIT: \"  padded  \", TPL: \" {{ pad }} \", \
+             \"{{ key }}\": x, N: 7}}",
+        ) else {
+            panic!("not a shell tool")
+        };
+        let r = runner.render_string_map(&env, &ctx);
+        assert_eq!(r["LIT"], serde_json::json!("  padded  "));
+        assert_eq!(r["TPL"], serde_json::json!("   sub   "));
+        assert_eq!(r[" K "], serde_json::json!("x"), "keys render verbatim too");
+        assert_eq!(r["N"], serde_json::json!(7), "scalars pass through");
+    }
+
+    #[test]
+    fn http_json_strings_keep_surrounding_whitespace() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let ctx = padded_ctx();
+        let Tool::Http { json: Some(json), .. } = parity_tool(
+            "tool: {kind: http, url: 'http://x', json: {lit: \"  padded  \", tpl: \" {{ pad }} \", \
+             nested: {list: [\"  a  \", \" {{ pad }}\", 3]}, n: \" 3 \"}}",
+        ) else {
+            panic!("not an http tool with json")
+        };
+        let r = runner.render_value_verbatim(&json, &ctx);
+        assert_eq!(
+            r,
+            serde_json::json!({
+                "lit": "  padded  ",
+                "tpl": "   sub   ",
+                "nested": {"list": ["  a  ", "   sub  ", 3]},
+                "n": 3,
+            }),
+            "strings keep their whitespace; numeric text is still typed"
+        );
+        // A top-level string body, literal and templated.
+        assert_eq!(
+            runner.render_value_verbatim(&serde_json::json!("  top  "), &ctx),
+            serde_json::json!("  top  ")
+        );
+        assert_eq!(
+            runner.render_value_verbatim(&serde_json::json!("{{ pad }}"), &ctx),
+            serde_json::json!("  sub  ")
+        );
+    }
+
+    #[test]
+    fn http_form_keys_and_values_keep_surrounding_whitespace() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let ctx = padded_ctx();
+        let Tool::Http { form: Some(form), .. } = parity_tool(
+            "tool: {kind: http, url: 'http://x', form: {lit: \"  padded  \", tpl: \"{{ pad }}\", \
+             \"{{ key }}\": v, n: 2}}",
+        ) else {
+            panic!("not an http tool with form")
+        };
+        let r = runner.render_string_map(&form, &ctx);
+        assert_eq!(r["lit"], serde_json::json!("  padded  "));
+        assert_eq!(r["tpl"], serde_json::json!("  sub  "));
+        assert_eq!(r[" K "], serde_json::json!("v"));
+        assert_eq!(r["n"], serde_json::json!(2));
+    }
+
+    #[test]
+    fn shell_env_and_form_values_are_typed_like_the_server() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let mut ctx = padded_ctx();
+        ctx.set_variable("none".into(), "null".into());
+        ctx.set_variable("count".into(), " 3 ".into());
+        ctx.set_variable("flag".into(), "True".into());
+        ctx.set_variable("obj".into(), "{\"a\": 1}".into());
+        let Tool::Shell { env, .. } = parity_tool(
+            "tool: {kind: shell, command: 'true', env: {NONE: \"{{ none }}\", LIT_NULL: \"null\", \
+             COUNT: \"{{ count }}\", FLAG: \"{{ flag }}\", PAD: \" {{ pad }} \", BLANK: \"\", \
+             N: 7, B: false, Z: null}}",
+        ) else {
+            panic!("not a shell tool")
+        };
+        let r = runner.render_string_map(&env, &ctx);
+        assert_eq!(r["NONE"], serde_json::Value::Null);
+        assert_eq!(r["LIT_NULL"], serde_json::Value::Null, "literal strings are typed too");
+        assert_eq!(r["COUNT"], serde_json::json!(3));
+        assert_eq!(r["FLAG"], serde_json::json!(true));
+        assert_eq!(
+            r["PAD"],
+            serde_json::json!("   sub   "),
+            "strings keep their whitespace"
+        );
+        assert_eq!(r["BLANK"], serde_json::Value::Null);
+        assert_eq!(r["N"], serde_json::json!(7));
+        assert_eq!(r["B"], serde_json::json!(false));
+        assert_eq!(r["Z"], serde_json::Value::Null);
+        let env = noetl_executor::tools_bridge::shell_env(&r).unwrap();
+        assert_eq!(env["NONE"], "");
+        assert_eq!(env["COUNT"], "3");
+        assert_eq!(env["FLAG"], "true");
+        assert_eq!(env["PAD"], "   sub   ");
+
+        // An env value rendering to a JSON object is refused by the bridge.
+        let Tool::Shell { env, .. } = parity_tool("tool: {kind: shell, command: 'true', env: {OBJ: \"{{ obj }}\"}}")
+        else {
+            panic!("not a shell tool")
+        };
+        let r = runner.render_string_map(&env, &ctx);
+        assert_eq!(r["OBJ"], serde_json::json!({"a": 1}));
+        let err = noetl_executor::tools_bridge::shell_env(&r).unwrap_err().to_string();
+        assert!(err.contains("env.OBJ") && err.contains("object"), "{err}");
+
+        let Tool::Http { form: Some(form), .. } = parity_tool(
+            "tool: {kind: http, url: 'http://x', form: {gone: \"{{ none }}\", n: \"{{ count }}\", \
+             tpl: \"{{ pad }}\"}}",
+        ) else {
+            panic!("not an http tool with form")
+        };
+        let r = runner.render_string_map(&form, &ctx);
+        assert_eq!(r["gone"], serde_json::Value::Null, "noetl-tools drops a null field");
+        assert_eq!(r["n"], serde_json::json!(3));
+        assert_eq!(r["tpl"], serde_json::json!("  sub  "));
+    }
+
+    #[test]
+    fn scalar_options_render_templates_and_keep_literals() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let mut ctx = ExecutionContext::new();
+        ctx.set_variable("t".into(), "30".into());
+        let tpl = Some(serde_json::json!("{{ t }}"));
+        assert_eq!(runner.render_scalar_option(&tpl, &ctx), Some(serde_json::json!("30")));
+        let lit = Some(serde_json::json!(false));
+        assert_eq!(runner.render_scalar_option(&lit, &ctx), lit);
+        assert_eq!(runner.render_scalar_option(&None, &ctx), None);
+    }
 
     #[test]
     fn defang_template_markers_table() {

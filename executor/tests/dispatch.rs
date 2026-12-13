@@ -78,6 +78,11 @@ async fn shell_single_command_returns_trimmed_stdout() {
     let tool = Tool::Shell {
         command: None,
         cmds: CmdsList::Single("echo hello-bridge".into()),
+        cwd: None,
+        env: HashMap::new(),
+        timeout_seconds: None,
+        shell: None,
+        capture: None,
     };
     let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
     // Bridge trims the trailing newline `echo` adds so the
@@ -92,6 +97,11 @@ async fn shell_multiple_returns_last_command_stdout() {
     let tool = Tool::Shell {
         command: None,
         cmds: CmdsList::Multiple(vec!["echo first".into(), "echo second".into(), "echo last".into()]),
+        cwd: None,
+        env: HashMap::new(),
+        timeout_seconds: None,
+        shell: None,
+        capture: None,
     };
     let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
     assert_eq!(outcome.result, Some("last".into()));
@@ -104,6 +114,11 @@ async fn shell_nonzero_exit_propagates_error() {
     let tool = Tool::Shell {
         command: None,
         cmds: CmdsList::Single("exit 42".into()),
+        cwd: None,
+        env: HashMap::new(),
+        timeout_seconds: None,
+        shell: None,
+        capture: None,
     };
     let err = dispatch_via_registry(&tool, &bridge).await.unwrap_err();
     let msg = err.to_string();
@@ -320,6 +335,11 @@ async fn shell_does_not_rerender_prerendered_markers() {
     let tool = Tool::Shell {
         command: None,
         cmds: CmdsList::Single(r#"echo "x {{ workload.secret }} {% if 1 %}y{% endif %}""#.into()),
+        cwd: None,
+        env: HashMap::new(),
+        timeout_seconds: None,
+        shell: None,
+        capture: None,
     };
     let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
     assert_eq!(

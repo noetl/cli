@@ -257,7 +257,12 @@ name = "noetl-executor"
 # public struct; pass `keychain_auth: None` outside the CLI local runtime):
 # the aliases a playbook's own root `keychain:` resolved, the only source of
 # the `auth:` / `credential:` fallback (`tools_bridge::resolve_credential_alias`).
-version = "0.28.0"
+# 0.29.0 - local shell/http parity: Tool::Shell gains cwd, env,
+# timeout_seconds, shell, capture; Tool::Http gains json, form,
+# timeout_seconds, follow_redirects, response_type, expose_response_headers,
+# a bare-string auth alias and type: basic (new fields on public enum
+# variants, a 0.x MINOR).
+version = "0.29.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
@@ -275,7 +280,10 @@ categories = ["development-tools"]
 [dependencies]
 # Async runtime; matches the CLI's tokio surface so the shared crate
 # can run inside either the CLI or the worker binary.
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+# `process` / `io-util`: the bridge's process-group shell runner
+# (`tools_bridge::run_shell_in_process_group`).  noetl-tools already enables
+# both, so the feature set of the build graph is unchanged.
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util"] }
 async-trait = "0.1"
 
 # Serialization for command + event envelopes.
@@ -354,6 +362,12 @@ zeroize = "1.9.2"
 # One-pass multi-pattern matching for the secret scrubber.  Already in the
 # dependency tree (through `regex`) at this version.
 aho-corasick = "1.1.5"
+
+[target.'cfg(unix)'.dependencies]
+# `killpg` for the bridge's process-group shell runner: a `kind: shell` step
+# that times out has its whole process group killed, not just the shell.  The
+# `noetl` crate already depends on nix 0.29 with these features.
+nix = { version = "0.29", default-features = false, features = ["signal", "process"] }
 
 [features]
 # Derive JsonSchema on the tool types.
