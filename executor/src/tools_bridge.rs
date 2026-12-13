@@ -10212,7 +10212,10 @@ mod python_tests {
             for null in ["null", "~", ""] {
                 let yaml = format!("kind: python\ncode: result = 1\n{key}: {null}\n");
                 let tool: Tool = serde_yaml::from_str(&yaml).unwrap_or_else(|e| panic!("{yaml}: {e}"));
-                assert!(matches!(tool, Tool::Python { ref args, .. } if args.is_empty()), "{yaml}");
+                assert!(
+                    matches!(tool, Tool::Python { ref args, .. } if args.is_empty()),
+                    "{yaml}"
+                );
             }
         }
         let tool: Tool = serde_yaml::from_str("kind: python\ncode: result = 1\ninput: {a: 1}\n").unwrap();
