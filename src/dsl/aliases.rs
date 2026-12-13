@@ -78,6 +78,7 @@ pub(super) fn alias_findings(workflow: &[Value], step_names: &HashSet<String>) -
                         step_names,
                         &async_calls,
                         output_async,
+                        is_guard(&path),
                         &mut seen,
                     );
                     let Some(message) = found else { continue };
@@ -99,7 +100,9 @@ pub(super) fn alias_findings(workflow: &[Value], step_names: &HashSet<String>) -
 /// for this step yet (`seen`).  `live`: the step's own async pipeline task
 /// labels bound where the reference is ([`live_task_labels`]).
 /// `output_async`: the reference reads an async call's child `execution_id`
-/// through a `set:`'s `output` ([`async_output_field`]).
+/// through a `set:`'s `output` ([`async_output_field`]).  `guard`: the
+/// reference is in a `when:` guard ([`is_guard`]), which resolves array
+/// indexes.
 #[allow(clippy::too_many_arguments)]
 fn reference_finding(
     expr: &str,
@@ -109,6 +112,7 @@ fn reference_finding(
     step_names: &HashSet<String>,
     async_calls: &AsyncCalls,
     output_async: bool,
+    guard: bool,
     seen: &mut HashSet<String>,
 ) -> Option<String> {
     let offset = raw.as_ptr() as usize - expr.as_ptr() as usize;
@@ -124,6 +128,16 @@ fn reference_finding(
                 return None;
             }
             return Some(match dotted_rewrite(shown) {
+                // An array index inside the envelope data: plain templates
+                // bind object keys only, so the dotted rewrite is no fix
+                // either (codex r13 #1).
+                Some(dotted) if data_index(&dotted) => format!(
+                    "`{shown}`: the local runtime binds the `steps.<name>` envelope's data in plain templates \
+                     only by object keys, not array indexes (only a loop step's entries, `steps.<name>.0`), so \
+                     this indexed subscript stays unresolved text, and no dotted form reads it. Read the array \
+                     in a `when:` guard (guards resolve array indexes) or loop over it, or run it with \
+                     `--runtime distributed`"
+                ),
                 Some(dotted) => format!(
                     "`{shown}`: the local runtime binds the `steps.<name>` envelope only by dotted keys \
                      (a loop entry as `steps.<name>.0`), so this subscript stays unresolved text. Write \
@@ -152,6 +166,19 @@ fn reference_finding(
                  digits and `_`), or run it with `--runtime distributed`"
             ));
         }
+    }
+    // A dotted array index below a non-loop step's envelope data: plain
+    // templates bind object keys only; a `when:` guard resolves it (codex
+    // r13 #1).
+    if raw == folded && !guard && envelope_data_index(folded, async_calls) {
+        if !seen.insert(raw.to_string()) {
+            return None;
+        }
+        return Some(format!(
+            "`{raw}`: the local runtime binds the `steps.<name>` envelope's data in plain templates only by \
+             object keys, not array indexes, so this indexed path stays unresolved text. Read the array in a \
+             `when:` guard (guards resolve array indexes) or loop over it, or run it with `--runtime distributed`"
+        ));
     }
     let bracket = raw != folded && is_result_alias(folded, step_names);
     let omitted = omitted_envelope_field(folded, async_calls);
@@ -186,6 +213,35 @@ fn reference_finding(
              with `--runtime distributed`"
         ),
     })
+}
+
+/// Whether a dotted `steps.<name>...` path has a numeric component below the
+/// position of a loop step's entry index (`steps.<name>.<i>`): an array index
+/// inside the envelope data, which plain templates never bind
+/// (`bind_children_into` descends objects only; codex r13 #1).
+fn data_index(dotted: &str) -> bool {
+    dotted
+        .split('.')
+        .skip(3)
+        .any(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// [`data_index`] for a dotted reference to a non-loop workflow step's
+/// envelope (a loop entry carries no data, so anything below it is undefined
+/// on both runtimes).
+fn envelope_data_index(reference: &str, async_calls: &AsyncCalls) -> bool {
+    let mut parts = reference.split('.');
+    let (Some("steps"), Some(name)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    async_calls.workflow_steps.contains(name) && !async_calls.loop_steps.contains(name) && data_index(reference)
+}
+
+/// Whether leaf `path` is in a `when:` guard (a step's, an arc's or a legacy
+/// `case:` entry's).
+fn is_guard(path: &str) -> bool {
+    path.split('.')
+        .any(|segment| segment == "when" || segment.starts_with("when["))
 }
 
 /// The end of the subscripts right after a reference ending at byte `at`
@@ -525,7 +581,9 @@ fn pipeline_task(item: &Value) -> Option<(&str, &Value)> {
 /// `tool[j].<label>`).
 fn pipeline_task_at(item: &Value) -> Option<(&str, &Value, bool)> {
     if super::pipeline_item_is_flat(item) {
-        Some((item.get("name").and_then(Value::as_str)?, item, false))
+        // An absent (or non-string) flat name is the empty label, as the
+        // parser reads it (codex r13 #2).
+        Some((item.get("name").and_then(Value::as_str).unwrap_or(""), item, false))
     } else {
         let map = item.as_mapping().filter(|m| m.len() == 1)?;
         let (k, v) = map.iter().next()?;
@@ -1861,6 +1919,88 @@ mod tests {
                 ("workflow[0].set.ctx.id", "output.execution_id"),
                 ("workflow[1].tool.command", "pipe.execution_id"),
             ],
+            "{got:#?}"
+        );
+    }
+
+    /// Codex r13 #1: plain templates bind the envelope's data by object keys
+    /// only (a loop step's entries by index), so an indexed subscript inside
+    /// the data recommends no dotted rewrite but a `when:` guard or a loop,
+    /// and a dotted index below a non-loop step's data is a finding in a
+    /// plain template, not in a `when:` guard; a loop entry's index is quiet.
+    #[test]
+    fn an_index_inside_envelope_data_recommends_a_guard() {
+        let steps: Vec<Value> = serde_yaml::from_str(
+            r#"
+- step: fetch
+  tool: { kind: noop }
+- step: each
+  loop: { in: "{{ [1] }}", iterator: i }
+  tool: { kind: noop }
+- step: s
+  tool:
+    kind: shell
+    command: "{{ steps.fetch.context.result.context.data.items[0].id }} {{ steps.fetch.context.result.context.data.items.0.id }} {{ steps.each.0.status }} {{ steps.each[1].status }}"
+  next:
+    - step: fetch
+      when: "{{ steps.fetch.context.result.context.data.items.1.id == 1 and steps.fetch.context.result.context.data.items[2].id }}"
+"#,
+        )
+        .unwrap();
+        let got = alias_findings(&steps, &names_of(&steps));
+        let at: Vec<(&str, &str)> = got
+            .iter()
+            .map(|f| (f.path.as_str(), f.message.split('`').nth(1).unwrap()))
+            .collect();
+        assert_eq!(
+            at,
+            vec![
+                (
+                    "workflow[2].tool.command",
+                    "steps.fetch.context.result.context.data.items[0].id"
+                ),
+                (
+                    "workflow[2].tool.command",
+                    "steps.fetch.context.result.context.data.items.0.id"
+                ),
+                ("workflow[2].tool.command", "steps.each[1].status"),
+                (
+                    "workflow[2].next[0].when",
+                    "steps.fetch.context.result.context.data.items[2].id"
+                ),
+            ],
+            "{got:#?}"
+        );
+        assert!(got.iter().all(|f| f.rule == RULE_LOCAL_RUNTIME), "{got:#?}");
+        for i in [0, 1, 3] {
+            assert!(got[i].message.contains("in a `when:` guard"), "{got:#?}");
+            assert!(!got[i].message.contains("Write `"), "{got:#?}");
+        }
+        assert!(got[2].message.contains("Write `steps.each.1.status`"), "{got:#?}");
+    }
+
+    /// Codex r13 #2: a flat pipeline task without `name` has the empty
+    /// label, so its own `set:` sees `output` as the async call's result.
+    #[test]
+    fn an_unnamed_flat_async_tasks_output_execution_id_is_reported() {
+        let steps: Vec<Value> = serde_yaml::from_str(
+            r#"
+- step: pipe
+  tool:
+    - kind: playbook
+      path: child.yaml
+      set: { ctx.id: "{{ output.execution_id }}" }
+"#,
+        )
+        .unwrap();
+        let got = alias_findings(&steps, &names_of(&steps));
+        let at: Vec<(&str, &str)> = got
+            .iter()
+            .map(|f| (f.path.as_str(), f.message.split('`').nth(1).unwrap()))
+            .collect();
+        assert_eq!(
+            at,
+            vec![("workflow[0].tool[0].set.ctx.id", "output.execution_id")],
             "{got:#?}"
         );
     }
