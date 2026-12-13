@@ -2259,6 +2259,112 @@ impl PlaybookRunner {
                 })?;
                 Ok(outcome.result)
             }
+            Tool::Python {
+                code,
+                script,
+                args,
+                python,
+                env,
+                timeout_seconds,
+                cwd,
+            } => {
+                // The worker's noetl-tools `PythonTool` semantics; the bridge
+                // runs its wrapper in a process group of its own
+                // (`tools_bridge::run_python_process`).
+                //
+                // `code` (and an inline `script.source.code`) renders
+                // verbatim: no trim, no typing, so code without a template
+                // runs exactly as written.  `args` render typed like the
+                // server's command builder (structures kept); `env` like the
+                // shell `env:`; `python` / `cwd` / `timeout_seconds` like the
+                // shell options.
+                use noetl_executor::tools_bridge::PythonSourceKind;
+                let rendered_code = code.as_ref().map(|c| self.render_verbatim(c, context));
+                let mut rendered_script = match script {
+                    Some(s) => Some(self.render_python_script(s, context)?),
+                    None => None,
+                };
+                if rendered_code.is_none() {
+                    match noetl_executor::tools_bridge::python_source_kind(None, rendered_script.as_ref())? {
+                        // A relative script path resolves against the
+                        // playbook's directory, like a shell `cwd:`.
+                        PythonSourceKind::File(path) => {
+                            if self.bundle.is_some() {
+                                anyhow::bail!(
+                                    "kind: python `script.source.type: file` in a bundle is not supported yet: a \
+                                     bundle does not carry script files; use `code:`"
+                                );
+                            }
+                            let resolved = self.resolve_shell_cwd(&path)?;
+                            if let Some(s) = rendered_script.as_mut() {
+                                s.uri = Some(resolved.to_string_lossy().into_owned());
+                            }
+                        }
+                        // A bundle declares the hosts it fetches from.
+                        PythonSourceKind::Http(endpoint) => {
+                            if let Some(b) = &self.bundle {
+                                let host = url::Url::parse(endpoint.trim())
+                                    .ok()
+                                    .and_then(|u| u.host_str().map(str::to_string));
+                                crate::bundle::caps::check(b, "python", Some(host.as_deref()))?;
+                            }
+                        }
+                        PythonSourceKind::Inline(_) | PythonSourceKind::Gcs(_) => {}
+                    }
+                }
+                let rendered_args = noetl_executor::template::render_value(
+                    &serde_json::to_value(args)?,
+                    &context.variables,
+                    &context.step_results,
+                )?;
+                let rendered_args: HashMap<String, serde_json::Value> = match rendered_args {
+                    serde_json::Value::Object(map) => map.into_iter().collect(),
+                    other => anyhow::bail!("python tool: `args:` must render to a map, got {other}"),
+                };
+                let rendered_cwd = match cwd {
+                    Some(dir) => {
+                        let dir = self.render_template(dir, context)?;
+                        match dir.trim() {
+                            "" => None,
+                            dir => Some(self.resolve_shell_cwd(dir)?.to_string_lossy().into_owned()),
+                        }
+                    }
+                    None => None,
+                };
+                let rendered_python = match python {
+                    Some(py) => {
+                        let py = self.render_template(py, context)?;
+                        Some(py.trim().to_string()).filter(|p| !p.is_empty())
+                    }
+                    None => None,
+                };
+                let rendered_tool = Tool::Python {
+                    code: rendered_code,
+                    script: rendered_script,
+                    args: rendered_args,
+                    python: rendered_python,
+                    env: self.render_string_map(env, context),
+                    timeout_seconds: self.render_scalar_option(timeout_seconds, context),
+                    cwd: rendered_cwd,
+                };
+                let bridge_ctx = noetl_executor::tools_bridge::BridgeContext {
+                    execution_id: 0,
+                    step: "<cli-local>",
+                    variables: &context.variables,
+                    server_url: String::new(),
+                    worker_id: None,
+                    command_id: None,
+                    keychain_auth: None,
+                };
+                let outcome = tool_io_block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
+                        &rendered_tool,
+                        &bridge_ctx,
+                        retry,
+                    ))
+                })?;
+                Ok(outcome.result)
+            }
             Tool::Http {
                 method,
                 url,
@@ -3663,6 +3769,31 @@ impl PlaybookRunner {
         }
     }
 
+    /// A `kind: python` `script:` block, rendered: its strings like other
+    /// tool strings, an inline `source.code` verbatim (like `code:`).
+    fn render_python_script(
+        &self,
+        script: &noetl_executor::playbook::PythonScript,
+        context: &ExecutionContext,
+    ) -> Result<noetl_executor::playbook::PythonScript> {
+        let render = |v: &Option<String>| v.as_ref().map(|s| self.render_template(s, context)).transpose();
+        let source = match &script.source {
+            Some(src) => Some(noetl_executor::playbook::PythonScriptSource {
+                source_type: render(&src.source_type)?,
+                code: src.code.as_ref().map(|c| self.render_verbatim(c, context)),
+                auth: render(&src.auth)?,
+                endpoint: render(&src.endpoint)?,
+                method: render(&src.method)?,
+                timeout: src.timeout,
+            }),
+            None => None,
+        };
+        Ok(noetl_executor::playbook::PythonScript {
+            uri: render(&script.uri)?,
+            source,
+        })
+    }
+
     fn render_template(&self, template: &str, context: &ExecutionContext) -> Result<String> {
         // R-1.1 PR-2b: body extracted to noetl_executor::template.
         noetl_executor::template::render_template(template, &context.variables, &context.step_results)
@@ -5059,6 +5190,30 @@ mod tests {
         assert_eq!(r["TPL"], serde_json::json!("   sub   "));
         assert_eq!(r[" K "], serde_json::json!("x"), "keys render verbatim too");
         assert_eq!(r["N"], serde_json::json!(7), "scalars pass through");
+    }
+
+    /// `kind: python`: `code:` and an inline `source.code` render verbatim
+    /// (no trim, no typing); the other `script:` strings render like any
+    /// tool string.
+    #[test]
+    fn python_code_renders_verbatim_and_script_strings_render() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let ctx = padded_ctx();
+        let tool = parity_tool(
+            "tool: {kind: python, code: \"x = '{{ pad }}' \", script: {uri: \" {{ pad }} \", source: {type: inline, \
+             code: \" {{ pad }} \"}}}",
+        );
+        let Tool::Python { code, script, .. } = tool else {
+            panic!("not a python tool")
+        };
+        let code = code.expect("code");
+        assert_eq!(runner.render_verbatim(&code, &ctx), "x = '  sub  ' ");
+        assert_eq!(runner.render_verbatim("42", &ctx), "42", "never typed");
+        let script = runner.render_python_script(&script.expect("script"), &ctx).unwrap();
+        assert_eq!(script.uri.as_deref(), Some("sub"));
+        let source = script.source.expect("source");
+        assert_eq!(source.code.as_deref(), Some("   sub   "));
+        assert_eq!(source.source_type.as_deref(), Some("inline"));
     }
 
     #[test]

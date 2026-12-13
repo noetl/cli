@@ -165,23 +165,27 @@ pub fn compile(opts: &CompileOptions) -> Result<Compiled> {
                     } else {
                         block.get("endpoint").or_else(|| block.get("url"))
                     };
-                    match url.and_then(Value::as_str) {
-                        Some(url) if url.trim().is_empty() => {}
-                        Some(url) if is_templated(url) => {
-                            hosts.insert("*".to_string());
+                    record_url_host(url, &mut hosts);
+                }
+                // Inline code needs nothing more; a `file` source is not
+                // carried in the bundle; an `http` source records its host.
+                "python" => {
+                    let script = block.get("script");
+                    let source = script.and_then(|s| s.get("source"));
+                    let source_type = source.and_then(|s| s.get("type")).and_then(Value::as_str);
+                    let has_code = block.get("code").is_some_and(|c| !c.is_null());
+                    match source_type.map(str::trim) {
+                        _ if has_code => {}
+                        Some("file") => bail!(
+                            "{} step `{label}`: kind: python with `script.source.type: file` in a bundle is not \
+                             supported yet: a bundle does not carry script files; use `code:`",
+                            path.display()
+                        ),
+                        Some("http") => {
+                            let url = source.and_then(|s| s.get("endpoint"));
+                            record_url_host(url.or_else(|| script.and_then(|s| s.get("uri"))), &mut hosts);
                         }
-                        Some(url) => match url::Url::parse(url.trim())
-                            .ok()
-                            .and_then(|u| u.host_str().map(str::to_string))
-                        {
-                            Some(h) => {
-                                hosts.insert(h);
-                            }
-                            None => {
-                                hosts.insert("*".to_string());
-                            }
-                        },
-                        None => {}
+                        _ => {}
                     }
                 }
                 "playbook" => {
@@ -503,6 +507,29 @@ fn climbs_above(member: &str, rel: &str) -> bool {
 
 fn is_templated(s: &str) -> bool {
     s.contains("{{") || s.contains("{%")
+}
+
+/// Record the host a step calls: a literal URL's host, or `*` for a templated
+/// or host-less one. A blank or missing URL records nothing.
+fn record_url_host(url: Option<&Value>, hosts: &mut BTreeSet<String>) {
+    match url.and_then(Value::as_str) {
+        Some(url) if url.trim().is_empty() => {}
+        Some(url) if is_templated(url) => {
+            hosts.insert("*".to_string());
+        }
+        Some(url) => match url::Url::parse(url.trim())
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+        {
+            Some(h) => {
+                hosts.insert(h);
+            }
+            None => {
+                hosts.insert("*".to_string());
+            }
+        },
+        None => {}
+    }
 }
 
 /// The `playbook:` binding of each agent tool (a list of tool entries, or a

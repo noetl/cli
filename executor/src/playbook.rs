@@ -11,7 +11,8 @@
 //! - [`Executor`], [`ExecutorSpec`], [`ExecutorRequires`] — the root
 //!   `executor:` block (the core grammar does not have it; the CLI lifts it
 //!   out before parsing).
-//! - [`Tool`], [`CmdsList`], [`AuthConfig`], [`SinkTarget`], [`SinkFormat`] —
+//! - [`Tool`], [`CmdsList`], [`AuthConfig`], [`SinkTarget`], [`SinkFormat`],
+//!   [`PythonScript`], [`PythonScriptSource`] —
 //!   the typed tool specs the local tools take, including the CLI-only kinds
 //!   `provider`, `auth` and `sink`.
 //! - [`CaseCondition`], [`ThenBlock`], [`SingleThen`], [`OneOrMany`],
@@ -58,6 +59,7 @@ impl RuntimeCapabilities {
                 "noop",
                 "subscription",
                 "wasm",
+                "python",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -925,6 +927,51 @@ pub enum Tool {
         #[serde(default)]
         args: HashMap<String, String>,
     },
+    /// `kind: python`: the worker's semantics (noetl-tools 6.4.0
+    /// `PythonTool`, whose `PythonConfig` these fields are).  The script runs
+    /// in a wrapper that reads `{args, variables, execution_id, step}` from
+    /// stdin, binds each arg as a global and the whole map as `input_data`,
+    /// accepts a top-level `return`, calls a legacy `main(...)` when the
+    /// code sets no `result`, and emits the `result` global as JSON
+    /// (`tools_bridge::python_wrapper_script`).
+    ///
+    /// Result: the captured `result` value, else `{stdout, stderr}`.  A
+    /// nonzero exit fails the step with the scrubbed output tail; a
+    /// `timeout_seconds` kills the interpreter's whole process group (Unix).
+    Python {
+        /// The script (flat form).  Rendered verbatim (no trim, no typing);
+        /// wins over `script:` when both are set, as on the worker.
+        #[serde(default)]
+        code: Option<String>,
+        /// The richer script block: `{uri, source: {type: inline | file |
+        /// gcs | http, code, auth, endpoint, method, timeout}}`.  A `file`
+        /// `uri` that is relative resolves against the playbook's directory.
+        #[serde(default)]
+        script: Option<PythonScript>,
+        /// Arguments (`input:` is the DSL's spelling, `args:` the legacy
+        /// alias; the worker aliases them the same way).  Values render typed,
+        /// structures are kept.
+        #[serde(default, alias = "input")]
+        args: HashMap<String, serde_json::Value>,
+        /// Interpreter.  Unset: `$PYTHON_PATH`, else `python3` (the worker's
+        /// default).  Rendered.
+        #[serde(default)]
+        python: Option<String>,
+        /// Extra environment variables, set after the filtered inherited
+        /// environment; rendered and coerced like the shell `env:`.
+        #[serde(default)]
+        env: HashMap<String, serde_json::Value>,
+        /// Kill the interpreter (and its process group, on Unix) after this
+        /// many seconds.  A whole number or a template, like the shell
+        /// `timeout_seconds:`.
+        #[serde(default, deserialize_with = "template_timeout")]
+        #[cfg_attr(feature = "json-schema", schemars(with = "Option<TemplateOr<u64>>"))]
+        timeout_seconds: Option<serde_json::Value>,
+        /// Working directory; rendered, resolved like the shell `cwd:`
+        /// (relative to the playbook's directory, `~` expands).
+        #[serde(default)]
+        cwd: Option<String>,
+    },
     /// Cloud provider operation (`kind: provider`) — dispatched through the
     /// noetl-tools `ProviderTool`.  The CLI captures the provider block's
     /// fields loosely (`serde_yaml::Value` for the nested / polymorphic ones)
@@ -1447,6 +1494,45 @@ pub fn option_response_type(value: Option<&serde_json::Value>) -> Result<Option<
             "`response_type:` must be json, text or binary, or a template rendering to one; got {other}"
         )),
     }
+}
+
+/// A `kind: python` `script:` block (noetl-tools `PythonScript`): where the
+/// script lives.  Serializes to the noetl-tools shape (unset fields omitted).
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Deserialize, serde::Serialize, Clone, Default, PartialEq, Eq)]
+pub struct PythonScript {
+    /// `inline`, a file path (`source.type: file`), a `gs://` URL (`gcs`), or
+    /// the URL an `http` source falls back to without `source.endpoint`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PythonScriptSource>,
+}
+
+/// A `kind: python` `script.source:` block (noetl-tools `PythonScriptSource`).
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Deserialize, serde::Serialize, Clone, Default, PartialEq, Eq)]
+pub struct PythonScriptSource {
+    /// `inline` (default), `file`, `gcs` or `http`.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub source_type: Option<String>,
+    /// The code of an `inline` source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Accepted for parity with the worker, which does not read it either
+    /// (`gcs` uses Application Default Credentials, `http` sends no auth).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
+    /// The URL an `http` source fetches (falls back to `script.uri`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// HTTP method of an `http` source (default `GET`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Fetch timeout in seconds of an `http` source (default 30; a `gcs`
+    /// fetch always has 30, as on the worker).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
 }
 
 /// `kind: http` `response_type:` (noetl-tools `ResponseType`).

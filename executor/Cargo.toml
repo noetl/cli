@@ -262,7 +262,15 @@ name = "noetl-executor"
 # timeout_seconds, follow_redirects, response_type, expose_response_headers,
 # a bare-string auth alias and type: basic (new fields on public enum
 # variants, a 0.x MINOR).
-version = "0.30.0"
+# 0.31.0 — `kind: python` runs locally (a 0.x MINOR: `Tool` gains the
+# `Python` variant, new public `PythonScript` / `PythonScriptSource`, and
+# `RuntimeCapabilities::local()` lists `python`).  noetl-tools 6.4.0
+# `PythonTool` semantics: its wrapper (stdin context, arg globals,
+# `input_data`, top-level `return`, legacy `main()`, result marker),
+# filtered env then step `env:`, and its `file` / `gcs` / `http` loaders;
+# the bridge spawns the interpreter in its own process group so a
+# `timeout_seconds` kills its children too (`tools_bridge::python_*`).
+version = "0.31.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"

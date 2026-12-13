@@ -67,7 +67,7 @@ fn e2e_fixtures_parse_with_the_core() {
 
 /// Both unmodified fixtures parse with the local runtime's parse options
 /// (the shared core parser `load_local` uses). `validate --runtime local`
-/// refuses these fixtures for their python / postgres tools before it reaches
+/// refuses these fixtures for their tool policy rules before it reaches
 /// that parser, so this calls it directly.
 #[test]
 fn e2e_fixtures_parse_with_local_parse_options() {
@@ -80,7 +80,7 @@ fn e2e_fixtures_parse_with_local_parse_options() {
 }
 
 /// `noetl dsl validate --runtime local` refuses both fixtures only for what
-/// the local runtime cannot run (python / postgres kinds, tool policy rules),
+/// the local runtime cannot run (tool policy rules; a kind it cannot run),
 /// never for a numeric field.
 #[test]
 fn e2e_fixtures_are_refused_locally_only_for_runtime_limits() {
