@@ -149,6 +149,167 @@ fn compile_records_mcp_endpoint_hosts() {
     );
 }
 
+/// A python `script.source.type` that is a template may render to `http`
+/// (the runner renders it), so compile records the host its URL would have:
+/// `source.endpoint`, else `script.uri`; `*` for a templated URL; nothing for
+/// a literal `gs://` URL, which only a gcs source can load.
+#[test]
+fn compile_records_hosts_of_templated_python_source_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("flow.yaml");
+    let step = |name: &str, script: &str| format!("  - step: {name}\n    tool: {{ kind: python, script: {script} }}\n");
+    let yaml = [
+        "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata:\n  name: flow\nworkload: { src: http, url: x }\nworkflow:\n"
+            .to_string(),
+        step(
+            "a",
+            "{ source: { type: \"{{ workload.src }}\", endpoint: \"https://scripts.example.com/a.py\" } }",
+        ),
+        step(
+            "b",
+            "{ uri: \"https://uri.example.com/b.py\", source: { type: \"{{ workload.src }}\" } }",
+        ),
+        step(
+            "c",
+            "{ uri: \"gs://bucket/c.py\", source: { type: \"{{ workload.src }}\" } }",
+        ),
+        step(
+            "d",
+            "{ source: { type: \"{{ workload.src }}\", endpoint: \"{{ workload.url }}\" } }",
+        ),
+    ]
+    .concat();
+    std::fs::write(&src, yaml).unwrap();
+    let c = compile(&CompileOptions {
+        input: src,
+        ..Default::default()
+    })
+    .unwrap();
+    let b = bundle::read(&c.bytes).unwrap();
+    assert_eq!(
+        b.manifest.capabilities.hosts,
+        ["*", "scripts.example.com", "uri.example.com"]
+    );
+}
+
+/// An http python source whose `endpoint` is a blank or `null` string is
+/// unset at run time (typed like the server types it), so the loader uses
+/// `script.uri`: compile records the URI's host, not nothing or `*`.
+#[test]
+fn compile_types_blank_and_null_python_endpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("flow.yaml");
+    let step = |name: &str, script: &str| format!("  - step: {name}\n    tool: {{ kind: python, script: {script} }}\n");
+    let yaml = [
+        "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata:\n  name: flow\nworkflow:\n".to_string(),
+        step(
+            "a",
+            "{ uri: \"https://blank.example.com/a.py\", source: { type: http, endpoint: \"\" } }",
+        ),
+        step(
+            "b",
+            "{ uri: \"https://null.example.com/b.py\", source: { type: http, endpoint: \"null\" } }",
+        ),
+        step(
+            "c",
+            "{ uri: \"https://none.example.com/c.py\", source: { type: http, endpoint: \" None \" } }",
+        ),
+    ]
+    .concat();
+    std::fs::write(&src, yaml).unwrap();
+    let c = compile(&CompileOptions {
+        input: src,
+        ..Default::default()
+    })
+    .unwrap();
+    let b = bundle::read(&c.bytes).unwrap();
+    assert_eq!(
+        b.manifest.capabilities.hosts,
+        ["blank.example.com", "none.example.com", "null.example.com"]
+    );
+}
+
+/// A python `code:` that is blank, `null` / `None`, or a template (it may
+/// render to one) is unset at run time and `script` runs instead, so compile
+/// analyses the fallback: it records the http host, and refuses a `file`
+/// source.  Literal code always wins, so its `script` records nothing.
+#[test]
+fn compile_analyses_python_script_when_code_may_be_unset() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("flow.yaml");
+    let step = |name: &str, code: &str, script: &str| {
+        format!("  - step: {name}\n    tool: {{ kind: python, code: {code}, script: {script} }}\n")
+    };
+    let http = |host: &str| format!("{{ source: {{ type: http, endpoint: \"https://{host}/s.py\" }} }}");
+    let head = "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata:\n  name: flow\nworkload: { c: x }\nworkflow:\n";
+    let yaml = [
+        head.to_string(),
+        step("a", "\"\"", &http("blank.example.com")),
+        step("b", "\"null\"", &http("null.example.com")),
+        step("c", "\" None \"", &http("none.example.com")),
+        step("d", "\"{{ workload.c }}\"", &http("templated.example.com")),
+        step("e", "\"print(1)\"", &http("literal.example.com")),
+    ]
+    .concat();
+    std::fs::write(&src, yaml).unwrap();
+    let c = compile(&CompileOptions {
+        input: src.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let b = bundle::read(&c.bytes).unwrap();
+    assert_eq!(
+        b.manifest.capabilities.hosts,
+        [
+            "blank.example.com",
+            "none.example.com",
+            "null.example.com",
+            "templated.example.com"
+        ]
+    );
+
+    for code in ["\"\"", "\"null\"", "\"{{ workload.c }}\""] {
+        let file = "{ uri: s.py, source: { type: file } }";
+        std::fs::write(&src, [head.to_string(), step("a", code, file)].concat()).unwrap();
+        let err = compile(&CompileOptions {
+            input: src.clone(),
+            ..Default::default()
+        })
+        .expect_err(code);
+        assert!(
+            format!("{err:#}").contains("script.source.type: file"),
+            "{code}: {err:#}"
+        );
+    }
+}
+
+/// With `--capabilities enforce`, a bundled python step whose templated
+/// `source.type` renders to `http` passes the host check (compile recorded
+/// the host) and gets as far as the fetch.
+#[test]
+fn templated_python_http_source_passes_enforce() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("flow.yaml");
+    std::fs::write(
+        &src,
+        "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata:\n  name: flow\nworkload: { src: http }\nworkflow:\n  - \
+         step: start\n    tool: { kind: python, script: { source: { type: \"{{ workload.src }}\", endpoint: \
+         \"http://127.0.0.1:9/step.py\" } } }\n",
+    )
+    .unwrap();
+    let c = compile(&CompileOptions {
+        input: src,
+        ..Default::default()
+    })
+    .unwrap();
+    let f = dir.path().join("app.noetl");
+    std::fs::write(&f, &c.bytes).unwrap();
+    let o = run(home.path(), &f, &["--capabilities", "enforce"]);
+    assert!(!text(&o).contains("capability denied"), "{}", text(&o));
+    assert!(text(&o).contains("http fetch"), "{}", text(&o));
+}
+
 #[test]
 fn bad_flags_and_env_values_are_errors() {
     let home = tempfile::tempdir().unwrap();

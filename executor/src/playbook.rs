@@ -11,7 +11,8 @@
 //! - [`Executor`], [`ExecutorSpec`], [`ExecutorRequires`] — the root
 //!   `executor:` block (the core grammar does not have it; the CLI lifts it
 //!   out before parsing).
-//! - [`Tool`], [`CmdsList`], [`AuthConfig`], [`SinkTarget`], [`SinkFormat`] —
+//! - [`Tool`], [`CmdsList`], [`AuthConfig`], [`SinkTarget`], [`SinkFormat`],
+//!   [`PythonScript`], [`PythonScriptSource`] —
 //!   the typed tool specs the local tools take, including the CLI-only kinds
 //!   `provider`, `auth` and `sink`.
 //! - [`CaseCondition`], [`ThenBlock`], [`SingleThen`], [`OneOrMany`],
@@ -58,6 +59,7 @@ impl RuntimeCapabilities {
                 "noop",
                 "subscription",
                 "wasm",
+                "python",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -925,6 +927,60 @@ pub enum Tool {
         #[serde(default)]
         args: HashMap<String, String>,
     },
+    /// `kind: python`: the worker's semantics (noetl-tools 6.4.0
+    /// `PythonTool`, whose `PythonConfig` these fields are).  The script runs
+    /// in a wrapper that reads `{args, variables, execution_id, step}` from
+    /// stdin, binds each arg as a global and the whole map as `input_data`,
+    /// accepts a top-level `return`, calls a legacy `main(...)` when the
+    /// code sets no `result`, and emits the `result` global as JSON
+    /// (`tools_bridge::python_wrapper_script`).
+    ///
+    /// Result: the captured `result` value, else `{stdout, stderr}`.  A
+    /// nonzero exit fails the step with the scrubbed output tail; a
+    /// `timeout_seconds` kills the interpreter's whole process group (Unix).
+    Python {
+        /// The script (flat form).  Rendered verbatim (no trim, no typing);
+        /// wins over `script:` when both are set, as on the worker.
+        #[serde(default)]
+        code: Option<String>,
+        /// The richer script block: `{uri, source: {type: inline | file |
+        /// gcs | http, code, auth, endpoint, method, timeout}}`.  A `file`
+        /// `uri` that is relative resolves against the playbook's directory.
+        #[serde(default)]
+        script: Option<PythonScript>,
+        /// Arguments (`input:` is the DSL's spelling, `args:` the legacy
+        /// alias; the worker aliases them the same way).  Values render typed,
+        /// structures are kept, and a key or value that stays a string keeps
+        /// its surrounding whitespace.  In a loop body the iteration's `<iterator>`,
+        /// `_index` and `_total` are added (over authored keys), like the
+        /// server's iteration command.  An explicit null is no arguments (the
+        /// server omits it and noetl-tools defaults `args` to an empty map).
+        #[serde(default, alias = "input", deserialize_with = "python_args")]
+        args: HashMap<String, serde_json::Value>,
+        /// Interpreter.  Absent: `$PYTHON_PATH`, else `python3` (the worker's
+        /// default).  Rendered; a value that is or renders blank / `null` is
+        /// refused, as the worker refuses the null the server types it to; an
+        /// explicit YAML null (`python: ~`) is refused at load for the same
+        /// reason.
+        #[serde(default, deserialize_with = "python_interpreter_field")]
+        python: Option<String>,
+        /// Extra environment variables, set after the filtered inherited
+        /// environment.  Rendered and typed like the shell `env:`, but not
+        /// coerced: each value must stay a string, since the worker's
+        /// `PythonConfig.env` is a string map (`tools_bridge::python_env`).
+        #[serde(default)]
+        env: HashMap<String, serde_json::Value>,
+        /// Kill the interpreter (and its process group, on Unix) after this
+        /// many seconds.  A whole number or a template, like the shell
+        /// `timeout_seconds:`.
+        #[serde(default, deserialize_with = "template_timeout")]
+        #[cfg_attr(feature = "json-schema", schemars(with = "Option<TemplateOr<u64>>"))]
+        timeout_seconds: Option<serde_json::Value>,
+        /// Working directory; rendered, resolved like the shell `cwd:`
+        /// (relative to the playbook's directory, `~` expands).
+        #[serde(default)]
+        cwd: Option<String>,
+    },
     /// Cloud provider operation (`kind: provider`) — dispatched through the
     /// noetl-tools `ProviderTool`.  The CLI captures the provider block's
     /// fields loosely (`serde_yaml::Value` for the nested / polymorphic ones)
@@ -1301,6 +1357,26 @@ fn pg_as_objects<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_
     }
 }
 
+/// A `kind: python` `args:` / `input:` map; an explicit null is an empty map,
+/// as on the worker (the server omits the null, noetl-tools defaults `args`).
+fn python_args<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HashMap<String, serde_json::Value>, D::Error> {
+    Ok(Option::<HashMap<String, serde_json::Value>>::deserialize(d)?.unwrap_or_default())
+}
+
+/// A present `kind: python` `python:`.  Only called when the key is set (an
+/// absent key is `None`, the `$PYTHON_PATH` / `python3` default), so an
+/// explicit null is refused: noetl-tools' required `PythonConfig.python`
+/// string rejects it on the worker.
+fn python_interpreter_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Option::<String>::deserialize(d)? {
+        Some(p) => Ok(Some(p)),
+        None => Err(serde::de::Error::custom(
+            "kind: python `python:` is null; set an interpreter path, or remove `python:` to use \
+             $PYTHON_PATH / python3",
+        )),
+    }
+}
+
 /// A `kind: postgres` credential slot: a string alias, or unset.
 fn pg_credential_alias<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     match Option::<serde_yaml::Value>::deserialize(d)? {
@@ -1379,6 +1455,10 @@ fn template_timeout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ser
     template_scalar(d, &|v| option_timeout_seconds(Some(v)).map(drop))
 }
 
+fn template_source_timeout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    template_scalar(d, &|v| option_source_timeout(Some(v)).map(drop))
+}
+
 fn template_capture<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
     template_scalar(d, &|v| option_bool(Some(v), "capture").map(drop))
 }
@@ -1405,11 +1485,23 @@ fn typed_option(value: &serde_json::Value) -> serde_json::Value {
 /// template renders).  Null or blank is unset; `0` is kept (noetl-tools
 /// applies a zero-second limit).
 pub fn option_timeout_seconds(value: Option<&serde_json::Value>) -> Result<Option<u64>, String> {
+    whole_seconds(value, "timeout_seconds")
+}
+
+/// A rendered `kind: python` `script.source.timeout:` as noetl-tools'
+/// `PythonScriptSource.timeout` reads it after the server rendered the
+/// config: a whole number of seconds, as a number or as text (`"30"`).  Null
+/// or blank is unset (the loader's 30 seconds).
+pub fn option_source_timeout(value: Option<&serde_json::Value>) -> Result<Option<u64>, String> {
+    whole_seconds(value, "script.source.timeout")
+}
+
+fn whole_seconds(value: Option<&serde_json::Value>, key: &str) -> Result<Option<u64>, String> {
     match value.map(typed_option) {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::Number(n)) if n.as_u64().is_some() => Ok(n.as_u64()),
         Some(other) => Err(format!(
-            "`timeout_seconds:` must be a whole number of seconds (0 or more) or a template \
+            "`{key}:` must be a whole number of seconds (0 or more) or a template \
              (`\"{{{{ workload.timeout }}}}\"`) rendering to one; got {other}"
         )),
     }
@@ -1447,6 +1539,51 @@ pub fn option_response_type(value: Option<&serde_json::Value>) -> Result<Option<
             "`response_type:` must be json, text or binary, or a template rendering to one; got {other}"
         )),
     }
+}
+
+/// A `kind: python` `script:` block (noetl-tools `PythonScript`): where the
+/// script lives.  Serializes to the noetl-tools shape (unset fields omitted).
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Deserialize, serde::Serialize, Clone, Default, PartialEq, Eq)]
+pub struct PythonScript {
+    /// `inline`, a file path (`source.type: file`), a `gs://` URL (`gcs`), or
+    /// the URL an `http` source falls back to without `source.endpoint`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PythonScriptSource>,
+}
+
+/// A `kind: python` `script.source:` block (noetl-tools `PythonScriptSource`).
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Deserialize, serde::Serialize, Clone, Default, PartialEq, Eq)]
+pub struct PythonScriptSource {
+    /// `inline` (default), `file`, `gcs` or `http`.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub source_type: Option<String>,
+    /// The code of an `inline` source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Accepted for parity with the worker, which does not read it either
+    /// (`gcs` uses Application Default Credentials, `http` sends no auth).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
+    /// The URL an `http` source fetches (falls back to `script.uri`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// HTTP method of an `http` source (default `GET`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Fetch timeout in seconds of an `http` source (default 30; a `gcs`
+    /// fetch always has 30, as on the worker).  A whole number or a template
+    /// (`"{{ workload.fetch_timeout }}"`): the server renders the python
+    /// config before noetl-tools types it, so the runner renders it and the
+    /// bridge types and checks it ([`option_source_timeout`]) before the
+    /// loader sees it.
+    #[serde(default, deserialize_with = "template_source_timeout")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<TemplateOr<u64>>"))]
+    pub timeout: Option<serde_json::Value>,
 }
 
 /// `kind: http` `response_type:` (noetl-tools `ResponseType`).

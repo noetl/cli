@@ -165,23 +165,39 @@ pub fn compile(opts: &CompileOptions) -> Result<Compiled> {
                     } else {
                         block.get("endpoint").or_else(|| block.get("url"))
                     };
-                    match url.and_then(Value::as_str) {
-                        Some(url) if url.trim().is_empty() => {}
-                        Some(url) if is_templated(url) => {
-                            hosts.insert("*".to_string());
+                    record_url_host(url, &mut hosts);
+                }
+                // Inline code needs nothing more; a `file` source is not
+                // carried in the bundle; an `http` source records its host.
+                // A templated `type` may render to `http` (the runner renders
+                // it), so it records the host its URL would have.
+                "python" => {
+                    let script = block.get("script");
+                    let source = script.and_then(|s| s.get("source"));
+                    let source_type = source.and_then(|s| s.get("type")).and_then(Value::as_str);
+                    match source_type.map(str::trim) {
+                        _ if python_code_always_set(block.get("code")) => {}
+                        Some("file") => bail!(
+                            "{} step `{label}`: kind: python with `script.source.type: file` in a bundle is not \
+                             supported yet: a bundle does not carry script files; use `code:`",
+                            path.display()
+                        ),
+                        Some(t) if t == "http" || is_templated(t) => {
+                            // The http loader's URL: `source.endpoint`, else
+                            // `script.uri`, each typed like the runtime types
+                            // it (a blank or `null` string is unset).
+                            let endpoint = python_optional_string(source.and_then(|s| s.get("endpoint")));
+                            let uri = python_optional_string(script.and_then(|s| s.get("uri")));
+                            let url = endpoint.or(uri);
+                            // Under a templated type, a literal `gs://` URL or
+                            // file path is a gcs / file source, never fetched
+                            // over http: it records nothing.
+                            let fetchable = t == "http" || url.and_then(Value::as_str).is_none_or(may_be_http_url);
+                            if fetchable {
+                                record_url_host(url, &mut hosts);
+                            }
                         }
-                        Some(url) => match url::Url::parse(url.trim())
-                            .ok()
-                            .and_then(|u| u.host_str().map(str::to_string))
-                        {
-                            Some(h) => {
-                                hosts.insert(h);
-                            }
-                            None => {
-                                hosts.insert("*".to_string());
-                            }
-                        },
-                        None => {}
+                        _ => {}
                     }
                 }
                 "playbook" => {
@@ -503,6 +519,60 @@ fn climbs_above(member: &str, rel: &str) -> bool {
 
 fn is_templated(s: &str) -> bool {
     s.contains("{{") || s.contains("{%")
+}
+
+/// Record the host a step calls: a literal URL's host, or `*` for a templated
+/// or host-less one. A blank or missing URL records nothing.
+fn record_url_host(url: Option<&Value>, hosts: &mut BTreeSet<String>) {
+    match url.and_then(Value::as_str) {
+        Some(url) if url.trim().is_empty() => {}
+        Some(url) if is_templated(url) => {
+            hosts.insert("*".to_string());
+        }
+        Some(url) => match url::Url::parse(url.trim())
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+        {
+            Some(h) => {
+                hosts.insert(h);
+            }
+            None => {
+                hosts.insert("*".to_string());
+            }
+        },
+        None => {}
+    }
+}
+
+/// An optional `kind: python` `script:` string as the runtime sees it (the
+/// server types it before noetl-tools reads it): absent, YAML null, or a
+/// string that is blank or `null` / `None` is unset, so the http loader
+/// falls back to `script.uri`.  A non-string value (refused at run time)
+/// is unset here too.
+fn python_optional_string(v: Option<&Value>) -> Option<&Value> {
+    let typed_string = |s: &str| noetl_executor::template::typed_value(s).is_string();
+    v.filter(|v| v.as_str().is_some_and(typed_string))
+}
+
+/// Whether a `kind: python` `code:` always wins over `script:` at run time.
+/// The runner types the rendered code (`python_script_string`): blank or
+/// `null` / `None` is unset and `script` runs instead, so absent or null
+/// code, a string that types to null, or a template (it may render to one)
+/// can fall back.  Anything else that types to a non-string is refused at
+/// run time, never falling back.
+fn python_code_always_set(code: Option<&Value>) -> bool {
+    match code {
+        None | Some(Value::Null) => false,
+        Some(Value::String(c)) => !is_templated(c) && !noetl_executor::template::typed_value(c).is_null(),
+        Some(_) => true,
+    }
+}
+
+/// Whether `url` may be an `http(s)` URL once rendered: it is templated, or
+/// it parses with an `http` / `https` scheme.
+fn may_be_http_url(url: &str) -> bool {
+    let scheme = url::Url::parse(url.trim()).map(|u| u.scheme().to_string());
+    is_templated(url) || matches!(scheme.as_deref(), Ok("http" | "https"))
 }
 
 /// The `playbook:` binding of each agent tool (a list of tool entries, or a

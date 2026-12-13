@@ -30,7 +30,7 @@ workflow:
     tool: { kind: mcp, server: mcp/noetl-cluster, tool: graph.node }
     next: [ { step: also } ]
   - step: also
-    tool: { kind: python, code: "x = 1" }
+    tool: { kind: container, image: busybox }
 "#,
     );
     let marker = dir.join("ran");
@@ -50,7 +50,7 @@ workflow:
         "a catalog MCP reference is cluster-only: {msg}"
     );
     assert!(
-        msg.contains("step `also`: kind `python`"),
+        msg.contains("step `also`: kind `container`"),
         "every offending step is listed: {msg}"
     );
     assert!(msg.contains("--runtime distributed"), "{msg}");
@@ -129,7 +129,7 @@ async fn an_unsupported_kind_in_a_sub_playbook_fails_the_parent() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("child.yaml"),
-        "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: { name: child }\nworkflow:\n  - step: s\n    tool: { kind: python, code: 'x = 1' }\n",
+        "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: { name: child }\nworkflow:\n  - step: s\n    tool: { kind: snowflake, command: 'select 1' }\n",
     )
     .unwrap();
     std::fs::write(
@@ -146,7 +146,7 @@ async fn an_unsupported_kind_in_a_sub_playbook_fails_the_parent() {
             .unwrap_err()
     );
     drop(scrub_lock);
-    assert!(msg.contains("kind `python`"), "{msg}");
+    assert!(msg.contains("kind `snowflake`"), "{msg}");
     std::fs::remove_dir_all(&dir).ok();
 }
 

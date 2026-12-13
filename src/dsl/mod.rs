@@ -1360,6 +1360,17 @@ pub fn local_tool_keys(kind: &str) -> Option<&'static [&'static str]> {
             "as_objects",
         ],
         "rhai" => &["code", "args"],
+        // noetl-tools `PythonConfig` (`args` aliased `input`).
+        "python" => &[
+            "code",
+            "script",
+            "args",
+            "input",
+            "python",
+            "env",
+            "timeout_seconds",
+            "cwd",
+        ],
         "noop" => &["message", "result"],
         "wasm" => &["module", "plugin", "entry", "input", "args"],
         // noetl-tools `SubscriptionConfig`.
@@ -1480,6 +1491,9 @@ pub fn local_auth_keys(kind: &str) -> Option<&'static [&'static str]> {
 /// `--strict`. A non-map `auth` (an `mcp` credential alias) or a malformed
 /// one is left to the tool's own decode.
 fn unknown_nested_tool_keys(label: &str, path: &str, spec: &Value, kind: &str, out: &mut Vec<Finding>) {
+    if kind == "python" {
+        unknown_python_script_keys(label, path, spec, out);
+    }
     let (Some(auth), Some(fields)) = (spec.get("auth").and_then(Value::as_mapping), local_auth_keys(kind)) else {
         return;
     };
@@ -1499,6 +1513,109 @@ fn unknown_nested_tool_keys(label: &str, path: &str, spec: &Value, kind: &str, o
                 fields.join(", ")
             ),
         });
+    }
+}
+
+/// Keys of a `kind: python` tool's `script:` block (`"script"`) and of its
+/// `script.source:` block (`"source"`) the local runtime reads: the fields of
+/// noetl-tools' `PythonScript` / `PythonScriptSource` (`tests/local_tool_keys.rs`
+/// keeps them equal to the executor's models).  `None` for any other block.
+pub fn python_script_keys(block: &str) -> Option<&'static [&'static str]> {
+    Some(match block {
+        "script" => &["uri", "source"],
+        "source" => &["type", "code", "auth", "endpoint", "method", "timeout"],
+        _ => return None,
+    })
+}
+
+/// A literal optional string of a `kind: python` tool (`code`, a `script`
+/// string) typed as at dispatch ([`crate::playbook_runner::python_script_string`]):
+/// blank / `null` / `None` is unset, a non-string (`"7"`, `"true"`) is
+/// refused with the dispatch error; a templated one is kept for dispatch.
+fn python_literal_typed(key: &str, v: &Option<String>) -> Result<Option<String>, String> {
+    match v {
+        Some(s) if s.contains("{{") => Ok(Some(s.clone())),
+        Some(s) => crate::playbook_runner::python_script_string(key, s)
+            .map(|t| t.map(|_| s.clone()))
+            .map_err(|e| e.to_string()),
+        None => Ok(None),
+    }
+}
+
+/// `script` with each optional string that the server would type as null
+/// (blank, `null`, `None`) unset, as at dispatch, so the load-time source
+/// check sees what the worker sees (`source.type: ""` is the default
+/// `inline`; a blank `source.endpoint` falls back to `script.uri`; a blank
+/// `source.code` is no code).  A literal that types as a non-string
+/// (`uri: "7"`, `endpoint: "true"`) is refused now, with the dispatch error,
+/// rather than after earlier steps ran; a templated one is left to dispatch.
+fn python_script_literal_typed(
+    script: &noetl_executor::playbook::PythonScript,
+) -> Result<noetl_executor::playbook::PythonScript, String> {
+    let mut out = script.clone();
+    out.uri = python_literal_typed("script.uri", &script.uri)?;
+    if let Some(src) = out.source.as_mut() {
+        src.source_type = python_literal_typed("script.source.type", &src.source_type)?;
+        src.code = python_literal_typed("script.source.code", &src.code)?;
+        src.endpoint = python_literal_typed("script.source.endpoint", &src.endpoint)?;
+        src.method = python_literal_typed("script.source.method", &src.method)?;
+        src.auth = python_literal_typed("script.source.auth", &src.auth)?;
+    }
+    Ok(out)
+}
+
+/// Whether a template can still repair a failed source classification of
+/// the (literal-typed) `script`, so only the run can tell whether it loads.
+/// Only a templated `source.type` can: a templated `uri` / `endpoint` is
+/// present, so it never fails the check, and an unknown literal type or a
+/// missing inline `code` stays wrong whatever renders.  Even then it defers
+/// only when some type the template may render to (`inline`, which a blank
+/// rendering also is, `file`, `gcs`, `http`) finds what it needs.
+fn python_source_deferred(script: &noetl_executor::playbook::PythonScript) -> bool {
+    let templated = script.source.as_ref().and_then(|s| s.source_type.as_deref());
+    if !templated.is_some_and(|t| t.contains("{{")) {
+        return false;
+    }
+    ["inline", "file", "gcs", "http"].into_iter().any(|kind| {
+        let mut candidate = script.clone();
+        if let Some(src) = candidate.source.as_mut() {
+            src.source_type = Some(kind.to_string());
+        }
+        noetl_executor::tools_bridge::python_source_kind(None, Some(&candidate)).is_ok()
+    })
+}
+
+/// Unknown keys in a `kind: python` tool's `script:` and `script.source:`
+/// maps: one `local_runtime` finding each (an error under `--strict`).  The
+/// worker ignores them too, so a misspelt `endpiont:` would load nothing.
+fn unknown_python_script_keys(label: &str, path: &str, spec: &Value, out: &mut Vec<Finding>) {
+    let script = spec.get("script").and_then(Value::as_mapping);
+    let source = script.and_then(|m| m.get("source")).and_then(Value::as_mapping);
+    let blocks = [
+        ("script", format!("{path}.script"), script),
+        ("source", format!("{path}.script.source"), source),
+    ];
+    for (block, at, map) in blocks {
+        let (Some(map), Some(fields)) = (map, python_script_keys(block)) else {
+            continue;
+        };
+        for k in map.keys() {
+            let name = k.as_str().map_or_else(|| describe_yaml(k), str::to_string);
+            if fields.contains(&name.as_str()) {
+                continue;
+            }
+            let full = format!("{at}.{name}");
+            out.push(Finding {
+                rule: RULE_LOCAL_RUNTIME,
+                step: Some(label.to_string()),
+                path: full.clone(),
+                message: format!(
+                    "'{full}' is not read by the `kind: python` tool's `{block}` block and is ignored (a \
+                     misspelling?). Keys it reads: {}",
+                    fields.join(", ")
+                ),
+            });
+        }
     }
 }
 
@@ -1801,6 +1918,7 @@ fn bind_step_args(
         "playbook" => ("input", &["input", "args"]),
         "mcp" => ("arguments", &["arguments", "args"]),
         "rhai" => ("args", &["args"]),
+        "python" => ("args", &["args", "input"]),
         "agent" => ("input", &["input", "args"]),
         "container" => {
             return no_effect(
@@ -1825,7 +1943,12 @@ fn bind_step_args(
             ))
         }
     };
-    if let Some(have) = own.iter().find(|k| tool.contains_key(**k)) {
+    // A null `kind: python` `args:` / `input:` is absent: the distributed
+    // path omits it and injects the step `args`, so it is dropped here (the
+    // tool reads one of the two names) and the step map binds.
+    let null_is_absent = kind == "python";
+    let owns = |v: &Value| !(null_is_absent && v.is_null());
+    if let Some(have) = own.iter().find(|k| tool.get(**k).is_some_and(owns)) {
         return no_effect(format!(
             "step `args` is ignored because the tool sets its own `{have}` (the worker does the same); merge them \
              into the tool's `{have}`"
@@ -1847,6 +1970,9 @@ fn bind_step_args(
     } else {
         args.clone()
     };
+    for k in own {
+        tool.remove(*k);
+    }
     tool.insert(key(target), value);
     *changed = true;
     None
@@ -1889,6 +2015,32 @@ fn decode_tool(label: &str, path: &str, spec: &Value, errors: &mut Vec<String>) 
         Ok(t) => {
             if let Tool::Shell { command, cmds, .. } = &t {
                 if let Err(e) = noetl_executor::tools_bridge::shell_processes(command.as_deref(), cmds) {
+                    errors.push(format!("step '{label}': {path}: {e}"));
+                    return None;
+                }
+            }
+            // A python source that cannot load (no code, an unknown
+            // `source.type`, a missing `uri`), unless a templated
+            // `source.type` may still render to one that loads.
+            if let Tool::Python { code, script, .. } = &t {
+                // `code:` typed like the server: blank / `null` is no code.
+                let code = match python_literal_typed("code", code) {
+                    Ok(code) => code,
+                    Err(e) => {
+                        errors.push(format!("step '{label}': {path}: {e}"));
+                        return None;
+                    }
+                };
+                let typed = match script.as_ref().map(python_script_literal_typed).transpose() {
+                    Ok(typed) => typed,
+                    Err(e) => {
+                        errors.push(format!("step '{label}': {path}: {e}"));
+                        return None;
+                    }
+                };
+                let checked = noetl_executor::tools_bridge::python_source_kind(code.as_deref(), typed.as_ref());
+                let deferred = typed.as_ref().is_some_and(python_source_deferred);
+                if let (Err(e), false) = (checked, deferred) {
                     errors.push(format!("step '{label}': {path}: {e}"));
                     return None;
                 }
@@ -2542,11 +2694,11 @@ mod tests {
     #[test]
     fn unsupported_kinds_and_flow_control_are_refused_together() {
         let err = load(
-            "workflow:\n  - step: start\n    tool: {kind: python, code: x}\n  - step: b\n    tool: {kind: shell, cmds: [x], eval: [{expr: '{{ x }}', do: retry}]}\n",
+            "workflow:\n  - step: start\n    tool: {kind: container, image: x}\n  - step: b\n    tool: {kind: shell, cmds: [x], eval: [{expr: '{{ x }}', do: retry}]}\n",
         )
         .unwrap_err();
         let all = err.to_string();
-        assert!(all.contains("step `start`: kind `python`"), "{all}");
+        assert!(all.contains("step `start`: kind `container`"), "{all}");
         assert!(all.contains("eval"), "{all}");
     }
 
@@ -2796,6 +2948,33 @@ mod tests {
 
         // The deprecated step `input:` alias never reports "not read".
         assert!(bind_step_args("s", "workflow[0]", "input", &args, &mut tool, &mut changed).is_none());
+    }
+
+    /// A null `kind: python` `input:` / `args:` is absent, as on the
+    /// distributed path: the step `args` bind (Codex r8), and the null alias
+    /// is dropped so the tool has one input field.  A non-null one still owns
+    /// the input.
+    #[test]
+    fn null_python_input_is_absent_for_step_args() {
+        let args: Value = serde_yaml::from_str("{k: v}").unwrap();
+        for tool_yaml in [
+            "{kind: python, code: x, input: null}",
+            "{kind: python, code: x, args: null}",
+        ] {
+            let mut tool: Value = serde_yaml::from_str(tool_yaml).unwrap();
+            let mut changed = false;
+            assert!(bind_step_args("s", "workflow[0]", "args", &args, &mut tool, &mut changed).is_none());
+            assert!(changed, "{tool_yaml}");
+            let want: Value = serde_yaml::from_str("{kind: python, code: x, args: {k: v}}").unwrap();
+            assert_eq!(tool, want, "{tool_yaml}");
+        }
+        let mut tool: Value = serde_yaml::from_str("{kind: python, code: x, input: {a: b}}").unwrap();
+        let before = tool.clone();
+        let mut changed = false;
+        let f = bind_step_args("s", "workflow[0]", "args", &args, &mut tool, &mut changed).expect("tool owns input");
+        assert!(f.message.contains("`input`"), "{}", f.message);
+        assert!(!changed);
+        assert_eq!(tool, before);
     }
 
     #[test]

@@ -13,6 +13,7 @@ fn aliases(kind: &str) -> &'static [&'static str] {
         "mcp" => &["url", "name", "action", "tool_name", "args"],
         "duckdb" => &["db_path"],
         "wasm" => &["args"],
+        "python" => &["input"],
         _ => &[],
     }
 }
@@ -51,9 +52,35 @@ fn shared_tool_key_lists_match_the_executor_tool_model() {
         checked += 1;
     }
     assert_eq!(
-        checked, 11,
-        "shell, http, playbook, duckdb, postgres, rhai, agent, mcp, noop, subscription, wasm"
+        checked, 12,
+        "shell, http, playbook, duckdb, postgres, rhai, python, agent, mcp, noop, subscription, wasm"
     );
+}
+
+/// `noetl::dsl::python_script_keys` stays equal to the executor's
+/// `PythonScript` / `PythonScriptSource` models (noetl-tools' `script:` and
+/// `script.source:` blocks), so a `kind: python` key is never reported as
+/// ignored while the runtime reads it.
+#[test]
+fn python_script_key_lists_match_the_executor_models() {
+    let keys = |schema: schemars::Schema| -> BTreeSet<String> {
+        let schema = serde_json::to_value(schema).unwrap();
+        schema["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("no properties: {schema:#}"))
+            .keys()
+            .cloned()
+            .collect()
+    };
+    let listed = |block: &str| -> BTreeSet<String> {
+        let list = noetl::dsl::python_script_keys(block).unwrap();
+        list.iter().map(|k| k.to_string()).collect()
+    };
+    let script = keys(schemars::schema_for!(noetl_executor::playbook::PythonScript));
+    assert_eq!(listed("script"), script, "script");
+    let source = keys(schemars::schema_for!(noetl_executor::playbook::PythonScriptSource));
+    assert_eq!(listed("source"), source, "script.source");
+    assert!(noetl::dsl::python_script_keys("other").is_none());
 }
 
 /// Review r7 #4: `noetl::dsl::local_auth_keys` stays equal to the structs the

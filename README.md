@@ -155,6 +155,7 @@ step runs. The local runtime then executes it with the server's semantics:
 | `kind: duckdb` result | The worker's `{columns, rows, row_count}` for a `SELECT` / `WITH`, otherwise `{affected_rows}`. See [Result shapes](#result-shapes-noetlcli133) |
 | `kind: http` `auth:` | `type: gcp` / `google` / `adc`, `bearer`, `api_key`, `basic` (`username` + `password`, or `credential:`) or `google_oauth`; or a bare `auth: <alias>` whose stored value picks the header. Aliases resolve from the local store, then the playbook's root `keychain:`. See [docs/keychain.md](docs/keychain.md#kind-http-basic-auth-and-bare-aliases) |
 | `kind: postgres` | Runs noetl-tools' `PostgresTool`, the code the worker runs. The connection comes from the step's `connection_string:` (used as written, as on the worker), else its `auth:` (or `credential:`) alias in the local credential store, else the libpq `PG*` environment; see [`kind: postgres` locally](#kind-postgres-locally) |
+| `kind: python` | Runs with the worker's noetl-tools `PythonTool` semantics: the same wrapper (`args` as globals and `input_data`, top-level `return`, legacy `main()`, the `result` global), environment, script loaders and result. A timeout kills the interpreter's whole process group on Unix. See [`kind: python` locally](#kind-python-locally) |
 | `kind: subscription` | Runs noetl-tools' `SubscriptionTool`, the code the worker runs: one bounded operation (`operation: poll`, the default, returns `{count, messages, acked, ack_ids, …}` within `timeout_ms`, at most 5 s; `ack` / `nack` / `term` dispose the `ack_ids` of an `ack: defer` poll) against `source: nats`, `pubsub`, `kafka` or `timer`. `auth:` is a credential alias from the local credential store holding JSON (NATS `{"url", "user"?, "password"?, "token"?}`, Pub/Sub `{"token"}`); `password:` / `token:` naming a stored credential use it, as on the worker, else they are used as written. It is a step, not a listener: each run builds its source anew, so a `timer` poll returns one `tick: 1` (`immediate: true`, the default) or, with `immediate: false`, waits at most `timeout_ms` and returns nothing for a longer `every`. For a schedule or a long-lived subscription use `kind: Subscription` with `noetl subscribe` |
 | tool `retry:` (on a tool or a pipeline task) | Parsed when the playbook loads, and a malformed block is a load-time error. It is handed to noetl-tools as `ToolConfig.retry` and applied by the noetl-tools retry engine ([noetl/tools#127](https://github.com/noetl/tools/pull/127)), the same one the worker uses. The CLI has no retry loop of its own. Ignored with a warning on `kind: playbook` and `kind: agent`, because a retry would start a second child execution |
 | unknown keys | A warning naming the key path |
@@ -486,6 +487,89 @@ or run.
   rows are not returned.
 - A SQL error fails the step with the server's message and SQLSTATE, for
   example `relation "x" does not exist (SQLSTATE 42P01)`.
+
+#### `kind: python` locally
+
+A `kind: python` step runs with the semantics of the worker's noetl-tools
+6.4.0 `PythonTool`. The CLI reproduces the tool's wrapper exactly, and a test
+compares the two on the same scripts. It spawns the interpreter itself so that
+it can run it in a process group of its own (see `timeout_seconds` below).
+
+```yaml
+- step: score
+  tool:
+    kind: python
+    input:                       # or `args:`
+      rows: "{{ fetch.rows }}"   # rendered typed: a list stays a list
+      limit: 10
+    env:
+      API_TOKEN: "{{ keychain.scoring_api }}"
+    timeout_seconds: 60
+    code: |
+      def main(rows, limit):
+          return {"top": sorted(rows, key=lambda r: r["score"])[-limit:]}
+```
+
+The keys are `PythonConfig`'s, plus `retry:`. A misspelt key is a
+`local_runtime` warning, and so is a misspelt key inside `script:` or
+`script.source:`.
+
+- **Code.** `code:`, or a `script:` block. If both are set, `code:` wins, as on
+  the worker. `script.source.type` is `inline` (the default; the code is in
+  `source.code`), `file` (the path in `script.uri`, relative to the
+  playbook's directory), `gcs` (a `gs://` URL in `script.uri`, fetched with
+  Application Default Credentials), or `http` (`source.endpoint`, else
+  `script.uri`; `method` defaults to `GET` and `timeout` to 30 s; no
+  credentials are sent). The `file`, `gcs` and `http` loaders are
+  noetl-tools' own, and they run inside each attempt, so a `retry:` block
+  retries a failed fetch, as on the worker. `source.auth` is accepted and
+  unused, as on the worker. A
+  source that cannot load (no code, an unknown `type`, a missing `uri`) is a
+  load-time error unless a template decides it. Code (`code:` and
+  `source.code`) and the other `script:` strings are rendered without a trim
+  and typed the way the server types every config string: one that renders
+  blank or `null` is unset (a blank `code:` falls back to `script`), one that
+  reads as a number, boolean or JSON structure is refused, and a string keeps
+  its surrounding whitespace, so code runs exactly as rendered.
+- **Inside the script.** The wrapper reads `{args, variables, execution_id,
+  step, server_url}` as JSON on stdin. Each arg is a global, and the whole
+  map is `input_data`. A top-level `return` sets the result. If the code sets
+  no `result` and defines `main(...)`, `main` is called with the matching
+  args (all of them if it takes `**kwargs`), and an `async def main` is
+  awaited. Locally, `variables` is the run's flat variables as strings
+  (`workload.x`, `<step>.<field>`), without root `keychain:` values (the
+  worker keeps keychain values out of `variables` too). Pass secrets through
+  `env:` or `args:`. `execution_id` is `0`, `step` is `<cli-local>` and
+  `server_url` is `""`.
+- **`args:` / `input:`.** Values are rendered typed, the way the server builds
+  a command, so a list or object stays structured. A step-level `args:` map
+  is handed to the tool when the tool sets neither key, as on the worker.
+- **`env:`** is rendered and typed like the shell `env:`, but each value must
+  stay a string: the worker's `PythonConfig.env` is a string map and refuses a
+  number, bool or null, so the step fails locally too. (A rendered value is
+  typed the way the server types it, so a quoted `"8080"` or a blank value is
+  refused as well; pass numbers in `args:`.) It is set after the inherited
+  environment, which is filtered the way the worker filters it
+  (`NOETL_SUBPROCESS_ENV_MODE`).
+- **`python:`** is the interpreter. It defaults to `$PYTHON_PATH`, else
+  `python3`. **`cwd:`** resolves like the shell `cwd:`: relative to the
+  playbook's directory, with `~` expanded. Both may be templates.
+- **`timeout_seconds:`** is a whole number or a template. When it passes, the
+  CLI kills the interpreter's whole process group on Unix, so subprocesses the
+  script started die too. (noetl-tools kills only the interpreter.) The step
+  then fails with `Python script timed out (Execution timed out after N
+  seconds)`.
+- **Result.** The `result` value the script set (a string is stored as is).
+  When it sets none (or `None`), the result is `{"stdout": ..., "stderr":
+  ...}`. Read the fields as `{{ score.top }}`.
+- **Failure.** A nonzero exit fails the step with `Python script exited with
+  code N`, followed by the tail of the captured `stderr:` and `stdout:` (at
+  most 40 lines or 4 KiB each). Secrets are scrubbed from the tails, as from
+  every other output.
+- **Bundles.** `python` is a capability of its own (`--allow-tool python`).
+  A `file` source is refused in a bundle, because a bundle does not carry
+  script files. The host of an `http` source (or of a source whose `type` is
+  a template) is recorded and checked like a `kind: http` URL. See [docs/bundle-capabilities.md](docs/bundle-capabilities.md).
 
 #### Credentials from Google Secret Manager
 

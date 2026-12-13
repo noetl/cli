@@ -4,8 +4,10 @@
 //!
 //! Checked on the host side when a step's tool runs from a bundle. The host
 //! of a `kind: http` URL and of a `kind: mcp` endpoint is checked after
-//! templates are rendered, so a templated URL is checked by its real host.
-//! Other network access (redirects, agents, providers, databases, duckdb
+//! templates are rendered, so a templated URL is checked by its real host;
+//! so is the host of a `kind: python` `script.source.type: http` URL.
+//! `kind: python` is its own capability (it runs arbitrary code, like
+//! `shell`). Other network access (redirects, agents, providers, databases, duckdb
 //! httpfs, subscriptions, sinks) is limited by the tool kind only.
 //! A manifest host `*` (a URL that was templated at compile time) allows any
 //! host. Loose YAML is never checked.
@@ -68,6 +70,7 @@ pub const KINDS: &[&str] = &[
     "mcp",
     "subscription",
     "wasm",
+    "python",
 ];
 
 /// Normalize a host the way `url::Url::host_str` reports it: lowercase,
@@ -281,6 +284,7 @@ pub fn kind_of(tool: &noetl_executor::playbook::Tool) -> &'static str {
         Tool::Mcp { .. } => "mcp",
         Tool::Subscription { .. } => "subscription",
         Tool::Wasm { .. } => "wasm",
+        Tool::Python { .. } => "python",
         Tool::Noop { .. } => "noop",
         Tool::Unsupported => "unsupported",
     }

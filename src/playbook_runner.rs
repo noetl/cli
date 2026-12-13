@@ -1389,7 +1389,7 @@ impl PlaybookRunner {
 
         // Run the step body: once, or once per loop item.
         let step_result: Option<String> = match &step.r#loop {
-            None => self.run_step_body(playbook, step, context)?,
+            None => self.run_step_body(playbook, step, context, None)?,
             Some(lp) => self.run_loop(playbook, step, lp, context)?,
         };
         // The server builds a fresh guard context for this completion: what
@@ -1528,12 +1528,17 @@ impl PlaybookRunner {
     }
 
     /// One execution of a step's body: CLI-only step `input`, then the tool
-    /// (one tool, or a pipeline).
+    /// (one tool, or a pipeline).  `loop_args` are a loop iteration's
+    /// bindings (`<iterator>`, `_index`, `_total`), which the server's
+    /// `build_iteration_command` also writes into the step tool's `args`
+    /// (after rendering, over authored keys); a single `kind: python` tool
+    /// gets them as globals ([`ExecutionContext::loop_args`]).
     fn run_step_body(
         &self,
         playbook: &LocalPlaybook,
         step: &Step,
         context: &mut ExecutionContext,
+        loop_args: Option<serde_json::Map<String, serde_json::Value>>,
     ) -> Result<Option<String>> {
         // CLI-only step-level `input:` -> `input.*` variables.
         if let Some(input_map) = playbook.step_input.get(&step.step) {
@@ -1556,7 +1561,14 @@ impl PlaybookRunner {
                 "internal: step '{}' has no local tool; refusing to run it as a no-op",
                 step.step
             ),
-            Some(LocalStepTool::Single { tool, retry }) => self.execute_tool(tool, retry.as_ref(), context),
+            Some(LocalStepTool::Single { tool, retry }) => {
+                let outer = std::mem::replace(&mut context.loop_args, loop_args);
+                let outcome = self.execute_tool(tool, retry.as_ref(), context);
+                context.loop_args = outer;
+                outcome
+            }
+            // The server writes the bindings into the task_sequence's own
+            // `args`, not into each task's: tasks see them via templates.
             Some(LocalStepTool::Pipeline(tasks)) => self.run_pipeline(&step.step, tasks, context),
         }
     }
@@ -1597,7 +1609,14 @@ impl PlaybookRunner {
                 bind(context, &mut saved, k, &v);
                 bind(context, &mut saved, &format!("iter.{k}"), &v);
             }
-            let outcome = self.run_step_body(playbook, step, context);
+            let loop_args: serde_json::Map<String, serde_json::Value> = [
+                (lp.iterator.clone(), item.clone()),
+                ("_index".to_string(), serde_json::json!(index)),
+                ("_total".to_string(), serde_json::json!(total)),
+            ]
+            .into_iter()
+            .collect();
+            let outcome = self.run_step_body(playbook, step, context, Some(loop_args));
             context.restore(saved);
             let r = outcome.with_context(|| format!("loop step '{}': iteration {}", step.step, index))?;
             results.push(match r {
@@ -2240,6 +2259,130 @@ impl PlaybookRunner {
                     timeout_seconds: self.render_scalar_option(timeout_seconds, context),
                     shell: rendered_shell,
                     capture: self.render_scalar_option(capture, context),
+                };
+                let bridge_ctx = noetl_executor::tools_bridge::BridgeContext {
+                    execution_id: 0,
+                    step: "<cli-local>",
+                    variables: &context.variables,
+                    server_url: String::new(),
+                    worker_id: None,
+                    command_id: None,
+                    keychain_auth: None,
+                };
+                let outcome = tool_io_block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(noetl_executor::tools_bridge::dispatch_with_retry(
+                        &rendered_tool,
+                        &bridge_ctx,
+                        retry,
+                    ))
+                })?;
+                Ok(outcome.result)
+            }
+            Tool::Python {
+                code,
+                script,
+                args,
+                python,
+                env,
+                timeout_seconds,
+                cwd,
+            } => {
+                // The worker's noetl-tools `PythonTool` semantics; the bridge
+                // runs its wrapper in a process group of its own
+                // (`tools_bridge::run_python_process`).
+                //
+                // `code` (and an inline `script.source.code`) renders
+                // without a trim and is typed like the server's command
+                // builder types every config string (`python_script_string`):
+                // blank / `null` is unset (so a `script` source is used), a
+                // number / boolean / JSON structure is refused, and code that
+                // stays a string runs exactly as rendered.  `args` render
+                // typed like the server's command builder (structures kept);
+                // `env` like the shell `env:`; `cwd` / `timeout_seconds` like
+                // the shell options; `python` and the optional `script`
+                // strings typed like the server (blank / `null` is null).
+                use noetl_executor::tools_bridge::PythonSourceKind;
+                let rendered_code = match code {
+                    Some(c) => python_script_string("code", &self.render_verbatim(c, context))?,
+                    None => None,
+                };
+                let mut rendered_script = match script {
+                    Some(s) => Some(self.render_python_script(s, context)?),
+                    None => None,
+                };
+                if rendered_code.is_none() {
+                    match noetl_executor::tools_bridge::python_source_kind(None, rendered_script.as_ref())? {
+                        // A relative script path resolves against the
+                        // playbook's directory, like a shell `cwd:`.
+                        PythonSourceKind::File(path) => {
+                            if self.bundle.is_some() {
+                                anyhow::bail!(
+                                    "kind: python `script.source.type: file` in a bundle is not supported yet: a \
+                                     bundle does not carry script files; use `code:`"
+                                );
+                            }
+                            let resolved = self.resolve_shell_cwd(&path)?;
+                            if let Some(s) = rendered_script.as_mut() {
+                                s.uri = Some(resolved.to_string_lossy().into_owned());
+                            }
+                        }
+                        // A bundle declares the hosts it fetches from.
+                        PythonSourceKind::Http(endpoint) => {
+                            if let Some(b) = &self.bundle {
+                                let host = url::Url::parse(endpoint.trim())
+                                    .ok()
+                                    .and_then(|u| u.host_str().map(str::to_string));
+                                crate::bundle::caps::check(b, "python", Some(host.as_deref()))?;
+                            }
+                        }
+                        PythonSourceKind::Inline(_) | PythonSourceKind::Gcs(_) => {}
+                    }
+                }
+                // `args:` / `input:` like the server's command builder: keys
+                // render as text, values typed, and a key or value that stays
+                // a string keeps its surrounding whitespace (no trim).
+                let mut rendered_args = self.render_string_map(args, context);
+                // A loop body: the iteration's bindings as globals, over the
+                // authored keys and never rendered (a string item holding
+                // `{{` stays as is), like the server's command builder.
+                if let Some(bindings) = &context.loop_args {
+                    rendered_args.extend(bindings.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
+                // Typed like the server renders it before `PythonConfig`
+                // deserialization: blank / `null` / `None` is no working
+                // directory, and a number, boolean or structure is refused
+                // instead of resolving to `<playbook>/null` or `<playbook>/7`.
+                let rendered_cwd = match cwd {
+                    Some(dir) => match noetl_executor::template::typed_value(&self.render_template(dir, context)?) {
+                        serde_json::Value::Null => None,
+                        serde_json::Value::String(dir) => {
+                            Some(self.resolve_shell_cwd(dir.trim())?.to_string_lossy().into_owned())
+                        }
+                        other => anyhow::bail!("python tool: `cwd:` must be a directory path; got {other}"),
+                    },
+                    None => None,
+                };
+                // Typed like the server renders it: blank or `null` is null,
+                // which the worker's required `PythonConfig.python` refuses;
+                // kept as blank here so the bridge refuses it too
+                // (`python_interpreter`) instead of falling back to the
+                // default interpreter.  Only an absent `python:` defaults.
+                let rendered_python = match python {
+                    Some(py) => match noetl_executor::template::typed_value(&self.render_template(py, context)?) {
+                        serde_json::Value::Null => Some(String::new()),
+                        serde_json::Value::String(p) => Some(p),
+                        other => anyhow::bail!("python tool: `python:` must be an interpreter path; got {other}"),
+                    },
+                    None => None,
+                };
+                let rendered_tool = Tool::Python {
+                    code: rendered_code,
+                    script: rendered_script,
+                    args: rendered_args,
+                    python: rendered_python,
+                    env: self.render_string_map(env, context),
+                    timeout_seconds: self.render_scalar_option(timeout_seconds, context),
+                    cwd: rendered_cwd,
                 };
                 let bridge_ctx = noetl_executor::tools_bridge::BridgeContext {
                     execution_id: 0,
@@ -3631,7 +3774,7 @@ impl PlaybookRunner {
             .expect("the verbatim renderer never fails")
     }
 
-    /// A string-keyed map (shell `env:`, http `form:`), rendered like the
+    /// A string-keyed map (shell `env:`, http `form:`, python `args:`), rendered like the
     /// server's command builder: keys render as text, each string value is
     /// rendered with [`Self::render_verbatim`] and typed by
     /// [`noetl_executor::template::typed_value`] (`"null"` or blank is null,
@@ -3661,6 +3804,43 @@ impl PlaybookRunner {
             Some(serde_json::Value::String(s)) => Some(serde_json::Value::String(self.render_verbatim(s, context))),
             other => other.clone(),
         }
+    }
+
+    /// A `kind: python` `script:` block, rendered like the server renders the
+    /// python config before noetl-tools deserializes it: each optional
+    /// string (`uri`, `source.type` / `code` / `auth` / `endpoint` /
+    /// `method`) is rendered without a trim ([`Self::render_verbatim`]) and
+    /// typed ([`python_script_string`]), so one that renders blank or `null`
+    /// is unset (an `http` source with a blank `endpoint` falls back to
+    /// `script.uri`) and one that stays a string keeps its surrounding
+    /// whitespace; `source.timeout` is rendered and left to the bridge to
+    /// type (`tools_bridge::python_script_typed`).
+    fn render_python_script(
+        &self,
+        script: &noetl_executor::playbook::PythonScript,
+        context: &ExecutionContext,
+    ) -> Result<noetl_executor::playbook::PythonScript> {
+        let render = |key: &str, v: &Option<String>| -> Result<Option<String>> {
+            match v {
+                Some(s) => python_script_string(key, &self.render_verbatim(s, context)),
+                None => Ok(None),
+            }
+        };
+        let source = match &script.source {
+            Some(src) => Some(noetl_executor::playbook::PythonScriptSource {
+                source_type: render("script.source.type", &src.source_type)?,
+                code: render("script.source.code", &src.code)?,
+                auth: render("script.source.auth", &src.auth)?,
+                endpoint: render("script.source.endpoint", &src.endpoint)?,
+                method: render("script.source.method", &src.method)?,
+                timeout: self.render_scalar_option(&src.timeout, context),
+            }),
+            None => None,
+        };
+        Ok(noetl_executor::playbook::PythonScript {
+            uri: render("script.uri", &script.uri)?,
+            source,
+        })
     }
 
     fn render_template(&self, template: &str, context: &ExecutionContext) -> Result<String> {
@@ -4062,6 +4242,20 @@ fn bind_children_into(vars: &mut HashMap<String, String>, key: &str, value: &ser
 /// Whether `key` (below `<step>.data`) belongs to another step named
 /// `<step>.data` or `<step>.data.<x>`: the explicit step's binding wins over
 /// `<step>`'s `data` alias (review r7 #2).
+/// A rendered optional string of a `kind: python` `script:` block, typed
+/// like the server's renderer types it before noetl-tools deserializes the
+/// `Option<String>` field ([`noetl_executor::template::typed_value`]): blank
+/// or `null` is unset; a string stays as rendered (surrounding whitespace
+/// kept); a number, boolean or JSON container is refused, as the worker's
+/// `PythonConfig` deserialization refuses it.  `key` names the field.
+pub(crate) fn python_script_string(key: &str, rendered: &str) -> Result<Option<String>> {
+    match noetl_executor::template::typed_value(rendered) {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) => Ok(Some(s)),
+        other => anyhow::bail!("python tool: `{key}:` must be a string (blank or null is unset); got {other}"),
+    }
+}
+
 fn shadowed_key(step_names: &HashSet<String>, step: &str, key: &str) -> bool {
     let data = format!("{step}.data");
     step_names.iter().any(|other| {
@@ -4372,6 +4566,11 @@ struct ExecutionContext {
     /// owns the keys under its name, which `<other>`'s `data` binding then
     /// leaves alone (review r7 #2).
     step_names: Arc<HashSet<String>>,
+    /// The bindings of the loop iteration whose step tool is running
+    /// (`<iterator>`, `_index`, `_total`): a `kind: python` tool adds them to
+    /// its `args`, like the server's `build_iteration_command`.  Set only
+    /// around a loop body's single tool ([`PlaybookRunner::run_step_body`]).
+    loop_args: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl ExecutionContext {
@@ -4393,6 +4592,7 @@ impl ExecutionContext {
             overlaid: Vec::new(),
             result_owner: HashMap::new(),
             step_names: Arc::default(),
+            loop_args: None,
         }
     }
 
@@ -4442,6 +4642,7 @@ impl ExecutionContext {
             overlaid: self.overlaid.clone(),
             result_owner: self.result_owner.clone(),
             step_names: Arc::clone(&self.step_names),
+            loop_args: self.loop_args.clone(),
         }
     }
 
@@ -5059,6 +5260,134 @@ mod tests {
         assert_eq!(r["TPL"], serde_json::json!("   sub   "));
         assert_eq!(r[" K "], serde_json::json!("x"), "keys render verbatim too");
         assert_eq!(r["N"], serde_json::json!(7), "scalars pass through");
+    }
+
+    /// `kind: python`: `code:` and every `script:` string render without a
+    /// trim (surrounding whitespace kept, as the distributed renderer keeps a
+    /// string that stays a string).
+    #[test]
+    fn python_code_renders_verbatim_and_script_strings_render() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let ctx = padded_ctx();
+        let tool = parity_tool(
+            "tool: {kind: python, code: \"x = '{{ pad }}' \", script: {uri: \" {{ pad }} \", source: {type: inline, \
+             code: \" {{ pad }} \"}}}",
+        );
+        let Tool::Python { code, script, .. } = tool else {
+            panic!("not a python tool")
+        };
+        let code = code.expect("code");
+        assert_eq!(runner.render_verbatim(&code, &ctx), "x = '  sub  ' ");
+        let script = runner.render_python_script(&script.expect("script"), &ctx).unwrap();
+        assert_eq!(script.uri.as_deref(), Some("   sub   "), "not trimmed");
+        let source = script.source.expect("source");
+        assert_eq!(source.code.as_deref(), Some("   sub   "));
+        assert_eq!(source.source_type.as_deref(), Some("inline"));
+    }
+
+    /// `kind: python` `args:` / `input:` keys and string values keep their
+    /// surrounding whitespace, as the distributed command renderer keeps
+    /// it; numeric text is still typed and structures recurse.
+    #[test]
+    fn python_args_keep_surrounding_whitespace() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let ctx = padded_ctx();
+        let Tool::Python { args, .. } = parity_tool(
+            "tool: {kind: python, code: 'pass', input: {lit: \"  padded  \", tpl: \" {{ pad }} \", \
+             \"{{ key }}\": x, n: \" 3 \", nested: {list: [\"  a  \", \"{{ pad }}\"]}}}",
+        ) else {
+            panic!("not a python tool")
+        };
+        let r = runner.render_string_map(&args, &ctx);
+        assert_eq!(r["lit"], serde_json::json!("  padded  "));
+        assert_eq!(r["tpl"], serde_json::json!("   sub   "));
+        assert_eq!(r[" K "], serde_json::json!("x"), "keys render verbatim too");
+        assert_eq!(r["n"], serde_json::json!(3), "numeric text is typed");
+        assert_eq!(r["nested"], serde_json::json!({"list": ["  a  ", "  sub  "]}));
+    }
+
+    /// The optional `script:` strings are typed like the server's rendered
+    /// config: one that renders blank or `null` is unset (so an `http`
+    /// source falls back to `script.uri`), a number is refused, and so is an
+    /// inline `source.code` that types as one.  `source.timeout` renders for
+    /// the bridge to type.
+    #[test]
+    fn python_script_optional_strings_are_null_typed() {
+        use noetl_executor::tools_bridge::{python_source_kind, PythonSourceKind};
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let mut ctx = padded_ctx();
+        ctx.set_variable("blank".into(), "".into());
+        ctx.set_variable("secs".into(), "45".into());
+        let tool = parity_tool(
+            "tool: {kind: python, script: {uri: 'http://h/s.py', source: {type: http, endpoint: '{{ blank }}', \
+             method: 'null', auth: ' ', timeout: '{{ secs }}'}}}",
+        );
+        let Tool::Python { script, .. } = tool else {
+            panic!("not a python tool")
+        };
+        let script = runner.render_python_script(&script.expect("script"), &ctx).unwrap();
+        let source = script.source.clone().expect("source");
+        assert_eq!(source.endpoint, None, "a blank endpoint is unset");
+        assert_eq!(source.method, None);
+        assert_eq!(source.auth, None);
+        assert_eq!(source.timeout, Some(serde_json::json!("45")));
+        let kind = python_source_kind(None, Some(&script)).unwrap();
+        let fallback = PythonSourceKind::Http("http://h/s.py".to_string());
+        assert_eq!(kind, fallback, "falls back to script.uri like noetl-tools");
+
+        let tool = parity_tool("tool: {kind: python, script: {uri: '{{ blank }}', source: {type: '', code: 'pass'}}}");
+        let Tool::Python { script, .. } = tool else {
+            panic!("not a python tool")
+        };
+        let script = runner.render_python_script(&script.expect("script"), &ctx).unwrap();
+        assert_eq!(script.uri, None);
+        let source = script.source.expect("source");
+        assert_eq!(source.source_type, None, "a blank type is the default inline");
+        assert_eq!(source.code.as_deref(), Some("pass"));
+
+        for code in ["'{{ blank }}'", "'null'", "' '"] {
+            let tool = parity_tool(&format!("tool: {{kind: python, script: {{source: {{code: {code}}}}}}}"));
+            let Tool::Python { script, .. } = tool else {
+                panic!("not a python tool")
+            };
+            let script = runner.render_python_script(&script.expect("script"), &ctx).unwrap();
+            assert_eq!(
+                script.source.expect("source").code,
+                None,
+                "{code}: blank / null code is unset"
+            );
+        }
+        let tool = parity_tool("tool: {kind: python, script: {source: {code: '{{ secs }}'}}}");
+        let Tool::Python { script, .. } = tool else {
+            panic!("not a python tool")
+        };
+        let err = runner
+            .render_python_script(&script.expect("script"), &ctx)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`script.source.code:` must be a string"), "{err}");
+
+        let tool = parity_tool("tool: {kind: python, script: {uri: x, source: {type: http, endpoint: '{{ secs }}'}}}");
+        let Tool::Python { script, .. } = tool else {
+            panic!("not a python tool")
+        };
+        let rendered = runner.render_python_script(&script.expect("script"), &ctx);
+        let err = rendered.unwrap_err().to_string();
+        assert!(err.contains("`script.source.endpoint:` must be a string"), "{err}");
+    }
+
+    #[test]
+    fn python_script_string_types_like_the_server() {
+        assert_eq!(python_script_string("k", "").unwrap(), None);
+        assert_eq!(python_script_string("k", "  ").unwrap(), None);
+        assert_eq!(python_script_string("k", "null").unwrap(), None);
+        assert_eq!(python_script_string("k", "None").unwrap(), None);
+        assert_eq!(python_script_string("k", "GET").unwrap().as_deref(), Some("GET"));
+        assert_eq!(python_script_string("k", " a b ").unwrap().as_deref(), Some(" a b "));
+        for bad in ["7", "true", "[1]"] {
+            let err = python_script_string("script.uri", bad).unwrap_err().to_string();
+            assert!(err.contains("`script.uri:` must be a string"), "{bad}: {err}");
+        }
     }
 
     #[test]

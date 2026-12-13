@@ -74,7 +74,7 @@ use tracing::{info_span, Instrument};
 
 use crate::playbook::{
     option_bool, option_response_type, option_timeout_seconds, AuthConfig as CliAuthConfig, CmdsList, HttpResponseType,
-    SinkFormat, Tool,
+    PythonScript, SinkFormat, Tool,
 };
 
 // ---------------------------------------------------------------------------
@@ -432,6 +432,44 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
                 cfg["port"] = yaml_to_json(p);
             }
             ("postgres", cfg)
+        }
+        Tool::Python {
+            code,
+            script,
+            args,
+            python,
+            env,
+            timeout_seconds,
+            cwd,
+        } => {
+            // noetl-tools' `PythonConfig`.  The bridge's own dispatch does not
+            // use this (see `run_python_process`); invalid `env` /
+            // `timeout_seconds` values go through as written.
+            let mut cfg = serde_json::json!({
+                "args": args,
+                "python": python.clone().unwrap_or_else(default_python),
+            });
+            if let Some(c) = code {
+                cfg["code"] = serde_json::json!(c);
+            }
+            if let Some(s) = script {
+                cfg["script"] = serde_json::json!(s);
+            }
+            if !env.is_empty() {
+                cfg["env"] = match python_env(env) {
+                    Ok(env) => serde_json::json!(env),
+                    Err(_) => serde_json::json!(env),
+                };
+            }
+            match option_timeout_seconds(timeout_seconds.as_ref()) {
+                Ok(Some(t)) => cfg["timeout_seconds"] = serde_json::json!(t),
+                Ok(None) => {}
+                Err(_) => cfg["timeout_seconds"] = timeout_seconds.clone().unwrap_or_default(),
+            }
+            if let Some(dir) = cwd {
+                cfg["cwd"] = serde_json::json!(dir);
+            }
+            ("python", cfg)
         }
         Tool::Rhai { code, args } => (
             "rhai",
@@ -800,6 +838,40 @@ pub struct ShellOptions {
 /// null as `""`; an object or array is an error naming the variable (never
 /// its value).
 pub fn shell_env(env: &HashMap<String, serde_json::Value>) -> Result<HashMap<String, String>> {
+    tool_env("shell", env)
+}
+
+/// A `kind: python` `env:` as process environment.  Unlike [`shell_env`]
+/// nothing is coerced: noetl-tools 6.4.0 deserializes `PythonConfig.env` as
+/// a plain string map, so the worker refuses a number, bool or null, and so
+/// does this, naming the variable (never its value).  The value is checked
+/// after rendering and typing, so a quoted `"8080"`, a blank value or a
+/// template that renders to one is refused too, as it is on the worker.
+pub fn python_env(env: &HashMap<String, serde_json::Value>) -> Result<HashMap<String, String>> {
+    let mut out = HashMap::with_capacity(env.len());
+    for (key, value) in env {
+        let got = match value {
+            serde_json::Value::String(s) => {
+                out.insert(key.clone(), s.clone());
+                continue;
+            }
+            serde_json::Value::Null => "null (a blank value renders as null)",
+            serde_json::Value::Number(_) => "a number",
+            serde_json::Value::Bool(_) => "a bool",
+            serde_json::Value::Array(_) => "an array",
+            serde_json::Value::Object(_) => "an object",
+        };
+        anyhow::bail!(
+            "python tool: env.{key} must be a string; got {got}. The worker's python `env:` is a string map and \
+             refuses it too (values are typed after rendering, so a quoted number is a number); pass it in `args:`, \
+             or give the variable non-numeric text"
+        );
+    }
+    Ok(out)
+}
+
+/// [`shell_env`]; `kind` names the tool in the error.
+fn tool_env(kind: &str, env: &HashMap<String, serde_json::Value>) -> Result<HashMap<String, String>> {
     let mut out = HashMap::with_capacity(env.len());
     for (key, value) in env {
         let text = match value {
@@ -808,10 +880,10 @@ pub fn shell_env(env: &HashMap<String, serde_json::Value>) -> Result<HashMap<Str
             serde_json::Value::Number(n) => n.to_string(),
             serde_json::Value::Bool(b) => b.to_string(),
             serde_json::Value::Array(_) => {
-                anyhow::bail!("shell tool: env.{key} must be a string, number, bool or null; got an array")
+                anyhow::bail!("{kind} tool: env.{key} must be a string, number, bool or null; got an array")
             }
             serde_json::Value::Object(_) => {
-                anyhow::bail!("shell tool: env.{key} must be a string, number, bool or null; got an object")
+                anyhow::bail!("{kind} tool: env.{key} must be a string, number, bool or null; got an object")
             }
         };
         out.insert(key.clone(), text);
@@ -1004,7 +1076,15 @@ pub fn shell_failure_message(exit_code: Option<i64>, reason: Option<&str>, stdou
         (None, Some(r)) => format!("unknown ({})", crate::secret_scrubber::scrub_str(r)),
         (None, None) => "unknown".to_string(),
     };
-    let mut msg = format!("Command failed with exit code: {code}");
+    with_output_tails(format!("Command failed with exit code: {code}"), stdout, stderr)
+}
+
+/// `head`, then the captured `stderr:` and `stdout:` of a failed process, in
+/// that order, each scrubbed of the run's registered secrets, trimmed of
+/// trailing whitespace, cut to its tail ([`shell_output_tail`]) and omitted
+/// when empty (noetl/cli#185).
+fn with_output_tails(head: String, stdout: &str, stderr: &str) -> String {
+    let mut msg = head;
     for (label, text) in [("stderr", stderr), ("stdout", stdout)] {
         let scrubbed = crate::secret_scrubber::scrub_str(text);
         let tail = shell_output_tail(scrubbed.trim_end());
@@ -1074,6 +1154,586 @@ fn shell_result_data(result: &ToolResult) -> serde_json::Value {
             "stderr": result.stderr.clone().unwrap_or_default(),
         }),
     }
+}
+
+// ---------------------------------------------------------------------------
+// kind: python (the worker's noetl-tools 6.4.0 `PythonTool`, run locally).
+// ---------------------------------------------------------------------------
+
+/// The line prefix the wrapper writes the `result` global after
+/// (noetl-tools' `NOETL_RESULT_MARKER`).
+pub const PYTHON_RESULT_MARKER: &str = "@@__NOETL_RESULT__@@";
+
+/// The interpreter of a `kind: python` step that sets no `python:`: the
+/// worker's default, `$PYTHON_PATH`, else `python3`.
+pub fn default_python() -> String {
+    std::env::var("PYTHON_PATH").unwrap_or_else(|_| "python3".to_string())
+}
+
+/// Where a `kind: python` step's code comes from (noetl-tools
+/// `PythonConfig::resolve_source`, which is not public): the flat `code:`
+/// (it wins), else `script.source` by its `type` (default `inline`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PythonSourceKind {
+    /// `code:`, or `script.source.code` with `type: inline`.
+    Inline(String),
+    /// `type: file`: the path in `script.uri`.
+    File(String),
+    /// `type: gcs`: the `gs://` URL in `script.uri`.
+    Gcs(String),
+    /// `type: http`: the URL in `source.endpoint`, else `script.uri`.
+    Http(String),
+}
+
+/// Classify a `kind: python` step's code source the way noetl-tools does,
+/// with its error texts (prefixed `python tool:`).  No I/O.
+pub fn python_source_kind(code: Option<&str>, script: Option<&PythonScript>) -> Result<PythonSourceKind> {
+    if let Some(code) = code {
+        return Ok(PythonSourceKind::Inline(code.to_string()));
+    }
+    let Some(script) = script else {
+        anyhow::bail!("python tool: python config has no code: set `code:` or `script.source.code`");
+    };
+    let source = script.source.clone().unwrap_or_default();
+    let uri = script.uri.clone();
+    let kind = source.source_type.as_deref().unwrap_or("inline");
+    let missing = |what: &str| anyhow::anyhow!("python tool: python script `source.type: {kind}` {what}");
+    match kind {
+        "inline" => match source.code {
+            Some(code) => Ok(PythonSourceKind::Inline(code)),
+            None => Err(missing("has no `code`")),
+        },
+        "file" => match uri {
+            Some(path) => Ok(PythonSourceKind::File(path)),
+            None => Err(missing("requires `script.uri` (the file path)")),
+        },
+        "gcs" => match uri {
+            Some(uri) => Ok(PythonSourceKind::Gcs(uri)),
+            None => Err(missing("requires `script.uri` (a gs:// URL)")),
+        },
+        "http" => match source.endpoint.or(uri) {
+            Some(endpoint) => Ok(PythonSourceKind::Http(endpoint)),
+            None => Err(missing("requires `source.endpoint` (the URL to GET) or a `script.uri`")),
+        },
+        other => anyhow::bail!(
+            "python tool: python script `source.type: {other}` is unknown; expected one of inline | file | gcs | http"
+        ),
+    }
+}
+
+/// `script` with its `source.timeout` typed the way noetl-tools reads it
+/// after the server rendered the config ([`option_source_timeout`]): a
+/// number, or unset when it rendered null / blank.  A value that is not a
+/// whole number of seconds fails here, before the step runs, as the worker
+/// fails to deserialize its `PythonConfig`.
+pub fn python_script_typed(script: &PythonScript) -> Result<PythonScript> {
+    use crate::playbook::option_source_timeout;
+    let mut script = script.clone();
+    if let Some(source) = script.source.as_mut() {
+        let secs = tool_option("python", option_source_timeout(source.timeout.as_ref()))?;
+        source.timeout = secs.map(serde_json::Value::from);
+    }
+    Ok(script)
+}
+
+/// The interpreter of a `kind: python` step: [`default_python`] only when
+/// `python:` is absent.  An explicit value that is blank (or rendered blank)
+/// is refused, as on the worker: the server types a blank rendering as null
+/// and noetl-tools' required `PythonConfig.python` string refuses it, so the
+/// code never runs under an interpreter the author did not pick.
+pub fn python_interpreter(python: Option<&str>) -> Result<String> {
+    match python {
+        None => Ok(default_python()),
+        Some(p) if p.trim().is_empty() => anyhow::bail!(
+            "python tool: `python:` is blank; set an interpreter path, or remove `python:` to use \
+             $PYTHON_PATH / python3"
+        ),
+        Some(p) => Ok(p.trim().to_string()),
+    }
+}
+
+/// The code of a `kind: python` step.  Inline code is returned as is; a
+/// `file` / `gcs` / `http` source is loaded by noetl-tools'
+/// `PythonTool::load_script_code`, the worker's loaders (a `gcs` fetch uses
+/// Application Default Credentials; an `http` fetch sends no credentials).
+/// The runner has already resolved a relative `file` path against the
+/// playbook's directory.
+///
+/// It runs inside each attempt of the step ([`LocalPythonTool`]), as the
+/// worker loads the code inside `PythonTool::execute`, so a `retry:` block
+/// retries a transient load failure too.  An error keeps its noetl-tools
+/// class (`Http` / `Io` are retryable, `Configuration` / `Auth` are not) with
+/// its message scrubbed ([`scrub_tool_error`]); a source that does not
+/// classify ([`python_source_kind`]) is a `Configuration` error.
+pub async fn python_load_code(
+    code: Option<&str>,
+    script: Option<&PythonScript>,
+) -> std::result::Result<String, ToolError> {
+    match python_source_kind(code, script) {
+        Ok(PythonSourceKind::Inline(code)) => return Ok(code),
+        Ok(_) => {}
+        Err(e) => return Err(ToolError::Configuration(e.to_string())),
+    }
+    // `source.timeout` as a number, as noetl-tools' `PythonScriptSource`
+    // reads it (dispatch typed it already; a direct caller may not have).
+    let script = script
+        .map(python_script_typed)
+        .transpose()
+        .map_err(|e| ToolError::Configuration(e.to_string()))?;
+    // noetl-tools' `PythonConfig` is not nameable from here (its module is
+    // private): the loader's parameter type decides what `from_value` builds.
+    let config = serde_json::json!({ "script": script });
+    let invalid = |e: serde_json::Error| ToolError::Configuration(format!("python tool: invalid `script:` block: {e}"));
+    let config = serde_json::from_value(config).map_err(invalid)?;
+    let tool = noetl_tools::tools::PythonTool::new();
+    tool.load_script_code(&config).await.map_err(scrub_tool_error)
+}
+
+/// `err` with its message scrubbed of secrets, in the same [`ToolError`]
+/// class, so the retry engine classifies it as before
+/// ([`ToolError::is_retryable`], `retry_on:` categories).
+fn scrub_tool_error(err: ToolError) -> ToolError {
+    let scrub = |m: String| crate::secret_scrubber::scrub_str(&m).into_owned();
+    match err {
+        ToolError::NotFound(m) => ToolError::NotFound(scrub(m)),
+        ToolError::ExecutionFailed(m) => ToolError::ExecutionFailed(scrub(m)),
+        ToolError::Timeout(secs) => ToolError::Timeout(secs),
+        ToolError::Configuration(m) => ToolError::Configuration(scrub(m)),
+        ToolError::Template(m) => ToolError::Template(scrub(m)),
+        ToolError::Http(m) => ToolError::Http(scrub(m)),
+        ToolError::Database(m) => ToolError::Database(scrub(m)),
+        ToolError::Auth(m) => ToolError::Auth(scrub(m)),
+        ToolError::Process(m) => ToolError::Process(scrub(m)),
+        ToolError::Json(m) => ToolError::Json(scrub(m)),
+        ToolError::Io(m) => ToolError::Io(scrub(m)),
+        ToolError::Script(m) => ToolError::Script(scrub(m)),
+        ToolError::AmbiguousSideEffect(m) => ToolError::AmbiguousSideEffect(scrub(m)),
+    }
+}
+
+/// The settings of a `kind: python` step besides the code (noetl-tools
+/// `PythonConfig`), already rendered.  `Debug` is not derived: `env` and
+/// `args` may hold a resolved secret.
+#[derive(Clone, Default, PartialEq)]
+pub struct PythonOptions {
+    /// `args:` / `input:`: globals of the script, and its `input_data`.
+    pub args: HashMap<String, serde_json::Value>,
+    /// Extra environment ([`python_env`]), set after the filtered inherited
+    /// environment.
+    pub env: HashMap<String, String>,
+    /// Interpreter; blank is [`default_python`].
+    pub python: String,
+    /// Working directory; `None` inherits the CLI's.
+    pub cwd: Option<String>,
+    /// Kill the interpreter's process group after this many seconds.
+    pub timeout_seconds: Option<u64>,
+}
+
+/// Detect a top-level `return` (before any unindented `def` / `class`) and
+/// wrap the code in a function whose return value becomes `result`
+/// (noetl-tools' `wrap_top_level_return`, noetl/ai-meta#71, reproduced
+/// exactly).
+fn python_wrap_top_level_return(code: &str) -> String {
+    let mut found_return = false;
+    for line in code.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with("def ") || trimmed.starts_with("async def ") || trimmed.starts_with("class ") {
+            break;
+        }
+        if trimmed.starts_with("return ") || trimmed == "return" {
+            found_return = true;
+            break;
+        }
+    }
+    if !found_return {
+        return code.to_string();
+    }
+    let indented: Vec<String> = code.lines().map(|l| format!("    {l}")).collect();
+    let indented = indented.join("\n");
+    format!("def __noetl_step__(args, input_data, **kw):\n{indented}\n\nresult = __noetl_step__(args, input_data)")
+}
+
+/// The script a `kind: python` step runs: noetl-tools 6.4.0's wrapper around
+/// the user code, byte for byte (`PythonTool::execute_code`).  It reads
+/// `{args, variables, execution_id, step}` from stdin, binds each arg as a
+/// global and the map as `input_data`, runs the code (wrapped when it has a
+/// top-level `return`), calls a legacy `main(...)` when no `result` was set,
+/// and writes `result` as JSON after [`PYTHON_RESULT_MARKER`].
+pub fn python_wrapper_script(code: &str) -> String {
+    let effective_code = python_wrap_top_level_return(code);
+    format!(
+        r#"
+import sys
+import json
+
+# Read context from stdin
+context = json.loads(sys.stdin.read())
+args = context.get('args', {{}})
+variables = context.get('variables', {{}})
+execution_id = context.get('execution_id')
+step = context.get('step')
+
+# Make args available as globals for convenience
+globals().update(args)
+
+# Expose args as `input_data` for fixture parity (noetl/ai-meta#71).
+# Legacy Python executor injected args under both the individual
+# key names AND as the dict `input_data` so fixtures that call
+# `input_data.get('foo')` work regardless of which style they use.
+input_data = dict(args)
+
+# User code (possibly wrapped by wrap_top_level_return for Style C)
+{}
+
+# Legacy `main()` convention (noetl/ai-meta#65): the
+# script_execution/* fixtures + the Python (legacy) tool support
+# function-based scripts that define a `main(...)` callable instead
+# of setting the `result` global directly.  When the user code
+# didn't set a non-None `result` AND defines a callable `main`,
+# call it with the matching args and capture its return value.
+# Mirrors noetl/tools/python/executor.py:_invoke_main — binds
+# main's named params from `args` by name, forwards all args when
+# main accepts `**kwargs`, and awaits async `main` via asyncio.run.
+if globals().get('result', None) is None:
+    __noetl_main = globals().get('main', None)
+    if callable(__noetl_main):
+        import inspect as __noetl_inspect
+        __noetl_sig = __noetl_inspect.signature(__noetl_main)
+        __noetl_kwargs = {{}}
+        __noetl_var_kw = any(
+            __p.kind == __p.VAR_KEYWORD
+            for __p in __noetl_sig.parameters.values()
+        )
+        for __pname, __p in __noetl_sig.parameters.items():
+            if __p.kind in (__p.VAR_POSITIONAL, __p.VAR_KEYWORD):
+                continue
+            if __pname in args:
+                __noetl_kwargs[__pname] = args[__pname]
+        if __noetl_var_kw:
+            for __k, __v in args.items():
+                __noetl_kwargs.setdefault(__k, __v)
+        if __noetl_inspect.iscoroutinefunction(__noetl_main):
+            import asyncio as __noetl_asyncio
+            result = __noetl_asyncio.run(__noetl_main(**__noetl_kwargs))
+        else:
+            result = __noetl_main(**__noetl_kwargs)
+
+# Emit the user-set `result` global as JSON on a single line
+# prefixed with the noetl marker.  Missing / non-JSON-serializable
+# results fall back to `null` so the tool can still complete
+# successfully.
+try:
+    __noetl_captured = globals().get('result', None)
+    sys.stdout.write('{marker}' + json.dumps(__noetl_captured, default=str) + '\n')
+    sys.stdout.flush()
+except Exception as __noetl_err:
+    sys.stdout.write('{marker}null\n')
+    sys.stderr.write('noetl result capture failed: ' + repr(__noetl_err) + '\n')
+"#,
+        effective_code,
+        marker = PYTHON_RESULT_MARKER
+    )
+}
+
+/// The wrapper's result line, and stdout without it (noetl-tools'
+/// `extract_result_from_stdout`): the last marker line wins; the trailing
+/// newline of stdout is kept.
+fn python_extract_result(stdout: &str) -> (Option<serde_json::Value>, String) {
+    let mut kept_lines = Vec::new();
+    let mut captured: Option<serde_json::Value> = None;
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix(PYTHON_RESULT_MARKER) {
+            captured = serde_json::from_str(rest).ok();
+            continue;
+        }
+        kept_lines.push(line);
+    }
+    let mut cleaned = kept_lines.join("\n");
+    if stdout.ends_with('\n') && !cleaned.is_empty() {
+        cleaned.push('\n');
+    }
+    (captured, cleaned)
+}
+
+/// A finished script's `ToolResult.data`, as noetl-tools builds it: the
+/// captured `result` (a `null` one gives `{stdout, stderr}`); with no marker
+/// line at all, stdout parsed as JSON when it is, else `{stdout, stderr}`.
+fn python_result_data(captured: Option<serde_json::Value>, stdout: &str, stderr: &str) -> serde_json::Value {
+    let streams = || serde_json::json!({ "stdout": stdout, "stderr": stderr });
+    match captured {
+        Some(serde_json::Value::Null) => streams(),
+        Some(value) => value,
+        None if stdout.trim().is_empty() => streams(),
+        None => serde_json::from_str(stdout).unwrap_or_else(|_| streams()),
+    }
+}
+
+/// The context the wrapper reads on stdin, as noetl-tools writes it.  The
+/// local runtime's variables are flat strings (`workload.x`, `<step>.field`);
+/// root `keychain:` values are left out, as the worker keeps keychain values
+/// out of its variables (they reach a script through `env:` or `args:`).
+fn python_stdin(args: &HashMap<String, serde_json::Value>, ctx: &ToolsExecutionContext) -> serde_json::Value {
+    let variables: serde_json::Map<String, serde_json::Value> = ctx
+        .variables
+        .iter()
+        .filter(|(k, _)| !k.starts_with("keychain."))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    serde_json::json!({
+        "args": args,
+        "variables": variables,
+        "execution_id": ctx.execution_id,
+        "step": ctx.step,
+        "server_url": ctx.server_url,
+    })
+}
+
+/// The wrapper script on disk for one run, deleted on drop.  Created `0600`
+/// with a fresh name in the temp directory (as noetl-tools' `NamedTempFile`,
+/// without the extra dependency).
+struct PythonScriptFile {
+    path: std::path::PathBuf,
+}
+
+impl PythonScriptFile {
+    fn create(contents: &str) -> std::io::Result<Self> {
+        use std::io::Write as _;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        for _ in 0..16 {
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let name = format!(".noetl-python-{}-{nanos:09}-{seq}.py", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(mut file) => {
+                    // From here on the guard removes the file, even if the
+                    // write fails.
+                    let guard = Self { path };
+                    file.write_all(contents.as_bytes())?;
+                    return Ok(guard);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "no free temporary file name for the python wrapper",
+        ))
+    }
+}
+
+impl Drop for PythonScriptFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A captured stream read to its end (noetl-tools' `wait_with_output` reads
+/// raw bytes too); empty when not piped.
+async fn read_all_stream<R: tokio::io::AsyncRead + Unpin>(stream: Option<R>) -> Vec<u8> {
+    use tokio::io::AsyncReadExt as _;
+    let mut buf = Vec::new();
+    if let Some(mut stream) = stream {
+        let _ = stream.read_to_end(&mut buf).await;
+    }
+    buf
+}
+
+/// Write the stdin context and close the pipe (errors ignored, as
+/// noetl-tools ignores them: a script that never reads stdin still runs).
+async fn feed_stdin(stdin: Option<tokio::process::ChildStdin>, context: String) {
+    use tokio::io::AsyncWriteExt as _;
+    if let Some(mut stdin) = stdin {
+        let _ = stdin.write_all(context.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+}
+
+/// Run `code` the way noetl-tools' `PythonTool::execute_code` does (same
+/// wrapper, stdin context, filtered environment then the step `env:`, `cwd`,
+/// result and status), with one difference: on Unix the interpreter leads a
+/// new process group, and a timeout `SIGKILL`s the whole group (noetl-tools
+/// kills only the interpreter, so a subprocess it started keeps running).
+/// The limit also covers reading the output after the interpreter exits, so
+/// a background child holding the pipes open cannot keep the step running.
+async fn run_python_process(
+    code: &str,
+    opts: &PythonOptions,
+    ctx: &ToolsExecutionContext,
+) -> std::result::Result<ToolResult, ToolError> {
+    let limit = opts.timeout_seconds.map(std::time::Duration::from_secs);
+    // As the shell runner: no time left is a timeout without spawning.
+    if limit.is_some_and(|l| l.is_zero()) {
+        return Ok(ToolResult::timeout(0).with_duration(0));
+    }
+    let start = Instant::now();
+    let script = PythonScriptFile::create(&python_wrapper_script(code))
+        .map_err(|e| ToolError::Process(format!("Failed to write script: {e}")))?;
+    let python = if opts.python.trim().is_empty() {
+        default_python()
+    } else {
+        opts.python.clone()
+    };
+    let mut cmd = tokio::process::Command::new(&python);
+    cmd.arg(&script.path);
+    if let Some(dir) = &opts.cwd {
+        cmd.current_dir(dir);
+    }
+    // As noetl-tools: the filtered environment first (env_clear must come
+    // before any other env call), the step `env:` last.
+    cmd.env_clear();
+    cmd.envs(noetl_tools::subprocess_env::filtered_process_env());
+    cmd.envs(&opts.env);
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    // pgid = the interpreter's pid, inherited by every descendant that does
+    // not move itself to another group or session.
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    cmd.kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| ToolError::Process(format!("Failed to spawn Python process `{python}`: {e}")))?;
+    let pid = child.id();
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let context = python_stdin(&opts.args, ctx).to_string();
+
+    let run = async {
+        let feed = feed_stdin(stdin, context);
+        let wait = child.wait();
+        let (_, status, out, err) = tokio::join!(feed, wait, read_all_stream(stdout), read_all_stream(stderr));
+        (status, out, err)
+    };
+    let finished = match limit {
+        Some(limit) => tokio::time::timeout(limit, run).await.ok(),
+        None => Some(run.await),
+    };
+    let Some((status, out, err)) = finished else {
+        #[cfg(unix)]
+        {
+            if let Some(pgid) = pid.and_then(|id| i32::try_from(id).ok()) {
+                use nix::sys::signal::{killpg, Signal};
+                // ESRCH (the group is already gone) is fine.
+                let _ = killpg(nix::unistd::Pid::from_raw(pgid), Signal::SIGKILL);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
+        // Reaps the interpreter (and kills it, had it left the group).
+        let _ = child.kill().await;
+        let secs = limit.map_or(0, |l| l.as_secs());
+        let duration_ms = start.elapsed().as_millis() as u64;
+        return Ok(ToolResult::timeout(secs).with_duration(duration_ms));
+    };
+    drop(script);
+    let status = status.map_err(|e| ToolError::Process(format!("Failed to wait for process: {e}")))?;
+    let exit_code = status.code().unwrap_or(-1);
+    let raw_stdout = String::from_utf8_lossy(&out).to_string();
+    let stderr = String::from_utf8_lossy(&err).to_string();
+    let (captured, stdout) = python_extract_result(&raw_stdout);
+    let data = python_result_data(captured, &stdout, &stderr);
+    let mut result = if exit_code == 0 {
+        ToolResult::success(data)
+    } else {
+        let message = format!("Python script exited with code {exit_code}");
+        ToolResult::error(message).with_data(data)
+    };
+    result.stdout = Some(stdout);
+    result.stderr = Some(stderr);
+    let duration_ms = start.elapsed().as_millis() as u64;
+    Ok(result.with_exit_code(exit_code).with_duration(duration_ms))
+}
+
+/// A `kind: python` step's script as a registry tool, so a `retry:` block
+/// applies through noetl-tools' retry engine like every other bridged kind.
+/// Each attempt loads the code ([`python_load_code`]; a `file` / `gcs` /
+/// `http` source is fetched again, as on the worker) and runs it
+/// ([`run_python_process`]).  Everything is already rendered; the
+/// `ToolConfig` it is handed carries nothing.
+struct LocalPythonTool {
+    /// The flat `code:` (it wins over `script`).
+    code: Option<String>,
+    script: Option<PythonScript>,
+    opts: PythonOptions,
+}
+
+#[async_trait::async_trait]
+impl ToolsRegistryTool for LocalPythonTool {
+    fn name(&self) -> &'static str {
+        "python"
+    }
+
+    async fn execute(
+        &self,
+        _config: &ToolConfig,
+        ctx: &ToolsExecutionContext,
+    ) -> std::result::Result<ToolResult, ToolError> {
+        let code = python_load_code(self.code.as_deref(), self.script.as_ref()).await?;
+        run_python_process(&code, &self.opts, ctx).await
+    }
+}
+
+/// The error of a `kind: python` step that did not succeed: `Python script
+/// exited with code <N>` (noetl-tools' error text), or `Python script timed
+/// out (Execution timed out after N seconds)`, then the scrubbed `stderr:` /
+/// `stdout:` tails, like a failed shell process (noetl/cli#185).
+pub fn python_failure_message(
+    exit_code: Option<i64>,
+    timed_out: bool,
+    reason: Option<&str>,
+    stdout: &str,
+    stderr: &str,
+) -> String {
+    let reason = reason.map(|r| crate::secret_scrubber::scrub_str(r.trim()).into_owned());
+    let reason = reason.filter(|r| !r.is_empty());
+    let head = match (exit_code, timed_out, reason) {
+        (_, true, Some(r)) => format!("Python script timed out ({r})"),
+        (_, true, None) => "Python script timed out".to_string(),
+        (Some(-1), _, _) => "Python script exited with code -1 (terminated by a signal)".to_string(),
+        (Some(c), _, _) => format!("Python script exited with code {c}"),
+        (None, _, Some(r)) => format!("Python script failed: {r}"),
+        (None, _, None) => "Python script failed".to_string(),
+    };
+    with_output_tails(head, stdout, stderr)
+}
+
+/// A `kind: python` step's outcome: the tool's `data` (the captured
+/// `result`, else `{stdout, stderr}`) on success, a string result stored as
+/// is ([`from_tools_result`]); a failure or timeout is an error
+/// ([`python_failure_message`]).
+fn python_step_result(result: ToolResult) -> Result<BridgeOutcome> {
+    if result.status == ToolStatus::Success {
+        return from_tools_result(result);
+    }
+    let message = python_failure_message(
+        result.exit_code.map(i64::from),
+        result.status == ToolStatus::Timeout,
+        result.error.as_deref(),
+        result.stdout.as_deref().unwrap_or_default(),
+        result.stderr.as_deref().unwrap_or_default(),
+    );
+    anyhow::bail!("{message}")
 }
 
 /// Convert a CLI HTTP body string into a JSON [`serde_json::Value`]
@@ -3531,6 +4191,53 @@ pub async fn dispatch_with_retry(
                 last_outcome = shell_step_result(result)?;
             }
             Ok(last_outcome)
+        }
+        Tool::Python {
+            code,
+            script,
+            args,
+            python,
+            env,
+            timeout_seconds,
+            cwd,
+        } => {
+            // The worker's semantics (noetl-tools 6.4.0 `PythonTool`): the
+            // code (inline, or loaded by the tool's own `file` / `gcs` /
+            // `http` loaders) runs in the same wrapper with the same stdin
+            // context, environment and result; the process runs in its own
+            // process group so a timeout kills what it started
+            // ([`run_python_process`]).  The runner rendered every field and
+            // resolved a relative `cwd` / `file` path.
+            //
+            // A source that does not classify fails now; loading an external
+            // source happens inside each attempt ([`LocalPythonTool`]), so
+            // `retry:` covers a transient fetch failure like on the worker.
+            python_source_kind(code.as_deref(), script.as_ref())?;
+            let script = script.as_ref().map(python_script_typed).transpose()?;
+            let opts = PythonOptions {
+                args: args.clone(),
+                env: python_env(env)?,
+                python: python_interpreter(python.as_deref())?,
+                cwd: cwd.clone(),
+                timeout_seconds: tool_option("python", option_timeout_seconds(timeout_seconds.as_ref()))?,
+            };
+            let config = ToolConfig {
+                kind: "python".to_string(),
+                config: serde_json::json!({}),
+                timeout: None,
+                retry: None,
+                auth: None,
+            };
+            let ctx = to_tools_context(bridge);
+            let tool = LocalPythonTool {
+                code: code.clone(),
+                script,
+                opts,
+            };
+            let result = run_registered(tool, config, retry, &ctx)
+                .await
+                .map_err(|e| anyhow::anyhow!("python dispatch failed: {}", e))?;
+            python_step_result(result)
         }
         Tool::Http {
             method,
@@ -8872,5 +9579,674 @@ mod shell_http_parity_tests {
             let out = crate::secret_scrubber::scrub_str("t=bare-scrub-tok-13").into_owned();
             assert_eq!(out, "t=[REDACTED]");
         });
+    }
+}
+
+/// `kind: python` (noetl-tools 6.4.0 `PythonTool` semantics, run locally).
+/// Each test that spawns python returns early, with a note, when the
+/// interpreter is missing.
+#[cfg(test)]
+mod python_tests {
+    use super::*;
+    use crate::playbook::PythonScriptSource;
+    use serde_json::json;
+
+    fn have_python() -> bool {
+        let found = std::process::Command::new(default_python())
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !found {
+            eprintln!("skipping: `{}` is not on PATH", default_python());
+        }
+        found
+    }
+
+    fn locked<F: std::future::Future>(fut: F) -> F::Output {
+        let _l = crate::secret_scrubber::test_lock();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(fut)
+    }
+
+    fn bridge(vars: &HashMap<String, String>) -> BridgeContext<'_> {
+        BridgeContext {
+            execution_id: 0,
+            step: "t",
+            variables: vars,
+            server_url: String::new(),
+            worker_id: None,
+            command_id: None,
+            keychain_auth: None,
+        }
+    }
+
+    fn python(code: &str) -> Tool {
+        Tool::Python {
+            code: Some(code.to_string()),
+            script: None,
+            args: HashMap::new(),
+            python: None,
+            env: HashMap::new(),
+            timeout_seconds: None,
+            cwd: None,
+        }
+    }
+
+    fn with_args(mut tool: Tool, new_args: serde_json::Value) -> Tool {
+        if let Tool::Python { args, .. } = &mut tool {
+            *args = serde_json::from_value(new_args).expect("an args map");
+        }
+        tool
+    }
+
+    /// The step result, parsed when it is JSON (a string result is stored
+    /// as is).
+    async fn run(tool: &Tool) -> Result<serde_json::Value> {
+        let vars = HashMap::new();
+        let outcome = dispatch_via_registry(tool, &bridge(&vars)).await?;
+        let text = outcome.result.expect("a python step has a result");
+        Ok(serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)))
+    }
+
+    /// The local runner reproduces noetl-tools' `PythonTool::execute_code`:
+    /// same status, data, exit code, stdout, stderr and error for the same
+    /// script, args and context.
+    #[test]
+    fn local_runner_matches_noetl_tools_python_tool() {
+        if !have_python() {
+            return;
+        }
+        locked(async {
+            let scripts = [
+                "result = {'n': n * 2, 'name': name, 'via': input_data['name']}",
+                "def main(n, **kw):\n    return {'sum': n + len(kw)}",
+                "async def main(name):\n    return name.upper()",
+                "# a comment\nreturn {'top': input_data['n'], 'args': sorted(args)}",
+                "print('only printing')\nimport sys\nsys.stderr.write('warn\\n')",
+                "import sys\nprint('partial')\nsys.stderr.write('bad\\n')\nsys.exit(3)",
+                "result = 'plain string'",
+                "result = None\nprint('{\"looks\": \"json\"}')",
+                "result = {'step': step, 'id': execution_id, 'vars': variables}",
+            ];
+            let mut args = HashMap::new();
+            args.insert("n".to_string(), json!(21));
+            args.insert("name".to_string(), json!("py"));
+            let mut ctx = ToolsExecutionContext {
+                execution_id: 7,
+                step: "the_step".to_string(),
+                ..ToolsExecutionContext::default()
+            };
+            ctx.variables.insert("workload.x".to_string(), json!("1"));
+            let tool = noetl_tools::tools::PythonTool::new();
+            let no_env = HashMap::new();
+            let opts = PythonOptions {
+                args: args.clone(),
+                ..PythonOptions::default()
+            };
+            for code in scripts {
+                let theirs = tool
+                    .execute_code(code, &args, &no_env, &default_python(), None, None, &ctx)
+                    .await
+                    .expect("noetl-tools runs it");
+                let ours = run_python_process(code, &opts, &ctx).await.expect("the bridge runs it");
+                assert_eq!(ours.status, theirs.status, "{code}");
+                assert_eq!(ours.data, theirs.data, "{code}");
+                assert_eq!(ours.exit_code, theirs.exit_code, "{code}");
+                assert_eq!(ours.stdout, theirs.stdout, "{code}");
+                assert_eq!(ours.stderr, theirs.stderr, "{code}");
+                assert_eq!(ours.error, theirs.error, "{code}");
+            }
+        });
+    }
+
+    #[test]
+    fn result_shapes_are_the_workers() {
+        if !have_python() {
+            return;
+        }
+        locked(async {
+            let code = "result = {'n': n, 'items': items, 'deep': cfg['deep']}";
+            let global = with_args(python(code), json!({"n": 2, "items": [1, 2], "cfg": {"deep": true}}));
+            let got = run(&global).await.unwrap();
+            assert_eq!(got, json!({"n": 2, "items": [1, 2], "deep": true}));
+
+            let code = "def main(a, b=1):\n    return a + b";
+            let main = with_args(python(code), json!({"a": 40, "b": 2}));
+            assert_eq!(run(&main).await.unwrap(), json!(42));
+
+            let code = "return {'got': input_data.get('k')}";
+            let top = with_args(python(code), json!({"k": "v"}));
+            assert_eq!(run(&top).await.unwrap(), json!({"got": "v"}));
+
+            let printed = run(&python("print('hi')")).await.unwrap();
+            assert_eq!(printed, json!({"stdout": "hi\n", "stderr": ""}));
+
+            let text = run(&python("result = 'plain'")).await.unwrap();
+            assert_eq!(text, json!("plain"));
+        });
+    }
+
+    #[test]
+    fn nonzero_exit_fails_with_the_scrubbed_tail() {
+        if !have_python() {
+            return;
+        }
+        locked(async {
+            let guard = crate::secret_scrubber::begin_run();
+            guard.register("py-bridge-secret-5531");
+            let code = "import sys\nprint('out py-bridge-secret-5531')\n\
+                        sys.stderr.write('err py-bridge-secret-5531\\n')\nsys.exit(4)";
+            let err = run(&python(code)).await.unwrap_err().to_string();
+            assert!(err.starts_with("Python script exited with code 4"), "{err}");
+            assert!(err.contains("stderr:\nerr [REDACTED]"), "{err}");
+            assert!(err.contains("stdout:\nout [REDACTED]"), "{err}");
+            assert!(!err.contains("py-bridge-secret-5531"), "{err}");
+
+            let raised = run(&python("raise RuntimeError('boom-77')")).await;
+            let raised = raised.unwrap_err().to_string();
+            assert!(raised.starts_with("Python script exited with code 1"), "{raised}");
+            assert!(raised.contains("RuntimeError: boom-77"), "{raised}");
+        });
+    }
+
+    /// A timeout kills the interpreter's whole process group: a subprocess
+    /// the script started does not survive it.
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_the_scripts_children() {
+        if !have_python() {
+            return;
+        }
+        locked(async {
+            let pid_file = std::env::temp_dir().join(format!("noetl-python-pgroup-{}.pid", std::process::id()));
+            let _ = std::fs::remove_file(&pid_file);
+            let code = format!(
+                "import subprocess, time\np = subprocess.Popen(['sleep', '30'])\n\
+                 with open(r'{}', 'w') as f:\n    f.write(str(p.pid))\ntime.sleep(30)",
+                pid_file.display()
+            );
+            let mut tool = python(&code);
+            if let Tool::Python { timeout_seconds, .. } = &mut tool {
+                *timeout_seconds = Some(json!(1));
+            }
+            let started = std::time::Instant::now();
+            let err = run(&tool).await.unwrap_err().to_string();
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "did not time out"
+            );
+            let want = "Python script timed out (Execution timed out after 1 seconds)";
+            assert!(err.starts_with(want), "{err}");
+            let pid = std::fs::read_to_string(&pid_file).expect("pid file").trim().to_string();
+            let _ = std::fs::remove_file(&pid_file);
+            assert!(!pid.is_empty(), "no pid recorded");
+            let alive = || {
+                std::process::Command::new("kill")
+                    .args(["-0", pid.as_str()])
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            };
+            // The killed `sleep` is reparented and reaped; allow for that.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while alive() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert!(!alive(), "child process {pid} survived the timeout");
+        });
+    }
+
+    #[test]
+    fn env_cwd_and_interpreter_apply() {
+        if !have_python() {
+            return;
+        }
+        locked(async {
+            let dir = std::env::temp_dir().join(format!("noetl-python-cwd-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let dir = dir.canonicalize().unwrap();
+            let code = "import os\nresult = {'v': os.environ['PY_V'], 'n': os.environ['PY_N'], 'cwd': os.getcwd()}";
+            let mut env = HashMap::new();
+            env.insert("PY_V".to_string(), json!("from-env"));
+            env.insert("PY_N".to_string(), json!(" 3x"));
+            let tool = Tool::Python {
+                code: Some(code.to_string()),
+                script: None,
+                args: HashMap::new(),
+                python: Some(default_python()),
+                env,
+                timeout_seconds: Some(json!("30")),
+                cwd: Some(dir.display().to_string()),
+            };
+            let got = run(&tool).await.unwrap();
+            assert_eq!(got["v"], "from-env");
+            assert_eq!(got["n"], " 3x", "a string value is set as is");
+            let cwd = std::path::PathBuf::from(got["cwd"].as_str().unwrap());
+            assert_eq!(cwd.canonicalize().unwrap(), dir);
+            std::fs::remove_dir_all(&dir).ok();
+
+            let mut bad = python("result = 1");
+            if let Tool::Python { env, .. } = &mut bad {
+                env.insert("OBJ".to_string(), json!({"a": 1}));
+            }
+            let err = run(&bad).await.unwrap_err().to_string();
+            assert!(err.contains("python tool: env.OBJ must be a string"), "{err}");
+
+            let mut missing = python("result = 1");
+            if let Tool::Python { python, .. } = &mut missing {
+                *python = Some("noetl-no-such-python-interpreter".to_string());
+            }
+            let err = run(&missing).await.unwrap_err().to_string();
+            assert!(err.contains("noetl-no-such-python-interpreter"), "{err}");
+        });
+    }
+
+    /// Root `keychain:` values never reach the script's stdin `variables`.
+    #[test]
+    fn stdin_variables_leave_out_keychain_values() {
+        if !have_python() {
+            return;
+        }
+        locked(async {
+            let mut vars = HashMap::new();
+            vars.insert("workload.region".to_string(), "eu".to_string());
+            vars.insert("keychain.api".to_string(), "kc-value".to_string());
+            let tool = python("result = {'keys': sorted(variables), 'step': step}");
+            let outcome = dispatch_via_registry(&tool, &bridge(&vars)).await.unwrap();
+            let got: serde_json::Value = serde_json::from_str(outcome.result.as_deref().unwrap()).unwrap();
+            assert_eq!(got, json!({"keys": ["workload.region"], "step": "t"}));
+        });
+    }
+
+    #[test]
+    fn script_file_source_loads_through_noetl_tools() {
+        if !have_python() {
+            return;
+        }
+        locked(async {
+            let file = std::env::temp_dir().join(format!("noetl-python-src-{}.py", std::process::id()));
+            std::fs::write(&file, "result = {'from_file': x + 1}\n").unwrap();
+            let script = PythonScript {
+                uri: Some(file.display().to_string()),
+                source: Some(PythonScriptSource {
+                    source_type: Some("file".to_string()),
+                    ..Default::default()
+                }),
+            };
+            let tool = Tool::Python {
+                code: None,
+                script: Some(script),
+                args: [("x".to_string(), json!(1))].into(),
+                python: None,
+                env: HashMap::new(),
+                timeout_seconds: None,
+                cwd: None,
+            };
+            let got = run(&tool).await;
+            std::fs::remove_file(&file).ok();
+            assert_eq!(got.unwrap(), json!({"from_file": 2}));
+        });
+    }
+
+    /// noetl-tools 6.4.0 deserializes `PythonConfig.env` as a string map, so
+    /// the worker refuses a number, bool or null (unlike the shell `env:`):
+    /// the local runtime refuses them too, naming the variable, never the
+    /// value.
+    #[test]
+    fn python_env_refuses_what_the_worker_refuses() {
+        let one = |v: serde_json::Value| python_env(&[("SECRET_VAR".to_string(), v)].into());
+        let ok = one(json!("8080")).unwrap();
+        assert_eq!(ok["SECRET_VAR"], "8080", "a string is set as is");
+        assert_eq!(one(json!("")).unwrap()["SECRET_VAR"], "");
+        for (value, got) in [
+            (json!(8080), "got a number"),
+            (json!(1.5), "got a number"),
+            (json!(true), "got a bool"),
+            (serde_json::Value::Null, "got null"),
+            (json!(["s3cr3t-value"]), "got an array"),
+            (json!({"k": "s3cr3t-value"}), "got an object"),
+        ] {
+            let err = one(value.clone()).unwrap_err().to_string();
+            assert!(err.contains("python tool: env.SECRET_VAR must be a string"), "{err}");
+            assert!(err.contains(got), "{value}: {err}");
+            assert!(!err.contains("s3cr3t-value") && !err.contains("8080"), "{err}");
+        }
+        // Each value matches what the worker accepts: its config type is a
+        // `HashMap<String, String>`.
+        let worker_accepts = |v: serde_json::Value| serde_json::from_value::<HashMap<String, String>>(json!({"K": v}));
+        for value in [json!("x"), json!(1), json!(false), serde_json::Value::Null] {
+            let local = python_env(&[("K".to_string(), value.clone())].into()).is_ok();
+            assert_eq!(local, worker_accepts(value.clone()).is_ok(), "{value}");
+        }
+        // The shell `env:` still coerces (noetl-tools' `ShellConfig` does).
+        let shell = shell_env(&[("N".to_string(), json!(3))].into()).unwrap();
+        assert_eq!(shell["N"], "3");
+    }
+
+    #[test]
+    fn python_env_number_fails_the_step_before_python_runs() {
+        locked(async {
+            let mut tool = python("result = 1");
+            if let Tool::Python { env, .. } = &mut tool {
+                env.insert("PORT".to_string(), json!(8080));
+            }
+            let err = run(&tool).await.unwrap_err().to_string();
+            assert!(
+                err.contains("python tool: env.PORT must be a string; got a number"),
+                "{err}"
+            );
+        });
+    }
+
+    /// A one-request-per-connection HTTP server on 127.0.0.1 answering the
+    /// i-th request with `responses[i]` (the last one repeats); returns its
+    /// address and the number of requests served.
+    async fn scripted_server(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = served.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 8192];
+                let mut request: Vec<u8> = Vec::new();
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let i = counter.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = responses[i.min(responses.len() - 1)];
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (addr, served)
+    }
+
+    fn http_source_tool(addr: std::net::SocketAddr) -> Tool {
+        Tool::Python {
+            code: None,
+            script: Some(PythonScript {
+                uri: None,
+                source: Some(PythonScriptSource {
+                    source_type: Some("http".to_string()),
+                    endpoint: Some(format!("http://{addr}/step.py")),
+                    ..Default::default()
+                }),
+            }),
+            args: HashMap::new(),
+            python: None,
+            env: HashMap::new(),
+            timeout_seconds: None,
+            cwd: None,
+        }
+    }
+
+    fn fast_retry(max_retries: u32) -> RetryConfig {
+        let policy = json!({"max_retries": max_retries, "initial_delay_ms": 1, "max_delay_ms": 1});
+        serde_json::from_value(policy).expect("a valid retry block")
+    }
+
+    /// The worker loads an external source inside `PythonTool::execute`, so
+    /// a `retry:` block retries a failed fetch: each attempt fetches again.
+    /// (The fetch fails before any interpreter starts.)
+    #[test]
+    fn retry_covers_loading_an_external_source() {
+        locked(async {
+            let vars = HashMap::new();
+            let (addr, served) = scripted_server(vec![(503, "busy")]).await;
+            let tool = http_source_tool(addr);
+            let policy = fast_retry(2);
+            let err = dispatch_with_retry(&tool, &bridge(&vars), Some(&policy))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("returned HTTP 503"), "{err}");
+            let n = served.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(n, 3, "max_retries 2: three fetches, got {n}");
+
+            // Without a retry block the fetch runs once.
+            let (addr, served) = scripted_server(vec![(503, "busy")]).await;
+            dispatch_via_registry(&http_source_tool(addr), &bridge(&vars))
+                .await
+                .unwrap_err();
+            assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn retried_fetch_then_runs_the_script() {
+        if !have_python() {
+            return;
+        }
+        locked(async {
+            let vars = HashMap::new();
+            let (addr, served) = scripted_server(vec![(503, "busy"), (200, "result = {'loaded': True}")]).await;
+            let policy = fast_retry(3);
+            let outcome = dispatch_with_retry(&http_source_tool(addr), &bridge(&vars), Some(&policy))
+                .await
+                .unwrap();
+            let got: serde_json::Value = serde_json::from_str(outcome.result.as_deref().unwrap()).unwrap();
+            assert_eq!(got, json!({"loaded": true}));
+            assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+        });
+    }
+
+    /// Loader errors keep the class the worker's loader gives them, so the
+    /// retry engine treats them alike: a missing file is a retryable `Io`
+    /// error, a source that does not classify a non-retryable
+    /// `Configuration` error.
+    #[test]
+    fn load_errors_keep_their_noetl_tools_class() {
+        locked(async {
+            let missing = PythonScript {
+                uri: Some("/nonexistent/noetl/step.py".to_string()),
+                source: Some(PythonScriptSource {
+                    source_type: Some("file".to_string()),
+                    ..Default::default()
+                }),
+            };
+            let err = python_load_code(None, Some(&missing)).await.unwrap_err();
+            assert!(matches!(err, ToolError::Io(_)) && err.is_retryable(), "{err}");
+            let err = python_load_code(None, None).await.unwrap_err();
+            assert!(
+                matches!(err, ToolError::Configuration(_)) && !err.is_retryable(),
+                "{err}"
+            );
+            assert_eq!(python_load_code(Some("x = 1"), None).await.unwrap(), "x = 1");
+        });
+    }
+
+    #[test]
+    fn scrubbed_tool_error_keeps_its_class() {
+        let _l = crate::secret_scrubber::test_lock();
+        let http = scrub_tool_error(ToolError::Http("fetch failed".into()));
+        assert!(matches!(&http, ToolError::Http(m) if m == "fetch failed"), "{http}");
+        let io = scrub_tool_error(ToolError::Io("x".into()));
+        assert!(matches!(io, ToolError::Io(_)));
+        let timeout = scrub_tool_error(ToolError::Timeout(5));
+        assert!(matches!(timeout, ToolError::Timeout(5)));
+    }
+
+    #[test]
+    fn source_kinds_follow_noetl_tools() {
+        let source = |t: &str| PythonScriptSource {
+            source_type: Some(t.to_string()),
+            ..Default::default()
+        };
+        let script = |uri: Option<&str>, src: PythonScriptSource| PythonScript {
+            uri: uri.map(str::to_string),
+            source: Some(src),
+        };
+        let inline = PythonScriptSource {
+            code: Some("x = 1".to_string()),
+            ..Default::default()
+        };
+        let kind = |code: Option<&str>, s: PythonScript| python_source_kind(code, Some(&s)).unwrap();
+        let flat = kind(Some("flat"), script(None, inline.clone()));
+        assert_eq!(flat, PythonSourceKind::Inline("flat".to_string()));
+        let nested = kind(None, script(None, inline));
+        assert_eq!(nested, PythonSourceKind::Inline("x = 1".to_string()));
+        let file = kind(None, script(Some("a.py"), source("file")));
+        assert_eq!(file, PythonSourceKind::File("a.py".to_string()));
+        let gcs = kind(None, script(Some("gs://b/o.py"), source("gcs")));
+        assert_eq!(gcs, PythonSourceKind::Gcs("gs://b/o.py".to_string()));
+        let mut http = source("http");
+        http.endpoint = Some("https://h/s.py".to_string());
+        let http = kind(None, script(Some("label"), http));
+        assert_eq!(http, PythonSourceKind::Http("https://h/s.py".to_string()));
+        let err = |s: Option<PythonScript>| python_source_kind(None, s.as_ref()).unwrap_err().to_string();
+        let none = err(None);
+        assert!(none.contains("has no code"), "{none}");
+        let no_uri = err(Some(script(None, source("file"))));
+        assert!(no_uri.contains("requires `script.uri`"), "{no_uri}");
+        let no_url = err(Some(script(None, source("http"))));
+        assert!(no_url.contains("requires `source.endpoint`"), "{no_url}");
+        let unknown = err(Some(script(None, source("s3"))));
+        assert!(unknown.contains("`source.type: s3` is unknown"), "{unknown}");
+        let empty = err(Some(script(None, source("inline"))));
+        assert!(empty.contains("has no `code`"), "{empty}");
+    }
+
+    /// `script.source.timeout` is template-capable like the server's
+    /// rendered config: a template is kept at load, a bad literal fails at
+    /// load, and the bridge types the rendered value for the loader (text
+    /// `"45"` is 45, blank is unset) or refuses it before the step runs.
+    #[test]
+    fn source_timeout_is_typed_after_rendering() {
+        let parsed = |yaml: &str| serde_yaml::from_str::<PythonScriptSource>(yaml);
+        let templated = parsed("{ type: http, timeout: '{{ workload.fetch_timeout }}' }");
+        let templated = templated.unwrap();
+        assert_eq!(templated.timeout, Some(json!("{{ workload.fetch_timeout }}")));
+        assert_eq!(parsed("{ timeout: 12 }").unwrap().timeout, Some(json!(12)));
+        assert_eq!(parsed("{ timeout: ~ }").unwrap().timeout, None);
+        let bad = parsed("{ timeout: soon }").unwrap_err().to_string();
+        assert!(bad.contains("`script.source.timeout:`"), "{bad}");
+
+        let script = |timeout: serde_json::Value| PythonScript {
+            uri: Some("https://h/s.py".to_string()),
+            source: Some(PythonScriptSource {
+                source_type: Some("http".to_string()),
+                timeout: Some(timeout),
+                ..Default::default()
+            }),
+        };
+        let typed = |v: serde_json::Value| python_script_typed(&script(v)).map(|s| s.source.unwrap().timeout);
+        assert_eq!(typed(json!("45")).unwrap(), Some(json!(45)));
+        assert_eq!(typed(json!(" 7 ")).unwrap(), Some(json!(7)));
+        assert_eq!(typed(json!(9)).unwrap(), Some(json!(9)));
+        assert_eq!(typed(json!("")).unwrap(), None);
+        let err = typed(json!("later")).unwrap_err().to_string();
+        assert!(err.contains("python tool: `script.source.timeout:`"), "{err}");
+        // The typed block is what noetl-tools' loader config accepts.
+        let typed_script = python_script_typed(&script(json!("45"))).unwrap();
+        let loader = serde_json::to_value(typed_script).unwrap();
+        assert_eq!(loader["source"]["timeout"], json!(45));
+    }
+
+    /// Only an absent `python:` defaults; an explicit blank is refused, as
+    /// the worker refuses the null the server renders it to.
+    #[test]
+    fn interpreter_defaults_only_when_absent() {
+        assert_eq!(python_interpreter(None).unwrap(), default_python());
+        assert_eq!(
+            python_interpreter(Some(" /usr/bin/python3 ")).unwrap(),
+            "/usr/bin/python3"
+        );
+        for blank in ["", "   "] {
+            let err = python_interpreter(Some(blank)).unwrap_err().to_string();
+            assert!(err.contains("`python:` is blank"), "{blank:?}: {err}");
+        }
+    }
+
+    /// A blank `python:` fails the step before any interpreter runs.
+    #[test]
+    fn blank_interpreter_fails_the_step() {
+        locked(async {
+            let mut tool = python("print('ran-the-script')");
+            if let Tool::Python { python, .. } = &mut tool {
+                *python = Some(String::new());
+            }
+            let err = run(&tool).await.unwrap_err().to_string();
+            assert!(err.contains("`python:` is blank"), "{err}");
+        });
+    }
+
+    /// An explicit YAML-null `python:` is refused at load (the worker's
+    /// required `PythonConfig.python` string rejects it); only an absent key
+    /// takes the `$PYTHON_PATH` / `python3` default.
+    #[test]
+    fn null_interpreter_is_refused_at_load() {
+        for null in ["null", "~", ""] {
+            let yaml = format!("kind: python\ncode: result = 1\npython: {null}\n");
+            let err = serde_yaml::from_str::<Tool>(&yaml).unwrap_err().to_string();
+            assert!(err.contains("`python:` is null"), "{null:?}: {err}");
+        }
+        let absent: Tool = serde_yaml::from_str("kind: python\ncode: result = 1\n").unwrap();
+        assert!(matches!(absent, Tool::Python { python: None, .. }));
+        let set: Tool = serde_yaml::from_str("kind: python\ncode: result = 1\npython: python3\n").unwrap();
+        assert!(matches!(set, Tool::Python { python: Some(ref p), .. } if p == "python3"));
+    }
+
+    /// A null `args:` / `input:` is no arguments, as on the worker (the
+    /// server omits it and noetl-tools defaults `args` to an empty map).
+    #[test]
+    fn null_args_are_no_arguments() {
+        for key in ["args", "input"] {
+            for null in ["null", "~", ""] {
+                let yaml = format!("kind: python\ncode: result = 1\n{key}: {null}\n");
+                let tool: Tool = serde_yaml::from_str(&yaml).unwrap_or_else(|e| panic!("{yaml}: {e}"));
+                assert!(
+                    matches!(tool, Tool::Python { ref args, .. } if args.is_empty()),
+                    "{yaml}"
+                );
+            }
+        }
+        let tool: Tool = serde_yaml::from_str("kind: python\ncode: result = 1\ninput: {a: 1}\n").unwrap();
+        assert!(matches!(tool, Tool::Python { ref args, .. } if args.get("a") == Some(&json!(1))));
+    }
+
+    #[test]
+    fn wrapper_is_noetl_tools_wrapper() {
+        let wrapped = python_wrapper_script("return 1");
+        let def = "def __noetl_step__(args, input_data, **kw):\n    return 1\n\n";
+        assert!(wrapped.contains(def), "{wrapped}");
+        let call = "\nresult = __noetl_step__(args, input_data)\n";
+        assert!(wrapped.contains(call), "{wrapped}");
+        let emit = "sys.stdout.write('@@__NOETL_RESULT__@@' + json.dumps(__noetl_captured, default=str) + '\\n')";
+        assert!(wrapped.contains(emit), "{wrapped}");
+        // A `return` inside a function is not top-level.
+        let plain = python_wrapper_script("def main():\n    return 1");
+        assert!(!plain.contains("__noetl_step__"), "{plain}");
+        let (captured, rest) = python_extract_result("a\n@@__NOETL_RESULT__@@{\"k\": 1}\nb\n");
+        assert_eq!(captured, Some(json!({"k": 1})));
+        assert_eq!(rest, "a\nb\n");
+    }
+
+    #[test]
+    fn failure_messages() {
+        let reason = Some("Execution timed out after 2 seconds");
+        let timeout = python_failure_message(None, true, reason, "", "");
+        assert_eq!(timeout, "Python script timed out (Execution timed out after 2 seconds)");
+        let signal = python_failure_message(Some(-1), false, None, "", "");
+        assert_eq!(signal, "Python script exited with code -1 (terminated by a signal)");
+        let exit = python_failure_message(Some(2), false, Some("x"), "o\n", "e\n");
+        assert_eq!(exit, "Python script exited with code 2\nstderr:\ne\nstdout:\no");
     }
 }

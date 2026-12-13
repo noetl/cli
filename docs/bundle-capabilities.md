@@ -3,15 +3,25 @@
 `noetl compile` records in the manifest what a bundle's playbooks use:
 
 - `capabilities.tools`: every tool kind.
-- `capabilities.hosts`: every literal host of a `kind: http` `url` and of a
-  `kind: mcp` `endpoint` (or `url`) URL. A templated or host-less URL records `*`.
+- `capabilities.hosts`: every literal host of a `kind: http` `url`, of a
+  `kind: mcp` `endpoint` (or `url`) URL, and of a `kind: python`
+  `script.source.type: http` URL (`source.endpoint`, else `script.uri`), also
+  when `type` is a template that may render to `http` (a literal `gs://` URL
+  or file path then records nothing). A templated or host-less URL records
+  `*`.
 
 `noetl bundle inspect` shows both. When a playbook runs from a bundle, each
 step is checked on the host side against that declaration:
 
 - the step's tool kind;
-- for `kind: http` and for `kind: mcp` with an `endpoint` URL, the URL's host
-  after templates are rendered.
+- for `kind: http`, for `kind: mcp` with an `endpoint` URL and for a
+  `kind: python` script loaded from an `http` source, the URL's host after
+  templates are rendered.
+
+`kind: python` is a capability of its own (`--allow-tool python`). Like
+`shell`, it runs arbitrary code. A python script loaded from a `file` source
+is refused in a bundle, by `noetl compile` and at run time, because a bundle
+does not carry script files. Put the code in `code:` instead.
 
 | Mode | Default for | Effect |
 |---|---|---|
@@ -59,7 +69,8 @@ endpoints. It is not a network sandbox.
   `provider`, `subscription`, `postgres`, `auth`, `sink`, `duckdb` or
   `rhai` is declared, its endpoints, brokers, connections and SQL
   (including duckdb httpfs, `ATTACH` and `COPY`) are not host-checked.
-  `shell` can do anything the process can.
+  `shell` and `python` can do anything the process can. A python `gcs`
+  source is gated by the kind only.
 - **Plugins.** A bundle may call `plugin://name` children. They run with
   their own manifest's capabilities, and the calling bundle's manifest does
   not list them. To see what a bundle reaches, review the plugins
