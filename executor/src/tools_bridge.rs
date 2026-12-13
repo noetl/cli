@@ -10188,6 +10188,37 @@ mod python_tests {
         });
     }
 
+    /// An explicit YAML-null `python:` is refused at load (the worker's
+    /// required `PythonConfig.python` string rejects it); only an absent key
+    /// takes the `$PYTHON_PATH` / `python3` default.
+    #[test]
+    fn null_interpreter_is_refused_at_load() {
+        for null in ["null", "~", ""] {
+            let yaml = format!("kind: python\ncode: result = 1\npython: {null}\n");
+            let err = serde_yaml::from_str::<Tool>(&yaml).unwrap_err().to_string();
+            assert!(err.contains("`python:` is null"), "{null:?}: {err}");
+        }
+        let absent: Tool = serde_yaml::from_str("kind: python\ncode: result = 1\n").unwrap();
+        assert!(matches!(absent, Tool::Python { python: None, .. }));
+        let set: Tool = serde_yaml::from_str("kind: python\ncode: result = 1\npython: python3\n").unwrap();
+        assert!(matches!(set, Tool::Python { python: Some(ref p), .. } if p == "python3"));
+    }
+
+    /// A null `args:` / `input:` is no arguments, as on the worker (the
+    /// server omits it and noetl-tools defaults `args` to an empty map).
+    #[test]
+    fn null_args_are_no_arguments() {
+        for key in ["args", "input"] {
+            for null in ["null", "~", ""] {
+                let yaml = format!("kind: python\ncode: result = 1\n{key}: {null}\n");
+                let tool: Tool = serde_yaml::from_str(&yaml).unwrap_or_else(|e| panic!("{yaml}: {e}"));
+                assert!(matches!(tool, Tool::Python { ref args, .. } if args.is_empty()), "{yaml}");
+            }
+        }
+        let tool: Tool = serde_yaml::from_str("kind: python\ncode: result = 1\ninput: {a: 1}\n").unwrap();
+        assert!(matches!(tool, Tool::Python { ref args, .. } if args.get("a") == Some(&json!(1))));
+    }
+
     #[test]
     fn wrapper_is_noetl_tools_wrapper() {
         let wrapped = python_wrapper_script("return 1");

@@ -953,13 +953,16 @@ pub enum Tool {
         /// structures are kept, and a key or value that stays a string keeps
         /// its surrounding whitespace.  In a loop body the iteration's `<iterator>`,
         /// `_index` and `_total` are added (over authored keys), like the
-        /// server's iteration command.
-        #[serde(default, alias = "input")]
+        /// server's iteration command.  An explicit null is no arguments (the
+        /// server omits it and noetl-tools defaults `args` to an empty map).
+        #[serde(default, alias = "input", deserialize_with = "python_args")]
         args: HashMap<String, serde_json::Value>,
         /// Interpreter.  Absent: `$PYTHON_PATH`, else `python3` (the worker's
         /// default).  Rendered; a value that is or renders blank / `null` is
-        /// refused, as the worker refuses the null the server types it to.
-        #[serde(default)]
+        /// refused, as the worker refuses the null the server types it to; an
+        /// explicit YAML null (`python: ~`) is refused at load for the same
+        /// reason.
+        #[serde(default, deserialize_with = "python_interpreter_field")]
         python: Option<String>,
         /// Extra environment variables, set after the filtered inherited
         /// environment.  Rendered and typed like the shell `env:`, but not
@@ -1350,6 +1353,26 @@ fn pg_as_objects<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_
         }
         Some(_) => Err(serde::de::Error::custom(
             "kind: postgres `as_objects:` must be true, false or a template (`\"{{ workload.objects }}\"`)",
+        )),
+    }
+}
+
+/// A `kind: python` `args:` / `input:` map; an explicit null is an empty map,
+/// as on the worker (the server omits the null, noetl-tools defaults `args`).
+fn python_args<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HashMap<String, serde_json::Value>, D::Error> {
+    Ok(Option::<HashMap<String, serde_json::Value>>::deserialize(d)?.unwrap_or_default())
+}
+
+/// A present `kind: python` `python:`.  Only called when the key is set (an
+/// absent key is `None`, the `$PYTHON_PATH` / `python3` default), so an
+/// explicit null is refused: noetl-tools' required `PythonConfig.python`
+/// string rejects it on the worker.
+fn python_interpreter_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Option::<String>::deserialize(d)? {
+        Some(p) => Ok(Some(p)),
+        None => Err(serde::de::Error::custom(
+            "kind: python `python:` is null; set an interpreter path, or remove `python:` to use \
+             $PYTHON_PATH / python3",
         )),
     }
 }
