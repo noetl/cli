@@ -2971,8 +2971,7 @@ mod tests {
         let mut tool: Value = serde_yaml::from_str("{kind: python, code: x, input: {a: b}}").unwrap();
         let before = tool.clone();
         let mut changed = false;
-        let f = bind_step_args("s", "workflow[0]", "args", &args, &mut tool, &mut changed)
-            .expect("tool owns input");
+        let f = bind_step_args("s", "workflow[0]", "args", &args, &mut tool, &mut changed).expect("tool owns input");
         assert!(f.message.contains("`input`"), "{}", f.message);
         assert!(!changed);
         assert_eq!(tool, before);
