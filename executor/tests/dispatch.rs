@@ -2,8 +2,8 @@
 //! [`noetl_executor::tools_bridge::dispatch_via_registry`].
 //!
 //! These tests exercise the full chain from CLI [`Tool`] variant →
-//! [`to_tools_config`] → noetl-tools registry → result envelope
-//! reshape → [`BridgeOutcome`].  Unit tests inside the bridge module
+//! [`to_tools_config`] → noetl-tools registry → step result
+//! (the worker's shape, noetl/cli#133) → [`BridgeOutcome`].  Unit tests inside the bridge module
 //! cover the individual helpers (config translation, envelope
 //! reshaping, helper purity); these complement them with a single
 //! external-tool round-trip per kind to catch breakage at the seams
@@ -26,6 +26,12 @@ use noetl_executor::tools_bridge::{dispatch_via_registry, BridgeContext, BridgeO
 
 fn empty_vars() -> HashMap<String, String> {
     HashMap::new()
+}
+
+/// A shell step result parsed: the worker's `{exit_code, stdout, stderr}`
+/// (noetl/cli#133).
+fn shell_result(outcome: &BridgeOutcome) -> serde_json::Value {
+    serde_json::from_str(outcome.result.as_deref().expect("a shell result")).expect("JSON object")
 }
 
 fn ctx<'a>(vars: &'a HashMap<String, String>) -> BridgeContext<'a> {
@@ -72,7 +78,7 @@ async fn rhai_reads_workload_field_via_nested_scope() {
 // ---- Tool::Shell ----------------------------------------------------
 
 #[tokio::test]
-async fn shell_single_command_returns_trimmed_stdout() {
+async fn shell_single_command_returns_the_worker_object() {
     let vars = empty_vars();
     let bridge = ctx(&vars);
     let tool = Tool::Shell {
@@ -85,13 +91,15 @@ async fn shell_single_command_returns_trimmed_stdout() {
         capture: None,
     };
     let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
-    // Bridge trims the trailing newline `echo` adds so the
-    // step-result string matches the CLI's pre-PR-2c-4 contract.
-    assert_eq!(outcome.result, Some("hello-bridge".into()));
+    // noetl/cli#133: the worker's object, stdout untrimmed.
+    assert_eq!(
+        shell_result(&outcome),
+        serde_json::json!({"exit_code": 0, "stdout": "hello-bridge\n", "stderr": ""})
+    );
 }
 
 #[tokio::test]
-async fn shell_multiple_returns_last_command_stdout() {
+async fn shell_multiple_returns_last_command_result() {
     let vars = empty_vars();
     let bridge = ctx(&vars);
     let tool = Tool::Shell {
@@ -104,7 +112,7 @@ async fn shell_multiple_returns_last_command_stdout() {
         capture: None,
     };
     let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
-    assert_eq!(outcome.result, Some("last".into()));
+    assert_eq!(shell_result(&outcome)["stdout"], "last\n");
 }
 
 #[tokio::test]
@@ -165,7 +173,7 @@ fn duckdb_engine_absent(outcome: &anyhow::Result<BridgeOutcome>) -> bool {
 }
 
 #[tokio::test]
-async fn duckdb_in_memory_select_returns_rows_array() {
+async fn duckdb_in_memory_select_returns_the_tool_data() {
     let vars = empty_vars();
     let bridge = ctx(&vars);
     let tool = Tool::DuckDb {
@@ -180,7 +188,10 @@ async fn duckdb_in_memory_select_returns_rows_array() {
     }
     let outcome = outcome.unwrap();
     let parsed: serde_json::Value = serde_json::from_str(outcome.result.as_deref().unwrap()).unwrap();
-    let arr = parsed.as_array().expect("result should be a JSON array");
+    // noetl/cli#133: `{columns, rows, row_count}`, as the worker binds it.
+    assert_eq!(parsed["columns"], serde_json::json!(["id", "name"]));
+    assert_eq!(parsed["row_count"], 2);
+    let arr = parsed["rows"].as_array().expect("rows should be a JSON array");
     assert_eq!(arr.len(), 2);
     // Order is implementation-defined for UNION without ORDER BY;
     // verify by id rather than positional.
@@ -189,7 +200,7 @@ async fn duckdb_in_memory_select_returns_rows_array() {
 }
 
 #[tokio::test]
-async fn duckdb_in_memory_non_select_returns_status_ok() {
+async fn duckdb_in_memory_non_select_returns_affected_rows() {
     let vars = empty_vars();
     let bridge = ctx(&vars);
     let tool = Tool::DuckDb {
@@ -203,13 +214,15 @@ async fn duckdb_in_memory_non_select_returns_status_ok() {
         return;
     }
     let outcome = outcome.unwrap();
-    // CLI's pre-PR-2c-6 envelope for non-SELECT was the literal
-    // `{"status": "ok"}` string; the bridge preserves it.
-    assert_eq!(outcome.result.as_deref(), Some(r#"{"status": "ok"}"#));
+    // noetl/cli#133: the worker's `{affected_rows}` (the CLI used to return
+    // the literal `{"status": "ok"}`).
+    let parsed: serde_json::Value = serde_json::from_str(outcome.result.as_deref().unwrap()).unwrap();
+    assert!(parsed["affected_rows"].is_u64(), "{parsed}");
+    assert!(parsed.get("status").is_none(), "{parsed}");
 }
 
 #[tokio::test]
-async fn duckdb_select_empty_result_returns_empty_array() {
+async fn duckdb_select_empty_result_returns_no_rows() {
     let vars = empty_vars();
     let bridge = ctx(&vars);
     let tool = Tool::DuckDb {
@@ -224,7 +237,8 @@ async fn duckdb_select_empty_result_returns_empty_array() {
     }
     let outcome = outcome.unwrap();
     let parsed: serde_json::Value = serde_json::from_str(outcome.result.as_deref().unwrap()).unwrap();
-    assert_eq!(parsed.as_array().unwrap().len(), 0);
+    assert_eq!(parsed["rows"].as_array().unwrap().len(), 0);
+    assert_eq!(parsed["row_count"], 0);
 }
 
 /// r10 #1: the server grammar, `command:` with typed positional params, runs
@@ -247,7 +261,7 @@ async fn duckdb_command_with_typed_params_binds_them_typed() {
     let parsed: serde_json::Value = serde_json::from_str(outcome.result.as_deref().unwrap()).unwrap();
     // A string-bound "41" / "true" would come back as a JSON string.
     assert_eq!(
-        parsed[0],
+        parsed["rows"][0],
         serde_json::json!({"n": 41, "b": true, "z": null, "s": "x", "f": 2.5}),
         "{parsed}"
     );
@@ -343,8 +357,8 @@ async fn shell_does_not_rerender_prerendered_markers() {
     };
     let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
     assert_eq!(
-        outcome.result,
-        Some("x {{ workload.secret }} {% if 1 %}y{% endif %}".into())
+        shell_result(&outcome)["stdout"],
+        "x {{ workload.secret }} {% if 1 %}y{% endif %}\n"
     );
 }
 

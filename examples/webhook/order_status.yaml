@@ -42,10 +42,15 @@ workload:
 workflow:
   - step: start
     next: [ { step: respond } ]
+  # A `noop` result is the step result as written, with typed values
+  # (`qty` stays a number), so the answer is the same JSON on the local and
+  # distributed runtimes.  A `kind: shell` step would answer with the
+  # process's {exit_code, stdout, stderr} object instead.
   - step: respond
     tool:
-      kind: shell
-      cmds:
-        - >-
-          echo '{"order_id": "{{ workload.order.id }}", "qty": {{ workload.order.qty }},
-          "channel": "{{ workload.channel }}", "status": "received"}'
+      kind: noop
+      result:
+        order_id: "{{ workload.order.id }}"
+        qty: "{{ workload.order.qty }}"
+        channel: "{{ workload.channel }}"
+        status: received

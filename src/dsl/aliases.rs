@@ -201,7 +201,7 @@ pub(super) fn identifiers(expr: &str) -> Vec<String> {
 }
 
 /// [`identifiers`], each with the text it was folded from.
-fn references(expr: &str) -> Vec<(String, &str)> {
+pub(super) fn references(expr: &str) -> Vec<(String, &str)> {
     let bytes = expr.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;

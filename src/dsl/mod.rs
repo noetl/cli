@@ -55,13 +55,16 @@
 //! 4. **Local runtime limits.** What the local runtime cannot run with server
 //!    semantics is refused at load time (`loop.spec.mode: cursor`, tool
 //!    `eval:`, tool `spec.policy`); what it runs differently is a finding
-//!    (`parallel` loops run sequentially, step `spec.timeout` / `on_error`).
+//!    (`parallel` loops run sequentially, step `spec.timeout` / `on_error`,
+//!    references to the former local shell / duckdb / http result shapes,
+//!    noetl/cli#133).
 //!
 //! `--strict` / `NOETL_LOCAL_STRICT=1` turns every finding into an error
 //! (the runner and `noetl dsl validate` apply it).
 
 mod aliases;
 mod guards;
+mod result_shapes;
 pub mod validate;
 
 use std::collections::{HashMap, HashSet};
@@ -1051,6 +1054,9 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
         warnings.extend(aliases::steps_named_step_findings(steps));
         // A step named `<other>.data` / `steps.<x>` collides with a result alias.
         warnings.extend(aliases::colliding_name_findings(steps, &names));
+        // References to the former local shell / duckdb / http result shapes
+        // (noetl/cli#133).
+        warnings.extend(result_shapes::result_shape_findings(steps, &names));
         // Guards mixing `{{ }}` with text are truthy text on the server (r10 #2).
         warnings.extend(guards::mixed_guard_findings(steps));
         // Guards naming what the server binds and the local runtime does not

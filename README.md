@@ -147,9 +147,12 @@ step runs. The local runtime then executes it with the server's semantics:
 | tool `eval:`, tool `spec.policy` | Refused at load time (worker flow control) |
 | `kind: shell` `command:` | One process, as on the worker ([noetl/tools#126](https://github.com/noetl/tools/pull/126)). A multi-line `command` runs as one script, so a variable, `cd` or function from one line is visible on the next |
 | `kind: shell` `cmds:` (CLI spelling) | A string is one process, like `command:`. A list runs one process per entry, in order, and stops at the first failure. Setting both `command` and `cmds` is a load-time error |
-| `kind: shell` `cwd:` / `env:` / `timeout_seconds:` / `shell:` / `capture:` | Passed to noetl-tools' `ShellConfig` for every process. `cwd` is rendered; a relative path resolves against the playbook's directory (like DuckDB and sink paths), `~` expands. `env` values are rendered and typed like the distributed renderer types them (surrounding whitespace kept while a value stays a string); numbers and bools become text, `null` (also a value rendering to `null` or blank) becomes `""`, an object or array (also JSON object / array text) fails the step. `timeout_seconds` kills each process after N s (on Unix its whole process group, so background jobs and pipelines it started die too) and fails the step with `Command failed with exit code: unknown (Execution timed out after N seconds)`. `shell` defaults to `bash` locally (noetl-tools' own default is `sh`). `capture: false` lets the process write straight to the CLI's stdout / stderr (not scrubbed; keep it off stdout with `--json`), and the step result is empty. `timeout_seconds` and `capture` may be templates (`"{{ workload.timeout }}"`), checked once rendered (a whole number; `true` / `false`) |
-| `kind: http` `json:` / `form:` / `timeout_seconds:` / `follow_redirects:` / `response_type:` | Passed to noetl-tools' `HttpConfig` and rendered like `body:` (`json`) or `headers:` (`form` keys and string values). `json` is sent as JSON, `form` URL-encoded (numbers and bools as text, a field whose value renders to `null` or blank is dropped); at most one of `body` / `json` / `form`, else a load-time error. `timeout_seconds` overrides the 30 s client timeout. `follow_redirects: false` returns the 3xx response itself (`{"status": 302, ...}`); the CLI applies it with a client that does not follow redirects. `response_type`: `json` (default), `text` (the body stays a string) or `binary` (`{"base64", "size"}`). `timeout_seconds`, `follow_redirects` and `response_type` may be templates, checked once rendered |
-| `kind: http` `expose_response_headers: true` (local only) | The result becomes `{status, body, headers}`: header names lowercased, `set-cookie`, `cookie`, `authorization`, `proxy-authorization`, `www-authenticate`, `proxy-authenticate`, `x-api-key` and any name containing `token` or `secret` shown as `[REDACTED]`, other values scrubbed. Default `false`: `{status, body}` as before |
+| `kind: shell` `cwd:` / `env:` / `timeout_seconds:` / `shell:` / `capture:` | Passed to noetl-tools' `ShellConfig` for every process. `cwd` is rendered; a relative path resolves against the playbook's directory (like DuckDB and sink paths), `~` expands. `env` values are rendered and typed like the distributed renderer types them (surrounding whitespace kept while a value stays a string); numbers and bools become text, `null` (also a value rendering to `null` or blank) becomes `""`, an object or array (also JSON object / array text) fails the step. `timeout_seconds` kills each process after N s (on Unix its whole process group, so background jobs and pipelines it started die too) and fails the step with `Command failed with exit code: unknown (Execution timed out after N seconds)`. `shell` defaults to `bash` locally (noetl-tools' own default is `sh`). `capture: false` lets the process write straight to the CLI's stdout / stderr (not scrubbed; keep it off stdout with `--json`), and the result's `stdout` / `stderr` are `""`. `timeout_seconds` and `capture` may be templates (`"{{ workload.timeout }}"`), checked once rendered (a whole number; `true` / `false`) |
+| `kind: http` `json:` / `form:` / `timeout_seconds:` / `follow_redirects:` / `response_type:` | Passed to noetl-tools' `HttpConfig` and rendered like `body:` (`json`) or `headers:` (`form` keys and string values). `json` is sent as JSON, `form` URL-encoded (numbers and bools as text, a field whose value renders to `null` or blank is dropped); at most one of `body` / `json` / `form`, else a load-time error. `timeout_seconds` overrides the 30 s client timeout. `follow_redirects: false` does not follow a 3xx (the CLI applies it with a client that does not follow redirects); the 3xx is then a non-2xx response and fails the step, as on the worker. `response_type`: `json` (default), `text` (the body stays a string) or `binary` (`{"base64", "size"}`). `timeout_seconds`, `follow_redirects` and `response_type` may be templates, checked once rendered |
+| `kind: shell` result | The worker's `{exit_code, stdout, stderr}`, stdout / stderr as captured (not trimmed); for a `cmds:` list, the last process's. A failing process fails the step. See [Result shapes](#result-shapes-noetlcli133) |
+| `kind: http` result | The worker's `{status_code, headers, data, body}` plus `status`, a local alias of `status_code`. Header names are lowercased; `set-cookie`, `cookie`, `authorization`, `proxy-authorization`, `www-authenticate`, `proxy-authenticate`, `x-api-key` and any name containing `token` or `secret` are shown as `[REDACTED]`, other values scrubbed. A non-2xx response fails the step, as on the worker. See [Result shapes](#result-shapes-noetlcli133) |
+| `kind: http` `expose_response_headers:` (local only, deprecated) | Accepted and ignored: the result always carries the (redacted) `headers` now |
+| `kind: duckdb` result | The worker's `{columns, rows, row_count}` for a `SELECT` / `WITH`, otherwise `{affected_rows}`. See [Result shapes](#result-shapes-noetlcli133) |
 | `kind: http` `auth:` | `type: gcp` / `google` / `adc`, `bearer`, `api_key`, `basic` (`username` + `password`, or `credential:`) or `google_oauth`; or a bare `auth: <alias>` whose stored value picks the header. Aliases resolve from the local store, then the playbook's root `keychain:`. See [docs/keychain.md](docs/keychain.md#kind-http-basic-auth-and-bare-aliases) |
 | `kind: postgres` | Runs noetl-tools' `PostgresTool`, the code the worker runs. The connection comes from the step's `connection_string:` (used as written, as on the worker), else its `auth:` (or `credential:`) alias in the local credential store, else the libpq `PG*` environment; see [`kind: postgres` locally](#kind-postgres-locally) |
 | `kind: subscription` | Runs noetl-tools' `SubscriptionTool`, the code the worker runs: one bounded operation (`operation: poll`, the default, returns `{count, messages, acked, ack_ids, …}` within `timeout_ms`, at most 5 s; `ack` / `nack` / `term` dispose the `ack_ids` of an `ack: defer` poll) against `source: nats`, `pubsub`, `kafka` or `timer`. `auth:` is a credential alias from the local credential store holding JSON (NATS `{"url", "user"?, "password"?, "token"?}`, Pub/Sub `{"token"}`); `password:` / `token:` naming a stored credential use it, as on the worker, else they are used as written. It is a step, not a listener: each run builds its source anew, so a `timer` poll returns one `tick: 1` (`immediate: true`, the default) or, with `immediate: false`, waits at most `timeout_ms` and returns nothing for a longer `every`. For a schedule or a long-lived subscription use `kind: Subscription` with `noetl subscribe` |
@@ -170,6 +173,64 @@ what the worker does. Two things change:
 
 To stop at the first failure, put `set -e` at the top of the script, or use a
 `cmds:` list, where each entry is its own process.
+
+#### Result shapes (noetl/cli#133)
+
+The local runtime binds the step result of `kind: shell`, `kind: http` and
+`kind: duckdb` as the worker's tool data, the object the server binds at step
+level, so `{{ request.status_code }}`, `{{ query.rows }}` or
+`{{ command.stderr }}` read the same on both runtimes:
+
+| Tool | Step result | Local-only extras |
+|---|---|---|
+| `shell` | `{"exit_code": 0, "stdout": "...", "stderr": "..."}`; stdout and stderr exactly as captured (not trimmed); a `cmds:` list gives the last process's object | none |
+| `http` | `{"status_code": 200, "headers": {...}, "data": <body>, "body": <body>}` | `status` (same value as `status_code`); sensitive header values shown as `[REDACTED]` |
+| `duckdb` | `{"columns": [...], "rows": [{...}], "row_count": N}` for a `SELECT` / `WITH`, otherwise `{"affected_rows": N}` | none |
+
+Each field is bound as `<step>.<field>` (`{{ cmd.stdout }}`,
+`{{ req.headers.content-type }}`, `{{ q.row_count }}`), and `<step>.data`
+is the whole object for shell and duckdb, and the response body for http
+(`{{ req.data.id }}`, its own `data` field, as on the server). `<step>.result`
+is the whole object as JSON text. A template renders trimmed as a whole, so
+`"{{ cmd.stdout }}"` alone has no trailing newline; inside a longer string
+the newline stays.
+
+Up to CLI 9.23.x the local runtime bound different shapes:
+
+- shell: the last process's stdout, trailing newlines trimmed (and a JSON
+  stdout became the result object);
+- http: `{status, body}` (plus `headers` with `expose_response_headers:
+  true`), and a 4xx / 5xx response was a successful step;
+- duckdb: the rows array for a `SELECT`, the literal `{"status": "ok"}`
+  otherwise.
+
+**Behaviour change: a non-2xx HTTP response fails the step**, as on the
+worker (noetl-tools reports it as an error). The error starts with
+`HTTP <code> response` and shows the tail of the response body, scrubbed of
+the run's secrets (never the response headers). Handle it as on the server
+(the step fails), with a tool `retry:` block, or by checking the API in a way
+that answers 2xx. This includes a 3xx with `follow_redirects: false`.
+
+Migration, old form → new form:
+
+| Old | New |
+|---|---|
+| `S.result`, bare `S` (shell) | `S.stdout` (or `S.stderr`, `S.exit_code`) |
+| `S.<field>` of a JSON stdout (shell) | read `S.stdout`, or return the document from a `kind: noop` step's `result:` |
+| `Q[0]`, `Q.result`, `Q.result[0]` (duckdb) | `Q.rows`, `Q.rows[0]` |
+| `Q.status` (duckdb, non-`SELECT`) | `Q.affected_rows` |
+| `H.status` (http) | `H.status_code` (the alias still works locally) |
+| branching on a 4xx / 5xx `H.status` | the step now fails: handle the failure as on the server |
+
+Locally a plain template binds object fields, not array items: read a row in
+a `when:` guard as `Q.rows.0.<column>` (guards resolve array indexes), or
+loop over `{{ Q.rows }}`.
+
+`noetl dsl validate --runtime local` (and `noetl run`, as warnings) reports
+each reference to an old form as a `local_runtime` finding, once per
+referencing step and reference, for steps whose `tool:` is one shell,
+duckdb or http tool without `loop:`; `--strict` refuses them. A loop step's
+result is the list of iteration results, so its references are not checked.
 
 What the server rejects but the local runtime still runs prints a
 `warning[dialect]:` line to stderr, naming the file and the step:
@@ -727,9 +788,10 @@ key of the shared grammar and is accepted without a warning.
 
 Most of these are tracked as follow-ups: template parity ([#130](https://github.com/noetl/cli/issues/130)),
 the `steps.<name>` / `<step>.data` aliases ([#131](https://github.com/noetl/cli/issues/131)), names the server
-binds in guards ([#132](https://github.com/noetl/cli/issues/132)), tool result shapes
-([#133](https://github.com/noetl/cli/issues/133)) and the `case:` `else` routing
-([#129](https://github.com/noetl/cli/issues/129)).
+binds in guards ([#132](https://github.com/noetl/cli/issues/132)) and the `case:` `else` routing
+([#129](https://github.com/noetl/cli/issues/129)). Tool result shapes match the worker since
+[#133](https://github.com/noetl/cli/issues/133) (see [Result shapes](#result-shapes-noetlcli133)), except
+for the http `status` alias and the redacted sensitive header values.
 
 - Templates are rendered by the CLI's own `{{ ... }}` renderer, not
   minijinja. Filters and expressions beyond plain lookups, comparisons and

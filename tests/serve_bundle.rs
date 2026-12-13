@@ -168,7 +168,11 @@ async fn serve_bundle_answers_mcp_from_the_bundle() {
         .await
         .unwrap();
     assert_eq!(reply["result"]["isError"], false, "{reply}");
-    assert!(reply.to_string().contains("from-the-bundle"), "{reply}");
+    // The tool's result is the shell step's `{exit_code, stdout, stderr}`
+    // object, as on the worker (noetl/cli#133).
+    let shell = &reply["result"]["structuredContent"];
+    assert_eq!(shell["exit_code"], 0, "{reply}");
+    assert_eq!(shell["stdout"], "from-the-bundle\n", "{reply}");
 }
 
 /// `--check` preflights a bundle member from the copy the bundle carries

@@ -1,6 +1,10 @@
 //! `kind: playbook` on the local runtime hands the child's result to the
 //! parent when `return_result: true` (same field as the cluster's
 //! noetl-tools `PlaybookConfig`), and stays result-less without it.
+//!
+//! A child step's result has the worker's shape (noetl/cli#133): a shell
+//! step's is the `{"exit_code", "stdout", "stderr"}` object, so the child's
+//! JSON object comes from a `kind: noop` `result:`.
 
 use noetl::PlaybookRunner;
 use std::path::PathBuf;
@@ -23,9 +27,10 @@ workflow:
       - step: last
   - step: last
     tool:
-      kind: shell
-      cmds:
-        - echo '{"word":"{{ workload.word }}","n":3}'
+      kind: noop
+      result:
+        word: "{{ workload.word }}"
+        n: 3
 "#;
 
 fn fixture(name: &str, parent: &str) -> (PathBuf, PathBuf) {
@@ -34,6 +39,15 @@ fn fixture(name: &str, parent: &str) -> (PathBuf, PathBuf) {
     std::fs::write(dir.join("child.yaml"), CHILD).unwrap();
     std::fs::write(dir.join("parent.yaml"), parent).unwrap();
     (dir.clone(), dir.join("parent.yaml"))
+}
+
+/// A successful shell step's result (noetl/cli#133): the worker's
+/// `{"exit_code": 0, "stdout", "stderr"}` object; returns its raw stdout.
+fn shell_stdout(result: &str) -> String {
+    let value: serde_json::Value = serde_json::from_str(result).expect("a shell result is JSON");
+    assert_eq!(value["exit_code"], 0, "{result}");
+    assert_eq!(value["stderr"], "", "{result}");
+    value["stdout"].as_str().expect("stdout is a string").to_string()
 }
 
 fn run(path: PathBuf) -> anyhow::Result<noetl::RunOutcome> {
@@ -78,7 +92,7 @@ workflow:
     assert_eq!(call["word"], "hi");
     assert_eq!(call["n"], 3);
     // The child's JSON result is addressable through `vars:` like any step.
-    assert_eq!(outcome.step_results["use"], "n=3");
+    assert_eq!(shell_stdout(&outcome.step_results["use"]), "n=3\n");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -109,12 +123,18 @@ workflow:
     tool:
       kind: shell
       cmds:
-        - echo "saw {{ call.result }}"
+        - echo "saw {{ call.stdout | trim }}"
 "#,
     );
     let outcome = run(parent).expect("parent runs");
-    assert_eq!(outcome.step_results["call"], "first-yo");
-    assert_eq!(outcome.step_results["use"], "saw first-yo");
+    // The named child step is a shell step: its result is the worker's
+    // object, stdout untrimmed, and the parent reads `call.stdout`.
+    let call: serde_json::Value = serde_json::from_str(&outcome.step_results["call"]).unwrap();
+    assert_eq!(
+        call,
+        serde_json::json!({"exit_code": 0, "stdout": "first-yo\n", "stderr": ""})
+    );
+    assert_eq!(shell_stdout(&outcome.step_results["use"]), "saw first-yo\n");
     std::fs::remove_dir_all(&dir).ok();
 }
 

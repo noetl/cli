@@ -777,9 +777,9 @@ pub enum Tool {
         #[serde(default, deserialize_with = "template_response_type")]
         #[cfg_attr(feature = "json-schema", schemars(with = "Option<TemplateOr<HttpResponseType>>"))]
         response_type: Option<serde_json::Value>,
-        /// Local runtime only: add the response headers to the result
-        /// (`{status, body, headers}`), names lowercased, credentials-bearing
-        /// headers redacted.  Default `false`: `{status, body}`.
+        /// Deprecated no-op, accepted for backward compatibility: the result
+        /// always carries the response `headers` now (noetl/cli#133), names
+        /// lowercased, credentials-bearing headers redacted.
         #[serde(default)]
         expose_response_headers: bool,
         /// An auth block, or a bare credential alias (`auth: my_api`) whose

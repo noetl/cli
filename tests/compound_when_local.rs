@@ -63,6 +63,15 @@ workflow:
     (dir, path, marker)
 }
 
+/// A shell step's stdout from its result (noetl/cli#133: the worker's
+/// `{"exit_code", "stdout", "stderr"}` object, stdout untrimmed).
+fn stdout_of(outcome: &noetl::RunOutcome, step: &str) -> Option<String> {
+    let text = outcome.step_results.get(step)?;
+    let result: serde_json::Value = serde_json::from_str(text).expect("a JSON result");
+    assert_eq!(result["exit_code"], 0, "{step}: {result}");
+    Some(result["stdout"].as_str().expect("stdout is a string").to_string())
+}
+
 fn run(path: PathBuf) -> noetl::RunOutcome {
     let _scrub = noetl_executor::secret_scrubber::test_lock();
     PlaybookRunner::new(path).with_quiet(true).run().expect("playbook runs")
@@ -81,7 +90,7 @@ async fn compound_and_of_two_false_operands_does_not_fire() {
     );
     let outcome = run(path);
     assert_eq!(outcome.status, "ok");
-    assert_eq!(outcome.step_results.get("start").map(String::as_str), Some("start"));
+    assert_eq!(stdout_of(&outcome, "start").as_deref(), Some("start\n"));
     assert!(
         !outcome.step_results.contains_key("fired"),
         "false and false took the arc; steps={:?}",
@@ -124,7 +133,7 @@ async fn compound_and_of_two_true_operands_fires() {
     );
     let outcome = run(path);
     assert_eq!(outcome.status, "ok");
-    assert_eq!(outcome.step_results.get("fired").map(String::as_str), Some("fired"));
+    assert_eq!(stdout_of(&outcome, "fired").as_deref(), Some("fired\n"));
     assert!(marker.exists(), "a true guard must take the arc");
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -139,7 +148,7 @@ async fn one_true_operand_fires_or_and_not_and() {
         "true",
     );
     let outcome = run(path);
-    assert_eq!(outcome.step_results.get("fired").map(String::as_str), Some("fired"));
+    assert_eq!(stdout_of(&outcome, "fired").as_deref(), Some("fired\n"));
     assert!(marker.exists());
     std::fs::remove_dir_all(&dir).ok();
 

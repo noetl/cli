@@ -52,7 +52,8 @@ workflow:
     assert_eq!(poll["source"], "timer");
     assert_eq!(poll["messages"][0]["data"]["site"], "ranch", "{poll:#}");
     assert_eq!(poll["messages"][0]["data"]["tick"], 1, "{poll:#}");
-    assert_eq!(outcome.step_results["use"], "count=1");
+    let used: serde_json::Value = serde_json::from_str(&outcome.step_results["use"]).unwrap();
+    assert_eq!(used["stdout"], "count=1\n", "{used}");
     std::fs::remove_dir_all(&dir).ok();
 }
 

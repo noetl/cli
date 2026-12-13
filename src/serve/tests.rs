@@ -35,6 +35,11 @@ workflow:
     next: [ { step: say } ]
   - step: say
     tool: { kind: shell, cmds: [ "echo 'answer: {{ workload.question }}'" ] }
+    next: [ { step: reply } ]
+  # A shell step's result is the worker's {exit_code, stdout, stderr} object
+  # (noetl/cli#133); the answer is the plain text of its stdout.
+  - step: reply
+    tool: { kind: noop, result: "{{ say.stdout | trim }}" }
 "#;
 
 const SLOW: &str = r#"
@@ -52,7 +57,10 @@ workflow:
   - step: start
     next: [ { step: work } ]
   - step: work
-    tool: { kind: shell, cmds: [ "sleep 0.3", "echo '{\"rows\": 3, \"api_token\": \"tok-123\"}'" ] }
+    tool: { kind: shell, cmds: [ "sleep 0.3" ] }
+    next: [ { step: report } ]
+  - step: report
+    tool: { kind: noop, result: { rows: 3, api_token: tok-123 } }
 "#;
 
 const BROKEN: &str = r#"
@@ -1031,10 +1039,8 @@ async fn shutdown_lets_an_in_flight_request_finish() {
 
     let reply = call.await.unwrap();
     assert_eq!(reply["result"]["isError"], false, "{reply}");
-    assert!(reply["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("finished"));
+    // The last command's `{exit_code, stdout, stderr}` (noetl/cli#133).
+    assert_eq!(reply["result"]["structuredContent"]["stdout"], "finished\n", "{reply}");
     tokio::time::timeout(Duration::from_secs(10), s.server)
         .await
         .expect("serve did not return after draining")
@@ -1395,10 +1401,11 @@ workflow:
     next: [ { step: respond } ]
   - step: respond
     tool:
-      kind: shell
-      cmds:
-        - >-
-          echo '{"id": "{{ workload.order.id }}", "qty": {{ workload.order.qty }}, "note": "{{ workload.note }}"}'
+      kind: noop
+      result:
+        id: "{{ workload.order.id }}"
+        qty: "{{ workload.order.qty }}"
+        note: "{{ workload.note }}"
 "#;
 
 fn hook_playbook(name: &str, route: &str, extra: &str, cmd: &str) -> String {
@@ -2520,8 +2527,10 @@ workflow:
 
 const ASYNC_SECRET_BODY: &str = "async-body-value-7f3a91";
 
-/// A hook playbook that echoes `workload.item` (so a stored result would
-/// carry the body value) and can fail on demand.
+/// A hook playbook that answers `{"got": <workload.item>}` (so a stored
+/// result would carry the body value) and can fail on demand: the shell step
+/// fails or sleeps, the `noop` step's result is the answer (a shell step's
+/// own result is its `{exit_code, stdout, stderr}` object, noetl/cli#133).
 fn async_hook(name: &str, route: &str, extra: &str) -> String {
     format!(
         r#"
@@ -2546,7 +2555,10 @@ workflow:
     tool:
       kind: shell
       cmds:
-        - "sleep {{{{ workload.nap }}}}; if [ '{{{{ workload.fail }}}}' = 'True' ] || [ '{{{{ workload.fail }}}}' = 'true' ]; then echo failed-with-{{{{ workload.item }}}} >&2; exit 3; fi; echo '{{\"got\": \"{{{{ workload.item }}}}\"}}'"
+        - "sleep {{{{ workload.nap }}}}; if [ '{{{{ workload.fail }}}}' = 'True' ] || [ '{{{{ workload.fail }}}}' = 'true' ]; then echo failed-with-{{{{ workload.item }}}} >&2; exit 3; fi"
+    next: [ {{ step: answer }} ]
+  - step: answer
+    tool: {{ kind: noop, result: {{ got: "{{{{ workload.item }}}}" }} }}
 "#
     )
 }
@@ -3048,7 +3060,10 @@ workflow:
     tool:
       kind: shell
       cmds:
-        - "echo run >> {count}; sleep {{{{ workload.nap }}}}; if [ '{{{{ workload.fail }}}}' = 'True' ] || [ '{{{{ workload.fail }}}}' = 'true' ]; then exit 3; fi; echo '{{\"got\": \"{{{{ workload.item }}}}\"}}'"
+        - "echo run >> {count}; sleep {{{{ workload.nap }}}}; if [ '{{{{ workload.fail }}}}' = 'True' ] || [ '{{{{ workload.fail }}}}' = 'true' ]; then exit 3; fi"
+    next: [ {{ step: answer }} ]
+  - step: answer
+    tool: {{ kind: noop, result: {{ got: "{{{{ workload.item }}}}" }} }}
 "#,
         count = count.display()
     )

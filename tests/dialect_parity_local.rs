@@ -66,6 +66,45 @@ fn result<'a>(o: &'a noetl::RunOutcome, step: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no result for {step}: {:?}", o.step_results))
 }
 
+/// The trimmed stdout of a successful shell result: the worker's object with
+/// exactly `exit_code` 0, `stdout` and `stderr` (noetl/cli#133); `None` for
+/// any other value.
+fn shell_stdout(value: &serde_json::Value) -> Option<String> {
+    let obj = value.as_object()?;
+    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    if keys != ["exit_code", "stderr", "stdout"] || obj["exit_code"] != 0 {
+        return None;
+    }
+    Some(obj["stdout"].as_str()?.trim().to_string())
+}
+
+/// A shell step's (or a sub-playbook step's whose child ended in a shell
+/// step) trimmed stdout.  The result itself is the worker's `{"exit_code",
+/// "stdout", "stderr"}` object, stdout untrimmed (noetl/cli#133).
+fn stdout_of(o: &noetl::RunOutcome, step: &str) -> String {
+    let value: serde_json::Value = serde_json::from_str(result(o, step)).expect("a JSON result");
+    match shell_stdout(&value) {
+        Some(stdout) => stdout,
+        None => panic!("{step}: not a successful shell result: {value}"),
+    }
+}
+
+/// `value` with every shell result object in it (a loop's items, a
+/// pipeline's tasks) replaced by its trimmed stdout.
+fn stdouts(value: &serde_json::Value) -> serde_json::Value {
+    if let Some(stdout) = shell_stdout(value) {
+        return serde_json::Value::String(stdout);
+    }
+    match value {
+        serde_json::Value::Array(items) => serde_json::Value::Array(items.iter().map(stdouts).collect()),
+        serde_json::Value::Object(map) => {
+            serde_json::Value::Object(map.iter().map(|(k, v)| (k.clone(), stdouts(v))).collect())
+        }
+        other => other.clone(),
+    }
+}
+
 fn noetl(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_noetl"))
         .args(args)
@@ -107,14 +146,19 @@ workflow:
     tool:
       kind: shell
       cmds:
-        - echo '{{ start.result }}'
+        - printf '%s' '{{ start.result }}'
 "#,
     );
     let o = run_ok(pb);
     assert_eq!(o.executed_steps, vec!["start", "after"]);
+    // Each item is the shell step's `{exit_code, stdout, stderr}` object.
     let list: serde_json::Value = serde_json::from_str(result(&o, "start")).unwrap();
-    assert_eq!(list, serde_json::json!(["a-0/3", "b-1/3", "c-2/3"]));
-    let seen: serde_json::Value = serde_json::from_str(result(&o, "after")).unwrap();
+    assert_eq!(stdouts(&list), serde_json::json!(["a-0/3", "b-1/3", "c-2/3"]));
+    assert_eq!(
+        list[0],
+        serde_json::json!({"exit_code": 0, "stdout": "a-0/3\n", "stderr": ""})
+    );
+    let seen: serde_json::Value = serde_json::from_str(&stdout_of(&o, "after")).unwrap();
     assert_eq!(seen, list, "the next step sees the aggregated list");
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -137,13 +181,13 @@ async fn loop_items_that_are_objects_expose_their_fields() {
     );
     let o = run_ok(pb);
     let list: serde_json::Value = serde_json::from_str(result(&o, "start")).unwrap();
-    assert_eq!(list, serde_json::json!(["7:7", "9:9"]));
+    assert_eq!(stdouts(&list), serde_json::json!(["7:7", "9:9"]));
     std::fs::remove_dir_all(&dir).ok();
 }
 
 /// The aggregated result of a one-step loop over `in_yaml` (a YAML scalar),
 /// with `workload` (YAML mapping lines, indented two spaces) bound, echoing
-/// `body` per item.
+/// `body` per item: the list of each item's (trimmed) stdout.
 fn loop_over(workload: &str, in_yaml: &str, body: &str) -> serde_json::Value {
     let dir = scratch("loop-in");
     let pb = write(
@@ -153,9 +197,9 @@ fn loop_over(workload: &str, in_yaml: &str, body: &str) -> serde_json::Value {
         ),
     );
     let o = run_ok(pb);
-    let list = serde_json::from_str(result(&o, "start")).unwrap();
+    let list: serde_json::Value = serde_json::from_str(result(&o, "start")).unwrap();
     std::fs::remove_dir_all(&dir).ok();
-    list
+    stdouts(&list)
 }
 
 /// Review r8 #2: `in:` text is read like the server's `render_to_value` +
@@ -201,9 +245,10 @@ async fn loop_in_text_follows_the_server_evaluator_not_yaml() {
         loop_over("  t: \"- a\\n- b\"\n", "'{{ workload.t }}'", it),
         serde_json::json!(["- a", "- b"])
     );
-    // A plain comma string; a number is a range.
+    // A plain comma string; a number is a range (the echoed numbers are
+    // stdout text: a shell result is no longer parsed as JSON).
     assert_eq!(loop_over("", r#""x, y,,z""#, it), serde_json::json!(["x", "y", "z"]));
-    assert_eq!(loop_over("", "'3'", it), serde_json::json!([0, 1, 2]));
+    assert_eq!(loop_over("", "'3'", it), serde_json::json!(["0", "1", "2"]));
 }
 
 /// Review r8 #2: the server reads `True` / `None` `in:` text as a boolean /
@@ -462,7 +507,7 @@ async fn target_list_follows_step_next_mode_and_merges_args() {
     assert_eq!(o.executed_steps, vec!["start", "a", "b"]);
     // Codex r3: the server merges target `args` as top-level keys only
     // (`ctx.k` through its render-time `ctx` shim); there is no `args.k`.
-    assert_eq!(result(&o, "a"), "hi-hi-[{{ args.greeting }}]");
+    assert_eq!(stdout_of(&o, "a"), "hi-hi-[{{ args.greeting }}]");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -492,8 +537,8 @@ async fn fan_out_branches_do_not_see_each_others_bindings() {
     );
     let o = run_ok(router);
     assert_eq!(o.executed_steps, vec!["start", "a", "b"]);
-    assert_eq!(result(&o, "a"), "a A", "the arc `set` reaches its own target");
-    assert_eq!(result(&o, "b"), "b [{{ from_arc }}] [{{ from_a }}]");
+    assert_eq!(stdout_of(&o, "a"), "a A", "the arc `set` reaches its own target");
+    assert_eq!(stdout_of(&o, "b"), "b [{{ from_arc }}] [{{ from_a }}]");
 
     let targets = write(
         &dir,
@@ -512,8 +557,8 @@ async fn fan_out_branches_do_not_see_each_others_bindings() {
 "#,
     );
     let o = run_ok(targets);
-    assert_eq!(result(&o, "a"), "a one");
-    assert_eq!(result(&o, "b"), "b [{{ k }}] [{{ ctx.k }}]");
+    assert_eq!(stdout_of(&o, "a"), "a one");
+    assert_eq!(stdout_of(&o, "b"), "b [{{ k }}] [{{ ctx.k }}]");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -531,14 +576,14 @@ async fn a_defined_end_step_runs_its_action() {
     tool: {{ kind: shell, cmds: [echo s] }}
     next: end
   - step: end
-    tool: {{ kind: shell, cmds: ["echo done > '{m}'; echo ended {{{{ start.result }}}}"] }}
+    tool: {{ kind: shell, cmds: ["echo done > '{m}'; echo ended {{{{ start.stdout }}}}"] }}
 "#,
             m = marker.display()
         ),
     );
     let o = run_ok(pb);
     assert_eq!(o.executed_steps, vec!["start", "end"]);
-    assert_eq!(result(&o, "end"), "ended s");
+    assert_eq!(stdout_of(&o, "end"), "ended s");
     assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "done");
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -546,7 +591,10 @@ async fn a_defined_end_step_runs_its_action() {
 /// Review r2: every fan-out branch forks from one snapshot of the producer,
 /// so a later branch does not see an earlier sibling's results (neither
 /// `{{ a.result }}` nor `{{ a.<field> }}`), while the run outcome still
-/// records every branch's result.
+/// records every branch's result.  `a`'s object is a `kind: noop` `result:`
+/// (a shell step's JSON stdout is no longer read as its result,
+/// noetl/cli#133); `start`'s output is its `stdout`, trimmed because the
+/// newline would end the `echo` command mid-line.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fan_out_branches_do_not_see_each_others_results() {
     let dir = scratch("fan-out-results");
@@ -557,14 +605,14 @@ async fn fan_out_branches_do_not_see_each_others_results() {
     tool: { kind: shell, cmds: [echo s] }
     next: [a, b]
   - step: a
-    tool: { kind: shell, cmds: ["echo '{\"v\": 1}'"] }
+    tool: { kind: noop, result: { v: 1 } }
   - step: b
-    tool: { kind: shell, cmds: ["echo b [{{ a.result }}] [{{ a.v }}] [{{ start.result }}]"] }
+    tool: { kind: shell, cmds: ["echo b [{{ a.result }}] [{{ a.v }}] [{{ start.stdout | trim }}]"] }
 "#,
     );
     let o = run_ok(pb);
     assert_eq!(o.executed_steps, vec!["start", "a", "b"]);
-    assert_eq!(result(&o, "b"), "b [{{ a.result }}] [{{ a.v }}] [s]");
+    assert_eq!(stdout_of(&o, "b"), "b [{{ a.result }}] [{{ a.v }}] [s]");
     assert!(result(&o, "a").contains("\"v\""), "a's result is kept");
     assert_eq!(o.final_result.as_deref().map(str::trim), Some(result(&o, "b")));
     std::fs::remove_dir_all(&dir).ok();
@@ -608,7 +656,7 @@ async fn a_false_step_when_follows_the_skipped_steps_next() {
         vec!["start", "after"],
         "first match only, gated skipped"
     );
-    assert_eq!(result(&o, "after"), "after-skip-[{{ leaked }}]");
+    assert_eq!(stdout_of(&o, "after"), "after-skip-[{{ leaked }}]");
 
     // No matching transition after the skip ends the branch.
     let pb = write(
@@ -709,7 +757,8 @@ workflow:
         ),
     );
     let o = run_ok(pb);
-    assert_eq!(result(&o, "start"), "hi-world:3");
+    // The child's result is its shell step's object.
+    assert_eq!(stdout_of(&o, "start"), "hi-world:3");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -849,10 +898,10 @@ async fn step_args_a_tool_does_not_read_follow_the_worker_and_are_findings() {
     );
 
     let o = run_ok(pb.clone());
-    assert_eq!(result(&o, "start"), "[{{ k }}][{{ args.k }}]");
-    assert_eq!(result(&o, "own"), "from-tool");
+    assert_eq!(stdout_of(&o, "start"), "[{{ k }}][{{ args.k }}]");
+    assert_eq!(stdout_of(&o, "own"), "from-tool");
     let piped: serde_json::Value = serde_json::from_str(result(&o, "piped")).unwrap();
-    assert_eq!(piped, serde_json::json!({"only": "[{{ k }}]"}));
+    assert_eq!(stdouts(&piped), serde_json::json!({"only": "[{{ k }}]"}));
 
     let out = noetl(&dir, &["run", "-r", "local", "--strict", pb.to_str().unwrap()]);
     assert!(!out.status.success());
@@ -893,10 +942,18 @@ async fn duckdb_takes_command_and_typed_params() {
     );
     if cfg!(feature = "duckdb-integration") {
         let o = run_ok(pb);
+        // The worker's `{columns, rows, row_count}` (noetl/cli#133).
         let start: serde_json::Value = serde_json::from_str(result(&o, "start")).unwrap();
-        assert_eq!(start, serde_json::json!([{"n": 41, "b": true, "z": null, "s": "x"}]));
+        assert_eq!(
+            start["rows"],
+            serde_json::json!([{"n": 41, "b": true, "z": null, "s": "x"}]),
+            "{start}"
+        );
+        assert_eq!(start["row_count"], 1, "{start}");
+        assert!(start["columns"].is_array(), "{start}");
         let alias: serde_json::Value = serde_json::from_str(result(&o, "alias")).unwrap();
-        assert_eq!(alias, serde_json::json!([{"m": 2.5}]));
+        assert_eq!(alias["rows"], serde_json::json!([{"m": 2.5}]), "{alias}");
+        assert_eq!(alias["row_count"], 1, "{alias}");
         assert!(dir.join("t.duckdb").exists(), "db_path is the database file");
     } else {
         let err = run_err(pb);
@@ -1039,8 +1096,8 @@ async fn step_input_is_a_deprecated_alias_of_step_args() {
         ),
     );
     let o = run_ok(pb.clone());
-    assert_eq!(result(&o, "start"), "from-input");
-    assert_eq!(result(&o, "legacy"), "bound");
+    assert_eq!(stdout_of(&o, "start"), "from-input");
+    assert_eq!(stdout_of(&o, "legacy"), "bound");
 
     let out = noetl(&dir, &["run", "-r", "local", pb.to_str().unwrap()]);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1069,10 +1126,8 @@ async fn step_set_and_arc_set_use_the_server_scope_rules() {
         r#"workflow:
   - step: start
     tool:
-      kind: shell
-      cmds:
-        - |
-          echo '{"n": 5}'
+      kind: noop
+      result: { n: 5 }
     set:
       ctx.total: "{{ output.n }}"
       plain: "{{ result.n }}x"
@@ -1090,7 +1145,7 @@ async fn step_set_and_arc_set_use_the_server_scope_rules() {
 "#,
     );
     let o = run_ok(pb);
-    assert_eq!(result(&o, "report"), "5 5 5x kept 5-arc 5");
+    assert_eq!(stdout_of(&o, "report"), "5 5 5x kept 5-arc 5");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1107,10 +1162,8 @@ async fn structured_set_values_render_keys_and_types_like_the_server() {
 workflow:
   - step: start
     tool:
-      kind: shell
-      cmds:
-        - |
-          echo '{"n": 5, "ok": true}'
+      kind: noop
+      result: { n: 5, ok: true }
     set:
       ctx.payload:
         "{{ field }}": "{{ output.n }}"
@@ -1134,7 +1187,8 @@ workflow:
 "#,
     );
     let o = run_ok(pb);
-    let parts: Vec<&str> = result(&o, "report").split('|').collect();
+    let report = stdout_of(&o, "report");
+    let parts: Vec<&str> = report.split('|').collect();
     assert_eq!(parts.len(), 5, "{parts:?}");
     let payload: serde_json::Value = serde_json::from_str(parts[0]).unwrap();
     assert_eq!(
@@ -1160,10 +1214,8 @@ async fn pipeline_runs_in_order_with_forward_data_by_label() {
   - step: start
     tool:
       - name: first
-        kind: shell
-        cmds:
-          - |
-            echo '{"v": 1}'
+        kind: noop
+        result: { v: 1 }
         set:
           carried: "{{ output.v }}"
       - second:
@@ -1174,14 +1226,19 @@ async fn pipeline_runs_in_order_with_forward_data_by_label() {
         cmds: ["echo {{ carried }}"]
     next: after
   - step: after
-    tool: { kind: shell, cmds: ["echo [{{ carried }}] {{ start.second }}"] }
+    tool: { kind: shell, cmds: ["echo [{{ carried }}] {{ start.second.stdout }}"] }
 "#,
     );
     let o = run_ok(pb);
     let r: serde_json::Value = serde_json::from_str(result(&o, "start")).unwrap();
-    assert_eq!(r, serde_json::json!({"first": {"v": 1}, "second": "got 1", "third": 1}));
+    // A shell task's result is its `{exit_code, stdout, stderr}` object
+    // (noetl/cli#133), so `third`'s echoed `1` is stdout text.
     assert_eq!(
-        result(&o, "after"),
+        stdouts(&r),
+        serde_json::json!({"first": {"v": 1}, "second": "got 1", "third": "1"})
+    );
+    assert_eq!(
+        stdout_of(&o, "after"),
         "[{{ carried }}] got 1",
         "task `set` does not outlive the step; the step result exposes each label"
     );
@@ -1200,11 +1257,11 @@ async fn a_pipeline_task_result_has_the_worker_data_alias() {
   - step: start
     tool:
       - name: first
-        kind: shell
-        cmds: ["echo '{\"v\": 1}'"]
+        kind: noop
+        result: { v: 1 }
       - name: wrapped
-        kind: shell
-        cmds: ["echo '{\"data\": {\"m\": 2}}'"]
+        kind: noop
+        result: { data: { m: 2 } }
       - name: second
         kind: shell
         cmds: ["echo {{ first.data.v }} {{ first.v }} {{ wrapped.data.m }}"]
@@ -1213,7 +1270,7 @@ async fn a_pipeline_task_result_has_the_worker_data_alias() {
     let o = run_ok(pb);
     let r: serde_json::Value = serde_json::from_str(result(&o, "start")).unwrap();
     assert_eq!(
-        r,
+        stdouts(&r),
         serde_json::json!({"first": {"v": 1}, "wrapped": {"data": {"m": 2}}, "second": "1 1 2"})
     );
     std::fs::remove_dir_all(&dir).ok();
@@ -1231,8 +1288,8 @@ async fn a_pipeline_task_set_nests_dotted_keys_like_the_worker() {
   - step: start
     tool:
       - name: a
-        kind: shell
-        cmds: ["echo '{\"v\": 1}'"]
+        kind: noop
+        result: { v: 1 }
         set:
           acc.n: "{{ output.v }}"
           acc.deep.k: x
@@ -1248,7 +1305,7 @@ async fn a_pipeline_task_set_nests_dotted_keys_like_the_worker() {
 "#,
     );
     let o = run_ok(pb);
-    let r: serde_json::Value = serde_json::from_str(result(&o, "start")).unwrap();
+    let r = stdouts(&serde_json::from_str(result(&o, "start")).unwrap());
     let c = r["c"].as_str().unwrap_or_else(|| panic!("{r}"));
     let parts: Vec<&str> = c.split('|').collect();
     assert_eq!(parts.len(), 3, "{parts:?}");
@@ -1285,7 +1342,7 @@ workflow:
         return_result: true
       - name: say
         kind: shell
-        args: { who: "{{ sub }}" }
+        args: { who: "{{ sub.stdout }}" }
         cmds: ["echo got {{ who }} [{{ target }}]"]
       - name: later
         kind: shell
@@ -1293,7 +1350,7 @@ workflow:
 "#,
     );
     let o = run_ok(pb);
-    let r: serde_json::Value = serde_json::from_str(result(&o, "start")).unwrap();
+    let r = stdouts(&serde_json::from_str(result(&o, "start")).unwrap());
     assert_eq!(r["say"], "got child [{{ target }}]", "{r}");
     assert_eq!(r["later"], "[{{ who }}]", "a task's input is gone after the task");
     std::fs::remove_dir_all(&dir).ok();
@@ -1315,12 +1372,12 @@ async fn a_pipeline_task_labelled_kind_is_nested_like_the_server() {
           cmds: [echo k]
       - name: after
         kind: shell
-        cmds: ["echo got {{ kind }}"]
+        cmds: ["echo got {{ kind.stdout }}"]
 "#,
     );
     let o = run_ok(pb);
     let r: serde_json::Value = serde_json::from_str(result(&o, "start")).unwrap();
-    assert_eq!(r, serde_json::json!({"kind": "k", "after": "got k"}));
+    assert_eq!(stdouts(&r), serde_json::json!({"kind": "k", "after": "got k"}));
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1330,7 +1387,7 @@ const UNLABELLED_PIPELINE: &str = r#"workflow:
     tool:
       - kind: shell
         cmds: [echo a]
-        set: {x: "{{ output }}"}
+        set: {x: "{{ output.stdout }}"}
       - "":
           kind: shell
           cmds: [echo b]
@@ -1377,7 +1434,7 @@ async fn unlabelled_pipeline_tasks_run_like_the_worker() {
     let pb = write(&dir, UNLABELLED_PIPELINE);
     let o = run_ok(pb);
     let r: serde_json::Value = serde_json::from_str(result(&o, "start")).unwrap();
-    assert_eq!(r, serde_json::json!({"": "b", "after": "got a"}));
+    assert_eq!(stdouts(&r), serde_json::json!({"": "b", "after": "got a"}));
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -2034,7 +2091,7 @@ async fn tool_retry_block_is_accepted_and_a_success_runs_once() {
         ),
     );
     let out = run_ok(pb);
-    assert_eq!(result(&out, "start"), "done");
+    assert_eq!(stdout_of(&out, "start"), "done");
     assert_eq!(
         std::fs::read_to_string(&log).unwrap().lines().count(),
         1,
@@ -2079,7 +2136,7 @@ workflow:
     );
     let o = run_ok(pb);
     assert_eq!(o.executed_steps, vec!["start"]);
-    assert_eq!(result(&o, "start"), "world/world/world/h1/h1");
+    assert_eq!(stdout_of(&o, "start"), "world/world/world/h1/h1");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -2111,7 +2168,11 @@ workflow:
             .expect("playbook runs");
         drop(scrub_lock);
         assert_eq!(o.executed_steps, vec!["start"], "--set {key}=over");
-        assert_eq!(result(&o, "start"), "over/over/over/keep/keep/keep", "--set {key}=over");
+        assert_eq!(
+            stdout_of(&o, "start"),
+            "over/over/over/keep/keep/keep",
+            "--set {key}=over"
+        );
     }
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -2165,11 +2226,11 @@ workflow:
         .expect("playbook runs");
     drop(scrub_lock);
     assert_eq!(
-        result(&o, "start"),
+        stdout_of(&o, "start"),
         "from-parent/from-parent/from-parent/jd/jd/jd/child-own/child-own/child-own"
     );
     assert_eq!(
-        result(&o, "via_args"),
+        stdout_of(&o, "via_args"),
         "args-parent/args-parent/args-parent/jd/jd/jd/child-own/child-own/child-own"
     );
     std::fs::remove_dir_all(&dir).ok();

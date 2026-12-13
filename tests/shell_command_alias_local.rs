@@ -2,9 +2,23 @@
 //! process (noetl/tools#126). Before noetl/cli#122, `Tool::Shell` only knew
 //! `cmds` (defaulting to empty), so a `command:` step silently ran nothing
 //! (product-fix plan #11).
+//!
+//! A shell step's result is the worker's `{exit_code, stdout, stderr}` object,
+//! stdout as captured (not trimmed, noetl/cli#133).
 
 use noetl::PlaybookRunner;
 use std::path::PathBuf;
+
+/// The `stdout` of a shell step's stored result (its JSON object text).
+fn shell_stdout(result: &str) -> String {
+    let value: serde_json::Value = serde_json::from_str(result).expect("a JSON shell result");
+    assert_eq!(value["exit_code"], 0, "{value}");
+    assert!(value["stderr"].is_string(), "{value}");
+    value["stdout"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no stdout: {value}"))
+        .to_string()
+}
 
 fn write(name: &str, parent: &str, child: Option<&str>) -> (PathBuf, PathBuf) {
     let dir = std::env::temp_dir().join(format!("noetl-shell-command-{}-{}", name, std::process::id()));
@@ -36,7 +50,9 @@ workflow:
     drop(scrub_lock);
     assert_eq!(outcome.status, "ok");
     let out = outcome.step_results.get("start").expect("start step has a result");
-    assert!(out.contains("hi"), "command: must run: {out:?}");
+    assert_eq!(shell_stdout(out), "hi\n", "command: must run: {out:?}");
+    let value: serde_json::Value = serde_json::from_str(out).unwrap();
+    assert_eq!(value["stderr"], "", "{value}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -117,6 +133,6 @@ workflow:
     let outcome = PlaybookRunner::new(path).with_quiet(true).run().unwrap();
     drop(scrub_lock);
     let out = outcome.step_results.get("start").cloned().unwrap_or_default();
-    assert!(out.contains("one-process"), "{out:?}");
+    assert_eq!(shell_stdout(&out), "one-process\n", "{out:?}");
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -140,10 +140,9 @@ async fn sigterm_lets_an_in_flight_request_finish_then_exits() {
 
     let reply = request.await.unwrap().expect("the in-flight request is answered");
     assert_eq!(reply["result"]["isError"], false, "{reply}");
-    assert!(reply["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("finished"));
+    // The shell step's result: the last command's `{exit_code, stdout,
+    // stderr}` object (noetl/cli#133).
+    assert_eq!(reply["result"]["structuredContent"]["stdout"], "finished\n", "{reply}");
     let status = wait_exit(&mut s.child, Duration::from_secs(10)).await;
     assert!(status.success(), "{status:?}");
     assert!(signalled.elapsed() < Duration::from_secs(10));
