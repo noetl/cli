@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.23.0](https://github.com/noetl/cli/compare/v9.22.1...v9.23.0) (2026-12-13)
+
+### Features
+
+* local shell/http parity and HTTP basic/bare auth ([#188](https://github.com/noetl/cli/issues/188)) ([b70137e](https://github.com/noetl/cli/commit/b70137e5819e41cf5859f8f885095a9b5d72d7be))
+
 ## [9.22.1](https://github.com/noetl/cli/compare/v9.22.0...v9.22.1) (2026-12-12)
 
 ### Bug Fixes
