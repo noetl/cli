@@ -15,7 +15,9 @@
 //! tool's `duration_ms`, an async `kind: playbook` call's `execution_id`,
 //! ...), also inside a pipeline task's data, and a step-result reference to
 //! an async call's `execution_id` (`<call>.execution_id`,
-//! [`async_result_field`]).  So is an indexed or unquoted subscript of the
+//! [`async_result_field`]; also a later task's `<label>.execution_id` in a
+//! loop pipeline, and `output.execution_id` in the `set:` of the async call
+//! or its pipeline, [`async_output_field`]).  So is an indexed or unquoted subscript of the
 //! namespace (`steps.each[0].status`, `steps[name]`), which ends the dotted
 //! reference.  A bracket form whose quoted component is no dotted identifier
 //! (`steps['a.b']`) has no dotted rewrite: its finding recommends renaming
@@ -50,11 +52,30 @@ pub(super) fn alias_findings(workflow: &[Value], step_names: &HashSet<String>) -
         };
         let mut seen: HashSet<String> = HashSet::new();
         let mut leaves = Vec::new();
-        strings(step, &format!("workflow[{i}]"), &mut leaves);
+        let base = format!("workflow[{i}]");
+        strings(step, &base, &mut leaves);
+        let scopes = output_scopes(step, &base);
         for (path, text) in leaves {
+            // The innermost `set:` scope (a task's, not the step's).
+            let scope = scopes
+                .iter()
+                .filter(|(at, _)| under_path(&path, at))
+                .max_by_key(|(at, _)| at.len())
+                .map(|(_, scope)| *scope);
             for expr in expressions(text) {
                 for (folded, raw) in references(expr) {
-                    let found = reference_finding(expr, &folded, raw, label, step_names, &async_calls, &mut seen);
+                    let output_async =
+                        scope.is_some_and(|scope| async_output_field(&folded, scope, label, &async_calls));
+                    let found = reference_finding(
+                        expr,
+                        &folded,
+                        raw,
+                        label,
+                        step_names,
+                        &async_calls,
+                        output_async,
+                        &mut seen,
+                    );
                     let Some(message) = found else { continue };
                     out.push(Finding {
                         rule: RULE_LOCAL_RUNTIME,
@@ -71,7 +92,10 @@ pub(super) fn alias_findings(workflow: &[Value], step_names: &HashSet<String>) -
 
 /// The finding message for one reference ([`references`]: `folded` from
 /// `raw`, a slice of `expr`) in step `step`, if it is one and was not
-/// reported for this step yet (`seen`).
+/// reported for this step yet (`seen`).  `output_async`: the reference reads
+/// an async call's child `execution_id` through a `set:`'s `output`
+/// ([`async_output_field`]).
+#[allow(clippy::too_many_arguments)]
 fn reference_finding(
     expr: &str,
     folded: &str,
@@ -79,6 +103,7 @@ fn reference_finding(
     step: &str,
     step_names: &HashSet<String>,
     async_calls: &AsyncCalls,
+    output_async: bool,
     seen: &mut HashSet<String>,
 ) -> Option<String> {
     let offset = raw.as_ptr() as usize - expr.as_ptr() as usize;
@@ -125,7 +150,7 @@ fn reference_finding(
     }
     let bracket = raw != folded && is_result_alias(folded, step_names);
     let omitted = omitted_envelope_field(folded, async_calls);
-    let async_result = async_result_field(folded, step, async_calls);
+    let async_result = output_async || async_result_field(folded, step, async_calls);
     if !(bracket || omitted.is_some() || async_result) || !seen.insert(raw.to_string()) {
         return None;
     }
@@ -341,8 +366,11 @@ const ASYNC_CALL_OMITTED_FIELD: &[&str] = &["context", "result", "context", "dat
 
 /// The async `kind: playbook` calls (`kind: playbook` without
 /// `return_result: true`) of a workflow, whose child `execution_id` the
-/// local runtime leaves out.  Loop steps are left out: their `steps.<name>`
-/// entries carry no data, and their result is the iteration list.
+/// local runtime leaves out.  Loop steps are left out of `steps` and
+/// `tasks`: their `steps.<name>` entries carry no data, and their result is
+/// the iteration list.  A loop pipeline's tasks still bind their results for
+/// the later tasks of each iteration, so they are kept in `loop_tasks`, for
+/// those intra-pipeline references only (codex r6 #2).
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct AsyncCalls {
     /// The steps whose tool is one.
@@ -350,6 +378,9 @@ pub(super) struct AsyncCalls {
     /// Each tool-pipeline step with the labels of its tasks that are one
     /// (codex r3 #4).
     pub tasks: HashMap<String, HashSet<String>>,
+    /// The same for each loop tool-pipeline step: only a later task's
+    /// `<label>.execution_id` reads them.
+    pub loop_tasks: HashMap<String, HashSet<String>>,
 }
 
 /// Whether a tool map is an async `kind: playbook` call.
@@ -375,35 +406,124 @@ pub(super) fn async_playbook_calls(workflow: &[Value]) -> AsyncCalls {
         let Some(name) = step.get("step").and_then(Value::as_str) else {
             continue;
         };
-        if step.get("loop").is_some_and(|l| !l.is_null()) {
-            continue;
-        }
+        let looped = is_loop_step(step);
         match step.get("tool") {
+            // A loop pipeline is not skipped wholesale: its later tasks read
+            // the earlier ones' results in each iteration (codex r6 #2).
             Some(Value::Sequence(items)) => {
                 let labels: HashSet<String> = items
                     .iter()
                     .filter_map(|item| {
-                        let (label, spec) = if super::pipeline_item_is_flat(item) {
-                            (item.get("name").and_then(Value::as_str)?, item)
-                        } else {
-                            let map = item.as_mapping().filter(|m| m.len() == 1)?;
-                            let (k, v) = map.iter().next()?;
-                            (k.as_str()?, v)
-                        };
+                        let (label, spec) = pipeline_task(item)?;
                         (!label.is_empty() && is_async_call(spec)).then(|| label.to_string())
                     })
                     .collect();
                 if !labels.is_empty() {
-                    calls.tasks.insert(name.to_string(), labels);
+                    let map = if looped {
+                        &mut calls.loop_tasks
+                    } else {
+                        &mut calls.tasks
+                    };
+                    map.insert(name.to_string(), labels);
                 }
             }
-            Some(tool) if is_async_call(tool) => {
+            Some(tool) if !looped && is_async_call(tool) => {
                 calls.steps.insert(name.to_string());
             }
             _ => {}
         }
     }
     calls
+}
+
+/// Whether a step has a (non-null) `loop:`.
+fn is_loop_step(step: &Value) -> bool {
+    step.get("loop").is_some_and(|l| !l.is_null())
+}
+
+/// A pipeline item's label and tool spec: flat `{name: <label>, kind: ...}`
+/// or nested `{<label>: {kind: ...}}`, the shapes `load_local` reads.
+fn pipeline_task(item: &Value) -> Option<(&str, &Value)> {
+    pipeline_task_at(item).map(|(label, spec, _)| (label, spec))
+}
+
+/// [`pipeline_task`], plus whether the item is nested (its fields sit below
+/// `tool[j].<label>`).
+fn pipeline_task_at(item: &Value) -> Option<(&str, &Value, bool)> {
+    if super::pipeline_item_is_flat(item) {
+        Some((item.get("name").and_then(Value::as_str)?, item, false))
+    } else {
+        let map = item.as_mapping().filter(|m| m.len() == 1)?;
+        let (k, v) = map.iter().next()?;
+        Some((k.as_str()?, v, true))
+    }
+}
+
+/// Where, in step `i`, a `set:` sees `output` as a result whose async child
+/// `execution_id` the local runtime leaves out (codex r6 #1): the leaf-path
+/// prefix of each such `set:` with what `output` is there.
+///
+/// - A non-loop step's own `set:` (`workflow[i].set`): `output` is the
+///   step's result, read as `<step>` ([`OutputScope::Step`]);
+/// - an async `kind: playbook` pipeline task's `set:` (`workflow[i].tool[j].set`,
+///   nested `workflow[i].tool[j].<label>.set`), also in a loop pipeline:
+///   `output` is that call's result ([`OutputScope::AsyncCall`]).
+fn output_scopes(step: &Value, base: &str) -> Vec<(String, OutputScope)> {
+    let mut out = Vec::new();
+    if !is_loop_step(step) {
+        out.push((format!("{base}.set"), OutputScope::Step));
+    }
+    if let Some(Value::Sequence(items)) = step.get("tool") {
+        for (j, item) in items.iter().enumerate() {
+            let Some((label, spec, nested)) = pipeline_task_at(item) else {
+                continue;
+            };
+            if is_async_call(spec) {
+                let at = if nested {
+                    format!("{base}.tool[{j}].{label}.set")
+                } else {
+                    format!("{base}.tool[{j}].set")
+                };
+                out.push((at, OutputScope::AsyncCall));
+            }
+        }
+    }
+    out
+}
+
+/// What `output` is in a `set:` ([`output_scopes`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OutputScope {
+    /// The step's own result: `output.<rest>` reads `<step>.<rest>`.
+    Step,
+    /// An async `kind: playbook` call's result.
+    AsyncCall,
+}
+
+/// Whether leaf `path` is the field `field` or below it.
+fn under_path(path: &str, field: &str) -> bool {
+    path.strip_prefix(field)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
+}
+
+/// Whether a dotted reference in a `set:` whose `output` is `scope`
+/// ([`output_scopes`]) of step `step` reads an async call's child
+/// `execution_id` through `output` (`output.execution_id`,
+/// `output.data.execution_id`; for a pipeline step's own `set:`, also
+/// `output.<label>.execution_id`, as [`async_result_field`] reads
+/// `<step>.<rest>`).
+fn async_output_field(reference: &str, scope: OutputScope, step: &str, async_calls: &AsyncCalls) -> bool {
+    let Some(rest) = reference.strip_prefix("output.") else {
+        return false;
+    };
+    match scope {
+        // No intra-pipeline reading here: `output` is the whole result.
+        OutputScope::Step => async_result_field(&format!("{step}.{rest}"), "", async_calls),
+        OutputScope::AsyncCall => {
+            let parts: Vec<&str> = rest.split('.').collect();
+            matches!(parts.as_slice(), ["execution_id", ..] | ["data", "execution_id", ..])
+        }
+    }
 }
 
 /// The omitted envelope field (`context.command_id`, ...) a dotted
@@ -471,9 +591,11 @@ pub(super) fn async_result_field(reference: &str, step: &str, async_calls: &Asyn
             return true;
         }
     }
+    // Inside the pipeline itself, also a loop pipeline (codex r6 #2).
     async_calls
         .tasks
         .get(step)
+        .or_else(|| async_calls.loop_tasks.get(step))
         .is_some_and(|labels| labels.contains(*head) && reads_id(rest))
 }
 
@@ -1123,5 +1245,118 @@ mod tests {
         assert!(got[1].message.contains("child `execution_id` of an async"), "{got:#?}");
         // The bracket form is reported as such.
         assert!(got[2].message.contains("Write `call.data.execution_id`"), "{got:#?}");
+    }
+    /// Codex r6 #1: in a `set:` evaluated after an async `kind: playbook`
+    /// call completed, `output` is that call's result, so
+    /// `output.execution_id` / `output.data.execution_id` read the child id
+    /// the local result leaves out: the async step's own `set:`, an async
+    /// pipeline task's `set:` (flat or nested) and a pipeline step's own
+    /// `set:` through the task label.  Other `output` fields, a
+    /// `return_result: true` call's `set:`, a non-async task's `set:` and a
+    /// loop step's own `set:` (its `output` is the iteration list) are quiet.
+    #[test]
+    fn an_async_calls_output_execution_id_in_set_is_reported() {
+        let steps: Vec<Value> = serde_yaml::from_str(
+            r#"
+- step: call
+  tool: { kind: playbook, path: child.yaml }
+  set:
+    ctx.child: "{{ output.execution_id }}"
+    ctx.child2: "{{ output.data.execution_id }}"
+    ctx.status: "{{ output.status }} {{ output.data.path }}"
+- step: sync
+  tool: { kind: playbook, path: child.yaml, return_result: true }
+  set: { ctx.id: "{{ output.execution_id }}" }
+- step: pipe
+  tool:
+    - name: go
+      kind: playbook
+      path: child.yaml
+      set: { ctx.go: "{{ output.execution_id }} {{ output.status }}" }
+    - nested:
+        kind: playbook
+        path: child.yaml
+        set: { ctx.nested: "{{ output.data.execution_id }}" }
+    - name: echo
+      kind: shell
+      command: echo
+      set: { ctx.echo: "{{ output.execution_id }}" }
+  set: { ctx.pipe: "{{ output.go.execution_id }} {{ output.echo.execution_id }}" }
+- step: each
+  loop: { in: "{{ [1] }}", iterator: i }
+  tool: { kind: playbook, path: child.yaml }
+  set: { ctx.each: "{{ output.execution_id }}" }
+"#,
+        )
+        .unwrap();
+        let got = alias_findings(&steps, &names_of(&steps));
+        let at: Vec<(&str, &str)> = got
+            .iter()
+            .map(|f| (f.path.as_str(), f.message.split('`').nth(1).unwrap()))
+            .collect();
+        assert_eq!(
+            at,
+            vec![
+                ("workflow[0].set.ctx.child", "output.execution_id"),
+                ("workflow[0].set.ctx.child2", "output.data.execution_id"),
+                ("workflow[2].tool[0].set.ctx.go", "output.execution_id"),
+                ("workflow[2].tool[1].nested.set.ctx.nested", "output.data.execution_id"),
+                ("workflow[2].set.ctx.pipe", "output.go.execution_id"),
+            ],
+            "{got:#?}"
+        );
+        assert!(got.iter().all(|f| f.rule == RULE_LOCAL_RUNTIME), "{got:#?}");
+        assert!(
+            got.iter()
+                .all(|f| f.message.contains("child `execution_id` of an async")),
+            "{got:#?}"
+        );
+    }
+
+    /// Codex r6 #2: a loop pipeline is not skipped wholesale: a later task's
+    /// `{{ go.execution_id }}` reads an earlier async task's result in each
+    /// iteration, so it is a finding; the loop step's envelope and result
+    /// (`steps.lp...data.go.execution_id`, `lp.go.execution_id`, whose
+    /// `steps.<name>` entries carry no data and whose result is the
+    /// iteration list) stay unchecked.
+    #[test]
+    fn a_loop_pipelines_intra_pipeline_execution_id_is_reported() {
+        let steps: Vec<Value> = serde_yaml::from_str(
+            r#"
+- step: lp
+  loop: { in: "{{ [1, 2] }}", iterator: i }
+  tool:
+    - name: go
+      kind: playbook
+      path: child.yaml
+    - name: echo
+      kind: shell
+      command: "{{ go.execution_id }} {{ go.data.execution_id }} {{ go.status }}"
+- step: s
+  tool:
+    kind: shell
+    command: "{{ steps.lp.context.result.context.data.go.execution_id }} {{ lp.go.execution_id }} {{ lp.execution_id }} {{ go.execution_id }}"
+"#,
+        )
+        .unwrap();
+        let calls = async_playbook_calls(&steps);
+        assert!(calls.steps.is_empty() && calls.tasks.is_empty(), "{calls:?}");
+        assert_eq!(
+            calls.loop_tasks,
+            HashMap::from([("lp".to_string(), HashSet::from(["go".to_string()]))])
+        );
+        let got = alias_findings(&steps, &names_of(&steps));
+        let at: Vec<(&str, &str)> = got
+            .iter()
+            .map(|f| (f.path.as_str(), f.message.split('`').nth(1).unwrap()))
+            .collect();
+        assert_eq!(
+            at,
+            vec![
+                ("workflow[0].tool[1].command", "go.execution_id"),
+                ("workflow[0].tool[1].command", "go.data.execution_id"),
+            ],
+            "{got:#?}"
+        );
     }
 }

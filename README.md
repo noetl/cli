@@ -233,7 +233,9 @@ referencing step and reference, for steps whose `tool:` is one shell,
 duckdb or http tool without `loop:`; `--strict` refuses them. A loop step's
 result is the list of iteration results, so its references are not checked.
 Neither are `steps.<step>` references: they read the envelope below, which
-has the server's shape.
+has the server's shape. That holds even for a shell, duckdb or http step
+literally named `steps.<x>` (or `steps`): the namespace wins over it, so
+`{{ steps.a.status }}` is never an old-shape finding for a step `steps.a`.
 
 #### Step result aliases (noetl/cli#131)
 
@@ -304,7 +306,13 @@ nothing binds). The innermost
   `execution_id`: `<step>.execution_id`, `<step>.data.execution_id`, for a
   pipeline task `<step>.<label>.execution_id`,
   `<step>.data.<label>.execution_id`, the flattened `<step>.execution_id`
-  and a later task's `<label>.execution_id`.
+  and a later task's `<label>.execution_id` (also in a loop pipeline, where
+  each iteration's later tasks read the earlier ones' results; a loop
+  step's own `steps.<step>` entries and result list are not checked for
+  it). So is `output.execution_id` / `output.data.execution_id` in a
+  `set:` whose `output` is such a call's result: the async step's own
+  `set:` or an async pipeline task's `set:` (and, in a pipeline step's own
+  `set:`, `output.<label>.execution_id`).
 - A loop step's `steps.<step>` is the list the server stores, one
   `{"status": "success", "context": {"status": "success"}}` per iteration
   (the per-iteration `command_id` left out), without the iterations' data:

@@ -57,7 +57,9 @@
 //! worker's `ToolResult` under `context.result.context`), which the local
 //! runtime binds with the server's shape (noetl/cli#131), not the step's
 //! user data, so no former local shape applies.  It is never owned by
-//! `<step>` here (a step named `steps` is a namespace name, never shaped).
+//! `<step>` here: a `steps` / `steps.<x>...` reference is skipped before
+//! step ownership, so a step named `steps` or `steps.a` (the namespace wins
+//! over it) never makes `{{ steps.a.status }}` a finding (codex r6 #3).
 //!
 //! A step's own result exists only after it completes, so a reference to
 //! the step's own label is checked only in its `set:`, `next:` and legacy
@@ -119,6 +121,12 @@ pub(super) fn result_shape_findings(
             let in_guard = is_guard(&path);
             for expr in expressions(text) {
                 for (folded, raw) in references(expr) {
+                    // `steps.<x>...` reads the namespace, which wins over any
+                    // step named `steps` or `steps.<x>` (codex r6 #3): never
+                    // a shaped step's result.
+                    if folded == "steps" || folded.starts_with("steps.") {
+                        continue;
+                    }
                     let Some((owner, rest)) = owning_step(&folded, step_names) else {
                         continue;
                     };
@@ -418,6 +426,26 @@ mod tests {
       when: "{{ steps.cmd.status == 'COMPLETED' and steps.h.context.result.context.data.status_code == 200 }}"
 - step: end
   tool: { kind: noop }
+"#,
+        );
+        assert!(got.is_empty(), "{got:#?}");
+    }
+
+    /// Codex r6 #3: a shaped step literally named `steps.a` (or `steps`)
+    /// does not own `steps.a...` references: the namespace wins, so
+    /// `{{ steps.a.status }}` reads step `a`'s envelope, not an old shape.
+    #[test]
+    fn a_step_named_like_a_namespace_path_owns_no_steps_reference() {
+        let got = findings(
+            r#"
+- step: steps.a
+  tool: { kind: shell, command: echo hi }
+- step: a
+  tool: { kind: noop }
+- step: use
+  tool:
+    kind: noop
+    message: "{{ steps.a.status }} {{ steps.a }} {{ steps.a.result }} {{ steps.a.foo }}"
 "#,
         );
         assert!(got.is_empty(), "{got:#?}");
