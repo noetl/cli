@@ -1063,6 +1063,20 @@ warning).
   `ctx.<workload key>` / `workload.<workload key>` match, and every other
   field read is always a `local_runtime` warning (`--strict` refuses it),
   also on the arcs of a step named `ctx` / `workload`.
+- Strict validation of `steps.<name>` references is best effort. The runtime
+  behaviour is covered by tests, but `--strict` deliberately does not
+  diagnose these edge cases:
+  - In a pipeline (`tool:` list) with an async `kind: playbook` task, the
+    warning for the server-only child `execution_id` treats task labels as
+    live for the whole step. A label reused as an unrelated workflow or
+    workload variable after the pipeline ends, or shadowed by a later task's
+    `input:` key, can produce a false `local_runtime` warning. Rename the
+    label or the variable.
+  - Indexed paths (`steps.x.items.0.id`) resolve in `when:` guards, which
+    read array indexes, but not in plain templates. Guard detection is
+    path-based, so a tool field nested under a map key named `when` is
+    treated as a guard and does not warn. Avoid the key name `when` in tool
+    payloads that read array indexes of step results.
 - `when:` conditions understand `==`, `!=`, `in`, `not in`, `not`, `and`,
   `or`, parentheses and a truthy check. A relational operator (`<`, `>`,
   `<=`, `>=`) is not evaluated locally: the run stops with an error naming
