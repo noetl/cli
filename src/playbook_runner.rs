@@ -1540,6 +1540,14 @@ impl PlaybookRunner {
             keys.sort();
             for key in keys {
                 context.save_overlaid(key);
+                // The server lays each arg over its context as a whole
+                // top-level value, so nothing the key held before (a
+                // workload or `set:` value's fields, every `steps.<step>`
+                // envelope for an arg `steps`) stays reachable in the
+                // target's templates (codex r15 #1).  `save_overlaid`
+                // snapshotted it; `restore_overlaid` brings it back.
+                clear_root_owned(context, key);
+                clear_root_owned(context, &format!("ctx.{key}"));
                 context.bind(key, &args[key]);
                 context.bind(&format!("ctx.{key}"), &args[key]);
                 context.immediate.insert(key.clone());
@@ -7366,6 +7374,51 @@ workflow:
         assert_eq!(bound(&ctx, "steps"), None);
         assert_eq!(bound(&ctx, "steps.a.status").as_deref(), Some("COMPLETED"));
         assert_eq!(bound(&ctx, "steps.b.status").as_deref(), Some("COMPLETED"));
+    }
+
+    /// Codex r15 #1: a transition's target `args: {steps: ...}` replaces the
+    /// whole namespace (and `ctx.steps`) for the target, as on the server:
+    /// no earlier envelope field stays reachable in its templates, also
+    /// with an empty map.  Any other arg key replaces its old value's
+    /// fields too.  When the target completes, the namespace and the old
+    /// value come back.
+    #[test]
+    fn target_args_steps_leave_no_stale_envelope_fields() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("a".into(), r#"{"id":1}"#.into());
+        apply_set(&mut ctx, &[("ctx.cfg".into(), r#"{"old":1}"#.into())], true);
+        ctx.immediate.clear();
+        assert_eq!(bound(&ctx, "steps.a.status").as_deref(), Some("COMPLETED"));
+        let mut args = HashMap::new();
+        args.insert("steps".to_string(), serde_json::json!({}));
+        args.insert("cfg".to_string(), serde_json::json!({"new": 2}));
+        let t = Transition {
+            step: "next".into(),
+            args: Some(args),
+            set: Vec::new(),
+        };
+        runner.apply_transition(&t, &mut ctx);
+        assert!(ctx.steps_overridden());
+        for key in [
+            "steps.a",
+            "steps.a.status",
+            "ctx.steps.a.status",
+            "cfg.old",
+            "ctx.cfg.old",
+        ] {
+            assert_eq!(bound(&ctx, key), None, "{key}");
+        }
+        assert_eq!(bound(&ctx, "cfg.new").as_deref(), Some("2"));
+        assert!(!runner
+            .evaluate_guard("{{ steps.a.status == 'COMPLETED' }}", &ctx)
+            .unwrap());
+        // The target completed: the namespace and the durable value are back.
+        ctx.restore_overlaid();
+        ctx.immediate.clear();
+        assert_eq!(bound(&ctx, "steps.a.status").as_deref(), Some("COMPLETED"));
+        assert_eq!(bound(&ctx, "cfg.old").as_deref(), Some("1"));
+        assert_eq!(bound(&ctx, "cfg.new"), None);
     }
 
     /// Codex r10: only an exact key `steps` overrides the namespace.  A
