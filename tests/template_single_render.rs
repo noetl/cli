@@ -49,6 +49,14 @@ fn run(file: &Path, vars: HashMap<String, String>) -> BTreeMap<String, String> {
     outcome.step_results
 }
 
+/// A shell step's stdout from its result (noetl/cli#133: the worker's
+/// `{"exit_code", "stdout", "stderr"}` object, stdout untrimmed).
+fn stdout(result: &str) -> String {
+    let value: serde_json::Value = serde_json::from_str(result).expect("a shell result is JSON");
+    assert_eq!(value["exit_code"], 0, "{result}");
+    value["stdout"].as_str().expect("stdout is a string").to_string()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shell_probe_prints_data_markers_literally_every_time() {
     let file = write_playbook(
@@ -59,7 +67,7 @@ async fn shell_probe_prints_data_markers_literally_every_time() {
     );
     for i in 0..30 {
         let results = run(&file, HashMap::new());
-        assert_eq!(results["show"], format!("x {LITERAL}"), "run {i}");
+        assert_eq!(stdout(&results["show"]), format!("x {LITERAL}\n"), "run {i}");
     }
 }
 
@@ -71,12 +79,12 @@ async fn shell_still_renders_templates() {
     tool: { kind: shell, cmds: [ 'echo "x {{ workload.secret }}"' ] }
     next: [ { step: again } ]
   - step: again
-    tool: { kind: shell, cmds: [ 'echo "got {{ show.result }}"' ] }
+    tool: { kind: shell, cmds: [ 'echo "got {{ show.stdout | trim }}"' ] }
 "#,
     );
     let results = run(&file, HashMap::new());
-    assert_eq!(results["show"], "x S3CRET");
-    assert_eq!(results["again"], "got x S3CRET");
+    assert_eq!(stdout(&results["show"]), "x S3CRET\n");
+    assert_eq!(stdout(&results["again"]), "got x S3CRET\n");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

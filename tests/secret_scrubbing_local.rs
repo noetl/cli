@@ -177,6 +177,21 @@ fn assert_clean(what: &str, text: &str, token: &str) {
     assert!(!text.contains(token), "{what} leaks the token: {text}");
 }
 
+/// A shell step's stored result (the worker's `{exit_code, stdout, stderr}`
+/// JSON text, noetl/cli#133), parsed.
+fn shell_result(text: &str) -> serde_json::Value {
+    let value: serde_json::Value = serde_json::from_str(text).expect("a JSON shell result");
+    assert_eq!(value["exit_code"], 0, "{value}");
+    value
+}
+
+/// The `same` step of the echo playbooks printed `same-value`: the next step
+/// saw the real token (in-memory data is not scrubbed).
+fn assert_same_value(result: &serde_json::Value) {
+    let text = result.as_str().unwrap_or_else(|| panic!("no stored result: {result}"));
+    assert_eq!(shell_result(text)["stdout"], "same-value\n", "{text}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_echoed_bearer_token_is_scrubbed_from_the_outcome() {
     const TOKEN: &str = "echo-bearer-token-5a1f9e";
@@ -199,10 +214,12 @@ async fn an_echoed_bearer_token_is_scrubbed_from_the_outcome() {
     assert_eq!(out.status, "ok", "{:?}", out.error);
 
     // The next step saw the real value (in-memory data is not scrubbed).
-    assert_eq!(out.step_results["same"], "same-value");
+    assert_same_value(&json!(out.step_results["same"]));
 
     // Both echoes are scrubbed in the recorded results, whatever the key.
     let call: serde_json::Value = serde_json::from_str(&out.step_results["call"]).unwrap();
+    assert_eq!(call["status_code"], 200, "{call}");
+    assert_eq!(call["data"]["echo"], MARKER, "{call}");
     assert_eq!(call["body"]["echo"], MARKER, "{call}");
     assert_eq!(call["body"]["n"], 1, "{call}");
     assert!(
@@ -270,7 +287,7 @@ async fn the_binary_never_prints_the_echoed_token() {
         String::from_utf8_lossy(&json_run.stderr)
     );
     let envelope: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON envelope");
-    assert_eq!(envelope["step_results"]["same"], "same-value");
+    assert_same_value(&envelope["step_results"]["same"]);
     assert!(stdout.contains(MARKER), "{stdout}");
     assert_clean("--json stdout", &stdout, TOKEN);
     assert_clean("--json stderr", &String::from_utf8_lossy(&json_run.stderr), TOKEN);
@@ -356,7 +373,9 @@ workflow:
         run(&file)
     };
     assert_eq!(plain, scoped);
-    assert!(plain.0["say"].contains("\"rows\": 3"), "{:?}", plain.0);
+    let say = shell_result(&plain.0["say"]);
+    let stdout = say["stdout"].as_str().unwrap_or_default();
+    assert!(stdout.contains("\"rows\": 3"), "{say}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -459,10 +478,8 @@ workflow:
         .step_results
         .get("postgres_version")
         .expect("looked up by its real name");
-    assert!(
-        value.contains("[REDACTED] 16") && !value.contains("postgres"),
-        "{value}"
-    );
+    assert!(!value.contains("postgres"), "{value}");
+    assert_eq!(shell_result(value)["stdout"], "[REDACTED] 16\n", "{value}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -496,6 +513,54 @@ workflow:
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(stdout.contains("value=[REDACTED]"), "{stdout}");
     assert!(!stdout.contains(VALUE), "{stdout}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// noetl/cli#133: a successful shell step's stderr is part of its result now
+/// (`{exit_code, stdout, stderr}`), so a registered secret written to stderr
+/// must be scrubbed inside that field, in the `--json` outcome
+/// (`step_results` and `final_result`) and in every printed line.
+#[test]
+fn a_secret_on_the_stderr_of_a_successful_shell_step_is_scrubbed() {
+    const VALUE: &str = "stderr-echo-secret-7c3a90";
+    let dir = scratch("stderr-echo");
+    let file = dir.join("p.yaml");
+    std::fs::write(
+        &file,
+        r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: stderr_echo }
+workflow:
+  - step: start
+    next: [ { step: leak } ]
+  - step: leak
+    tool:
+      kind: shell
+      command: 'echo "err=$SECRET" >&2; echo done'
+      env: { SECRET: "{{ keychain.stderr_echo }}" }
+"#,
+    )
+    .unwrap();
+    let env = [("NOETL_CREDENTIAL_STDERR_ECHO", VALUE)];
+    for flags in [&["--json"][..], &["--json", "--verbose"][..]] {
+        let mut args = vec!["run", "-r", "local"];
+        args.extend_from_slice(flags);
+        args.push(file.to_str().unwrap());
+        let out = noetl_bin(&dir, &args, &env);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{flags:?}: {stderr}");
+        assert_clean("stdout", &stdout, VALUE);
+        assert_clean("stderr", &stderr, VALUE);
+        let envelope: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON envelope");
+        let text = envelope["step_results"]["leak"].as_str().expect("a stored result");
+        let leak = shell_result(text);
+        assert_eq!(leak["stdout"], "done\n", "{leak}");
+        assert_eq!(leak["stderr"], format!("err={MARKER}\n"), "{leak}");
+        let final_text = envelope["final_result"].as_str().expect("the last step's result");
+        assert_eq!(shell_result(final_text), leak, "{envelope}");
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -563,7 +628,7 @@ workflow:
     );
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(envelope["step_results"]["same"], "same-value", "{envelope}");
+    assert_same_value(&envelope["step_results"]["same"]);
     let bytes = std::fs::read(dir.join("out/sink.json")).unwrap();
     assert!(!bytes_contain(&bytes, TOKEN), "{}", String::from_utf8_lossy(&bytes));
     let written: serde_json::Value = serde_json::from_slice(&bytes).expect("the sink file is valid JSON");
@@ -696,7 +761,7 @@ async fn an_echoed_credentials_file_token_is_scrubbed() {
     assert!(out.status.success(), "{stderr}");
     let envelope: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON envelope");
     // The next step saw the real value: the file credential was used.
-    assert_eq!(envelope["step_results"]["same"], "same-value", "{envelope}");
+    assert_same_value(&envelope["step_results"]["same"]);
     assert!(stdout.contains(MARKER), "{stdout}");
     assert_clean("--json stdout", &stdout, TOKEN);
     assert_clean("verbose stderr", &stderr, TOKEN);

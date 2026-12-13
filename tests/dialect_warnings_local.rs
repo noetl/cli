@@ -66,6 +66,24 @@ fn touch(marker: &str) -> String {
     )
 }
 
+/// [`touch`] as a one-task pipeline: the step's `tool:` is a list, so its
+/// result is the pipeline's, not a single shell call's, and a bare `{{ <step> }}`
+/// or `{{ <step>.<field> }}` reference to it is not a `local_runtime`
+/// result-shape finding (noetl/cli#133).
+fn touch_task(marker: &str) -> String {
+    format!(
+        r#"    tool:
+      - name: touch
+        kind: shell
+        cmds:
+          - |
+            set -eu
+            touch "{{{{ workload.out }}}}/{marker}"
+            echo {marker}
+"#
+    )
+}
+
 /// Every construct the dialect check reports, once each, on named steps.
 /// The run itself succeeds: warnings never change what the runtime does.
 fn every_construct(dir: &Path) -> PathBuf {
@@ -709,7 +727,15 @@ fn guards_on_server_bound_names_follow_the_server() {
         if is_loop {
             yaml.push_str("    loop: {in: \"{{ workload.items }}\", iterator: it}\n");
         }
-        yaml.push_str(&touch("STARTED"));
+        // A guard on the bare step name, or on a field of its result, reads
+        // a single shell step's `{exit_code, stdout, stderr}` object, which
+        // is a result-shape finding (noetl/cli#133): those cases run the same
+        // touch as a one-task pipeline, whose result is bound the same way.
+        if guard.contains("{{ start }}") || guard.contains("{{ start.") {
+            yaml.push_str(&touch_task("STARTED"));
+        } else {
+            yaml.push_str(&touch("STARTED"));
+        }
         yaml.push_str(&format!(
             "    next:\n      - step: done\n        when: \"{guard}\"\n  - step: done\n"
         ));
@@ -1086,7 +1112,10 @@ fn a_skipped_steps_set_and_name_do_not_bind_its_arcs() {
 /// context binds (`workload`, `ctx`) replaces that namespace with its result,
 /// as on the server: a result `false` makes `{{ <name> }}` false and leaves
 /// none of the namespace's fields.  Quiet in `run`, `--strict` and `dsl
-/// validate --runtime local`.
+/// validate --runtime local`.  The `false` result is a `kind: noop`
+/// `result:` (a shell step's result is the `{exit_code, stdout, stderr}`
+/// object since noetl/cli#133, and every reference to its name would be a
+/// result-shape finding).
 #[test]
 fn a_step_named_like_a_namespace_replaces_it_in_guards() {
     for name in ["workload", "ctx"] {
@@ -1098,7 +1127,7 @@ fn a_step_named_like_a_namespace_replaces_it_in_guards() {
         // `{{ <name> }}`, `{{ <name>.flag }}` (the namespace's field) and
         // `{{ not <name> }}`, one arc each.
         yaml.push_str(&format!(
-            "    next:\n      - step: {name}\n  - step: {name}\n    tool: {{kind: shell, cmds: [\"echo false\"]}}\n    \
+            "    next:\n      - step: {name}\n  - step: {name}\n    tool: {{kind: noop, result: false}}\n    \
              next:\n      - step: truthy\n        when: \"{{{{ {name} }}}}\"\n      - step: field\n        \
              when: \"{{{{ {name}.flag }}}}\"\n      - step: falsy\n        when: \"{{{{ not {name} }}}}\"\n  - step: \
              truthy\n"
@@ -1183,7 +1212,9 @@ fn set_and_target_args_win_over_path_and_step_results_in_guards() {
         ),
         (
             "args-over-step-result",
-            "  - step: start\n    tool: {kind: shell, cmds: [\"echo false\"]}\n    next:\n      - step: done\n        args: {start: \
+            // A noop's `false`: a guard on a shell step's bare name is a
+            // result-shape finding (noetl/cli#133).
+            "  - step: start\n    tool: {kind: noop, result: false}\n    next:\n      - step: done\n        args: {start: \
              true}\n  - step: done\n    when: \"{{ start }}\"\n",
             &[("DONE", true)],
         ),
@@ -1296,15 +1327,17 @@ fn target_args_and_arc_set_end_when_the_target_completes() {
 
 /// noetl/cli#132 review r3 #2: a loop step's result is a top-level array;
 /// `{{ loop_step.0.ok }}` indexes it as on the server, in `run` and
-/// `--strict`, and `dsl validate --runtime local` is quiet.
+/// `--strict`, and `dsl validate --runtime local` is quiet.  Each iteration's
+/// object is a `kind: noop` `result:` (a shell step's JSON stdout is no longer
+/// read as its result, noetl/cli#133).
 #[test]
 fn guards_index_a_loop_steps_array_result() {
     let dir = scratch("guard-loop-array");
     let mut yaml = header("dialect_guard_loop_array", &dir);
     yaml.push_str(
         "  - step: start\n    tool: {kind: shell, cmds: [\"echo started\"]}\n    next:\n      - step: loop_step\n  - \
-         step: loop_step\n    loop: {in: \"{{ workload.items }}\", iterator: it}\n    tool: {kind: shell, cmds: \
-         [\"echo '{\\\"ok\\\": true, \\\"n\\\": {{ it }}}'\"]}\n    next:\n      - step: missing\n        when: \"{{ \
+         step: loop_step\n    loop: {in: \"{{ workload.items }}\", iterator: it}\n    tool: {kind: noop, result: \
+         {ok: true, n: \"{{ it }}\"}}\n    next:\n      - step: missing\n        when: \"{{ \
          loop_step.5.ok }}\"\n      - step: first\n        when: \"{{ loop_step.0.ok and loop_step.1.n == 2 }}\"\n  \
          - step: first\n",
     );
@@ -1589,12 +1622,12 @@ async fn a_loop_back_edge_re_arms_the_join_for_the_next_pass() {
     tool:
       kind: shell
       cmds:
-        - wc -l < "{{ workload.out }}/RIGHT_HITS" | tr -d ' '
+        - '[ "$(wc -l < "{{ workload.out }}/RIGHT_HITS" | tr -d " ")" = 1 ] && echo again || true'
     next:
       spec: {mode: exclusive}
       arcs:
         - step: right
-          when: "{{ check.result == '1' }}"
+          when: "{{ check.stdout }}"
         - step: done
   - step: done
 "#,
@@ -1638,7 +1671,7 @@ async fn nested_fan_in_runs_the_join_once_with_every_upstream_result() {
           test -f "{{ workload.out }}/B"
           test -f "{{ workload.out }}/C"
           test -f "{{ workload.out }}/D"
-          echo "{{ b.result }}/{{ c.result }}/{{ d.result }}" > "{{ workload.out }}/SEEN"
+          echo "{{ b.stdout }}/{{ c.stdout }}/{{ d.stdout }}" > "{{ workload.out }}/SEEN"
           echo hit >> "{{ workload.out }}/JOIN_HITS"
 "#,
     );

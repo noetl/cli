@@ -1,6 +1,8 @@
 # Agent tool for inbox_triage.yaml.  A stub that returns fixed messages so the
-# example runs without mail credentials; swap the shell step for `kind: http`
-# calls to the Gmail API to make it real.
+# example runs without mail credentials; swap the `noop` step for `kind: http`
+# calls to the Gmail API to make it real.  The tool's content is the run's
+# final result: the `noop` result as written (a `kind: shell` step would hand
+# the model its {exit_code, stdout, stderr} object).
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
@@ -14,8 +16,11 @@ workflow:
       - step: list
   - step: list
     tool:
-      kind: shell
-      cmds:
-        - >-
-          echo '[{"account":"{{ workload.account }}","from":"ci@example.com","subject":"Build failed on main"},
-          {"account":"{{ workload.account }}","from":"news@example.com","subject":"Weekly digest"}]'
+      kind: noop
+      result:
+        - account: "{{ workload.account }}"
+          from: ci@example.com
+          subject: Build failed on main
+        - account: "{{ workload.account }}"
+          from: news@example.com
+          subject: Weekly digest

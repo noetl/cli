@@ -116,7 +116,9 @@ workflow:
         serde_json::json!({"status": "ok", "message": "hello world"})
     );
     assert_eq!(json("explicit"), serde_json::json!({"ready": true, "n": 3}));
-    assert_eq!(outcome.step_results["say"], "hello world true ok");
+    // A shell step's result is the worker's `{exit_code, stdout, stderr}`,
+    // stdout untrimmed (noetl/cli#133).
+    assert_eq!(json("say")["stdout"], "hello world true ok\n");
     assert_eq!(outcome.executed_steps, ["start", "greet", "explicit", "say", "end"]);
     std::fs::remove_dir_all(&dir).ok();
 }

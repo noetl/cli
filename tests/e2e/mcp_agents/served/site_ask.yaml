@@ -19,3 +19,8 @@ workflow:
     next: [ { step: answer } ]
   - step: answer
     tool: { kind: shell, cmds: [ "echo \"site ok ({{ workload.question }}) via $NOETL_E2E_WHO\"" ] }
+    next: [ { step: reply } ]
+  # A shell step's result is the {exit_code, stdout, stderr} object; the
+  # tool / task answers with the plain text of its stdout.
+  - step: reply
+    tool: { kind: noop, result: "{{ answer.stdout | trim }}" }

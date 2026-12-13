@@ -60,16 +60,27 @@ fn tool_result_text(req: &Request) -> Option<String> {
     (block["type"] == "tool_result").then(|| block["content"].as_str().unwrap_or("").to_string())
 }
 
+/// Whether a tool_result text is the echo tool's shell result: the worker's
+/// `{exit_code, stdout, stderr}` object with the raw (untrimmed) stdout.
+fn is_echo_output(text: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    value["exit_code"] == 0 && value["stdout"] == "echoed { { workload.endpoint }}\n" && value["stderr"] == ""
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_step_runs_tool_playbook_and_returns_final_text() {
     let server = MockServer::start().await;
 
     // Turn 2: only answered once the runner has sent the sub-playbook output.
     // The model input `{{ workload.endpoint }}` must come back defanged, not
-    // expanded to the endpoint URL by the sub-playbook renderer.
+    // expanded to the endpoint URL by the sub-playbook renderer.  The tool's
+    // content is the sub-playbook's final result, the shell step's
+    // `{exit_code, stdout, stderr}` object (noetl/cli#133).
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
-        .and(|req: &Request| tool_result_text(req).is_some_and(|t| t.contains("echoed { { workload.endpoint }}")))
+        .and(|req: &Request| tool_result_text(req).is_some_and(|t| is_echo_output(&t)))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "content": [{ "type": "text", "text": "all done" }],
             "stop_reason": "end_turn",

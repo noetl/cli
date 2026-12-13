@@ -133,7 +133,7 @@ pub(super) fn colliding_name_findings(workflow: &[Value], step_names: &HashSet<S
 
 /// Whether a dotted reference is a server result alias: `steps.<x>...` or
 /// `<known-step>.data...`.
-fn is_result_alias(reference: &str, step_names: &HashSet<String>) -> bool {
+pub(super) fn is_result_alias(reference: &str, step_names: &HashSet<String>) -> bool {
     let mut parts = reference.split('.');
     let (Some(head), Some(second)) = (parts.next(), parts.next()) else {
         return false;
@@ -201,7 +201,7 @@ pub(super) fn identifiers(expr: &str) -> Vec<String> {
 }
 
 /// [`identifiers`], each with the text it was folded from.
-fn references(expr: &str) -> Vec<(String, &str)> {
+pub(super) fn references(expr: &str) -> Vec<(String, &str)> {
     let bytes = expr.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;

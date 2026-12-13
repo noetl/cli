@@ -39,9 +39,10 @@ metadata:
           event: { enum: [order.paid, order.cancelled] }
           order_id: { type: string, pattern: "^[A-Z]{2}-[0-9]{1,10}$" }
 workflow:
+  # The answer is the `noop` step's result, the same JSON on both runtimes.
   - step: start
     tool:
-      kind: shell
-      cmds:
-        - >-
-          echo '{"accepted": "{{ workload.event }}", "order_id": "{{ workload.order_id }}"}'
+      kind: noop
+      result:
+        accepted: "{{ workload.event }}"
+        order_id: "{{ workload.order_id }}"

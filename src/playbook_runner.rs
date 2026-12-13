@@ -2176,8 +2176,9 @@ impl PlaybookRunner {
                 // bridge instead of CLI's inline execute_shell_command.
                 // `command:` (or a `cmds:` string) is one process, a
                 // `cmds:` list one process per entry (noetl/tools#126);
-                // the bridge returns the LAST process's stdout for the
-                // step result (matches existing CLI contract).
+                // the step result is the LAST process's
+                // `{exit_code, stdout, stderr}`, the worker's shape
+                // (noetl/cli#133).
                 //
                 // Semantic note: noetl-tools' ShellTool collects
                 // stdout + stderr and returns them at completion.
@@ -2280,10 +2281,10 @@ impl PlaybookRunner {
                 //     `gcloud auth print-access-token` shellout);
                 //   - issues the HTTP request via `reqwest` (replaces
                 //     the `curl` subprocess);
-                //   - reshapes noetl-tools' `{status_code, headers,
-                //     body}` envelope to the CLI's pre-PR-2c-5
-                //     `{status, body}` shape so playbook steps can
-                //     keep branching on `<step>.body.status`.
+                //   - returns the worker's `{status_code, headers, data,
+                //     body}` (+ the local `status` alias) as the step
+                //     result, and fails the step on a non-2xx response
+                //     like the worker (noetl/cli#133).
                 //
                 // Templates (url, headers, params, body) are rendered
                 // here against the CLI's HashMap<String, String>
@@ -2455,9 +2456,9 @@ impl PlaybookRunner {
                 //    bridge does NOT replicate (noetl-tools' DuckdbTool
                 //    just opens the path as-given).
                 //
-                // The bridge owns the query execution + result
-                // reshape so the CLI's SELECT/non-SELECT envelope
-                // shape is preserved.
+                // The bridge owns the query execution; the step result
+                // is the tool's `{columns, rows, row_count}` /
+                // `{affected_rows}`, the worker's shape (noetl/cli#133).
                 let rendered_db = self.render_template(db, context)?;
                 let db_path = self.resolve_duckdb_path(&rendered_db)?;
 
@@ -3463,8 +3464,9 @@ impl PlaybookRunner {
     // R-1.1 PR-2c-6: `execute_duckdb_query` was replaced with a
     // call into `noetl_executor::tools_bridge::dispatch_via_registry`
     // which routes through `noetl_tools::tools::DuckdbTool`.  The
-    // bridge's `reshape_duckdb_result` preserves the CLI's
-    // SELECT-rows-array / `{"status": "ok"}` envelope shape.  Path
+    // step result is the tool's data as the worker binds it
+    // (`{columns, rows, row_count}` / `{affected_rows}`,
+    // noetl/cli#133).  Path
     // resolution + `mkdir -p` stay at the CLI call site because the
     // bridge has no knowledge of the playbook directory.  See the
     // Tool::DuckDb arm of `execute_tool` above for the wiring.
@@ -3518,8 +3520,18 @@ impl PlaybookRunner {
 
         let conn = Connection::open(db_path).context("Failed to open DuckDB database")?;
 
-        // Parse JSON data
-        let value: serde_json::Value = serde_json::from_str(json_data)?;
+        // Parse JSON data.  A table-shaped result (a duckdb / postgres step's
+        // `{columns, rows, row_count}`, noetl/cli#133) sinks its rows.
+        let mut value: serde_json::Value = serde_json::from_str(json_data)?;
+        let rows_json;
+        let json_data = match noetl_executor::tools_bridge::table_rows(&value).cloned() {
+            Some(rows) => {
+                value = serde_json::Value::Array(rows);
+                rows_json = value.to_string();
+                rows_json.as_str()
+            }
+            None => json_data,
+        };
 
         // Use DuckDB's JSON extension to insert data
         let json_escaped = json_data.replace('\'', "''");

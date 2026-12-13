@@ -33,6 +33,14 @@ workflow:
     outcome.step_results
 }
 
+/// A shell step's stdout from its result (noetl/cli#133: the worker's
+/// `{"exit_code", "stdout", "stderr"}` object, stdout untrimmed).
+fn stdout(results: &BTreeMap<String, String>, step: &str) -> Option<String> {
+    let result: serde_json::Value = serde_json::from_str(results.get(step)?).expect("a JSON result");
+    assert_eq!(result["exit_code"], 0, "{step}: {result}");
+    Some(result["stdout"].as_str().expect("stdout is a string").to_string())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_step_when_renders_once() {
     let results = run(
@@ -44,7 +52,7 @@ async fn a_step_when_renders_once() {
     tool: { kind: shell, cmds: [ 'echo false' ] }
 "#,
     );
-    assert_eq!(results.get("gated").map(String::as_str), Some("false"), "{results:?}");
+    assert_eq!(stdout(&results, "gated").as_deref(), Some("false\n"), "{results:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -57,7 +65,7 @@ async fn a_transition_when_renders_once() {
     tool: { kind: shell, cmds: [ 'echo ran' ] }
 "#,
     );
-    assert_eq!(results.get("routed").map(String::as_str), Some("ran"), "{results:?}");
+    assert_eq!(stdout(&results, "routed").as_deref(), Some("ran\n"), "{results:?}");
 }
 
 /// `c` is `gated`, the name of a step and of a `set` variable whose value is
@@ -77,7 +85,7 @@ async fn a_value_naming_a_step_is_data() {
     tool: { kind: shell, cmds: [ 'echo ran' ] }
 "#,
     );
-    assert_eq!(results.get("after").map(String::as_str), Some("ran"), "{results:?}");
+    assert_eq!(stdout(&results, "after").as_deref(), Some("ran\n"), "{results:?}");
 }
 
 /// Control: a false value still skips.

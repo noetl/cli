@@ -39,10 +39,19 @@ metadata:
 workflow:
   - step: start
     tool:
-      kind: shell
-      cmds:
-        - echo '{"word":"{{ workload.word }}","n":3}'
+      kind: noop
+      result:
+        word: "{{ workload.word }}"
+        n: 3
 "#;
+
+/// The `use` step's stdout: a shell step's result is the worker's
+/// `{"exit_code", "stdout", "stderr"}` object, stdout untrimmed (noetl/cli#133).
+fn stdout_of(result: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(result).expect("a shell result is JSON");
+    assert_eq!(v["exit_code"], 0, "{result}");
+    v["stdout"].as_str().expect("stdout is a string").to_string()
+}
 
 fn tree() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -91,7 +100,7 @@ async fn a_bundle_runs_like_its_yaml_from_memory() {
     assert_eq!(bundled.status, yaml.status);
     assert_eq!(bundled.executed_steps, yaml.executed_steps);
     assert_eq!(bundled.step_results, yaml.step_results);
-    assert_eq!(bundled.step_results["use"], "n=3");
+    assert_eq!(stdout_of(&bundled.step_results["use"]), "n=3\n");
     // Compiled into the source tree itself, then the sources are broken on
     // disk: the bundle still runs what was compiled.
     let inside = src.path().join("app.noetl");
@@ -157,7 +166,7 @@ fn noetl_run_takes_a_bundle_and_a_selector() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["status"], "ok");
-    assert_eq!(v["step_results"]["use"], "n=3");
+    assert_eq!(stdout_of(v["step_results"]["use"].as_str().unwrap()), "n=3\n");
 
     let o = run("app.noetl#child");
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
@@ -242,7 +251,7 @@ async fn dot_dot_inside_the_root_resolves_the_same() {
     compile_to(src.path(), &file);
     let m = Mounted::open(&file).unwrap();
     let o = run(m.path_of("src/main.yaml"), Some(m));
-    assert_eq!(o.step_results["use"], "n=3");
+    assert_eq!(stdout_of(&o.step_results["use"]), "n=3\n");
 }
 
 #[cfg(unix)]
@@ -265,7 +274,7 @@ fn a_relative_bundle_path_and_the_distributed_runtime() {
     let o = run(&["run", "../dist/app.noetl", "--runtime", "local", "--json"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert_eq!(v["step_results"]["use"], "n=3");
+    assert_eq!(stdout_of(v["step_results"]["use"].as_str().unwrap()), "n=3\n");
     let o = run(&["run", "../dist/app.noetl", "--runtime", "distributed"]);
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("--runtime local"));

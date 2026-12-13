@@ -3,6 +3,11 @@
 //! `capture`; http `json` / `form` / `timeout_seconds` / `follow_redirects` /
 //! `response_type` / `expose_response_headers`; http `type: basic` auth and
 //! the bare `auth: <alias>`.  Secrets reach the server, never the output.
+//!
+//! Step results are the worker's shapes (noetl/cli#133): shell
+//! `{exit_code, stdout, stderr}` (untrimmed), http `{status_code, headers,
+//! data, body}` plus the local `status` alias; a non-2xx response fails the
+//! step.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -58,10 +63,20 @@ impl Run {
         v["step_results"][name].as_str().unwrap_or_default().to_string()
     }
 
-    /// An http step's result envelope.
-    fn http(&self, name: &str) -> serde_json::Value {
+    /// A step's result, parsed (a shell or http step stores a JSON object).
+    fn result(&self, name: &str) -> serde_json::Value {
         let text = self.step(name);
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("step {name} is not JSON ({e}): {text}"))
+    }
+
+    /// A successful shell step's stdout, as captured (not trimmed).
+    fn stdout_of(&self, name: &str) -> String {
+        let result = self.result(name);
+        assert_eq!(result["exit_code"], 0, "{result}");
+        result["stdout"]
+            .as_str()
+            .unwrap_or_else(|| panic!("step {name} has no stdout: {result}"))
+            .to_string()
     }
 
     fn assert_ok(&self) {
@@ -130,6 +145,17 @@ fn with_base(server: &MockServer, yaml: &str) -> String {
     yaml.replace("BASE", &server.uri())
 }
 
+/// A successful http step result: the worker's `status_code` and the local
+/// `status` alias, the parsed response in both `data` and `body`, and the
+/// response headers (always present, noetl/cli#133).
+fn assert_http(result: &serde_json::Value, status: u16, body: serde_json::Value) {
+    assert_eq!(result["status_code"], status, "{result}");
+    assert_eq!(result["status"], status, "the status alias: {result}");
+    assert_eq!(result["data"], body, "{result}");
+    assert_eq!(result["body"], body, "{result}");
+    assert!(result["headers"].is_object(), "headers are always present: {result}");
+}
+
 fn basic(user: &str, password: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
 }
@@ -154,8 +180,11 @@ fn shell_cwd_relative_to_the_playbook_and_absolute() {
     );
     let run = run_in(&dir, &body, &["--json"], &[]);
     run.assert_ok();
-    assert_eq!(run.step("start"), dir.join("pb").join("work").to_string_lossy());
-    assert_eq!(run.step("absolute"), abs.to_string_lossy());
+    assert_eq!(
+        run.stdout_of("start"),
+        format!("{}\n", dir.join("pb").join("work").display())
+    );
+    assert_eq!(run.stdout_of("absolute"), format!("{}\n", abs.display()));
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -177,7 +206,10 @@ fn shell_env_renders_templates_and_scalars() {
         &[],
     );
     run.assert_ok();
-    assert_eq!(run.step("start"), "hello-from-workload 7 true []");
+    assert_eq!(
+        run.result("start"),
+        serde_json::json!({"exit_code": 0, "stdout": "hello-from-workload 7 true []\n", "stderr": ""})
+    );
 }
 
 /// An env value resolved from the credential store reaches the process and is
@@ -199,8 +231,8 @@ fn shell_env_secret_is_scrubbed() {
         &[("NOETL_CREDENTIAL_SHELLENV", secret)],
     );
     run.assert_ok();
-    let out = run.step("start");
-    assert!(out.contains("tok=[REDACTED]") && out.ends_with("matched"), "{out}");
+    let out = run.stdout_of("start");
+    assert!(out.contains("tok=[REDACTED]") && out.ends_with("matched\n"), "{out}");
     run.assert_clean(secret);
 }
 
@@ -237,15 +269,15 @@ fn shell_interpreter_defaults_to_bash_and_can_be_sh() {
         &[],
     );
     run.assert_ok();
-    assert_eq!(run.step("start"), "bash");
-    assert_eq!(run.step("posix"), "sh");
+    assert_eq!(run.stdout_of("start"), "bash\n");
+    assert_eq!(run.stdout_of("posix"), "sh\n");
 }
 
 /// `capture: false`: the process writes to the CLI's own streams (stderr
 /// here, so the `--json` envelope on stdout stays valid) and the step result
-/// is empty.
+/// carries empty `stdout` / `stderr`.
 #[test]
-fn shell_capture_false_returns_an_empty_result() {
+fn shell_capture_false_returns_empty_streams() {
     let run = run(
         "capture",
         r#"workflow:
@@ -255,7 +287,10 @@ fn shell_capture_false_returns_an_empty_result() {
         &[],
     );
     run.assert_ok();
-    assert_eq!(run.step("start"), "");
+    assert_eq!(
+        run.result("start"),
+        serde_json::json!({"exit_code": 0, "stdout": "", "stderr": ""})
+    );
     assert!(run.stderr.contains("uncaptured-marker-58"), "{}", run.stderr);
 }
 
@@ -286,7 +321,8 @@ fn shell_timeout_and_capture_from_templates() {
 "#;
     let run = run_set("tplcapture", body, &["capture=false"]);
     run.assert_ok();
-    assert_eq!(run.step("start"), "");
+    assert_eq!(run.stdout_of("start"), "");
+    assert_eq!(run.result("start")["stderr"], "", "{}", run.all());
     assert!(run.stderr.contains("uncaptured-marker-71"), "{}", run.stderr);
 }
 
@@ -315,10 +351,9 @@ async fn http_json_body_is_rendered_and_sent_as_json() {
     );
     let run = run("json", &body, &[]);
     run.assert_ok();
-    assert_eq!(
-        run.http("start"),
-        serde_json::json!({"status": 201, "body": {"ok": true}})
-    );
+    let result = run.result("start");
+    assert_http(&result, 201, serde_json::json!({"ok": true}));
+    assert_eq!(result["headers"]["content-type"], "application/json", "{result}");
 }
 
 /// A `json:` that renders to null (a quoted `"null"`, a blank string) sends
@@ -355,9 +390,9 @@ async fn http_json_null_sends_a_json_null_body() {
     );
     let run = run("json_null", &body, &[]);
     run.assert_ok();
-    let want = serde_json::json!({"status": 200, "body": {"got": "null"}});
-    assert_eq!(run.http("start"), want);
-    assert_eq!(run.http("blank"), want);
+    let want = serde_json::json!({"got": "null"});
+    assert_http(&run.result("start"), 200, want.clone());
+    assert_http(&run.result("blank"), 200, want);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -384,7 +419,7 @@ async fn http_form_body_is_urlencoded() {
     );
     let run = run("form", &body, &[]);
     run.assert_ok();
-    assert_eq!(run.http("start")["status"], 200, "{}", run.all());
+    assert_http(&run.result("start"), 200, serde_json::json!({"ok": true}));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -429,8 +464,11 @@ async fn http_timeout_seconds_fails_fast() {
     assert!(run.all().contains("http dispatch failed"), "{}", run.all());
 }
 
+/// Redirects are followed by default; with `follow_redirects: false` the 3xx
+/// is the response, and a non-2xx response fails the step like on the worker
+/// (noetl/cli#133).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn http_follow_redirects_false_returns_the_3xx() {
+async fn http_follow_redirects_false_fails_on_the_3xx() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/old"))
@@ -447,22 +485,28 @@ async fn http_follow_redirects_false_returns_the_3xx() {
         r#"workflow:
   - step: start
     tool: { kind: http, method: GET, url: "BASE/old" }
-    next: [ { step: stay } ]
-  - step: stay
+"#,
+    );
+    let followed = run("redirect", &body, &[]);
+    followed.assert_ok();
+    assert_http(&followed.result("start"), 200, serde_json::json!({"landed": true}));
+
+    let body = with_base(
+        &server,
+        r#"workflow:
+  - step: start
     tool: { kind: http, method: GET, url: "BASE/old", follow_redirects: false, response_type: text }
 "#,
     );
-    let run = run("redirect", &body, &[]);
-    run.assert_ok();
-    assert_eq!(
-        run.http("start"),
-        serde_json::json!({"status": 200, "body": {"landed": true}})
-    );
-    assert_eq!(run.http("stay")["status"], 302, "{}", run.all());
+    let run = run("redirect-stay", &body, &[]);
+    assert!(!run.ok, "a 302 must fail the step:\n{}", run.all());
+    assert!(run.all().contains("HTTP 302 response"), "{}", run.all());
 }
 
 /// Codex r3 #1: `follow_redirects:` / `response_type:` /
-/// `timeout_seconds:` from templates.
+/// `timeout_seconds:` from templates.  The redirect is not followed (`/new`
+/// is not mounted, so following it would be a 404): the step fails on the
+/// 302 itself (noetl/cli#133).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_options_from_templates() {
     let server = MockServer::start().await;
@@ -485,8 +529,9 @@ async fn http_options_from_templates() {
 "#,
     );
     let run = run_set("tplhttp", &body, &["follow=false", "rtype=text", "timeout=10"]);
-    run.assert_ok();
-    assert_eq!(run.http("start")["status"], 302, "{}", run.all());
+    assert!(!run.ok, "a 302 must fail the step:\n{}", run.all());
+    assert!(run.all().contains("HTTP 302 response"), "{}", run.all());
+    assert!(!run.all().contains("HTTP 404 response"), "{}", run.all());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -509,15 +554,19 @@ async fn http_response_type_text_keeps_the_body_a_string() {
     );
     let run = run("restype", &body, &[]);
     run.assert_ok();
-    assert_eq!(run.http("start")["body"], serde_json::json!({"a": 1}));
-    let text = run.http("text");
+    assert_http(&run.result("start"), 200, serde_json::json!({"a": 1}));
+    let text = run.result("text");
     let raw = text["body"].as_str().expect("a text body is a string");
+    assert_eq!(text["data"], raw, "{text}");
     let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
     assert_eq!(parsed, serde_json::json!({"a": 1}));
 }
 
+/// The response headers are always in the result, redacted (noetl/cli#133);
+/// `expose_response_headers: true` is a deprecated no-op giving the same
+/// shape.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn http_exposed_response_headers_are_redacted() {
+async fn http_response_headers_are_always_present_and_redacted() {
     let cookie = "session=cookie-secret-6b1d";
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -543,13 +592,15 @@ async fn http_exposed_response_headers_are_redacted() {
     );
     let run = run("headers", &body, &[]);
     run.assert_ok();
-    let plain = run.http("start");
-    assert!(plain.get("headers").is_none(), "headers exposed by default: {plain}");
-    let exposed = run.http("exposed");
-    let headers = &exposed["headers"];
-    assert_eq!(headers["set-cookie"], "[REDACTED]", "{exposed}");
-    assert_eq!(headers["x-auth-token"], "[REDACTED]", "{exposed}");
-    assert_eq!(headers["x-trace"], "trace-abc", "{exposed}");
+    for step in ["start", "exposed"] {
+        let result = run.result(step);
+        assert_http(&result, 200, serde_json::json!({"ok": true}));
+        let headers = &result["headers"];
+        assert_eq!(headers["set-cookie"], "[REDACTED]", "{result}");
+        assert_eq!(headers["x-auth-token"], "[REDACTED]", "{result}");
+        assert_eq!(headers["x-trace"], "trace-abc", "{result}");
+        assert_eq!(headers["content-type"], "application/json", "{result}");
+    }
     run.assert_clean("cookie-secret-6b1d");
     run.assert_clean("hdr-token-8e2f");
 }
@@ -600,8 +651,15 @@ async fn assert_authorized(label: &str, server: &MockServer, body: &str, env: &[
     let dir = scratch(label);
     let run = run_in(&dir, body, &["--json"], env);
     run.assert_ok();
-    let result = run.http("start");
-    assert_eq!(result["status"], 200, "the server refused the header: {}", run.all());
+    let result = run.result("start");
+    assert_eq!(
+        result["status_code"],
+        200,
+        "the server refused the header: {}",
+        run.all()
+    );
+    assert_eq!(result["status"], 200, "the status alias: {result}");
+    assert_eq!(result["data"]["echo"], "[REDACTED]", "{result}");
     assert_eq!(result["body"]["echo"], "[REDACTED]", "{result}");
     let verbose = run_in(&dir, body, &["--verbose"], env);
     verbose.assert_ok();

@@ -45,6 +45,31 @@ fn run_failing(name: &str, command: &str, env: &[(&str, &str)]) -> String {
     format!("{stdout}\n{stderr}")
 }
 
+/// noetl/cli#133: a successful step's stderr is not dropped either; the step
+/// result is the worker's `{exit_code, stdout, stderr}`, both streams as
+/// captured (not trimmed).
+#[test]
+fn stderr_of_a_successful_step_is_in_the_result() {
+    let dir = scratch("ok-stderr");
+    let file = dir.join("p.yaml");
+    let yaml = "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: { name: shell_ok }\nworkflow:\n  \
+                - step: start\n    tool:\n      kind: shell\n      \
+                command: 'echo out-29; echo warn-from-stderr-31 >&2'\n";
+    std::fs::write(&file, yaml).unwrap();
+    let out = noetl_bin(&dir, &["run", "-r", "local", "--json", file.to_str().unwrap()], &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "the step must succeed:\n{stdout}\n{stderr}");
+    std::fs::remove_dir_all(&dir).ok();
+    let envelope: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON envelope");
+    let text = envelope["step_results"]["start"].as_str().expect("a stored result");
+    let result: serde_json::Value = serde_json::from_str(text).expect("a JSON shell result");
+    assert_eq!(
+        result,
+        serde_json::json!({"exit_code": 0, "stdout": "out-29\n", "stderr": "warn-from-stderr-31\n"})
+    );
+}
+
 #[test]
 fn stderr_of_a_failed_step_is_in_the_error() {
     let out = run_failing("stderr", "echo boom-from-stderr-17 >&2; exit 1", &[]);

@@ -314,7 +314,7 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
             timeout_seconds,
             follow_redirects,
             response_type,
-            expose_response_headers: _, // local-only: shapes the result, not the request
+            expose_response_headers: _, // deprecated no-op (noetl/cli#133): headers are always in the result
             auth: _, // resolved at dispatch time into a Bearer header; not threaded through ToolConfig.auth (see PR-2c-5)
         } => {
             // noetl-tools' HttpConfig deserializes the method via
@@ -1036,6 +1036,46 @@ fn shell_output_tail(text: &str) -> String {
     }
 }
 
+/// One shell process's outcome (noetl/cli#133).  noetl-tools' shell tool
+/// packs the result into `ToolResult.data` as a typed JSON object,
+/// `{"exit_code": i32, "stdout": String, "stderr": String}`, which is the
+/// step result as is: the worker's shape ([`shell_result_data`]).  The run's
+/// secrets are scrubbed from it wherever a result leaves the run (the
+/// outcome, sinks, printed previews), like any other step result.
+///
+/// A process that did not succeed is an error carrying the captured output,
+/// scrubbed and cut to its tail, not just the exit code (noetl/cli#185,
+/// [`shell_failure_message`]).
+fn shell_step_result(result: ToolResult) -> Result<BridgeOutcome> {
+    if result.status != ToolStatus::Success {
+        let data = result.data.as_ref();
+        let field = |k: &str| data.and_then(|d| d.get(k)?.as_str()).unwrap_or_default();
+        let exit_code = data.and_then(|d| d.get("exit_code")?.as_i64());
+        anyhow::bail!(
+            "{}",
+            shell_failure_message(exit_code, result.error.as_deref(), field("stdout"), field("stderr"))
+        );
+    }
+    Ok(BridgeOutcome {
+        result: Some(shell_result_data(&result).to_string()),
+    })
+}
+
+/// A successful shell process's step result (noetl/cli#133): the tool's
+/// `data` object `{"exit_code", "stdout", "stderr"}` as the worker binds it,
+/// or, should a tool ever return no object, the same three fields built
+/// from the result's own `exit_code` / `stdout` / `stderr`.
+fn shell_result_data(result: &ToolResult) -> serde_json::Value {
+    match &result.data {
+        Some(data @ serde_json::Value::Object(_)) => data.clone(),
+        _ => serde_json::json!({
+            "exit_code": result.exit_code.unwrap_or(0),
+            "stdout": result.stdout.clone().unwrap_or_default(),
+            "stderr": result.stderr.clone().unwrap_or_default(),
+        }),
+    }
+}
+
 /// Convert a CLI HTTP body string into a JSON [`serde_json::Value`]
 /// suitable for noetl-tools' `HttpConfig.body` field.  If the body
 /// parses as JSON, the parsed value is returned (and `reqwest` sends
@@ -1478,43 +1518,83 @@ fn http_tool_config(
     }
 }
 
-/// Reshape noetl-tools' HTTP result envelope back to the CLI's
-/// pre-PR-2c-5 shape.
+/// The step result of a `kind: http` request (noetl/cli#133): the worker's
+/// shape, noetl-tools' `HttpTool::build_response_data`, as the server binds
+/// it at step level:
 ///
-/// noetl-tools' HttpTool always packs `data: {"status_code":
-/// u16, "headers": {...}, "body": <json>}` into the ToolResult,
-/// regardless of whether the HTTP response was 2xx (Success) or
-/// 4xx/5xx (Error).  The CLI's `execute_http_request` returned the
-/// envelope `{"status": <int>, "body": <json>}` for ALL HTTP
-/// responses (including 4xx/5xx) so playbook steps could branch on
-/// the status code.  We preserve that contract here: only network-
-/// transport failures bubble up as `anyhow::Error`; HTTP error
-/// statuses come back inside the JSON envelope.
-fn reshape_http_result(result: ToolResult) -> Result<BridgeOutcome> {
-    reshape_http_result_with(result, false)
+/// ```text
+/// {"status_code": <u16>, "headers": {...}, "data": <body>, "body": <body>,
+///  "status": <same as status_code>}
+/// ```
+///
+/// - `headers` are always present, through [`redact_response_headers`]
+///   (names lowercased, a sensitive value `[REDACTED]`, other values
+///   scrubbed): the one difference from the worker, which passes the values
+///   on as received.
+/// - `status` is a local compatibility alias of `status_code` (the CLI's
+///   former `{status, body}` envelope); the server has no such field, and
+///   `noetl validate` reports references to it.
+/// - A non-2xx response is noetl-tools' `ToolStatus::Error`: the step fails
+///   through the normal error path, as on the worker, with the tool's error
+///   (`HTTP <code> response`) and the scrubbed tail of the response body
+///   ([`http_failure_message`]).  Transport errors and timeouts stay errors.
+fn http_step_result(result: ToolResult) -> Result<BridgeOutcome> {
+    let Some(data) = result.data.as_ref().filter(|d| d.get("status_code").is_some()) else {
+        // No response envelope (an error without a response, a timeout):
+        // the generic path surfaces whatever error the tool emitted.
+        return from_tools_result(result);
+    };
+    match result.status {
+        ToolStatus::Success => Ok(BridgeOutcome {
+            result: Some(http_result_value(data).to_string()),
+        }),
+        ToolStatus::Error => {
+            let status_code = data.get("status_code").and_then(|v| v.as_u64()).unwrap_or(0);
+            let reason = result
+                .error
+                .clone()
+                .unwrap_or_else(|| format!("HTTP {status_code} response"));
+            anyhow::bail!("{}", http_failure_message(&reason, data.get("body")))
+        }
+        ToolStatus::Timeout => from_tools_result(result),
+    }
 }
 
-/// [`reshape_http_result`]; with `expose_headers` (the step's
-/// `expose_response_headers: true`) the envelope also carries the response
-/// headers, `{status, body, headers}`, through [`redact_response_headers`].
-fn reshape_http_result_with(result: ToolResult, expose_headers: bool) -> Result<BridgeOutcome> {
-    if let Some(data) = result.data {
-        let status_code = data.get("status_code").and_then(|v| v.as_u64()).unwrap_or(0) as i32;
-        let body = data.get("body").cloned().unwrap_or(serde_json::Value::Null);
-        let mut envelope = serde_json::json!({
-            "status": status_code,
-            "body": body,
-        });
-        if expose_headers {
-            envelope["headers"] = redact_response_headers(data.get("headers"));
-        }
-        return Ok(BridgeOutcome {
-            result: Some(envelope.to_string()),
-        });
+/// noetl-tools' HTTP `data` envelope as the local step result (see
+/// [`http_step_result`]): `status_code`, redacted `headers`, `data` and
+/// `body` (the parsed response, `data` falling back to `body`), and the
+/// `status` alias.
+fn http_result_value(data: &serde_json::Value) -> serde_json::Value {
+    let status_code = data.get("status_code").cloned().unwrap_or(serde_json::Value::Null);
+    let body = data.get("body").cloned().unwrap_or(serde_json::Value::Null);
+    let payload = data.get("data").cloned().unwrap_or_else(|| body.clone());
+    serde_json::json!({
+        "status_code": status_code,
+        "headers": redact_response_headers(data.get("headers")),
+        "data": payload,
+        "body": body,
+        "status": status_code,
+    })
+}
+
+/// The error of an HTTP response that is not 2xx: the tool's `reason`
+/// (`HTTP 404 response`), then the response `body:`, scrubbed of the run's
+/// registered secrets ([`crate::secret_scrubber`]), trimmed and cut to its
+/// tail like a failed shell step's output ([`shell_output_tail`]); omitted
+/// when empty.  Response headers are never included.
+pub fn http_failure_message(reason: &str, body: Option<&serde_json::Value>) -> String {
+    let mut msg = crate::secret_scrubber::scrub_str(reason.trim()).into_owned();
+    let text = match body {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    };
+    let scrubbed = crate::secret_scrubber::scrub_str(&text);
+    let tail = shell_output_tail(scrubbed.trim());
+    if !tail.is_empty() {
+        msg.push_str(&format!("\nbody:\n{tail}"));
     }
-    // No data — fall back to the generic from_tools_result path so
-    // we surface whatever error / stdout the tool emitted.
-    from_tools_result(result)
+    msg
 }
 
 /// The `kind: http` request settings besides method / url / headers / params
@@ -1616,7 +1696,7 @@ pub fn http_check_body_fields(body: bool, json: bool, form: bool) -> Result<()> 
 }
 
 /// Response headers whose value is always shown as `[REDACTED]` in an
-/// `expose_response_headers` result, besides any name holding `token` or
+/// http step result's `headers` (noetl/cli#133), besides any name holding `token` or
 /// `secret`.
 const SENSITIVE_RESPONSE_HEADERS: &[&str] = &[
     "set-cookie",
@@ -1672,10 +1752,9 @@ fn duckdb_tool_config(db_path: &str, query: &str, params: &[serde_json::Value]) 
             "db_path": db_path,
             "query": query,
             "params": params,
-            // CLI's pre-PR-2c-6 SELECT result shape was an array of
-            // JSON objects keyed by column name; `as_objects: true`
-            // matches that.  `reshape_duckdb_result` then unwraps
-            // the noetl-tools envelope back to the raw array.
+            // Rows as JSON objects keyed by column name, noetl-tools'
+            // default (the worker's shape); the step result is the
+            // tool's `data` unreshaped (noetl/cli#133).
             "as_objects": true,
         }),
         timeout: None,
@@ -2828,72 +2907,6 @@ pub fn postgres_tool_config_with(
     ))
 }
 
-/// Reshape noetl-tools' DuckDB result envelope back to the CLI's
-/// pre-PR-2c-6 shape.
-///
-/// noetl-tools' DuckdbTool returns:
-/// - SELECT / WITH: `data: {"columns": [...], "rows": [{...}, ...],
-///   "row_count": N}`
-/// - non-SELECT:    `data: {"affected_rows": N}`
-///
-/// The CLI's `execute_duckdb_query` returned:
-/// - SELECT / WITH: a JSON array of objects (pretty-printed)
-/// - non-SELECT:    the literal string `{"status": "ok"}`
-///
-/// `reshape_duckdb_result` maps the former onto the latter so
-/// playbook steps that read `<step>.result[0].col_name` keep
-/// working.  `affected_rows` from the noetl-tools envelope is
-/// dropped on purpose — the CLI never exposed it.
-fn reshape_duckdb_result(mut result: ToolResult) -> Result<BridgeOutcome> {
-    let data = match result.data.take() {
-        Some(d) => d,
-        None => return from_tools_result(result),
-    };
-
-    if let Some(rows) = data.get("rows").and_then(|v| v.as_array()) {
-        // SELECT path.  Return the rows array as a pretty-printed
-        // JSON string — matches the CLI's
-        // `serde_json::to_string_pretty(&results)`.
-        let pretty = serde_json::to_string_pretty(rows)?;
-        return Ok(BridgeOutcome { result: Some(pretty) });
-    }
-
-    if data.get("affected_rows").is_some() {
-        // Non-SELECT path.  CLI emitted the literal `{"status":
-        // "ok"}` here; preserve that.
-        return Ok(BridgeOutcome {
-            result: Some(r#"{"status": "ok"}"#.to_string()),
-        });
-    }
-
-    // Unknown shape — fall back to the generic from_tools_result
-    // path so we still surface whatever the tool emitted.
-    // Put the (unchanged) data back and hand the SAME result on.  This was a
-    // field-by-field struct literal until noetl-tools 4.0 sealed `ToolResult`
-    // with `#[non_exhaustive]` (noetl/ai-meta#330).  Re-seating `data` on the
-    // original is not merely the shortest way past that: it is the only form
-    // that CANNOT narrow.  The literal had to name every field, so every new
-    // field upstream was a fresh chance to forget one, and two were added here
-    // by hand for exactly that reason (2.21's `pending_callback`, 3.27's
-    // `child_execution_id`).  A field added to `ToolResult` from here on
-    // reaches `from_tools_result` whether or not anyone remembers it exists.
-    //
-    // ⚠ WHAT THE OLD COMMENT CLAIMED, AND WHY IT WAS WRONG.  It said those two
-    // fields were "passed through rather than dropped".  They are not:
-    // `from_tools_result` reads `status`, `data`, `stdout`, `error` and
-    // `duration_ms` and returns a `BridgeOutcome { result: Option<String> }`,
-    // which has nowhere to put them.  Both are discarded one call later, and
-    // after this change the only mention of either field anywhere in this
-    // workspace is this comment.  So the careful hand-copying bought nothing
-    // -- the CLI's local-mode bridge has never conveyed a child execution id.
-    // That is a real limitation of this bridge, not of this function; see
-    // noetl/cli#88.  Fixing it means giving `BridgeOutcome` somewhere to put
-    // them, which is a deliberate change to the CLI's local-mode surface and
-    // does not belong in a dependency bump.
-    result.data = Some(data);
-    from_tools_result(result)
-}
-
 /// A sub-playbook's workload overrides: its `input:` (DSL v2) or, when that is
 /// empty, its `args:` (DSL v1 legacy), each value rendered against the parent
 /// context by the caller-supplied `render` closure (the CLI passes
@@ -3001,10 +3014,23 @@ pub fn format_sink_payload(format: &SinkFormat, raw: &str) -> Result<String> {
     }
 }
 
+/// The rows of a table-shaped step result: a duckdb / postgres
+/// `{"columns": [...], "rows": [...], "row_count": N}` object's `rows`
+/// (noetl/cli#133); `None` for anything else.  Sinks write these rows, as
+/// they wrote the rows array the duckdb step used to return.
+pub fn table_rows(value: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    let obj = value.as_object()?;
+    if !obj.get("columns").is_some_and(serde_json::Value::is_array) {
+        return None;
+    }
+    obj.get("rows")?.as_array()
+}
+
 /// Convert a JSON-array-of-objects string into CSV.
 ///
-/// Pure helper lifted from the CLI's inline `json_to_csv`.  Returns
-/// the input unchanged if:
+/// Pure helper lifted from the CLI's inline `json_to_csv`.  A table-shaped
+/// result ([`table_rows`]) is its rows; one without rows is the header line
+/// of its `columns`.  Returns the input unchanged if:
 /// - it doesn't parse as JSON,
 /// - it parses as a non-array value, or
 /// - it's an empty array, or
@@ -3016,8 +3042,20 @@ pub fn format_sink_payload(format: &SinkFormat, raw: &str) -> Result<String> {
 /// double-quoted with embedded `"` doubled — minimal RFC 4180
 /// quoting, matching the CLI's pre-PR-2c-8 implementation.
 pub fn json_to_csv(json_str: &str) -> Result<String> {
-    let value: serde_json::Value =
+    let mut value: serde_json::Value =
         serde_json::from_str(json_str).unwrap_or(serde_json::Value::String(json_str.to_string()));
+    if let Some(rows) = table_rows(&value).cloned() {
+        if rows.is_empty() {
+            let columns: Vec<String> = value["columns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| c.as_str().map_or_else(|| c.to_string(), str::to_string))
+                .collect();
+            return Ok(columns.join(",") + "\n");
+        }
+        value = serde_json::Value::Array(rows);
+    }
 
     match value {
         serde_json::Value::Array(arr) if !arr.is_empty() => {
@@ -3451,7 +3489,12 @@ pub async fn dispatch_with_retry(
             //   invocation, in order.
             // - Bails on first non-zero exit (CLI's existing
             //   `anyhow::bail!("Command failed ...")`).
-            // - Returns the last process's stdout as the step result.
+            // - Returns the last process's result as the step result:
+            //   the tool's `data`, unreshaped, as the worker binds it at
+            //   step level (noetl/cli#133):
+            //     {"exit_code": i32, "stdout": String, "stderr": String}
+            //   stdout / stderr exactly as captured (not trimmed), `""`
+            //   with `capture: false`.
             //
             // Note vs CLI: noetl-tools' ShellTool collects stdout +
             // stderr and returns them in the ToolResult at the end
@@ -3485,31 +3528,7 @@ pub async fn dispatch_with_retry(
                     .await
                     .map_err(|e| anyhow::anyhow!("shell dispatch failed: {}", e))?;
 
-                // noetl-tools' shell tool packs the result into
-                // ToolResult.data as a typed JSON object:
-                //   {"exit_code": i32, "stdout": String, "stderr": String}
-                // For the CLI's step-result contract (a single
-                // string = the command's stdout), we unwrap stdout
-                // directly here.  `from_tools_result` would
-                // otherwise stringify the whole JSON dict.
-                if result.status != ToolStatus::Success {
-                    // noetl/cli#185: the error carries the captured output
-                    // (scrubbed, tail only), not just the exit code.
-                    let data = result.data.as_ref();
-                    let field = |k: &str| data.and_then(|d| d.get(k)?.as_str()).unwrap_or_default();
-                    let exit_code = data.and_then(|d| d.get("exit_code")?.as_i64());
-                    anyhow::bail!(
-                        "{}",
-                        shell_failure_message(exit_code, result.error.as_deref(), field("stdout"), field("stderr"))
-                    );
-                }
-                let stdout = result
-                    .data
-                    .as_ref()
-                    .and_then(|d| d.get("stdout"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim_end_matches('\n').to_string());
-                last_outcome = BridgeOutcome { result: stdout };
+                last_outcome = shell_step_result(result)?;
             }
             Ok(last_outcome)
         }
@@ -3521,18 +3540,19 @@ pub async fn dispatch_with_retry(
             body,
             json,
             form,
-            expose_response_headers,
             auth,
             ..
         } => {
             // PR-2c-5: dispatch through noetl_tools::HttpTool.
             //
-            // CLI semantics preserved:
-            // - Auth resolution via GCP ADC (gcp / google / adc).
-            // - Step result is the JSON envelope
-            //     `{"status": <int>, "body": <json-or-string>}`
-            //   regardless of HTTP status code (so playbook steps
-            //   can branch on `<step>.body.status`).
+            // - Auth resolution via GCP ADC (gcp / google / adc), bearer /
+            //   api_key / basic / bare credential aliases.
+            // - Step result (noetl/cli#133, see `http_step_result`): the
+            //   worker's `{status_code, headers, data, body}` plus the local
+            //   `status` alias; headers always present and redacted.  A
+            //   non-2xx response fails the step like the worker
+            //   (noetl-tools' `ToolStatus::Error`).  `expose_response_headers`
+            //   is a deprecated no-op.
             //
             // Semantic divergences (documented on the executor-crate-
             // architecture wiki page):
@@ -3563,7 +3583,7 @@ pub async fn dispatch_with_retry(
             let result = run_in_registry(&registry, name, config, retry, &ctx)
                 .await
                 .map_err(|e| anyhow::anyhow!("http dispatch failed: {}", e))?;
-            reshape_http_result_with(result, *expose_response_headers)
+            http_step_result(result)
         }
         Tool::DuckDb {
             db,
@@ -3579,11 +3599,11 @@ pub async fn dispatch_with_retry(
             //   `mkdir -p` on the parent directory before invoking
             //   the bridge, so `db` here is an absolute path
             //   string ready to hand to DuckDB.
-            // - SELECT / WITH queries return a JSON array of
-            //   objects (pretty-printed).
-            // - Non-SELECT queries return the literal envelope
-            //   `{"status": "ok"}` (CLI never exposed
-            //   noetl-tools' `affected_rows`).
+            // - Result shape = the tool's `data`, unreshaped, as the
+            //   worker binds it at step level (noetl/cli#133, like
+            //   postgres):
+            //     SELECT / WITH: {"columns": [..], "rows": [{..}], "row_count": N}
+            //     otherwise:     {"affected_rows": N}
             // - A missing, doubled or blank `command:` / `query:` is an
             //   error (`duckdb_sql`), never a successful no-op.
             // - Params are bound as the JSON values they are (numbers,
@@ -3594,7 +3614,7 @@ pub async fn dispatch_with_retry(
             let result = run_registered(DuckdbTool::new(), config, retry, &ctx)
                 .await
                 .map_err(|e| anyhow::anyhow!("duckdb dispatch failed: {}", e))?;
-            reshape_duckdb_result(result)
+            from_tools_result(result)
         }
         Tool::Postgres { .. } => {
             // noetl/cli#145: noetl-tools' PostgresTool, the code the worker
@@ -4034,6 +4054,22 @@ fn yaml_auth_to_tools(auth: &serde_yaml::Value, what: &str) -> Result<ToolsAuthC
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// A successful shell step's result (noetl/cli#133), checked to be the
+/// worker's `{"exit_code": 0, "stdout": .., "stderr": ..}` object and
+/// nothing else; returns its `stdout`, untrimmed.
+#[cfg(test)]
+fn shell_test_stdout(outcome: &BridgeOutcome) -> String {
+    let text = outcome.result.as_deref().expect("a shell step has a result");
+    let value: serde_json::Value = serde_json::from_str(text).expect("the shell result is JSON");
+    let obj = value.as_object().expect("the shell result is an object");
+    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["exit_code", "stderr", "stdout"], "{text}");
+    assert_eq!(obj["exit_code"], 0, "{text}");
+    assert!(obj["stderr"].is_string(), "{text}");
+    obj["stdout"].as_str().expect("stdout is a string").to_string()
+}
 
 #[cfg(test)]
 mod tests {
@@ -4630,37 +4666,75 @@ mod tests {
     }
 
     #[test]
-    fn reshape_http_result_extracts_envelope() {
+    fn http_step_result_is_the_worker_envelope_plus_the_status_alias() {
         let mut result = ToolResult::success(serde_json::json!({
             "status_code": 200,
-            "headers": {},
+            "headers": {"Content-Type": "application/json"},
+            "data": {"ok": true},
             "body": {"ok": true},
         }));
         result.exit_code = Some(0);
-        let outcome = reshape_http_result(result).unwrap();
+        let outcome = http_step_result(result).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(outcome.result.as_deref().unwrap()).unwrap();
-        assert_eq!(parsed["status"], 200);
-        assert_eq!(parsed["body"], serde_json::json!({"ok": true}));
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "status_code": 200,
+                "headers": {"content-type": "application/json"},
+                "data": {"ok": true},
+                "body": {"ok": true},
+                "status": 200,
+            })
+        );
     }
 
     #[test]
-    fn reshape_http_result_preserves_4xx_envelope_without_erroring() {
-        // CLI contract: HTTP error statuses come back inside the
-        // `{status, body}` envelope, NOT as anyhow::Error.  Only
-        // network-transport failures bubble up.
+    fn http_step_result_fails_a_4xx_like_the_worker() {
+        // noetl/cli#133: noetl-tools reports a non-2xx response as
+        // `ToolStatus::Error`; the worker fails the step, and so does the
+        // local runtime now (it used to return the envelope as a success).
         let result = ToolResult::error("HTTP 404 response")
             .with_data(serde_json::json!({
                 "status_code": 404,
-                "headers": {},
+                "headers": {"set-cookie": "never-shown-77"},
+                "data": {"error": "not found"},
                 "body": {"error": "not found"},
             }))
             .with_exit_code(1)
             .with_duration(5);
         assert_eq!(result.status, ToolStatus::Error);
-        let outcome = reshape_http_result(result).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(outcome.result.as_deref().unwrap()).unwrap();
-        assert_eq!(parsed["status"], 404);
-        assert_eq!(parsed["body"], serde_json::json!({"error": "not found"}));
+        let err = http_step_result(result).unwrap_err().to_string();
+        assert!(err.starts_with("HTTP 404 response"), "{err}");
+        assert!(err.contains("body:\n{\"error\":\"not found\"}"), "{err}");
+        assert!(!err.contains("never-shown-77"), "headers are never in the error: {err}");
+    }
+
+    #[test]
+    fn http_failure_message_scrubs_and_tails_the_body() {
+        let _l = crate::secret_scrubber::test_lock();
+        let _g = crate::secret_scrubber::begin_run();
+        crate::secret_scrubber::register("http-body-secret-5d1e");
+        let body = serde_json::json!(format!("{}token=http-body-secret-5d1e\n", "x\n".repeat(100)));
+        let msg = http_failure_message("HTTP 500 response", Some(&body));
+        assert!(msg.starts_with("HTTP 500 response\nbody:\n"), "{msg}");
+        assert!(msg.contains("token=[REDACTED]"), "{msg}");
+        assert!(!msg.contains("http-body-secret-5d1e"), "{msg}");
+        assert!(msg.contains("bytes truncated"), "only the tail: {msg}");
+        assert_eq!(http_failure_message("HTTP 502 response", None), "HTTP 502 response");
+        assert_eq!(
+            http_failure_message("HTTP 502 response", Some(&serde_json::json!(""))),
+            "HTTP 502 response"
+        );
+    }
+
+    #[test]
+    fn http_step_result_without_a_response_keeps_the_tool_error() {
+        let err = http_step_result(ToolResult::error("connection refused"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("connection refused"), "{err}");
+        let err = http_step_result(ToolResult::timeout(3)).unwrap_err().to_string();
+        assert!(err.contains("timed out"), "{err}");
     }
 
     #[tokio::test]
@@ -4773,7 +4847,9 @@ mod tests {
         let outcome = dispatch_via_registry(&tool, &bridge_ctx(&vars)).await.unwrap();
         std::env::remove_var("NOETL_CREDENTIAL_HTTP_TEST_GMAIL");
         let parsed: serde_json::Value = serde_json::from_str(&outcome.result.unwrap()).unwrap();
-        assert_eq!(parsed["status"], 200);
+        assert_eq!(parsed["status_code"], 200);
+        assert_eq!(parsed["status"], 200, "the local alias");
+        assert_eq!(parsed["data"]["emailAddress"], "me@example.com");
         assert_eq!(parsed["body"]["emailAddress"], "me@example.com");
     }
 
@@ -4838,7 +4914,7 @@ mod tests {
             };
             let outcome = dispatch_via_registry(&tool, &bridge_ctx(&vars)).await.unwrap();
             let parsed: serde_json::Value = serde_json::from_str(&outcome.result.unwrap()).unwrap();
-            assert_eq!(parsed["status"], 200);
+            assert_eq!(parsed["status_code"], 200);
             // Let hyper return the connection to the idle pool first.
             tokio::task::yield_now().await;
         }
@@ -4866,6 +4942,141 @@ mod tests {
         assert!(Arc::ptr_eq(&a1, &a2), "same runtime, same tool");
         let b = rt_b.block_on(async { shared_http_registry().0 });
         assert!(!Arc::ptr_eq(&a1, &b), "another runtime, a fresh tool");
+    }
+
+    // ---- noetl/cli#133 — result-shape parity table ---------------------
+
+    /// What the local runtime makes of a tool's [`ToolResult`]: the step
+    /// result (parsed) or the step's error.
+    fn local_step_result(kind: &str, result: ToolResult) -> std::result::Result<serde_json::Value, String> {
+        let outcome = match kind {
+            "shell" => shell_step_result(result),
+            "http" => http_step_result(result),
+            "duckdb" | "postgres" => from_tools_result(result),
+            other => panic!("no result-shape rule for kind {other}"),
+        };
+        match outcome {
+            Ok(o) => Ok(serde_json::from_str(o.result.as_deref().expect("a result")).expect("JSON")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// `(case, tool kind, the tool's result, the local step result)`.
+    type ShapeCase = (
+        &'static str,
+        &'static str,
+        ToolResult,
+        std::result::Result<serde_json::Value, &'static str>,
+    );
+
+    /// The shared table of result shapes (noetl/cli#133): for each tool kind,
+    /// a `ToolResult` as noetl-tools 6.4.0 builds it (shell
+    /// `ToolResult::from_shell`, http `HttpTool::build_response_data` with
+    /// `ToolStatus::Error` for a non-2xx, duckdb / postgres
+    /// `{columns, rows, row_count}` / `{affected_rows}`) and the local step
+    /// result: the worker's `data` as the server binds it at step level, plus
+    /// the documented local aliases (http `status`) and redactions (http
+    /// sensitive header values).  `Err` holds a substring of the error.
+    fn result_shape_table() -> Vec<ShapeCase> {
+        let http = |status: ToolStatus, code: u16, body: serde_json::Value| {
+            let data = serde_json::json!({
+                "status_code": code,
+                "headers": {"Content-Type": "application/json", "Set-Cookie": "sid=1"},
+                "data": body,
+                "body": body,
+            });
+            match status {
+                ToolStatus::Success => ToolResult::success(data),
+                _ => ToolResult::error(format!("HTTP {code} response")).with_data(data),
+            }
+        };
+        vec![
+            (
+                "shell success keeps stdout and stderr untrimmed",
+                "shell",
+                ToolResult::from_shell(0, "out\n".into(), "warn\n".into()),
+                Ok(serde_json::json!({"exit_code": 0, "stdout": "out\n", "stderr": "warn\n"})),
+            ),
+            (
+                "shell without capture",
+                "shell",
+                ToolResult::from_shell(0, String::new(), String::new()),
+                Ok(serde_json::json!({"exit_code": 0, "stdout": "", "stderr": ""})),
+            ),
+            (
+                "shell non-zero exit fails the step",
+                "shell",
+                ToolResult::from_shell(3, String::new(), "boom\n".into()),
+                Err("Command failed with exit code: 3\nstderr:\nboom"),
+            ),
+            (
+                "http 200",
+                "http",
+                http(ToolStatus::Success, 200, serde_json::json!({"id": 7})),
+                Ok(serde_json::json!({
+                    "status_code": 200,
+                    "headers": {"content-type": "application/json", "set-cookie": "[REDACTED]"},
+                    "data": {"id": 7},
+                    "body": {"id": 7},
+                    "status": 200,
+                })),
+            ),
+            (
+                "http text body",
+                "http",
+                http(ToolStatus::Success, 201, serde_json::json!("created")),
+                Ok(serde_json::json!({
+                    "status_code": 201,
+                    "headers": {"content-type": "application/json", "set-cookie": "[REDACTED]"},
+                    "data": "created",
+                    "body": "created",
+                    "status": 201,
+                })),
+            ),
+            (
+                "http 404 fails the step",
+                "http",
+                http(ToolStatus::Error, 404, serde_json::json!({"error": "missing"})),
+                Err("HTTP 404 response\nbody:\n{\"error\":\"missing\"}"),
+            ),
+            (
+                "http 503 fails the step",
+                "http",
+                http(ToolStatus::Error, 503, serde_json::json!("down")),
+                Err("HTTP 503 response\nbody:\ndown"),
+            ),
+            (
+                "duckdb select",
+                "duckdb",
+                ToolResult::success(serde_json::json!({
+                    "columns": ["n"], "rows": [{"n": 1}, {"n": 2}], "row_count": 2
+                })),
+                Ok(serde_json::json!({"columns": ["n"], "rows": [{"n": 1}, {"n": 2}], "row_count": 2})),
+            ),
+            (
+                "duckdb non-select",
+                "duckdb",
+                ToolResult::success(serde_json::json!({"affected_rows": 4})),
+                Ok(serde_json::json!({"affected_rows": 4})),
+            ),
+            (
+                "postgres select",
+                "postgres",
+                ToolResult::success(serde_json::json!({"columns": ["a"], "rows": [{"a": "x"}], "row_count": 1})),
+                Ok(serde_json::json!({"columns": ["a"], "rows": [{"a": "x"}], "row_count": 1})),
+            ),
+        ]
+    }
+
+    #[test]
+    fn local_results_carry_the_worker_shapes() {
+        for (name, kind, result, expected) in result_shape_table() {
+            match (local_step_result(kind, result), expected) {
+                (Ok(got), Ok(want)) => assert_eq!(got, want, "{name}"),
+                (Err(got), Err(want)) => assert!(got.contains(want), "{name}: {got}"),
+                (got, want) => panic!("{name}: got {got:?}, want {want:?}"),
+            }
+        }
     }
 
     // ---- PR-2c-6 — Tool::DuckDb bridge integration -------------------
@@ -4957,41 +5168,26 @@ mod tests {
     }
 
     #[test]
-    fn reshape_duckdb_result_select_returns_rows_array() {
-        let result = ToolResult::success(serde_json::json!({
-            "columns": ["id", "name"],
-            "rows": [
-                {"id": 1, "name": "alice"},
-                {"id": 2, "name": "bob"},
-            ],
-            "row_count": 2
-        }));
-        let outcome = reshape_duckdb_result(result).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(outcome.result.as_deref().unwrap()).unwrap();
-        let arr = parsed.as_array().expect("result is an array");
-        assert_eq!(arr.len(), 2);
-        assert_eq!(arr[0]["id"], 1);
-        assert_eq!(arr[0]["name"], "alice");
-        assert_eq!(arr[1]["name"], "bob");
+    fn duckdb_result_is_the_tool_data_unreshaped() {
+        // noetl/cli#133: like postgres, the step result is the tool's `data`
+        // as the worker binds it (no rows array, no `{"status": "ok"}`).
+        for data in [
+            serde_json::json!({
+                "columns": ["id", "name"],
+                "rows": [{"id": 1, "name": "alice"}, {"id": 2, "name": "bob"}],
+                "row_count": 2
+            }),
+            serde_json::json!({"columns": ["id"], "rows": [], "row_count": 0}),
+            serde_json::json!({"affected_rows": 3}),
+        ] {
+            let outcome = from_tools_result(ToolResult::success(data.clone())).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(outcome.result.as_deref().unwrap()).unwrap();
+            assert_eq!(parsed, data);
+        }
     }
 
     #[test]
-    fn reshape_duckdb_result_select_empty_returns_empty_array() {
-        let result = ToolResult::success(serde_json::json!({
-            "columns": ["id"],
-            "rows": [],
-            "row_count": 0
-        }));
-        let outcome = reshape_duckdb_result(result).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(outcome.result.as_deref().unwrap()).unwrap();
-        assert_eq!(parsed.as_array().unwrap().len(), 0);
-    }
-
-    #[test]
-    fn reshape_duckdb_unknown_shape_preserves_data_and_drops_bridge_less_fields() {
-        // Pins the fall-through arm's REAL behaviour, which had no test at all
-        // -- a comment was doing the work instead, and it was wrong.
-        //
+    fn from_tools_result_preserves_data_and_drops_bridge_less_fields() {
         // What survives: the payload. What does not: `child_execution_id` and
         // `pending_callback`, because `BridgeOutcome` is `{ result:
         // Option<String> }` and has nowhere to put them. This asserts the drop
@@ -5001,7 +5197,7 @@ mod tests {
         let result = ToolResult::success(serde_json::json!({"unknown": "shape"}))
             .with_child_execution_id("11111111-2222-3333-4444-555555555555")
             .with_pending_callback(true);
-        let outcome = reshape_duckdb_result(result).unwrap();
+        let outcome = from_tools_result(result).unwrap();
         let body = outcome.result.as_deref().expect("payload survives");
         let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(parsed["unknown"], "shape", "the data payload is preserved");
@@ -5012,26 +5208,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn reshape_duckdb_result_non_select_returns_status_envelope() {
-        let result = ToolResult::success(serde_json::json!({
-            "affected_rows": 3
-        }));
-        let outcome = reshape_duckdb_result(result).unwrap();
-        // CLI returned the literal `{"status": "ok"}` string for
-        // non-SELECT queries; `affected_rows` is intentionally
-        // dropped (CLI never exposed it, so playbooks can't depend
-        // on it).
-        assert_eq!(outcome.result.as_deref(), Some(r#"{"status": "ok"}"#));
-    }
-
     // Requires the real DuckDB engine — noetl-tools >= 3.20.0 gates it behind
     // `duckdb-integration`, so without the feature this dispatch hits the stub.
     // The cli enables the feature by default; run
     // `cargo test -p noetl-executor --features duckdb-integration` for this test.
     #[cfg(feature = "duckdb-integration")]
     #[tokio::test]
-    async fn dispatch_duckdb_select_returns_rows_array() {
+    async fn dispatch_duckdb_select_returns_the_tool_data() {
         let vars = empty_vars();
         let bridge = bridge_ctx(&vars);
         let tool = Tool::DuckDb {
@@ -5042,10 +5225,12 @@ mod tests {
         };
         let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
         let parsed: serde_json::Value = serde_json::from_str(outcome.result.as_deref().unwrap()).unwrap();
-        let arr = parsed.as_array().expect("result is an array");
-        assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["num"], 1);
-        assert_eq!(arr[0]["msg"], "hello");
+        assert_eq!(parsed["row_count"], 1);
+        assert_eq!(parsed["columns"], serde_json::json!(["num", "msg"]));
+        let rows = parsed["rows"].as_array().expect("rows is an array");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["num"], 1);
+        assert_eq!(rows[0]["msg"], "hello");
     }
 
     #[tokio::test]
@@ -5229,6 +5414,22 @@ mod tests {
     }
 
     #[test]
+    fn json_to_csv_writes_the_rows_of_a_table_result() {
+        // noetl/cli#133: a duckdb / postgres step result is
+        // `{columns, rows, row_count}`; a CSV sink writes its rows.
+        let raw = r#"{"columns":["n"],"rows":[{"n":1},{"n":2}],"row_count":2}"#;
+        assert_eq!(json_to_csv(raw).unwrap(), "n\n1\n2\n");
+        let empty = r#"{"columns":["a","b"],"rows":[],"row_count":0}"#;
+        assert_eq!(json_to_csv(empty).unwrap(), "a,b\n");
+        assert_eq!(
+            table_rows(&serde_json::json!({"rows": []})),
+            None,
+            "no columns: not a table"
+        );
+        assert_eq!(table_rows(&serde_json::json!({"affected_rows": 1})), None);
+    }
+
+    #[test]
     fn json_to_csv_emits_header_and_rows_for_object_array() {
         let raw = r#"[{"name":"alice","age":30},{"name":"bob","age":25}]"#;
         let csv = json_to_csv(raw).unwrap();
@@ -5402,7 +5603,7 @@ mod tests {
     // ---- PR-2c-4 — Tool::Shell bridge integration --------------------
 
     #[tokio::test]
-    async fn dispatch_shell_single_command_returns_stdout() {
+    async fn dispatch_shell_single_command_returns_the_worker_object() {
         let vars = empty_vars();
         let bridge = bridge_ctx(&vars);
         let tool = Tool::Shell {
@@ -5415,17 +5616,20 @@ mod tests {
             capture: None,
         };
         let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
-        // The bridge trims the trailing newline that `echo` adds so
-        // the step result matches the CLI's pre-PR-2c-4 contract
-        // (per-line stdout joined without trailing whitespace).
-        assert_eq!(outcome.result, Some("bridged".into()));
+        // noetl/cli#133: the worker's `{exit_code, stdout, stderr}`, stdout
+        // as captured (the trailing newline `echo` adds is kept).
+        let parsed: serde_json::Value = serde_json::from_str(outcome.result.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({"exit_code": 0, "stdout": "bridged\n", "stderr": ""})
+        );
     }
 
     #[tokio::test]
-    async fn dispatch_shell_multiple_returns_last_command_stdout() {
+    async fn dispatch_shell_multiple_returns_last_command_result() {
         // CLI semantic: with CmdsList::Multiple, each command runs
         // in its own bash invocation; the step result is the last
-        // command's stdout.
+        // command's `{exit_code, stdout, stderr}`.
         let vars = empty_vars();
         let bridge = bridge_ctx(&vars);
         let tool = Tool::Shell {
@@ -5438,7 +5642,7 @@ mod tests {
             capture: None,
         };
         let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
-        assert_eq!(outcome.result, Some("third".into()));
+        assert_eq!(shell_test_stdout(&outcome), "third\n");
     }
 
     #[tokio::test]
@@ -5484,7 +5688,7 @@ mod tests {
             capture: None,
         };
         let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
-        assert_eq!(outcome.result, Some("x=from_line_one".into()));
+        assert_eq!(shell_test_stdout(&outcome), "x=from_line_one\n");
     }
 
     #[tokio::test]
@@ -5503,7 +5707,7 @@ mod tests {
             capture: None,
         };
         let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
-        assert_eq!(outcome.result, Some("/\nsame_shell".into()));
+        assert_eq!(shell_test_stdout(&outcome), "/\nsame_shell\n");
     }
 
     #[tokio::test]
@@ -5521,7 +5725,7 @@ mod tests {
             capture: None,
         };
         let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
-        assert_eq!(outcome.result, Some("x=from_line_one".into()));
+        assert_eq!(shell_test_stdout(&outcome), "x=from_line_one\n");
     }
 
     #[tokio::test]
@@ -5539,7 +5743,7 @@ mod tests {
             capture: None,
         };
         let outcome = dispatch_via_registry(&tool, &bridge).await.unwrap();
-        assert_eq!(outcome.result, Some("x=[]".into()));
+        assert_eq!(shell_test_stdout(&outcome), "x=[]\n");
     }
 
     #[tokio::test]
@@ -5735,7 +5939,7 @@ mod tests {
             capture: None,
         };
         let outcome = dispatch_with_retry(&tool, &bridge, Some(&policy)).await.unwrap();
-        assert_eq!(outcome.result, Some("two".into()));
+        assert_eq!(shell_test_stdout(&outcome), "two\n");
     }
 
     #[tokio::test]
@@ -7931,8 +8135,8 @@ mod shell_http_parity_tests {
             let out = dispatch_via_registry(&shell("pwd -P", opts), &bridge(&vars))
                 .await
                 .unwrap();
-            let expected = dir.to_string_lossy().into_owned();
-            assert_eq!(out.result.as_deref(), Some(expected.as_str()));
+            let expected = format!("{}\n", dir.to_string_lossy());
+            assert_eq!(shell_test_stdout(&out), expected);
             std::fs::remove_dir_all(&dir).ok();
         });
     }
@@ -7945,7 +8149,7 @@ mod shell_http_parity_tests {
             let tool: Tool = serde_yaml::from_str(yaml).unwrap();
             let vars = HashMap::new();
             let out = dispatch_via_registry(&tool, &bridge(&vars)).await.unwrap();
-            assert_eq!(out.result.as_deref(), Some("bar-3-true-[]"));
+            assert_eq!(shell_test_stdout(&out), "bar-3-true-[]\n");
         });
     }
 
@@ -8034,7 +8238,7 @@ mod shell_http_parity_tests {
             let default = dispatch_via_registry(&shell("echo \"$0\"", ShellOptions::default()), &bridge(&vars))
                 .await
                 .unwrap();
-            assert_eq!(default.result.as_deref(), Some("bash"));
+            assert_eq!(shell_test_stdout(&default), "bash\n");
             let opts = ShellOptions {
                 shell: Some("sh".into()),
                 ..ShellOptions::default()
@@ -8042,7 +8246,7 @@ mod shell_http_parity_tests {
             let sh = dispatch_via_registry(&shell("echo \"$0\"", opts), &bridge(&vars))
                 .await
                 .unwrap();
-            assert_eq!(sh.result.as_deref(), Some("sh"));
+            assert_eq!(shell_test_stdout(&sh), "sh\n");
         });
     }
 
@@ -8057,7 +8261,7 @@ mod shell_http_parity_tests {
             let out = dispatch_via_registry(&shell("true", opts), &bridge(&vars))
                 .await
                 .unwrap();
-            assert_eq!(out.result.as_deref().unwrap_or(""), "");
+            assert_eq!(shell_test_stdout(&out), "");
         });
     }
 
@@ -8262,14 +8466,25 @@ mod shell_http_parity_tests {
     }
 
     #[test]
-    fn http_envelope_stays_status_and_body_by_default() {
-        let out = reshape_http_result_with(http_result(serde_json::json!({"set-cookie": "s=1"})), false).unwrap();
+    fn http_result_always_carries_redacted_headers() {
+        // noetl/cli#133: headers are always in the result (the worker's
+        // shape); `expose_response_headers` no longer changes it.
+        let out = http_step_result(http_result(serde_json::json!({"set-cookie": "s=1"}))).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out.result.unwrap()).unwrap();
-        assert_eq!(v, serde_json::json!({"status": 200, "body": {"ok": true}}));
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "status_code": 200,
+                "headers": {"set-cookie": "[REDACTED]"},
+                "data": {"ok": true},
+                "body": {"ok": true},
+                "status": 200,
+            })
+        );
     }
 
     #[test]
-    fn exposed_response_headers_are_redacted_and_scrubbed() {
+    fn response_headers_are_redacted_and_scrubbed() {
         let _l = crate::secret_scrubber::test_lock();
         let _g = crate::secret_scrubber::begin_run();
         crate::secret_scrubber::register("hdr-run-secret-7c21");
@@ -8283,9 +8498,9 @@ mod shell_http_parity_tests {
             "x-client-secret": "s",
             "x-echo": "value hdr-run-secret-7c21",
         });
-        let out = reshape_http_result_with(http_result(headers), true).unwrap();
+        let out = http_step_result(http_result(headers)).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out.result.unwrap()).unwrap();
-        assert_eq!(v["status"], 200);
+        assert_eq!(v["status_code"], 200);
         assert_eq!(v["body"], serde_json::json!({"ok": true}));
         let h = &v["headers"];
         assert_eq!(h["content-type"], "application/json");
