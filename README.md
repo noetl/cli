@@ -308,13 +308,16 @@ nothing binds). The innermost
   `<step>.<label>.execution_id`, `<step>.data.<label>.execution_id`, the
   flattened `<step>.execution_id` (only when the server can flatten the
   pipeline map, i.e. no task, such as a `kind: noop` with `result: done`,
-  returns a non-object) and the step's own `<label>.execution_id` where
-  the task has already run: in a later task and, for a non-loop pipeline,
-  in the step's `set:` / `next:` (also in a loop pipeline's later tasks,
-  where each iteration's later tasks read the earlier ones' results; a
-  loop step's own `steps.<step>` entries and result list are not checked
-  for it; the step's `when:`, an earlier task or the async task's own
-  configuration are not either). So is `output.execution_id` / `output.data.execution_id` in a
+  returns a non-object) and the step's own `<label>.execution_id` while
+  the label is bound: in a later task of the same pipeline (also in a loop
+  pipeline, where each iteration's later tasks read the earlier ones'
+  results), unless that task's `input:` binds a key of the same name,
+  which then reads the input outside the `input:` block itself. Once the
+  pipeline ends the labels are unbound again, so the step's `set:` /
+  `next:` / `case:`, its `when:`, an earlier task, the async task's own
+  configuration and other steps read the name as whatever variable it is
+  there, and are not checked for it (a loop step's own `steps.<step>`
+  entries and result list are not either). So is `output.execution_id` / `output.data.execution_id` in a
   `set:` whose `output` is such a call's result: the async step's own
   `set:` or an async pipeline task's `set:` (and, in a pipeline step's own
   `set:`, `output.<label>.execution_id`).
@@ -1063,20 +1066,6 @@ warning).
   `ctx.<workload key>` / `workload.<workload key>` match, and every other
   field read is always a `local_runtime` warning (`--strict` refuses it),
   also on the arcs of a step named `ctx` / `workload`.
-- Strict validation of `steps.<name>` references is best effort. The runtime
-  behaviour is covered by tests, but `--strict` deliberately does not
-  diagnose these edge cases:
-  - In a pipeline (`tool:` list) with an async `kind: playbook` task, the
-    warning for the server-only child `execution_id` treats task labels as
-    live for the whole step. A label reused as an unrelated workflow or
-    workload variable after the pipeline ends, or shadowed by a later task's
-    `input:` key, can produce a false `local_runtime` warning. Rename the
-    label or the variable.
-  - Indexed paths (`steps.x.items.0.id`) resolve in `when:` guards, which
-    read array indexes, but not in plain templates. Guard detection is
-    path-based, so a tool field nested under a map key named `when` is
-    treated as a guard and does not warn. Avoid the key name `when` in tool
-    payloads that read array indexes of step results.
 - `when:` conditions understand `==`, `!=`, `in`, `not in`, `not`, `and`,
   `or`, parentheses and a truthy check. A relational operator (`<`, `>`,
   `<=`, `>=`) is not evaluated locally: the run stops with an error naming

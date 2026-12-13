@@ -70,7 +70,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_yaml::Value;
 
-use super::aliases::{expressions, is_result_alias, references, strings};
+use super::aliases::{expressions, guard_leaves, is_result_alias, leaf_addr, references, strings};
 use super::{Finding, RULE_LOCAL_RUNTIME};
 
 /// The tool kinds whose result shape changed.
@@ -115,10 +115,12 @@ pub(super) fn result_shape_findings(
         let mut seen: HashSet<String> = HashSet::new();
         let mut leaves = Vec::new();
         strings(step, &base, &mut leaves);
+        // Guards by DSL position, not by a key named `when` (codex r13 #1).
+        let guards = guard_leaves(step);
         for (path, text) in leaves {
             let completed = after_completion.iter().any(|f| under_path(&path, f));
             let in_tool = under_path(&path, &tool_field);
-            let in_guard = is_guard(&path);
+            let in_guard = guards.contains(&leaf_addr(text));
             for expr in expressions(text) {
                 for (folded, raw) in references(expr) {
                     // `steps.<x>...` reads the namespace, which wins over any
@@ -179,14 +181,6 @@ pub(super) fn result_shape_findings(
 fn under_path(path: &str, field: &str) -> bool {
     path.strip_prefix(field)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
-}
-
-/// Whether leaf `path` is in a `when:` guard (a step's, an arc's or a legacy
-/// `case:` entry's), where a completed step's result replaces its whole root
-/// in the guard context.
-fn is_guard(path: &str) -> bool {
-    path.split('.')
-        .any(|segment| segment == "when" || segment.starts_with("when["))
 }
 
 /// Whether `expr` is the lone dotted token `raw` (`{{ a.b }}` /

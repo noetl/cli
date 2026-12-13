@@ -17,7 +17,8 @@
 //! an async call's `execution_id` (`<call>.execution_id`,
 //! [`async_result_field`]; the flattened `<pipe>.execution_id` only when the
 //! server can flatten the pipeline map; a pipeline's own
-//! `<label>.execution_id` only after that task ran, [`live_task_labels`];
+//! `<label>.execution_id` only in the later tasks of that pipeline,
+//! [`StepPositions::live_labels`];
 //! and `output.execution_id` in the `set:` of the async call or its
 //! pipeline, [`async_output_field`]).  So is an indexed or unquoted subscript of the
 //! namespace (`steps.each[0].status`, `steps[name]`), which ends the dotted
@@ -57,9 +58,11 @@ pub(super) fn alias_findings(workflow: &[Value], step_names: &HashSet<String>) -
         let base = format!("workflow[{i}]");
         strings(step, &base, &mut leaves);
         let scopes = output_scopes(step, &base);
+        let positions = StepPositions::new(step);
         for (path, text) in leaves {
             // The step's own async task labels a template here sees bound.
-            let live = live_task_labels(step, &base, &path);
+            let live = positions.live_labels(text);
+            let guard = positions.is_guard(text);
             // The innermost `set:` scope (a task's, not the step's).
             let scope = scopes
                 .iter()
@@ -78,7 +81,7 @@ pub(super) fn alias_findings(workflow: &[Value], step_names: &HashSet<String>) -
                         step_names,
                         &async_calls,
                         output_async,
-                        is_guard(&path),
+                        guard,
                         &mut seen,
                     );
                     let Some(message) = found else { continue };
@@ -98,11 +101,11 @@ pub(super) fn alias_findings(workflow: &[Value], step_names: &HashSet<String>) -
 /// The finding message for one reference ([`references`]: `folded` from
 /// `raw`, a slice of `expr`) in a step, if it is one and was not reported
 /// for this step yet (`seen`).  `live`: the step's own async pipeline task
-/// labels bound where the reference is ([`live_task_labels`]).
+/// labels bound where the reference is ([`StepPositions::live_labels`]).
 /// `output_async`: the reference reads an async call's child `execution_id`
 /// through a `set:`'s `output` ([`async_output_field`]).  `guard`: the
-/// reference is in a `when:` guard ([`is_guard`]), which resolves array
-/// indexes.
+/// reference is in a guard ([`StepPositions::is_guard`]), which resolves
+/// array indexes.
 #[allow(clippy::too_many_arguments)]
 fn reference_finding(
     expr: &str,
@@ -235,13 +238,6 @@ fn envelope_data_index(reference: &str, async_calls: &AsyncCalls) -> bool {
         return false;
     };
     async_calls.workflow_steps.contains(name) && !async_calls.loop_steps.contains(name) && data_index(reference)
-}
-
-/// Whether leaf `path` is in a `when:` guard (a step's, an arc's or a legacy
-/// `case:` entry's).
-fn is_guard(path: &str) -> bool {
-    path.split('.')
-        .any(|segment| segment == "when" || segment.starts_with("when["))
 }
 
 /// The end of the subscripts right after a reference ending at byte `at`
@@ -623,52 +619,218 @@ fn output_scopes(step: &Value, base: &str) -> Vec<(String, OutputScope)> {
     out
 }
 
-/// The labels of step `step`'s own async `kind: playbook` pipeline tasks
-/// that a template at leaf `path` sees bound (codex r7 #2): the async tasks
-/// BEFORE the task the leaf is in (`workflow[i].tool[k]...`, its `input:`
-/// and `set:` included), and, for a non-loop pipeline, all of them in the
-/// fields evaluated after the pipeline completed (the step's `set:`,
-/// `next:` and legacy `case:`).  None in the step's `when:`, `loop:`,
-/// `args:` / `input:`, an earlier task or the async task's own
-/// configuration; a loop step's `set:` / `next:` are left out too (its
-/// `output` is the iteration list).
-fn live_task_labels(step: &Value, base: &str, path: &str) -> HashSet<String> {
-    let Some(Value::Sequence(items)) = step.get("tool") else {
-        return HashSet::new();
-    };
-    // A label bound before task `k` holds the result of the last task under
-    // it so far (codex r8 #3): a later non-async task with the same label
-    // replaces an earlier async one's result.
-    let labels_before = |k: usize| {
-        let mut live = HashSet::new();
-        for item in items.iter().take(k) {
-            let Some((label, spec)) = pipeline_task(item) else {
-                continue;
-            };
-            if label.is_empty() {
-                continue;
-            }
-            if is_async_call(spec) {
-                live.insert(label.to_string());
-            } else {
-                live.remove(label);
+/// The address of a template leaf, a `&str` borrowed from the step as
+/// [`strings`] returns it: [`StepPositions`] tells leaves apart by it, not by
+/// their path, so no map key spelling (a tool field named `when`, a key
+/// holding `.` or `[`) can pass for a DSL position (codex r13 #1).
+pub(super) fn leaf_addr(text: &str) -> usize {
+    text.as_ptr() as usize
+}
+
+/// The addresses of every leaf [`strings`] finds in `value` (an empty text,
+/// which holds no template and shares a dangling address, left out).
+fn leaf_addrs(value: &Value) -> HashSet<usize> {
+    let mut leaves = Vec::new();
+    strings(value, "", &mut leaves);
+    leaves
+        .into_iter()
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(_, text)| leaf_addr(text))
+        .collect()
+}
+
+/// Where the template leaves of one workflow step sit, by DSL position, as
+/// the local runtime evaluates them (`playbook_runner`).
+struct StepPositions {
+    /// The leaves the runtime evaluates as guards ([`guard_leaves`]).
+    guards: HashSet<usize>,
+    /// The step's pipeline tasks (`tool: [...]`), in order.
+    tasks: Vec<TaskPosition>,
+}
+
+/// One pipeline task's leaves and the async task labels they see
+/// ([`StepPositions::live_labels`]).
+struct TaskPosition {
+    /// Every leaf of the task item.
+    leaves: HashSet<usize>,
+    /// The leaves of its `input:` block (`input`, else `args`, when a map,
+    /// as `load_local` reads it), keys included.
+    input: HashSet<usize>,
+    /// The keys `bind_task_input` binds from it.
+    input_keys: HashSet<String>,
+    /// The async labels bound when the task starts: those of the earlier
+    /// tasks whose last task under the label is an async call (codex r8 #3)
+    /// and that no later `set:` key rebound.
+    before: HashSet<String>,
+}
+
+impl StepPositions {
+    fn new(step: &Value) -> Self {
+        let guards = guard_leaves(step);
+        let mut tasks = Vec::new();
+        if let Some(Value::Sequence(items)) = step.get("tool") {
+            // A label bound before a task holds the result of the last task
+            // under it so far (codex r8 #3): a later non-async task with the
+            // same label replaces an earlier async one's result.  An
+            // unnamed task's result lands under `""`, which no template names.
+            let mut before: HashSet<String> = HashSet::new();
+            for item in items {
+                let spec = task_spec(item);
+                let (input, input_keys) = match spec.get("input").or_else(|| spec.get("args")) {
+                    Some(block @ Value::Mapping(map)) => (
+                        leaf_addrs(block),
+                        map.keys().filter_map(Value::as_str).map(str::to_string).collect(),
+                    ),
+                    _ => (HashSet::new(), HashSet::new()),
+                };
+                tasks.push(TaskPosition {
+                    leaves: leaf_addrs(item),
+                    input,
+                    input_keys,
+                    before: before.clone(),
+                });
+                if let Some((label, spec)) = pipeline_task(item) {
+                    if !label.is_empty() {
+                        if is_async_call(spec) {
+                            before.insert(label.to_string());
+                        } else {
+                            before.remove(label);
+                        }
+                    }
+                }
+                // `run_pipeline` then applies the task's rendered `set:`
+                // pairs over the label bindings: a key named like a label
+                // rebinds it for the later tasks.
+                if let Some(Value::Mapping(set)) = spec.get("set") {
+                    for key in set.keys().filter_map(Value::as_str) {
+                        before.remove(key);
+                    }
+                }
             }
         }
-        live
-    };
-    if let Some(rest) = path.strip_prefix(&format!("{base}.tool[")) {
-        return match rest.split(']').next().and_then(|k| k.parse::<usize>().ok()) {
-            Some(k) => labels_before(k),
-            None => HashSet::new(),
-        };
+        StepPositions { guards, tasks }
     }
-    let completed = ["set", "next", "case"]
-        .iter()
-        .any(|field| under_path(path, &format!("{base}.{field}")));
-    if completed && !is_loop_step(step) {
-        labels_before(usize::MAX)
-    } else {
-        HashSet::new()
+
+    /// Whether `leaf` is a guard ([`Self::guards`]), which resolves array
+    /// indexes.
+    fn is_guard(&self, leaf: &str) -> bool {
+        self.guards.contains(&leaf_addr(leaf))
+    }
+
+    /// The step's own async `kind: playbook` pipeline task labels a template
+    /// at `leaf` sees bound, mirroring `run_pipeline` (codex r7 #2, r13 #2,
+    /// #3):
+    ///
+    /// - in pipeline task `k`'s `input:` block: the async labels of the tasks
+    ///   before `k` (`bind_task_input` renders every value before binding
+    ///   any);
+    /// - in the rest of task `k` (its tool fields and `set:`): the same,
+    ///   minus the keys of its `input:`, which `bind_task_input` binds over
+    ///   them first;
+    /// - an earlier task's `set:` key named like a label rebinds it (applied
+    ///   after the label is bound), so it is not live in the later tasks;
+    /// - anywhere else, none: `run_pipeline` restores the labels' previous
+    ///   bindings when the task sequence ends, so the step's `set:`, `next:`,
+    ///   `case:` (and `when:`, `args:`, `loop:`, other steps) see a label as
+    ///   whatever workflow or workload variable it names on both runtimes.
+    ///   There the results are read as `<pipe>.<label>` ([`AsyncCalls::tasks`]).
+    ///
+    /// A loop pipeline's tasks run the same way each iteration.
+    fn live_labels(&self, leaf: &str) -> HashSet<String> {
+        let at = leaf_addr(leaf);
+        let Some(task) = self.tasks.iter().find(|task| task.leaves.contains(&at)) else {
+            return HashSet::new();
+        };
+        if task.input.contains(&at) {
+            task.before.clone()
+        } else {
+            task.before.difference(&task.input_keys).cloned().collect()
+        }
+    }
+}
+
+/// The addresses ([`leaf_addr`]) of the leaves of workflow step `step` that
+/// the local runtime evaluates as guards (`evaluate_guard`), by DSL
+/// position: the step's `when:` (`execute_step`), each `next: [{step,
+/// when}]` target's and each `next: {arcs: [{step, when}]}` arc's `when:`
+/// (`evaluate_next` / `transition_fires`), and a legacy `case:` entry's
+/// `when:` plus the `when:` of every route below its `then:` / `else:`
+/// (`route_cases`, `execute_case_routes`; routes classified like the parser,
+/// `case_route_keys`).  Nothing else, whatever its key is named: a tool
+/// field below a map key named `when` is a plain template (codex r13 #1).
+pub(super) fn guard_leaves(step: &Value) -> HashSet<usize> {
+    let mut guards = HashSet::new();
+    add_guard(step.get("when"), &mut guards);
+    match step.get("next") {
+        // `NextSpec::Targets` (a list of names has no `when`).
+        Some(Value::Sequence(targets)) => {
+            for target in targets {
+                add_guard(target.get("when"), &mut guards);
+            }
+        }
+        // `NextSpec::Router`: a map is always a router.
+        Some(router @ Value::Mapping(_)) => {
+            if let Some(Value::Sequence(arcs)) = router.get("arcs") {
+                for arc in arcs {
+                    add_guard(arc.get("when"), &mut guards);
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(Value::Sequence(cases)) = step.get("case") {
+        for case in cases {
+            // `WhenCondition::Simple` (a `rhai:` condition is no guard).
+            add_guard(case.get("when"), &mut guards);
+            match case.get("then") {
+                Some(Value::Sequence(routes)) => case_route_guards(routes, &mut guards),
+                Some(then @ Value::Mapping(_)) => match then.get("next") {
+                    Some(Value::Sequence(routes)) => case_route_guards(routes, &mut guards),
+                    Some(route @ Value::Mapping(_)) => case_route_guards(std::slice::from_ref(route), &mut guards),
+                    _ => {}
+                },
+                _ => {}
+            }
+            if let Some(Value::Sequence(routes)) = case.get("else") {
+                case_route_guards(routes, &mut guards);
+            }
+        }
+    }
+    guards
+}
+
+/// Add a guard leaf: a string `when:` value.
+fn add_guard(when: Option<&Value>, guards: &mut HashSet<usize>) {
+    if let Some(Value::String(text)) = when {
+        if !text.is_empty() {
+            guards.insert(leaf_addr(text));
+        }
+    }
+}
+
+/// The guards of legacy case routes (`then:` / `else:` lists), classified by
+/// key presence like the parser (`case_route_keys`): a `{step, when}` route's
+/// `when:`; a `{when, then}` route's `when:` and its `then:` routes'; a
+/// `{next}` route's `next:` routes'.
+fn case_route_guards(routes: &[Value], guards: &mut HashSet<usize>) {
+    use noetl_executor::playbook::{
+        case_route_keys, CASE_CONDITIONAL_ROUTE_KEYS, CASE_NEXT_ROUTE_KEYS, CASE_STEP_ROUTE_KEYS,
+    };
+    for route in routes {
+        let Some(map) = route.as_mapping() else { continue };
+        let Some(keys) = case_route_keys(map) else { continue };
+        if keys == CASE_STEP_ROUTE_KEYS {
+            add_guard(route.get("when"), guards);
+        } else if keys == CASE_CONDITIONAL_ROUTE_KEYS {
+            add_guard(route.get("when"), guards);
+            if let Some(Value::Sequence(then)) = route.get("then") {
+                case_route_guards(then, guards);
+            }
+        } else if keys == CASE_NEXT_ROUTE_KEYS {
+            if let Some(Value::Sequence(next)) = route.get("next") {
+                case_route_guards(next, guards);
+            }
+        }
     }
 }
 
@@ -769,7 +931,7 @@ pub(super) fn omitted_envelope_field(reference: &str, async_calls: &AsyncCalls) 
 ///   map is flattened on the server, codex r7 #3: [`AsyncCalls::unflattened`]);
 /// - `<label>.execution_id` / `<label>.data.execution_id` for a label in
 ///   `live`, the step's own async task labels bound where the reference is
-///   ([`live_task_labels`]).
+///   ([`StepPositions::live_labels`]).
 pub(super) fn async_result_field(reference: &str, live: &HashSet<String>, async_calls: &AsyncCalls) -> bool {
     let parts: Vec<&str> = reference.split('.').collect();
     let reads_id = |rest: &[&str]| matches!(rest, ["execution_id", ..] | ["data", "execution_id", ..]);
@@ -1598,12 +1760,12 @@ mod tests {
         );
     }
 
-    /// Codex r7 #2: a pipeline's own async task label is bound only after
-    /// that task ran: in a later task (its `input:` / `set:` included) and,
-    /// for a non-loop pipeline, in the step's post-completion `set:` /
-    /// `next:` / `case:`.  The step's `when:`, `args:`, `loop:`, an earlier
-    /// task and the async task's own configuration are quiet, and so is a
-    /// loop step's own `set:`.
+    /// Codex r7 #2, r13 #2: a pipeline's own async task label is bound only
+    /// after that task ran and only while the task sequence runs: in a later
+    /// task (its `input:` / `set:` included).  The step's `when:`, `args:`,
+    /// `loop:`, an earlier task, the async task's own configuration and the
+    /// step's post-pipeline `set:` / `next:` / `case:` (loop or not) are
+    /// quiet.
     #[test]
     fn an_async_task_label_is_checked_only_after_the_task_ran() {
         let steps: Vec<Value> = serde_yaml::from_str(
@@ -1646,19 +1808,12 @@ mod tests {
             at,
             vec![
                 ("workflow[0].tool[2].command", "go.execution_id"),
-                ("workflow[0].set.ctx.done", "go.data.execution_id"),
                 ("workflow[1].tool[1].command", "go.execution_id"),
             ],
             "{got:#?}"
         );
 
-        let live = |i: usize, path: &str| {
-            let mut labels: Vec<String> = live_task_labels(&steps[i], &format!("workflow[{i}]"), path)
-                .into_iter()
-                .collect();
-            labels.sort();
-            labels
-        };
+        let live = |i: usize, path: &str| live_at(&steps[i], &format!("workflow[{i}]"), path);
         let go = vec!["go".to_string()];
         let none: Vec<String> = Vec::new();
         assert_eq!(live(0, "workflow[0].when"), none);
@@ -1667,14 +1822,35 @@ mod tests {
         assert_eq!(live(0, "workflow[0].tool[1].input.x"), none);
         assert_eq!(live(0, "workflow[0].tool[1].set.ctx.own"), none);
         assert_eq!(live(0, "workflow[0].tool[2].command"), go);
-        assert_eq!(live(0, "workflow[0].set.ctx.done"), go);
-        assert_eq!(live(0, "workflow[0].next[0].when"), go);
-        assert_eq!(live(0, "workflow[0].case[0].when"), go);
-        assert_eq!(live(0, "workflow[0].settings"), none);
+        assert_eq!(live(0, "workflow[0].set.ctx.done"), none);
         assert_eq!(live(1, "workflow[1].loop.in"), none);
         assert_eq!(live(1, "workflow[1].tool[1].command"), go);
         assert_eq!(live(1, "workflow[1].set.ctx.lp"), none);
-        assert_eq!(live(1, "workflow[1].next[0].when"), none);
+    }
+
+    /// The labels [`StepPositions::live_labels`] gives the leaf at `path`
+    /// of `step` (based at `base`), sorted.
+    fn live_at(step: &Value, base: &str, path: &str) -> Vec<String> {
+        let mut leaves = Vec::new();
+        strings(step, base, &mut leaves);
+        let (_, text) = leaves
+            .iter()
+            .find(|(at, _)| at == path)
+            .unwrap_or_else(|| panic!("no leaf at {path}: {leaves:?}"));
+        let mut labels: Vec<String> = StepPositions::new(step).live_labels(text).into_iter().collect();
+        labels.sort();
+        labels
+    }
+
+    /// Whether the leaf at `path` of `step` (based at `base`) is a guard.
+    fn guard_at(step: &Value, base: &str, path: &str) -> bool {
+        let mut leaves = Vec::new();
+        strings(step, base, &mut leaves);
+        let (_, text) = leaves
+            .iter()
+            .find(|(at, _)| at == path)
+            .unwrap_or_else(|| panic!("no leaf at {path}: {leaves:?}"));
+        StepPositions::new(step).is_guard(text)
     }
 
     /// Codex r7 #3: the server flattens a pipeline's `{label: result}` map
@@ -2003,5 +2179,226 @@ mod tests {
             vec![("workflow[0].tool[0].set.ctx.id", "output.execution_id")],
             "{got:#?}"
         );
+    }
+
+    /// Codex r13 #1 (round 14): a guard is found by its DSL position (the
+    /// step's `when:`, a `next:` target's or arc's `when:`, a legacy
+    /// `case:` entry's and its routes' `when:`), not by a path segment named
+    /// `when`: a tool field below a map key named `when` (`tool.args.when`,
+    /// `tool.result.when`, a pipeline task's `input.when`) is a plain
+    /// template, so an indexed read of the envelope data there is a
+    /// finding, while the same read in a real guard is quiet.
+    #[test]
+    fn a_guard_is_found_by_its_dsl_position_not_its_key() {
+        let steps: Vec<Value> = serde_yaml::from_str(
+            r#"
+- step: fetch
+  tool: { kind: noop }
+- step: s
+  when: "{{ steps.fetch.context.result.context.data.items.0.id }}"
+  tool:
+    kind: noop
+    args: { when: "{{ steps.fetch.context.result.context.data.items.1.id }}" }
+    result: { when: "{{ steps.fetch.context.result.context.data.items.2.id }}" }
+  next:
+    - step: fetch
+      when: "{{ steps.fetch.context.result.context.data.items.3.id }}"
+      args: { when: "{{ steps.fetch.context.result.context.data.items.4.id }}" }
+- step: r
+  tool:
+    - name: t
+      kind: noop
+      input: { when: "{{ steps.fetch.context.result.context.data.items.5.id }}" }
+  next:
+    spec: { mode: exclusive }
+    arcs:
+      - step: fetch
+        when: "{{ steps.fetch.context.result.context.data.items.6.id }}"
+        set: { when: "{{ steps.fetch.context.result.context.data.items.7.id }}" }
+- step: c
+  tool: { kind: noop }
+  case:
+    - when: "{{ steps.fetch.context.result.context.data.items.8.id }}"
+      then:
+        - when: "{{ steps.fetch.context.result.context.data.items.9.id }}"
+          then:
+            - step: fetch
+              when: "{{ steps.fetch.context.result.context.data.items.10.id }}"
+        - next:
+            - step: fetch
+              when: "{{ steps.fetch.context.result.context.data.items.11.id }}"
+      else:
+        - step: fetch
+          when: "{{ steps.fetch.context.result.context.data.items.12.id }}"
+          args: { when: "{{ steps.fetch.context.result.context.data.items.13.id }}" }
+    - rhai: "true"
+      then:
+        next:
+          step: fetch
+          when: "{{ steps.fetch.context.result.context.data.items.14.id }}"
+"#,
+        )
+        .unwrap();
+        let got = alias_findings(&steps, &names_of(&steps));
+        let at: Vec<&str> = got.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            at,
+            vec![
+                "workflow[1].tool.args.when",
+                "workflow[1].tool.result.when",
+                "workflow[1].next[0].args.when",
+                "workflow[2].tool[0].input.when",
+                "workflow[2].next.arcs[0].set.when",
+                "workflow[3].case[0].else[0].args.when",
+            ],
+            "{got:#?}"
+        );
+        assert!(got.iter().all(|f| f.message.contains("in a `when:` guard")), "{got:#?}");
+
+        // Each real guard position, and each `when`-named key that is none.
+        for (i, path, guard) in [
+            (1, "workflow[1].when", true),
+            (1, "workflow[1].tool.args.when", false),
+            (1, "workflow[1].tool.result.when", false),
+            (1, "workflow[1].next[0].when", true),
+            (1, "workflow[1].next[0].args.when", false),
+            (2, "workflow[2].tool[0].input.when", false),
+            (2, "workflow[2].next.arcs[0].when", true),
+            (2, "workflow[2].next.arcs[0].set.when", false),
+            (3, "workflow[3].case[0].when", true),
+            (3, "workflow[3].case[0].then[0].when", true),
+            (3, "workflow[3].case[0].then[0].then[0].when", true),
+            (3, "workflow[3].case[0].then[1].next[0].when", true),
+            (3, "workflow[3].case[0].else[0].when", true),
+            (3, "workflow[3].case[0].else[0].args.when", false),
+            (3, "workflow[3].case[1].then.next.when", true),
+        ] {
+            assert_eq!(guard_at(&steps[i], &format!("workflow[{i}]"), path), guard, "{path}");
+        }
+    }
+
+    /// Codex r13 #2 (round 14): an async task label is live only in the
+    /// later tasks of its pipeline.  After the task sequence ends (the
+    /// step's `set:`, `next:` guard and arc `set:`, `case:`), and in other
+    /// steps, the name is whatever workflow / workload variable it is on
+    /// both runtimes: quiet.  `<pipe>.<label>.execution_id` stays a finding
+    /// there.
+    #[test]
+    fn an_async_task_label_expires_when_the_pipeline_ends() {
+        let steps: Vec<Value> = serde_yaml::from_str(
+            r#"
+- step: pipe
+  tool:
+    - name: child
+      kind: playbook
+      path: child.yaml
+    - name: later
+      kind: shell
+      command: "{{ child.execution_id }}"
+  set: { ctx.a: "{{ child.execution_id }}", ctx.b: "{{ pipe.child.execution_id }}" }
+  next:
+    spec: { mode: exclusive }
+    arcs:
+      - step: other
+        when: "{{ child.execution_id }}"
+        set: { ctx.c: "{{ child.data.execution_id }}" }
+  case:
+    - when: "{{ child.execution_id }}"
+      then: [{ step: other }]
+- step: other
+  tool: { kind: shell, command: "{{ child.execution_id }}" }
+"#,
+        )
+        .unwrap();
+        let got = alias_findings(&steps, &names_of(&steps));
+        let at: Vec<(&str, &str)> = got
+            .iter()
+            .map(|f| (f.path.as_str(), f.message.split('`').nth(1).unwrap()))
+            .collect();
+        assert_eq!(
+            at,
+            vec![
+                ("workflow[0].tool[1].command", "child.execution_id"),
+                ("workflow[0].set.ctx.b", "pipe.child.execution_id"),
+            ],
+            "{got:#?}"
+        );
+        let child = vec!["child".to_string()];
+        let none: Vec<String> = Vec::new();
+        let live = |path: &str| live_at(&steps[0], "workflow[0]", path);
+        assert_eq!(live("workflow[0].tool[1].command"), child);
+        assert_eq!(live("workflow[0].set.ctx.a"), none);
+        assert_eq!(live("workflow[0].next.arcs[0].when"), none);
+        assert_eq!(live("workflow[0].next.arcs[0].set.ctx.c"), none);
+        assert_eq!(live("workflow[0].case[0].when"), none);
+    }
+
+    /// Codex r13 #3 (round 14): a later task's `input:` key binds over an
+    /// async label of the same name (`bind_task_input` before the task's
+    /// tool fields and `set:` render), so `<label>.execution_id` there reads
+    /// the input: quiet.  Inside that `input:` block's own values (rendered
+    /// before any key is bound) the label is still live: a finding, as in a
+    /// task without such an input, flat or nested, and as with `args:` when
+    /// there is no `input:`.  A task's `set:` key named like the label
+    /// rebinds it for the later tasks (`run_pipeline` applies `set:` after
+    /// binding the label).
+    #[test]
+    fn a_task_input_key_shadows_an_async_label() {
+        let steps: Vec<Value> = serde_yaml::from_str(
+            r#"
+- step: pipe
+  tool:
+    - name: child
+      kind: playbook
+      path: child.yaml
+    - name: shadowed
+      kind: shell
+      input: { child: { execution_id: "{{ child.execution_id }}" } }
+      command: "{{ child.execution_id }}"
+      set: { ctx.a: "{{ child.data.execution_id }}" }
+    - nested:
+        kind: shell
+        args: { child: "x" }
+        command: "{{ child.data.execution_id }}"
+    - name: plain
+      kind: shell
+      input: { other: "y" }
+      command: "{{ child.data.execution_id }}"
+      set: { ctx.b: "{{ child.execution_id }}" }
+    - name: reset
+      kind: noop
+      set: { child: "{{ other }}" }
+    - name: after_reset
+      kind: shell
+      command: "{{ child.execution_id }}"
+"#,
+        )
+        .unwrap();
+        let got = alias_findings(&steps, &names_of(&steps));
+        let at: Vec<(&str, &str)> = got
+            .iter()
+            .map(|f| (f.path.as_str(), f.message.split('`').nth(1).unwrap()))
+            .collect();
+        assert_eq!(
+            at,
+            vec![
+                ("workflow[0].tool[1].input.child.execution_id", "child.execution_id"),
+                ("workflow[0].tool[3].command", "child.data.execution_id"),
+            ],
+            "{got:#?}"
+        );
+        let child = vec!["child".to_string()];
+        let none: Vec<String> = Vec::new();
+        let live = |path: &str| live_at(&steps[0], "workflow[0]", path);
+        assert_eq!(live("workflow[0].tool[1].input.child.execution_id"), child);
+        assert_eq!(live("workflow[0].tool[1].command"), none);
+        assert_eq!(live("workflow[0].tool[1].set.ctx.a"), none);
+        assert_eq!(live("workflow[0].tool[2].nested.command"), none);
+        assert_eq!(live("workflow[0].tool[3].command"), child);
+        assert_eq!(live("workflow[0].tool[3].set.ctx.b"), child);
+        // A task's `set:` renders before it is applied; its `child` key
+        // rebinds the label for the later tasks.
+        assert_eq!(live("workflow[0].tool[4].set.child"), child);
+        assert_eq!(live("workflow[0].tool[5].command"), none);
     }
 }
