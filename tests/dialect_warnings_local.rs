@@ -1622,12 +1622,12 @@ async fn a_loop_back_edge_re_arms_the_join_for_the_next_pass() {
     tool:
       kind: shell
       cmds:
-        - wc -l < "{{ workload.out }}/RIGHT_HITS" | tr -d ' \n'
+        - '[ "$(wc -l < "{{ workload.out }}/RIGHT_HITS" | tr -d " ")" = 1 ] && echo again || true'
     next:
       spec: {mode: exclusive}
       arcs:
         - step: right
-          when: "{{ check.stdout == '1' }}"
+          when: "{{ check.stdout }}"
         - step: done
   - step: done
 "#,

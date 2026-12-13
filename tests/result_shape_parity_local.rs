@@ -283,7 +283,7 @@ fn duckdb_results_are_the_tool_data() {
     let run = run(
         "duckdb",
         r#"workflow:
-  - step: ins
+  - step: start
     tool:
       kind: duckdb
       db_path: shapes.duckdb
@@ -301,7 +301,7 @@ fn duckdb_results_are_the_tool_data() {
         row_count: "{{ q.row_count }}"
         columns: "{{ q.columns }}"
         rows: "{{ q.rows }}"
-        inserted: "{{ ins.affected_rows }}"
+        inserted: "{{ start.affected_rows }}"
 "#,
         &["--json", "--strict"],
         &[],
@@ -313,7 +313,7 @@ fn duckdb_results_are_the_tool_data() {
     }
     run.assert_ok();
     assert_eq!(
-        run.result("ins"),
+        run.result("start"),
         serde_json::json!({"affected_rows": 2}),
         "{}",
         run.all()
