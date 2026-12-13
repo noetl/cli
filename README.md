@@ -300,16 +300,21 @@ nothing binds). The innermost
   `child_execution_id` and `pending_callback`, and such an async
   `kind: playbook` call's `data.execution_id` (for a pipeline task,
   `data.<label>.execution_id`). A `steps.<step>` reference to one of them
-  (also through a loop entry, `steps.each.0.context.command_id`) is a
-  `local_runtime` warning, and `--strict` refuses it; every other
-  `steps.<step>` path is not. So is a result reference to the async call's
-  `execution_id`: `<step>.execution_id`, `<step>.data.execution_id`, for a
-  pipeline task `<step>.<label>.execution_id`,
-  `<step>.data.<label>.execution_id`, the flattened `<step>.execution_id`
-  and a later task's `<label>.execution_id` (also in a loop pipeline, where
-  each iteration's later tasks read the earlier ones' results; a loop
-  step's own `steps.<step>` entries and result list are not checked for
-  it). So is `output.execution_id` / `output.data.execution_id` in a
+  (through a loop entry only `steps.each.0.context.command_id`, the one
+  such field a distributed loop entry has) is a `local_runtime` warning,
+  and `--strict` refuses it; every other `steps.<step>` path is not. So is
+  a result reference to the async call's `execution_id`:
+  `<step>.execution_id`, `<step>.data.execution_id`, for a pipeline task
+  `<step>.<label>.execution_id`, `<step>.data.<label>.execution_id`, the
+  flattened `<step>.execution_id` (only when the server can flatten the
+  pipeline map, i.e. no task, such as a `kind: noop` with `result: done`,
+  returns a non-object) and the step's own `<label>.execution_id` where
+  the task has already run: in a later task and, for a non-loop pipeline,
+  in the step's `set:` / `next:` (also in a loop pipeline's later tasks,
+  where each iteration's later tasks read the earlier ones' results; a
+  loop step's own `steps.<step>` entries and result list are not checked
+  for it; the step's `when:`, an earlier task or the async task's own
+  configuration are not either). So is `output.execution_id` / `output.data.execution_id` in a
   `set:` whose `output` is such a call's result: the async step's own
   `set:` or an async pipeline task's `set:` (and, in a pipeline step's own
   `set:`, `output.<label>.execution_id`).
