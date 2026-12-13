@@ -4587,7 +4587,10 @@ fn replace_root(
 /// A key `steps` is bound only as `workload.steps`: the server's `steps`
 /// result namespace (always present, empty before any step completes)
 /// replaces it in its context, and so in its whole-context `ctx`
-/// (noetl/cli#131).
+/// (noetl/cli#131).  So is a key literally named `steps.<x>`: on the server
+/// it is a separate top-level key that never merges into the namespace, so
+/// `{{ steps.<x> }}` reads the envelope, never the workload value (the DSL
+/// reports such a key as a `local_runtime` finding).
 fn bind_workload_keys(
     context: &mut ExecutionContext,
     workload: &serde_json::Map<String, serde_json::Value>,
@@ -4595,7 +4598,7 @@ fn bind_workload_keys(
     for (key, value) in workload {
         let value_str = workload_value_text(value)?;
         for k in [key.clone(), format!("workload.{key}"), format!("ctx.{key}")] {
-            if k == "steps" || k == "ctx.steps" {
+            if under_root(&k, "steps") || under_root(&k, "ctx.steps") {
                 continue;
             }
             context.bind_children(&k, value, 0);
@@ -5314,30 +5317,8 @@ impl ExecutionContext {
         let key = format!("steps.{step_name}");
         let mut fresh = HashMap::new();
         bind_envelope_into(&mut fresh, &key, envelope);
-        let kept = self.persisted_below(&key);
         clear_root_owned(self, &key);
         self.variables.extend(fresh);
-        self.variables.extend(kept);
-    }
-
-    /// The bindings of every durable `set:` key at or below `root` other
-    /// than `steps` itself (`steps.a`, `steps.a.x` for `root` `steps.a` or
-    /// `steps`): the server lays its persisted context over the `steps`
-    /// namespace, so rebinding the namespace keeps them (codex r8 #1).
-    fn persisted_below(&self, root: &str) -> Vec<(String, String)> {
-        let keys: Vec<&String> = self
-            .persisted
-            .iter()
-            .filter(|p| p.as_str() != "steps" && under_root(p, root))
-            .collect();
-        if keys.is_empty() {
-            return Vec::new();
-        }
-        self.variables
-            .iter()
-            .filter(|(k, _)| keys.iter().any(|p| under_root(k, p)))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
     }
 
     /// Rebind the whole `steps` namespace from the recorded envelopes (after
@@ -5347,9 +5328,7 @@ impl ExecutionContext {
         if self.steps_overridden() {
             return;
         }
-        let kept = self.persisted_below("steps");
         clear_root_owned(self, "steps");
-        self.variables.extend(kept);
         let mut names: Vec<String> = self.envelopes.keys().cloned().collect();
         names.sort();
         for name in names {
@@ -5503,9 +5482,12 @@ impl ExecutionContext {
                 continue;
             }
             // A dotted `set:` key under `root` (`ctx.fetch.ok`) stays bound,
-            // a durable one or one the current transition wrote.
+            // a durable one or one the current transition wrote.  Not under
+            // `steps`: on the server a key `steps.a` is a separate top-level
+            // key that never merges into the namespace, so `steps.a` reads
+            // the envelope (only an exact key `steps` overrides it).
             for key in self.persisted.iter().chain(&self.immediate) {
-                if key.len() > root.len() && under_root(key, root) {
+                if root != "steps" && key.len() > root.len() && under_root(key, root) {
                     fresh.extend(
                         self.variables
                             .iter()
@@ -7386,14 +7368,25 @@ workflow:
         assert_eq!(bound(&ctx, "steps.b.status").as_deref(), Some("COMPLETED"));
     }
 
-    /// Codex r8 #1: a durable `set:` of `ctx.steps.a` (or deeper) before
-    /// step `a` completes stays bound once `a` completes and its envelope is
-    /// bound, and through a namespace rebind: the server's persisted context
-    /// wins over the namespace.  The rest of the envelope is still bound.
+    /// Codex r10: only an exact key `steps` overrides the namespace.  A
+    /// literal dotted key rooted at `steps.` (a durable `set:` of
+    /// `ctx.steps.a`, a workload key `steps.a`) is a separate top-level key
+    /// on the server that never merges into the namespace, so once step `a`
+    /// completes `steps.a` reads its envelope, in templates and guards, and
+    /// a namespace rebind brings no such key back.
     #[test]
-    fn a_persisted_steps_descendant_survives_the_envelope() {
+    fn a_literal_steps_dotted_key_does_not_override_the_envelope() {
         let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
         let mut ctx = ExecutionContext::new();
+        let workload = serde_json::json!({"steps.c": "workload", "steps.d": {"x": 1}});
+        ctx.workload_text = Some(workload.to_string());
+        bind_workload_keys(&mut ctx, workload.as_object().unwrap()).unwrap();
+        for key in ["steps.c", "ctx.steps.c", "steps.d", "steps.d.x", "ctx.steps.d.x"] {
+            assert_eq!(bound(&ctx, key), None, "{key}");
+        }
+        assert_eq!(bound(&ctx, "workload.steps.c").as_deref(), Some("workload"));
+        assert!(!runner.evaluate_guard("{{ steps.c == 'workload' }}", &ctx).unwrap());
+
         apply_set(
             &mut ctx,
             &[
@@ -7403,24 +7396,35 @@ workflow:
             true,
         );
         assert!(ctx.persisted.contains("steps.a"));
+        assert!(!ctx.steps_overridden());
         ctx.immediate.clear();
         ctx.set_step_result("a".into(), r#"{"id":1}"#.into());
         ctx.set_step_result("b".into(), r#"{"id":2}"#.into());
-        assert_eq!(bound(&ctx, "steps.a").as_deref(), Some(r#"{"mine":1}"#));
-        assert_eq!(bound(&ctx, "steps.a.mine").as_deref(), Some("1"));
-        assert_eq!(bound(&ctx, "steps.b.status").as_deref(), Some("mine"));
-        assert_eq!(bound(&ctx, "steps.b.context.result.status").as_deref(), Some("success"));
-        assert!(runner.evaluate_guard("{{ steps.a.mine == 1 }}", &ctx).unwrap());
-        assert!(runner.evaluate_guard("{{ steps.b.status == 'mine' }}", &ctx).unwrap());
+        ctx.set_step_result("c".into(), r#"{"id":3}"#.into());
+        assert_eq!(bound(&ctx, "steps.a.mine"), None);
+        assert_eq!(bound(&ctx, "steps.a.status").as_deref(), Some("COMPLETED"));
+        assert_eq!(bound(&ctx, "steps.b.status").as_deref(), Some("COMPLETED"));
+        assert_eq!(bound(&ctx, "steps.c.status").as_deref(), Some("COMPLETED"));
+        assert!(!runner.evaluate_guard("{{ steps.a.mine == 1 }}", &ctx).unwrap());
+        assert!(runner
+            .evaluate_guard("{{ steps.b.status == 'COMPLETED' }}", &ctx)
+            .unwrap());
+        assert!(runner
+            .evaluate_guard("{{ steps.c.status == 'COMPLETED' }}", &ctx)
+            .unwrap());
 
         // A transition's `steps` overlay ends with a namespace rebind.
         apply_set(&mut ctx, &[("steps".into(), "over".into())], false);
         assert_eq!(bound(&ctx, "steps").as_deref(), Some("over"));
         ctx.restore_overlaid();
         ctx.immediate.clear();
-        assert_eq!(bound(&ctx, "steps.a.mine").as_deref(), Some("1"));
-        assert_eq!(bound(&ctx, "steps.b.status").as_deref(), Some("mine"));
-        assert_eq!(bound(&ctx, "steps.b.context.result.status").as_deref(), Some("success"));
+        assert_eq!(bound(&ctx, "steps.a.mine"), None);
+        assert_eq!(bound(&ctx, "steps.a.status").as_deref(), Some("COMPLETED"));
+        assert_eq!(bound(&ctx, "steps.b.status").as_deref(), Some("COMPLETED"));
+        assert_eq!(
+            bound(&ctx, "steps.b.context.result.status").as_deref(),
+            Some("success")
+        );
     }
 
     /// Fan-out isolation: a branch's envelope reaches the parent through
