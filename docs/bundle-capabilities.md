@@ -5,8 +5,10 @@
 - `capabilities.tools`: every tool kind.
 - `capabilities.hosts`: every literal host of a `kind: http` `url`, of a
   `kind: mcp` `endpoint` (or `url`) URL, and of a `kind: python`
-  `script.source.type: http` URL (`source.endpoint`, else `script.uri`). A
-  templated or host-less URL records `*`.
+  `script.source.type: http` URL (`source.endpoint`, else `script.uri`), also
+  when `type` is a template that may render to `http` (a literal `gs://` URL
+  or file path then records nothing). A templated or host-less URL records
+  `*`.
 
 `noetl bundle inspect` shows both. When a playbook runs from a bundle, each
 step is checked on the host side against that declaration:

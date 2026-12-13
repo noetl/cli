@@ -267,8 +267,9 @@ name = "noetl-executor"
 # `RuntimeCapabilities::local()` lists `python`).  noetl-tools 6.4.0
 # `PythonTool` semantics: its wrapper (stdin context, arg globals,
 # `input_data`, top-level `return`, legacy `main()`, result marker),
-# filtered env then step `env:`, and its `file` / `gcs` / `http` loaders;
-# the bridge spawns the interpreter in its own process group so a
+# filtered env then step `env:` (string values only, like its
+# `PythonConfig.env`), and its `file` / `gcs` / `http` loaders, run inside
+# each `retry:` attempt; the bridge spawns the interpreter in its own process group so a
 # `timeout_seconds` kills its children too (`tools_bridge::python_*`).
 version = "0.31.0"
 edition = "2021"

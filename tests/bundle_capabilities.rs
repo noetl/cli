@@ -149,6 +149,76 @@ fn compile_records_mcp_endpoint_hosts() {
     );
 }
 
+/// A python `script.source.type` that is a template may render to `http`
+/// (the runner renders it), so compile records the host its URL would have:
+/// `source.endpoint`, else `script.uri`; `*` for a templated URL; nothing for
+/// a literal `gs://` URL, which only a gcs source can load.
+#[test]
+fn compile_records_hosts_of_templated_python_source_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("flow.yaml");
+    let step = |name: &str, script: &str| format!("  - step: {name}\n    tool: {{ kind: python, script: {script} }}\n");
+    let yaml = [
+        "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata:\n  name: flow\nworkload: { src: http, url: x }\nworkflow:\n"
+            .to_string(),
+        step(
+            "a",
+            "{ source: { type: \"{{ workload.src }}\", endpoint: \"https://scripts.example.com/a.py\" } }",
+        ),
+        step(
+            "b",
+            "{ uri: \"https://uri.example.com/b.py\", source: { type: \"{{ workload.src }}\" } }",
+        ),
+        step(
+            "c",
+            "{ uri: \"gs://bucket/c.py\", source: { type: \"{{ workload.src }}\" } }",
+        ),
+        step(
+            "d",
+            "{ source: { type: \"{{ workload.src }}\", endpoint: \"{{ workload.url }}\" } }",
+        ),
+    ]
+    .concat();
+    std::fs::write(&src, yaml).unwrap();
+    let c = compile(&CompileOptions {
+        input: src,
+        ..Default::default()
+    })
+    .unwrap();
+    let b = bundle::read(&c.bytes).unwrap();
+    assert_eq!(
+        b.manifest.capabilities.hosts,
+        ["*", "scripts.example.com", "uri.example.com"]
+    );
+}
+
+/// With `--capabilities enforce`, a bundled python step whose templated
+/// `source.type` renders to `http` passes the host check (compile recorded
+/// the host) and gets as far as the fetch.
+#[test]
+fn templated_python_http_source_passes_enforce() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("flow.yaml");
+    std::fs::write(
+        &src,
+        "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata:\n  name: flow\nworkload: { src: http }\nworkflow:\n  - \
+         step: start\n    tool: { kind: python, script: { source: { type: \"{{ workload.src }}\", endpoint: \
+         \"http://127.0.0.1:9/step.py\" } } }\n",
+    )
+    .unwrap();
+    let c = compile(&CompileOptions {
+        input: src,
+        ..Default::default()
+    })
+    .unwrap();
+    let f = dir.path().join("app.noetl");
+    std::fs::write(&f, &c.bytes).unwrap();
+    let o = run(home.path(), &f, &["--capabilities", "enforce"]);
+    assert!(!text(&o).contains("capability denied"), "{}", text(&o));
+    assert!(text(&o).contains("http fetch"), "{}", text(&o));
+}
+
 #[test]
 fn bad_flags_and_env_values_are_errors() {
     let home = tempfile::tempdir().unwrap();

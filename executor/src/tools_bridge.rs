@@ -841,13 +841,36 @@ pub fn shell_env(env: &HashMap<String, serde_json::Value>) -> Result<HashMap<Str
     tool_env("shell", env)
 }
 
-/// A `kind: python` `env:` as process environment, coerced exactly like
-/// [`shell_env`] (noetl-tools' `PythonConfig.env` is a string map).
+/// A `kind: python` `env:` as process environment.  Unlike [`shell_env`]
+/// nothing is coerced: noetl-tools 6.4.0 deserializes `PythonConfig.env` as
+/// a plain string map, so the worker refuses a number, bool or null, and so
+/// does this, naming the variable (never its value).  The value is checked
+/// after rendering and typing, so a quoted `"8080"`, a blank value or a
+/// template that renders to one is refused too, as it is on the worker.
 pub fn python_env(env: &HashMap<String, serde_json::Value>) -> Result<HashMap<String, String>> {
-    tool_env("python", env)
+    let mut out = HashMap::with_capacity(env.len());
+    for (key, value) in env {
+        let got = match value {
+            serde_json::Value::String(s) => {
+                out.insert(key.clone(), s.clone());
+                continue;
+            }
+            serde_json::Value::Null => "null (a blank value renders as null)",
+            serde_json::Value::Number(_) => "a number",
+            serde_json::Value::Bool(_) => "a bool",
+            serde_json::Value::Array(_) => "an array",
+            serde_json::Value::Object(_) => "an object",
+        };
+        anyhow::bail!(
+            "python tool: env.{key} must be a string; got {got}. The worker's python `env:` is a string map and \
+             refuses it too (values are typed after rendering, so a quoted number is a number); pass it in `args:`, \
+             or give the variable non-numeric text"
+        );
+    }
+    Ok(out)
 }
 
-/// [`shell_env`] / [`python_env`]; `kind` names the tool in the error.
+/// [`shell_env`]; `kind` names the tool in the error.
 fn tool_env(kind: &str, env: &HashMap<String, serde_json::Value>) -> Result<HashMap<String, String>> {
     let mut out = HashMap::with_capacity(env.len());
     for (key, value) in env {
@@ -1203,23 +1226,51 @@ pub fn python_source_kind(code: Option<&str>, script: Option<&PythonScript>) -> 
 /// `PythonTool::load_script_code`, the worker's loaders (a `gcs` fetch uses
 /// Application Default Credentials; an `http` fetch sends no credentials).
 /// The runner has already resolved a relative `file` path against the
-/// playbook's directory.  Loader errors are scrubbed.
-pub async fn python_load_code(code: Option<&str>, script: Option<&PythonScript>) -> Result<String> {
-    if let PythonSourceKind::Inline(code) = python_source_kind(code, script)? {
-        return Ok(code);
+/// playbook's directory.
+///
+/// It runs inside each attempt of the step ([`LocalPythonTool`]), as the
+/// worker loads the code inside `PythonTool::execute`, so a `retry:` block
+/// retries a transient load failure too.  An error keeps its noetl-tools
+/// class (`Http` / `Io` are retryable, `Configuration` / `Auth` are not) with
+/// its message scrubbed ([`scrub_tool_error`]); a source that does not
+/// classify ([`python_source_kind`]) is a `Configuration` error.
+pub async fn python_load_code(
+    code: Option<&str>,
+    script: Option<&PythonScript>,
+) -> std::result::Result<String, ToolError> {
+    match python_source_kind(code, script) {
+        Ok(PythonSourceKind::Inline(code)) => return Ok(code),
+        Ok(_) => {}
+        Err(e) => return Err(ToolError::Configuration(e.to_string())),
     }
     // noetl-tools' `PythonConfig` is not nameable from here (its module is
     // private): the loader's parameter type decides what `from_value` builds.
     let config = serde_json::json!({ "script": script });
-    let config =
-        serde_json::from_value(config).map_err(|e| anyhow::anyhow!("python tool: invalid `script:` block: {e}"))?;
+    let invalid = |e: serde_json::Error| ToolError::Configuration(format!("python tool: invalid `script:` block: {e}"));
+    let config = serde_json::from_value(config).map_err(invalid)?;
     let tool = noetl_tools::tools::PythonTool::new();
-    match tool.load_script_code(&config).await {
-        Ok(code) => Ok(code),
-        Err(e) => {
-            let reason = e.to_string();
-            anyhow::bail!("python tool: {}", crate::secret_scrubber::scrub_str(&reason))
-        }
+    tool.load_script_code(&config).await.map_err(scrub_tool_error)
+}
+
+/// `err` with its message scrubbed of secrets, in the same [`ToolError`]
+/// class, so the retry engine classifies it as before
+/// ([`ToolError::is_retryable`], `retry_on:` categories).
+fn scrub_tool_error(err: ToolError) -> ToolError {
+    let scrub = |m: String| crate::secret_scrubber::scrub_str(&m).into_owned();
+    match err {
+        ToolError::NotFound(m) => ToolError::NotFound(scrub(m)),
+        ToolError::ExecutionFailed(m) => ToolError::ExecutionFailed(scrub(m)),
+        ToolError::Timeout(secs) => ToolError::Timeout(secs),
+        ToolError::Configuration(m) => ToolError::Configuration(scrub(m)),
+        ToolError::Template(m) => ToolError::Template(scrub(m)),
+        ToolError::Http(m) => ToolError::Http(scrub(m)),
+        ToolError::Database(m) => ToolError::Database(scrub(m)),
+        ToolError::Auth(m) => ToolError::Auth(scrub(m)),
+        ToolError::Process(m) => ToolError::Process(scrub(m)),
+        ToolError::Json(m) => ToolError::Json(scrub(m)),
+        ToolError::Io(m) => ToolError::Io(scrub(m)),
+        ToolError::Script(m) => ToolError::Script(scrub(m)),
+        ToolError::AmbiguousSideEffect(m) => ToolError::AmbiguousSideEffect(scrub(m)),
     }
 }
 
@@ -1579,10 +1630,14 @@ async fn run_python_process(
 
 /// A `kind: python` step's script as a registry tool, so a `retry:` block
 /// applies through noetl-tools' retry engine like every other bridged kind.
-/// It runs already-loaded, already-rendered code ([`run_python_process`]);
-/// the `ToolConfig` it is handed carries nothing.
+/// Each attempt loads the code ([`python_load_code`]; a `file` / `gcs` /
+/// `http` source is fetched again, as on the worker) and runs it
+/// ([`run_python_process`]).  Everything is already rendered; the
+/// `ToolConfig` it is handed carries nothing.
 struct LocalPythonTool {
-    code: String,
+    /// The flat `code:` (it wins over `script`).
+    code: Option<String>,
+    script: Option<PythonScript>,
     opts: PythonOptions,
 }
 
@@ -1597,7 +1652,8 @@ impl ToolsRegistryTool for LocalPythonTool {
         _config: &ToolConfig,
         ctx: &ToolsExecutionContext,
     ) -> std::result::Result<ToolResult, ToolError> {
-        run_python_process(&self.code, &self.opts, ctx).await
+        let code = python_load_code(self.code.as_deref(), self.script.as_ref()).await?;
+        run_python_process(&code, &self.opts, ctx).await
     }
 }
 
@@ -4115,7 +4171,11 @@ pub async fn dispatch_with_retry(
             // process group so a timeout kills what it started
             // ([`run_python_process`]).  The runner rendered every field and
             // resolved a relative `cwd` / `file` path.
-            let code = python_load_code(code.as_deref(), script.as_ref()).await?;
+            //
+            // A source that does not classify fails now; loading an external
+            // source happens inside each attempt ([`LocalPythonTool`]), so
+            // `retry:` covers a transient fetch failure like on the worker.
+            python_source_kind(code.as_deref(), script.as_ref())?;
             let opts = PythonOptions {
                 args: args.clone(),
                 env: python_env(env)?,
@@ -4131,7 +4191,12 @@ pub async fn dispatch_with_retry(
                 auth: None,
             };
             let ctx = to_tools_context(bridge);
-            let result = run_registered(LocalPythonTool { code, opts }, config, retry, &ctx)
+            let tool = LocalPythonTool {
+                code: code.clone(),
+                script: script.clone(),
+                opts,
+            };
+            let result = run_registered(tool, config, retry, &ctx)
                 .await
                 .map_err(|e| anyhow::anyhow!("python dispatch failed: {}", e))?;
             python_step_result(result)
@@ -9708,7 +9773,7 @@ mod python_tests {
             let code = "import os\nresult = {'v': os.environ['PY_V'], 'n': os.environ['PY_N'], 'cwd': os.getcwd()}";
             let mut env = HashMap::new();
             env.insert("PY_V".to_string(), json!("from-env"));
-            env.insert("PY_N".to_string(), json!(3));
+            env.insert("PY_N".to_string(), json!(" 3x"));
             let tool = Tool::Python {
                 code: Some(code.to_string()),
                 script: None,
@@ -9720,7 +9785,7 @@ mod python_tests {
             };
             let got = run(&tool).await.unwrap();
             assert_eq!(got["v"], "from-env");
-            assert_eq!(got["n"], "3");
+            assert_eq!(got["n"], " 3x", "a string value is set as is");
             let cwd = std::path::PathBuf::from(got["cwd"].as_str().unwrap());
             assert_eq!(cwd.canonicalize().unwrap(), dir);
             std::fs::remove_dir_all(&dir).ok();
@@ -9786,6 +9851,193 @@ mod python_tests {
             std::fs::remove_file(&file).ok();
             assert_eq!(got.unwrap(), json!({"from_file": 2}));
         });
+    }
+
+    /// noetl-tools 6.4.0 deserializes `PythonConfig.env` as a string map, so
+    /// the worker refuses a number, bool or null (unlike the shell `env:`):
+    /// the local runtime refuses them too, naming the variable, never the
+    /// value.
+    #[test]
+    fn python_env_refuses_what_the_worker_refuses() {
+        let one = |v: serde_json::Value| python_env(&[("SECRET_VAR".to_string(), v)].into());
+        let ok = one(json!("8080")).unwrap();
+        assert_eq!(ok["SECRET_VAR"], "8080", "a string is set as is");
+        assert_eq!(one(json!("")).unwrap()["SECRET_VAR"], "");
+        for (value, got) in [
+            (json!(8080), "got a number"),
+            (json!(1.5), "got a number"),
+            (json!(true), "got a bool"),
+            (serde_json::Value::Null, "got null"),
+            (json!(["s3cr3t-value"]), "got an array"),
+            (json!({"k": "s3cr3t-value"}), "got an object"),
+        ] {
+            let err = one(value.clone()).unwrap_err().to_string();
+            assert!(err.contains("python tool: env.SECRET_VAR must be a string"), "{err}");
+            assert!(err.contains(got), "{value}: {err}");
+            assert!(!err.contains("s3cr3t-value") && !err.contains("8080"), "{err}");
+        }
+        // Each value matches what the worker accepts: its config type is a
+        // `HashMap<String, String>`.
+        let worker_accepts = |v: serde_json::Value| serde_json::from_value::<HashMap<String, String>>(json!({"K": v}));
+        for value in [json!("x"), json!(1), json!(false), serde_json::Value::Null] {
+            let local = python_env(&[("K".to_string(), value.clone())].into()).is_ok();
+            assert_eq!(local, worker_accepts(value.clone()).is_ok(), "{value}");
+        }
+        // The shell `env:` still coerces (noetl-tools' `ShellConfig` does).
+        let shell = shell_env(&[("N".to_string(), json!(3))].into()).unwrap();
+        assert_eq!(shell["N"], "3");
+    }
+
+    #[test]
+    fn python_env_number_fails_the_step_before_python_runs() {
+        locked(async {
+            let mut tool = python("result = 1");
+            if let Tool::Python { env, .. } = &mut tool {
+                env.insert("PORT".to_string(), json!(8080));
+            }
+            let err = run(&tool).await.unwrap_err().to_string();
+            assert!(err.contains("python tool: env.PORT must be a string; got a number"), "{err}");
+        });
+    }
+
+    /// A one-request-per-connection HTTP server on 127.0.0.1 answering the
+    /// i-th request with `responses[i]` (the last one repeats); returns its
+    /// address and the number of requests served.
+    async fn scripted_server(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = served.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 8192];
+                let mut request: Vec<u8> = Vec::new();
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let i = counter.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = responses[i.min(responses.len() - 1)];
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (addr, served)
+    }
+
+    fn http_source_tool(addr: std::net::SocketAddr) -> Tool {
+        Tool::Python {
+            code: None,
+            script: Some(PythonScript {
+                uri: None,
+                source: Some(PythonScriptSource {
+                    source_type: Some("http".to_string()),
+                    endpoint: Some(format!("http://{addr}/step.py")),
+                    ..Default::default()
+                }),
+            }),
+            args: HashMap::new(),
+            python: None,
+            env: HashMap::new(),
+            timeout_seconds: None,
+            cwd: None,
+        }
+    }
+
+    fn fast_retry(max_retries: u32) -> RetryConfig {
+        let policy = json!({"max_retries": max_retries, "initial_delay_ms": 1, "max_delay_ms": 1});
+        serde_json::from_value(policy).expect("a valid retry block")
+    }
+
+    /// The worker loads an external source inside `PythonTool::execute`, so
+    /// a `retry:` block retries a failed fetch: each attempt fetches again.
+    /// (The fetch fails before any interpreter starts.)
+    #[test]
+    fn retry_covers_loading_an_external_source() {
+        locked(async {
+            let vars = HashMap::new();
+            let (addr, served) = scripted_server(vec![(503, "busy")]).await;
+            let tool = http_source_tool(addr);
+            let policy = fast_retry(2);
+            let err = dispatch_with_retry(&tool, &bridge(&vars), Some(&policy))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("returned HTTP 503"), "{err}");
+            let n = served.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(n, 3, "max_retries 2: three fetches, got {n}");
+
+            // Without a retry block the fetch runs once.
+            let (addr, served) = scripted_server(vec![(503, "busy")]).await;
+            dispatch_via_registry(&http_source_tool(addr), &bridge(&vars))
+                .await
+                .unwrap_err();
+            assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn retried_fetch_then_runs_the_script() {
+        if !have_python() {
+            return;
+        }
+        locked(async {
+            let vars = HashMap::new();
+            let (addr, served) = scripted_server(vec![(503, "busy"), (200, "result = {'loaded': True}")]).await;
+            let policy = fast_retry(3);
+            let outcome = dispatch_with_retry(&http_source_tool(addr), &bridge(&vars), Some(&policy))
+                .await
+                .unwrap();
+            let got: serde_json::Value = serde_json::from_str(outcome.result.as_deref().unwrap()).unwrap();
+            assert_eq!(got, json!({"loaded": true}));
+            assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+        });
+    }
+
+    /// Loader errors keep the class the worker's loader gives them, so the
+    /// retry engine treats them alike: a missing file is a retryable `Io`
+    /// error, a source that does not classify a non-retryable
+    /// `Configuration` error.
+    #[test]
+    fn load_errors_keep_their_noetl_tools_class() {
+        locked(async {
+            let missing = PythonScript {
+                uri: Some("/nonexistent/noetl/step.py".to_string()),
+                source: Some(PythonScriptSource {
+                    source_type: Some("file".to_string()),
+                    ..Default::default()
+                }),
+            };
+            let err = python_load_code(None, Some(&missing)).await.unwrap_err();
+            assert!(matches!(err, ToolError::Io(_)) && err.is_retryable(), "{err}");
+            let err = python_load_code(None, None).await.unwrap_err();
+            assert!(matches!(err, ToolError::Configuration(_)) && !err.is_retryable(), "{err}");
+            assert_eq!(python_load_code(Some("x = 1"), None).await.unwrap(), "x = 1");
+        });
+    }
+
+    #[test]
+    fn scrubbed_tool_error_keeps_its_class() {
+        let _l = crate::secret_scrubber::test_lock();
+        let http = scrub_tool_error(ToolError::Http("fetch failed".into()));
+        assert!(matches!(&http, ToolError::Http(m) if m == "fetch failed"), "{http}");
+        let io = scrub_tool_error(ToolError::Io("x".into()));
+        assert!(matches!(io, ToolError::Io(_)));
+        let timeout = scrub_tool_error(ToolError::Timeout(5));
+        assert!(matches!(timeout, ToolError::Timeout(5)));
     }
 
     #[test]

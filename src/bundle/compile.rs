@@ -169,6 +169,8 @@ pub fn compile(opts: &CompileOptions) -> Result<Compiled> {
                 }
                 // Inline code needs nothing more; a `file` source is not
                 // carried in the bundle; an `http` source records its host.
+                // A templated `type` may render to `http` (the runner renders
+                // it), so it records the host its URL would have.
                 "python" => {
                     let script = block.get("script");
                     let source = script.and_then(|s| s.get("source"));
@@ -181,9 +183,18 @@ pub fn compile(opts: &CompileOptions) -> Result<Compiled> {
                              supported yet: a bundle does not carry script files; use `code:`",
                             path.display()
                         ),
-                        Some("http") => {
-                            let url = source.and_then(|s| s.get("endpoint"));
-                            record_url_host(url.or_else(|| script.and_then(|s| s.get("uri"))), &mut hosts);
+                        Some(t) if t == "http" || is_templated(t) => {
+                            // The http loader's URL: `source.endpoint`, else
+                            // `script.uri`.
+                            let endpoint = source.and_then(|s| s.get("endpoint")).filter(|e| !e.is_null());
+                            let url = endpoint.or_else(|| script.and_then(|s| s.get("uri")));
+                            // Under a templated type, a literal `gs://` URL or
+                            // file path is a gcs / file source, never fetched
+                            // over http: it records nothing.
+                            let fetchable = t == "http" || url.and_then(Value::as_str).is_none_or(may_be_http_url);
+                            if fetchable {
+                                record_url_host(url, &mut hosts);
+                            }
                         }
                         _ => {}
                     }
@@ -530,6 +541,13 @@ fn record_url_host(url: Option<&Value>, hosts: &mut BTreeSet<String>) {
         },
         None => {}
     }
+}
+
+/// Whether `url` may be an `http(s)` URL once rendered: it is templated, or
+/// it parses with an `http` / `https` scheme.
+fn may_be_http_url(url: &str) -> bool {
+    let scheme = url::Url::parse(url.trim()).map(|u| u.scheme().to_string());
+    is_templated(url) || matches!(scheme.as_deref(), Ok("http" | "https"))
 }
 
 /// The `playbook:` binding of each agent tool (a list of tool entries, or a

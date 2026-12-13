@@ -958,7 +958,9 @@ pub enum Tool {
         #[serde(default)]
         python: Option<String>,
         /// Extra environment variables, set after the filtered inherited
-        /// environment; rendered and coerced like the shell `env:`.
+        /// environment.  Rendered and typed like the shell `env:`, but not
+        /// coerced: each value must stay a string, since the worker's
+        /// `PythonConfig.env` is a string map (`tools_bridge::python_env`).
         #[serde(default)]
         env: HashMap<String, serde_json::Value>,
         /// Kill the interpreter (and its process group, on Unix) after this

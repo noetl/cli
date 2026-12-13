@@ -302,8 +302,8 @@ fn timeout_kills_a_spawned_grandchild() {
     assert!(!alive(), "the script's child {pid} survived the timeout");
 }
 
-/// `env:` values render and are coerced like the shell `env:`; a relative
-/// `cwd:` resolves against the playbook's directory.
+/// `env:` values render like the shell `env:` (string values only, as on the
+/// worker); a relative `cwd:` resolves against the playbook's directory.
 #[test]
 fn env_and_cwd_apply() {
     if !have_python() {
@@ -320,13 +320,11 @@ fn env_and_cwd_apply() {
       cwd: work
       env:
         GREETING: "{{ workload.greeting }}"
-        N: 7
-        FLAG: true
-        NIL: null
+        PADDED: " kept "
       code: |
         import os
         result = {
-            "env": [os.environ["GREETING"], os.environ["N"], os.environ["FLAG"], os.environ["NIL"]],
+            "env": [os.environ["GREETING"], os.environ["PADDED"]],
             "cwd": os.path.realpath(os.getcwd()),
         }
 "#,
@@ -336,8 +334,24 @@ fn env_and_cwd_apply() {
     std::fs::remove_dir_all(&dir).ok();
     run.assert_ok();
     let got = run.result("start");
-    assert_eq!(got["env"], serde_json::json!(["hello", "7", "true", ""]));
+    assert_eq!(got["env"], serde_json::json!(["hello", " kept "]));
     assert_eq!(got["cwd"], serde_json::json!(want.display().to_string()));
+}
+
+/// The worker's python `env:` is a string map: a number, literal or rendered
+/// from a template, fails the step locally too, before the script runs.
+#[test]
+fn env_number_fails_like_on_the_worker() {
+    for value in ["7", "\"{{ workload.factor }}\"", "true"] {
+        let body = format!(
+            "workflow:\n  - step: start\n    tool:\n      kind: python\n      env: {{ N: {value} }}\n      code: \
+             \"print('ran-the-script')\"\n"
+        );
+        let out = run("envnum", &body, &[]);
+        assert!(!out.ok, "{value}: {}", out.all());
+        assert!(out.all().contains("env.N must be a string"), "{value}: {}", out.all());
+        assert!(!out.all().contains("ran-the-script"), "{value}: {}", out.all());
+    }
 }
 
 /// Args templated from an earlier step's result keep their types: a number

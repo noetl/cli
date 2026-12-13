@@ -521,7 +521,9 @@ The keys are `PythonConfig`'s, plus `retry:`. A misspelt key is a
   Application Default Credentials), or `http` (`source.endpoint`, else
   `script.uri`; `method` defaults to `GET` and `timeout` to 30 s; no
   credentials are sent). The `file`, `gcs` and `http` loaders are
-  noetl-tools' own. `source.auth` is accepted and unused, as on the worker. A
+  noetl-tools' own, and they run inside each attempt, so a `retry:` block
+  retries a failed fetch, as on the worker. `source.auth` is accepted and
+  unused, as on the worker. A
   source that cannot load (no code, an unknown `type`, a missing `uri`) is a
   load-time error unless a template decides it. Code (`code:` and
   `source.code`) is rendered verbatim: it is not trimmed or typed, and code
@@ -539,10 +541,13 @@ The keys are `PythonConfig`'s, plus `retry:`. A misspelt key is a
 - **`args:` / `input:`.** Values are rendered typed, the way the server builds
   a command, so a list or object stays structured. A step-level `args:` map
   is handed to the tool when the tool sets neither key, as on the worker.
-- **`env:`** is rendered and coerced like the shell `env:` (numbers and bools
-  become text, `null` becomes `""`, an object or array fails the step). It is
-  set after the inherited environment, which is filtered the way the worker
-  filters it (`NOETL_SUBPROCESS_ENV_MODE`).
+- **`env:`** is rendered and typed like the shell `env:`, but each value must
+  stay a string: the worker's `PythonConfig.env` is a string map and refuses a
+  number, bool or null, so the step fails locally too. (A rendered value is
+  typed the way the server types it, so a quoted `"8080"` or a blank value is
+  refused as well; pass numbers in `args:`.) It is set after the inherited
+  environment, which is filtered the way the worker filters it
+  (`NOETL_SUBPROCESS_ENV_MODE`).
 - **`python:`** is the interpreter. It defaults to `$PYTHON_PATH`, else
   `python3`. **`cwd:`** resolves like the shell `cwd:`: relative to the
   playbook's directory, with `~` expanded. Both may be templates.
@@ -560,8 +565,8 @@ The keys are `PythonConfig`'s, plus `retry:`. A misspelt key is a
   every other output.
 - **Bundles.** `python` is a capability of its own (`--allow-tool python`).
   A `file` source is refused in a bundle, because a bundle does not carry
-  script files. The host of an `http` source is recorded and checked like a
-  `kind: http` URL. See [docs/bundle-capabilities.md](docs/bundle-capabilities.md).
+  script files. The host of an `http` source (or of a source whose `type` is
+  a template) is recorded and checked like a `kind: http` URL. See [docs/bundle-capabilities.md](docs/bundle-capabilities.md).
 
 #### Credentials from Google Secret Manager
 
