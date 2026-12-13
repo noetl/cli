@@ -397,19 +397,30 @@ pub(super) struct AsyncCalls {
     /// so no flattened `<pipe>.execution_id` exists on either runtime
     /// (codex r7 #3).
     pub unflattened: HashSet<String>,
+    /// Every workflow step name: only `steps.<one of them>` has an envelope
+    /// whose omitted fields are worth a finding (codex r8 #4).
+    pub workflow_steps: HashSet<String>,
+    /// The loop steps among them: their `steps.<name>` is the iteration
+    /// list, so only an index path (`steps.<name>.<i>...`) reads an entry.
+    pub loop_steps: HashSet<String>,
 }
 
 /// Whether a pipeline task's result is never a JSON object, on either
 /// runtime: a `kind: noop` with an explicit `result:` that is a literal
 /// scalar or a list (a template, a mapping, a null and a string that may
-/// parse as a JSON object are not, conservatively).
+/// parse as a JSON object are not, conservatively).  A string the renderer
+/// types as null (`""`, `"null"`, `"None"`, surrounding whitespace allowed)
+/// is not either: the noop then returns its default object (codex r8 #2).
 fn never_object_result(spec: &Value) -> bool {
     if spec.get("kind").and_then(Value::as_str) != Some("noop") {
         return false;
     }
     match spec.get("result") {
         Some(Value::Bool(_) | Value::Number(_) | Value::Sequence(_)) => true,
-        Some(Value::String(text)) => !text.contains("{{") && !text.trim_start().starts_with('{'),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            !text.contains("{{") && !trimmed.starts_with('{') && !matches!(trimmed, "" | "null" | "None")
+        }
         _ => false,
     }
 }
@@ -445,18 +456,24 @@ pub(super) fn async_playbook_calls(workflow: &[Value]) -> AsyncCalls {
             continue;
         };
         let looped = is_loop_step(step);
+        calls.workflow_steps.insert(name.to_string());
+        if looped {
+            calls.loop_steps.insert(name.to_string());
+        }
         match step.get("tool") {
             // A loop pipeline is not skipped wholesale: its later tasks read
             // the earlier ones' results in each iteration (codex r6 #2).
             Some(Value::Sequence(items)) => {
-                let labels: HashSet<String> = items
+                // The result map holds the LAST task under each label (codex
+                // r8 #3): a label is async, or never an object, only by that
+                // task.
+                let last = last_task_by_label(items);
+                let labels: HashSet<String> = last
                     .iter()
-                    .filter_map(|item| {
-                        let (label, spec) = pipeline_task(item)?;
-                        (!label.is_empty() && is_async_call(spec)).then(|| label.to_string())
-                    })
+                    .filter(|(label, spec)| !label.is_empty() && is_async_call(spec))
+                    .map(|(label, _)| label.to_string())
                     .collect();
-                let scalar = items.iter().any(|item| never_object_result(task_spec(item)));
+                let scalar = last.values().any(|spec| never_object_result(spec));
                 if !labels.is_empty() && !looped && scalar {
                     calls.unflattened.insert(name.to_string());
                 }
@@ -476,6 +493,18 @@ pub(super) fn async_playbook_calls(workflow: &[Value]) -> AsyncCalls {
         }
     }
     calls
+}
+
+/// Each label of a pipeline's tasks (`""` for an unnamed one, whose result
+/// lands under `""`) with the spec of the last task under it, which is the
+/// one whose result the `{label: result}` map keeps (codex r8 #3).
+fn last_task_by_label(items: &[Value]) -> HashMap<&str, &Value> {
+    let mut last = HashMap::new();
+    for item in items {
+        let label = pipeline_task(item).map_or("", |(label, _)| label);
+        last.insert(label, task_spec(item));
+    }
+    last
 }
 
 /// Whether a step has a (non-null) `loop:`.
@@ -546,20 +575,25 @@ fn live_task_labels(step: &Value, base: &str, path: &str) -> HashSet<String> {
     let Some(Value::Sequence(items)) = step.get("tool") else {
         return HashSet::new();
     };
-    let asyncs: Vec<(usize, &str)> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(j, item)| {
-            let (label, spec) = pipeline_task(item)?;
-            (!label.is_empty() && is_async_call(spec)).then_some((j, label))
-        })
-        .collect();
+    // A label bound before task `k` holds the result of the last task under
+    // it so far (codex r8 #3): a later non-async task with the same label
+    // replaces an earlier async one's result.
     let labels_before = |k: usize| {
-        asyncs
-            .iter()
-            .filter(|(j, _)| *j < k)
-            .map(|(_, label)| label.to_string())
-            .collect::<HashSet<_>>()
+        let mut live = HashSet::new();
+        for item in items.iter().take(k) {
+            let Some((label, spec)) = pipeline_task(item) else {
+                continue;
+            };
+            if label.is_empty() {
+                continue;
+            }
+            if is_async_call(spec) {
+                live.insert(label.to_string());
+            } else {
+                live.remove(label);
+            }
+        }
+        live
     };
     if let Some(rest) = path.strip_prefix(&format!("{base}.tool[")) {
         return match rest.split(']').next().and_then(|k| k.parse::<usize>().ok()) {
@@ -623,17 +657,29 @@ pub(super) fn omitted_envelope_field(reference: &str, async_calls: &AsyncCalls) 
     if parts.len() < 3 || parts[0] != "steps" {
         return None;
     }
+    // Only a workflow step has an envelope (codex r8 #4): `steps.unknown.*`
+    // is undefined on both runtimes.
+    if !async_calls.workflow_steps.contains(parts[1]) {
+        return None;
+    }
     let rest = &parts[2..];
-    // A loop step's per-iteration entry (`steps.each.0.context.command_id`).
-    let per_iteration = rest.len() > 1 && rest[0].bytes().all(|b| b.is_ascii_digit());
-    // A distributed loop entry carries only `status`, `context.status` and
-    // `context.command_id`, so only the last is an omitted field there; any
-    // other path below the entry (`steps.each.0.context.result.reference`)
-    // is undefined on both runtimes (codex r7 #1).
-    if per_iteration {
-        return rest[1..]
-            .starts_with(LOOP_ENTRY_OMITTED_FIELD)
+    // A loop step's `steps.<name>` is its iteration list: only an index
+    // path reads an entry (`steps.each.0.context.command_id`), and anything
+    // else below the list (`steps.each.context.command_id`) is undefined on
+    // both runtimes; an index below a non-loop step's envelope
+    // (`steps.normal.0.context.command_id`) is too (codex r8 #4).
+    let index = !rest[0].is_empty() && rest[0].bytes().all(|b| b.is_ascii_digit());
+    if async_calls.loop_steps.contains(parts[1]) {
+        // A distributed loop entry carries only `status`, `context.status`
+        // and `context.command_id`, so only the last is an omitted field
+        // there; any other path below the entry
+        // (`steps.each.0.context.result.reference`) is undefined on both
+        // runtimes (codex r7 #1).
+        return (index && rest[1..].starts_with(LOOP_ENTRY_OMITTED_FIELD))
             .then(|| LOOP_ENTRY_OMITTED_FIELD.join("."));
+    }
+    if index {
+        return None;
     }
     if let Some(field) = OMITTED_ENVELOPE_FIELDS.iter().find(|field| rest.starts_with(field)) {
         return Some(field.join("."));
@@ -925,11 +971,32 @@ mod tests {
             ("steps.each.1.context.status", None),
             ("steps.context.command_id", None),
             ("a.context.command_id", None),
+            // Codex r8 #4: only a workflow step has an envelope; an index
+            // reads a loop step's entry only, and nothing else below a loop
+            // step's list is an envelope field.
+            ("steps.unknown.context.command_id", None),
+            ("steps.unknown.0.context.command_id", None),
+            ("steps.normal.0.context.command_id", None),
+            ("steps.normal.0.status", None),
+            ("steps.normal.context.command_id", Some("context.command_id")),
+            ("steps.each.context.command_id", None),
+            ("steps.each.context.result.reference", None),
+            ("steps.each.context.result.context.duration_ms", None),
         ] {
+            let calls = AsyncCalls {
+                workflow_steps: ["a", "each", "normal"].iter().map(|s| s.to_string()).collect(),
+                loop_steps: HashSet::from(["each".to_string()]),
+                ..AsyncCalls::default()
+            };
             assert_eq!(
-                omitted_envelope_field(reference, &AsyncCalls::default()).as_deref(),
+                omitted_envelope_field(reference, &calls).as_deref(),
                 field,
                 "{reference}"
+            );
+            assert_eq!(
+                omitted_envelope_field(reference, &AsyncCalls::default()),
+                None,
+                "{reference}: no workflow step"
             );
         }
 
@@ -942,10 +1009,19 @@ mod tests {
   next:
     - step: s
       when: "{{ steps.a.context.call_index == 0 and steps.a.context.command_id and steps.a.context.result.context.stdout }}"
+    - step: a
+      when: "{{ steps.unknown.context.command_id or steps.normal.0.context.command_id or steps.each.context.command_id }}"
+- step: a
+  tool: { kind: noop }
+- step: normal
+  tool: { kind: noop }
+- step: each
+  loop: { in: "{{ [1] }}", iterator: i }
+  tool: { kind: noop }
 "#,
         )
         .unwrap();
-        let names: HashSet<String> = ["a", "s"].iter().map(|s| s.to_string()).collect();
+        let names: HashSet<String> = ["a", "s", "normal", "each"].iter().map(|s| s.to_string()).collect();
         let got = alias_findings(&steps, &names);
         let at: Vec<(&str, &str)> = got
             .iter()
@@ -1628,5 +1704,119 @@ mod tests {
         assert!(!never_object_result(&spec("{ kind: noop, result: \"{{ x }}\" }")));
         assert!(!never_object_result(&spec("{ kind: noop, result: '{\"a\": 1}' }")));
         assert!(!never_object_result(&spec("{ kind: shell, result: done }")));
+        // Codex r8 #2: rendered null, so the noop returns its default object.
+        assert!(!never_object_result(&spec("{ kind: noop, result: \"\" }")));
+        assert!(!never_object_result(&spec("{ kind: noop, result: \"  \" }")));
+        assert!(!never_object_result(&spec("{ kind: noop, result: \"null\" }")));
+        assert!(!never_object_result(&spec("{ kind: noop, result: \" None \" }")));
+        assert!(never_object_result(&spec("{ kind: noop, result: \"nil\" }")));
+    }
+
+    /// Codex r8 #2: a noop whose `result:` renders as null returns its
+    /// default object, so the pipeline map is all objects and flattened: the
+    /// flat `<pipe>.execution_id` stays a finding.
+    #[test]
+    fn a_null_rendering_noop_result_keeps_the_pipeline_flattenable() {
+        let steps: Vec<Value> = serde_yaml::from_str(
+            r#"
+- step: blank
+  tool:
+    - name: go
+      kind: playbook
+      path: child.yaml
+    - name: mark
+      kind: noop
+      result: ""
+- step: nulled
+  tool:
+    - name: go
+      kind: playbook
+      path: child.yaml
+    - mark: { kind: noop, result: "None" }
+- step: s
+  tool:
+    kind: shell
+    command: "{{ blank.execution_id }} {{ nulled.data.execution_id }}"
+"#,
+        )
+        .unwrap();
+        let calls = async_playbook_calls(&steps);
+        assert!(calls.unflattened.is_empty(), "{calls:?}");
+        let got = alias_findings(&steps, &names_of(&steps));
+        let at: Vec<(&str, &str)> = got
+            .iter()
+            .map(|f| (f.path.as_str(), f.message.split('`').nth(1).unwrap()))
+            .collect();
+        assert_eq!(
+            at,
+            vec![
+                ("workflow[2].tool.command", "blank.execution_id"),
+                ("workflow[2].tool.command", "nulled.data.execution_id"),
+            ],
+            "{got:#?}"
+        );
+    }
+
+    /// Codex r8 #3: a reused pipeline label holds the LAST task's result
+    /// under it, so whether it is an async call (and whether it is never an
+    /// object) follows task order, also inside the pipeline.
+    #[test]
+    fn a_reused_task_label_follows_the_last_task() {
+        let steps: Vec<Value> = serde_yaml::from_str(
+            r#"
+- step: redone
+  tool:
+    - name: go
+      kind: playbook
+      path: child.yaml
+    - name: go
+      kind: shell
+      command: "{{ go.execution_id }}"
+    - name: after
+      kind: shell
+      command: "{{ go.execution_id }}"
+- step: async_last
+  tool:
+    - name: go
+      kind: noop
+      result: done
+    - name: go
+      kind: playbook
+      path: child.yaml
+    - name: after
+      kind: shell
+      command: "{{ go.execution_id }}"
+- step: s
+  tool:
+    kind: shell
+    command: "{{ redone.go.execution_id }} {{ redone.execution_id }} {{ async_last.go.execution_id }} {{ async_last.execution_id }}"
+"#,
+        )
+        .unwrap();
+        let calls = async_playbook_calls(&steps);
+        assert_eq!(
+            calls.tasks,
+            HashMap::from([("async_last".to_string(), HashSet::from(["go".to_string()]))]),
+            "{calls:?}"
+        );
+        // `async_last`'s first `go` (a scalar noop) is replaced by the async
+        // call, so its map is all objects and flattened.
+        assert!(calls.unflattened.is_empty(), "{calls:?}");
+        let got = alias_findings(&steps, &names_of(&steps));
+        let at: Vec<(&str, &str)> = got
+            .iter()
+            .map(|f| (f.path.as_str(), f.message.split('`').nth(1).unwrap()))
+            .collect();
+        assert_eq!(
+            at,
+            vec![
+                // The async `go` ran, then `redone`'s shell `go` replaced it.
+                ("workflow[0].tool[1].command", "go.execution_id"),
+                ("workflow[1].tool[2].command", "go.execution_id"),
+                ("workflow[2].tool.command", "async_last.go.execution_id"),
+                ("workflow[2].tool.command", "async_last.execution_id"),
+            ],
+            "{got:#?}"
+        );
     }
 }

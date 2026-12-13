@@ -5314,8 +5314,30 @@ impl ExecutionContext {
         let key = format!("steps.{step_name}");
         let mut fresh = HashMap::new();
         bind_envelope_into(&mut fresh, &key, envelope);
+        let kept = self.persisted_below(&key);
         clear_root_owned(self, &key);
         self.variables.extend(fresh);
+        self.variables.extend(kept);
+    }
+
+    /// The bindings of every durable `set:` key at or below `root` other
+    /// than `steps` itself (`steps.a`, `steps.a.x` for `root` `steps.a` or
+    /// `steps`): the server lays its persisted context over the `steps`
+    /// namespace, so rebinding the namespace keeps them (codex r8 #1).
+    fn persisted_below(&self, root: &str) -> Vec<(String, String)> {
+        let keys: Vec<&String> = self
+            .persisted
+            .iter()
+            .filter(|p| p.as_str() != "steps" && under_root(p, root))
+            .collect();
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        self.variables
+            .iter()
+            .filter(|(k, _)| keys.iter().any(|p| under_root(k, p)))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     }
 
     /// Rebind the whole `steps` namespace from the recorded envelopes (after
@@ -5325,7 +5347,9 @@ impl ExecutionContext {
         if self.steps_overridden() {
             return;
         }
+        let kept = self.persisted_below("steps");
         clear_root_owned(self, "steps");
+        self.variables.extend(kept);
         let mut names: Vec<String> = self.envelopes.keys().cloned().collect();
         names.sort();
         for name in names {
@@ -7360,6 +7384,49 @@ workflow:
         assert_eq!(bound(&ctx, "steps"), None);
         assert_eq!(bound(&ctx, "steps.a.status").as_deref(), Some("COMPLETED"));
         assert_eq!(bound(&ctx, "steps.b.status").as_deref(), Some("COMPLETED"));
+    }
+
+    /// Codex r8 #1: a durable `set:` of `ctx.steps.a` (or deeper) before
+    /// step `a` completes stays bound once `a` completes and its envelope is
+    /// bound, and through a namespace rebind: the server's persisted context
+    /// wins over the namespace.  The rest of the envelope is still bound.
+    #[test]
+    fn a_persisted_steps_descendant_survives_the_envelope() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let mut ctx = ExecutionContext::new();
+        apply_set(
+            &mut ctx,
+            &[
+                ("ctx.steps.a".into(), r#"{"mine":1}"#.into()),
+                ("ctx.steps.b.status".into(), "mine".into()),
+            ],
+            true,
+        );
+        assert!(ctx.persisted.contains("steps.a"));
+        ctx.immediate.clear();
+        ctx.set_step_result("a".into(), r#"{"id":1}"#.into());
+        ctx.set_step_result("b".into(), r#"{"id":2}"#.into());
+        assert_eq!(bound(&ctx, "steps.a").as_deref(), Some(r#"{"mine":1}"#));
+        assert_eq!(bound(&ctx, "steps.a.mine").as_deref(), Some("1"));
+        assert_eq!(bound(&ctx, "steps.b.status").as_deref(), Some("mine"));
+        assert_eq!(
+            bound(&ctx, "steps.b.context.result.status").as_deref(),
+            Some("success")
+        );
+        assert!(runner.evaluate_guard("{{ steps.a.mine == 1 }}", &ctx).unwrap());
+        assert!(runner.evaluate_guard("{{ steps.b.status == 'mine' }}", &ctx).unwrap());
+
+        // A transition's `steps` overlay ends with a namespace rebind.
+        apply_set(&mut ctx, &[("steps".into(), "over".into())], false);
+        assert_eq!(bound(&ctx, "steps").as_deref(), Some("over"));
+        ctx.restore_overlaid();
+        ctx.immediate.clear();
+        assert_eq!(bound(&ctx, "steps.a.mine").as_deref(), Some("1"));
+        assert_eq!(bound(&ctx, "steps.b.status").as_deref(), Some("mine"));
+        assert_eq!(
+            bound(&ctx, "steps.b.context.result.status").as_deref(),
+            Some("success")
+        );
     }
 
     /// Fan-out isolation: a branch's envelope reaches the parent through
