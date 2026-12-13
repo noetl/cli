@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.25.0](https://github.com/noetl/cli/compare/v9.24.0...v9.25.0) (2026-12-13)
+
+### Features
+
+* run kind: python steps locally with worker parity ([#190](https://github.com/noetl/cli/issues/190)) ([bb1315c](https://github.com/noetl/cli/commit/bb1315c867d602cad39967c68b733ac9128e8db0))
+
 ## [9.24.0](https://github.com/noetl/cli/compare/v9.23.0...v9.24.0) (2026-12-13)
 
 ### Features
