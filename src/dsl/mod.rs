@@ -1047,8 +1047,8 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
     }
     if let Some(Value::Sequence(steps)) = doc.get("workflow") {
         let names: HashSet<String> = core.workflow.iter().map(|s| s.step.clone()).collect();
-        // `steps.<name>` and `<step>.data` are bound in dotted form only
-        // (noetl/cli#131).
+        // `steps.<name>` and `<step>.data` are bound in dotted form only, and
+        // the envelope's server-only fields not at all (noetl/cli#131).
         warnings.extend(aliases::alias_findings(steps, &names));
         // A step named `<other>.data` collides with a result alias.
         warnings.extend(aliases::colliding_name_findings(steps, &names));

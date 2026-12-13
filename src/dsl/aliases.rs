@@ -9,9 +9,11 @@
 //! The local renderer looks a reference up by its exact text, so the bracket
 //! form (`steps['fetch'].status`, `fetch['data'].id`) would stay unresolved
 //! text: each such reference is a `local_runtime` finding, refused by
-//! `--strict`.  A step named `<other>.data` is one too
-//! ([`colliding_name_findings`]): locally its own fields win over
-//! `<other>`'s alias.
+//! `--strict`.  So is a `steps.<name>` reference to a field the local
+//! envelope leaves out ([`omitted_envelope_field`]: `context.command_id`,
+//! `context.call_index`, the tool's `duration_ms`, ...).  A step named
+//! `<other>.data` is one too ([`colliding_name_findings`]): locally its own
+//! fields win over `<other>`'s alias.
 
 use std::collections::HashSet;
 
@@ -20,8 +22,9 @@ use serde_yaml::Value;
 use super::{Finding, RULE_LOCAL_RUNTIME};
 
 /// Every bracket-form reference to a result alias (`steps[...]`,
-/// `<known-step>['data']`) inside a `{{ }}` expression of each workflow
-/// step, once per step and reference.
+/// `<known-step>['data']`) and every `steps.<name>` reference to an omitted
+/// envelope field ([`omitted_envelope_field`]) inside a `{{ }}` expression
+/// of each workflow step, once per step and reference.
 pub(super) fn alias_findings(workflow: &[Value], step_names: &HashSet<String>) -> Vec<Finding> {
     let mut out = Vec::new();
     for (i, step) in workflow.iter().enumerate() {
@@ -36,18 +39,29 @@ pub(super) fn alias_findings(workflow: &[Value], step_names: &HashSet<String>) -
             for expr in expressions(text) {
                 for (folded, raw) in references(expr) {
                     let bracket = raw != folded && is_result_alias(&folded, step_names);
-                    if !bracket || !seen.insert(raw.to_string()) {
+                    let omitted = omitted_envelope_field(&folded);
+                    if !(bracket || omitted.is_some()) || !seen.insert(raw.to_string()) {
                         continue;
                     }
-                    out.push(Finding {
-                        rule: RULE_LOCAL_RUNTIME,
-                        step: Some(label.to_string()),
-                        path: path.clone(),
-                        message: format!(
+                    // A bracket form is reported as such (its dotted rewrite,
+                    // if it reads an omitted field, is reported once written).
+                    let message = match omitted {
+                        Some(field) if !bracket => format!(
+                            "`{raw}` reads `{field}` of the server's `steps.<name>` envelope, a server-only \
+                             or nondeterministic field the local runtime leaves out, so it is undefined \
+                             locally. Run it with `--runtime distributed`"
+                        ),
+                        _ => format!(
                             "`{raw}`: the local runtime binds the server's result aliases (`steps.<name>`, \
                              `<name>.data`) only in dotted form, so this bracket form stays unresolved text. \
                              Write `{folded}`, or run it with `--runtime distributed`"
                         ),
+                    };
+                    out.push(Finding {
+                        rule: RULE_LOCAL_RUNTIME,
+                        step: Some(label.to_string()),
+                        path: path.clone(),
+                        message,
                     });
                 }
             }
@@ -102,6 +116,45 @@ pub(super) fn is_result_alias(reference: &str, step_names: &HashSet<String>) -> 
         return false;
     };
     head == "steps" || (second == "data" && step_names.contains(head))
+}
+
+/// The fields of the server's `steps.<name>` envelope the local runtime
+/// deliberately leaves out (noetl/cli#131), relative to the envelope (a loop
+/// step's per-iteration entry, `steps.<name>.<i>`, is the same minus
+/// `result`):
+///
+/// - `context.command_id`, `context.call_index`: the server's dispatch ids;
+/// - `context.error`: only on a failed call, which ends a local run;
+/// - `context.result.context.<f>` for the worker `ToolResult`'s
+///   nondeterministic or server-only fields `duration_ms`, `error`,
+///   `child_execution_id`, `pending_callback`.
+const OMITTED_ENVELOPE_FIELDS: &[&[&str]] = &[
+    &["context", "command_id"],
+    &["context", "call_index"],
+    &["context", "error"],
+    &["context", "result", "context", "duration_ms"],
+    &["context", "result", "context", "error"],
+    &["context", "result", "context", "child_execution_id"],
+    &["context", "result", "context", "pending_callback"],
+];
+
+/// The omitted envelope field (`context.command_id`, ...) a dotted
+/// `steps.<name>...` reference reads, at or below it; `None` for any other
+/// reference.
+pub(super) fn omitted_envelope_field(reference: &str) -> Option<String> {
+    let parts: Vec<&str> = reference.split('.').collect();
+    if parts.len() < 3 || parts[0] != "steps" {
+        return None;
+    }
+    let mut rest = &parts[2..];
+    // A loop step's per-iteration entry (`steps.each.0.context.command_id`).
+    if rest.len() > 1 && rest[0].bytes().all(|b| b.is_ascii_digit()) {
+        rest = &rest[1..];
+    }
+    OMITTED_ENVELOPE_FIELDS
+        .iter()
+        .find(|field| rest.starts_with(field))
+        .map(|field| field.join("."))
 }
 
 /// Every string leaf (map values and sequence items) with its path, plus
@@ -252,6 +305,86 @@ mod tests {
             "{got:#?}"
         );
         assert!(got[1].message.contains("with step `a.data`'s result alias"), "{got:#?}");
+    }
+
+    /// noetl/cli#131: a `steps.<name>` reference to a field the local
+    /// envelope leaves out is a finding (once per step and reference, also
+    /// through a loop entry and below the field); every other `steps.<name>`
+    /// path is quiet.
+    #[test]
+    fn omitted_envelope_fields_are_reported() {
+        for (reference, field) in [
+            ("steps.a.context.command_id", Some("context.command_id")),
+            ("steps.a.context.call_index", Some("context.call_index")),
+            ("steps.a.context.error.message", Some("context.error")),
+            (
+                "steps.a.context.result.context.duration_ms",
+                Some("context.result.context.duration_ms"),
+            ),
+            (
+                "steps.a.context.result.context.error",
+                Some("context.result.context.error"),
+            ),
+            (
+                "steps.a.context.result.context.child_execution_id",
+                Some("context.result.context.child_execution_id"),
+            ),
+            (
+                "steps.a.context.result.context.pending_callback",
+                Some("context.result.context.pending_callback"),
+            ),
+            ("steps.each.0.context.command_id", Some("context.command_id")),
+            ("steps.a", None),
+            ("steps.a.status", None),
+            ("steps.a.context", None),
+            ("steps.a.context.result.status", None),
+            ("steps.a.context.result.context", None),
+            ("steps.a.context.result.context.data.error", None),
+            ("steps.a.context.result.context.data.duration_ms", None),
+            ("steps.a.context.result.context.stdout", None),
+            ("steps.a.context.result.context.exit_code", None),
+            ("steps.each.1.context.status", None),
+            ("steps.context.command_id", None),
+            ("a.context.command_id", None),
+        ] {
+            assert_eq!(omitted_envelope_field(reference).as_deref(), field, "{reference}");
+        }
+
+        let steps: Vec<Value> = serde_yaml::from_str(
+            r#"
+- step: s
+  tool:
+    kind: shell
+    command: "{{ steps.a.context.command_id }} {{ steps.a.context.result.context.duration_ms }} {{ steps.a.status }} {{ steps.a.context.result.context.data.x }}"
+  next:
+    - step: s
+      when: "{{ steps.a.context.call_index == 0 and steps.a.context.command_id and steps.a.context.result.context.stdout }}"
+"#,
+        )
+        .unwrap();
+        let names: HashSet<String> = ["a", "s"].iter().map(|s| s.to_string()).collect();
+        let got = alias_findings(&steps, &names);
+        let at: Vec<(&str, &str)> = got
+            .iter()
+            .map(|f| (f.path.as_str(), f.message.split('`').nth(1).unwrap()))
+            .collect();
+        assert_eq!(
+            at,
+            vec![
+                ("workflow[0].tool.command", "steps.a.context.command_id"),
+                ("workflow[0].tool.command", "steps.a.context.result.context.duration_ms"),
+                ("workflow[0].next[0].when", "steps.a.context.call_index"),
+            ],
+            "{got:#?}"
+        );
+        assert!(got.iter().all(|f| f.rule == RULE_LOCAL_RUNTIME), "{got:#?}");
+        assert!(
+            got[0]
+                .message
+                .contains("reads `context.command_id` of the server's `steps.<name>` envelope"),
+            "{got:#?}"
+        );
+        assert!(got[0].message.contains("--runtime distributed"), "{got:#?}");
     }
 
     #[test]

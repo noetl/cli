@@ -762,6 +762,10 @@ pub struct PlaybookRunner {
     facts_out: Option<PathBuf>,
     /// Fan-in state of the current `run()` (reset at its start).
     joins: Mutex<JoinState>,
+    /// The `steps.<name>` envelopes the last successful `run()` recorded:
+    /// a parent's `kind: playbook` step reads the child's typed result from
+    /// them ([`typed_step_value`]), which the text `RunOutcome` loses.
+    final_envelopes: Mutex<HashMap<String, serde_json::Value>>,
     /// `noetl run x.noetl`: playbooks (this one and every sub-playbook) come
     /// from the mounted bundle, never from disk. Propagated to sub-playbooks.
     bundle: Option<Arc<crate::bundle::Mounted>>,
@@ -782,6 +786,7 @@ impl PlaybookRunner {
             emit_json: false,
             facts_out: None,
             joins: Mutex::new(JoinState::default()),
+            final_envelopes: Mutex::new(HashMap::new()),
             // A path under a registered bundle (serve / subscribe) reads from it.
             bundle,
         }
@@ -1093,6 +1098,7 @@ impl PlaybookRunner {
         // has a richer notion (the final_step's output, possibly
         // transformed); local runtime keeps it simple.
         let final_result = executed_steps.last().and_then(|name| step_results.get(name).cloned());
+        *self.final_envelopes.lock().unwrap_or_else(|e| e.into_inner()) = context.envelopes.clone();
 
         let outcome = RunOutcome {
             status: "ok".to_string(),
@@ -1108,6 +1114,12 @@ impl PlaybookRunner {
         };
 
         Ok(outcome)
+    }
+
+    /// The envelopes the last successful `run()` recorded (see
+    /// `final_envelopes`).
+    fn final_envelopes(&self) -> HashMap<String, serde_json::Value> {
+        self.final_envelopes.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn join_state(&self) -> std::sync::MutexGuard<'_, JoinState> {
@@ -1385,11 +1397,17 @@ impl PlaybookRunner {
         };
         // The server's `steps.<name>` for this completion (noetl/cli#131): a
         // loop step's is one entry per iteration, whatever its body's tool.
+        // A call without a user result still completed on the server (the
+        // worker's successful `call.done`; e.g. `kind: playbook` with
+        // `return_result: false`): it gets an envelope from its worker
+        // `ToolResult` all the same, with no result binding.
         let tool_result = context.tool_result.take();
-        let envelope = step_result.as_deref().map(|result| match &step.r#loop {
-            Some(_) => loop_envelope(result),
-            None => step_envelope(tool_result, result),
-        });
+        let envelope = match (&step.r#loop, step_result.as_deref()) {
+            (Some(_), Some(result)) => Some(loop_envelope(result)),
+            (Some(_), None) => None,
+            (None, Some(result)) => Some(step_envelope(tool_result, result)),
+            (None, None) => tool_result.map(tool_result_envelope),
+        };
         // The server builds a fresh guard context for this completion: what
         // the previous transition wrote no longer outranks it, and is gone
         // (review r6 #2): a value it overlaid is the one later guards see
@@ -1397,8 +1415,12 @@ impl PlaybookRunner {
         // an overlay named like this step does not wipe its result.
         context.restore_overlaid();
         context.immediate.clear();
-        if let (Some(result_json), Some(envelope)) = (&step_result, envelope) {
-            context.record_step_result(step_name.to_string(), result_json.clone(), envelope);
+        match (&step_result, envelope) {
+            (Some(result_json), Some(envelope)) => {
+                context.record_step_result(step_name.to_string(), result_json.clone(), envelope);
+            }
+            (None, Some(envelope)) => context.record_step_envelope(step_name, envelope),
+            _ => {}
         }
         {
             let mut st = self.join_state();
@@ -1706,6 +1728,11 @@ impl PlaybookRunner {
         context: &mut ExecutionContext,
     ) -> Result<Option<String>> {
         let mut labeled = serde_json::Map::new();
+        // The worker's `task_sequence` data: `{<label>: <the task's raw
+        // ToolResult.data, or null>}` (`build_pipeline_result`), not the
+        // local step-result value (no http `status` alias, no reparsed
+        // string).
+        let mut worker_data = serde_json::Map::new();
         let mut saved = Saved::default();
         let mut outcome: Result<()> = Ok(());
         // The worker's `task_sequence` result carries the last task's
@@ -1747,6 +1774,12 @@ impl PlaybookRunner {
                 last_stderr = err.to_string();
             }
             last_exit_code = field("exit_code").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            let raw = match &task_result {
+                Some(t) => t.get("data").cloned().unwrap_or(serde_json::Value::Null),
+                // Every kind sets one (`execute_tool`); defensive only.
+                None => value.clone(),
+            };
+            worker_data.insert(task.label.clone(), raw);
             // Later tasks see an object result without its own `data` with a
             // synthetic `data` self-reference too (`{{ <label>.data.x }}`),
             // like the worker's sibling binding; the step result keeps the
@@ -1776,7 +1809,7 @@ impl PlaybookRunner {
         let labeled = serde_json::Value::Object(labeled);
         context.tool_result = Some(serde_json::json!({
             "status": "success",
-            "data": labeled.clone(),
+            "data": serde_json::Value::Object(worker_data),
             "stdout": last_stdout,
             "stderr": last_stderr,
             "exit_code": last_exit_code,
@@ -2602,13 +2635,26 @@ impl PlaybookRunner {
                     if result_step.is_some() && !self.quiet {
                         scrubbed_eprintln!("   ⚠️  `result_step` is ignored without `return_result: true`");
                     }
+                    // No user result, but the worker's call still succeeded:
+                    // its `ToolResult` (the server-only `child_execution_id`
+                    // left out, no data) still makes the step's envelope.
+                    context.tool_result = Some(serde_json::json!({"status": "success"}));
                     return Ok(None);
                 }
                 let rendered_step = match result_step {
                     Some(s) => Some(self.render_template(s, context)?),
                     None => None,
                 };
-                child_result(&sub_outcome, rendered_step.as_deref())
+                let result = child_result(&sub_outcome, rendered_step.as_deref())?;
+                // The child's result typed (a string stays a string).
+                if let Some(text) = &result {
+                    let step = rendered_step
+                        .as_deref()
+                        .or(sub_outcome.executed_steps.last().map(String::as_str));
+                    let value = typed_step_value(&sub_runner.final_envelopes(), step, text);
+                    context.tool_result = Some(success_tool_result(value));
+                }
+                Ok(result)
             }
             Tool::DuckDb {
                 db,
@@ -2849,6 +2895,7 @@ impl PlaybookRunner {
                     context.set_variable(key, value);
                 }
 
+                context.tool_result = Some(success_tool_result(serde_json::Value::String(token.clone())));
                 Ok(Some(token))
             }
             Tool::Sink { target, format } => {
@@ -2883,7 +2930,7 @@ impl PlaybookRunner {
                 let data = scrub_json_text(&context.last_result().unwrap_or_default()).into_owned();
                 let formatted_data = noetl_executor::tools_bridge::format_sink_payload(format, &data)?;
 
-                match target {
+                let written = match target {
                     SinkTarget::File { path } => {
                         let rendered_path = sink_target(self.render_template(path, context)?)?;
                         let file_path = self.resolve_sink_path(&rendered_path)?;
@@ -2897,7 +2944,7 @@ impl PlaybookRunner {
                             fs::create_dir_all(parent)?;
                         }
                         fs::write(&file_path, &formatted_data)?;
-                        Ok(Some(format!("Written to {}", file_path.display())))
+                        format!("Written to {}", file_path.display())
                     }
                     SinkTarget::DuckDb { db, table } => {
                         let rendered_db = sink_target(self.render_template(db, context)?)?;
@@ -2909,7 +2956,7 @@ impl PlaybookRunner {
                         }
 
                         self.sink_to_duckdb(&db_path, &rendered_table, &data)?;
-                        Ok(Some(format!("Inserted into {}", rendered_table)))
+                        format!("Inserted into {}", rendered_table)
                     }
                     SinkTarget::Gcs { bucket, path } => {
                         let rendered_bucket = sink_target(self.render_template(bucket, context)?)?;
@@ -2931,9 +2978,12 @@ impl PlaybookRunner {
                                 &formatted_data,
                             ))
                         })?;
-                        Ok(Some(format!("Uploaded to {}", gcs_uri)))
+                        format!("Uploaded to {}", gcs_uri)
                     }
-                }
+                };
+                // The sink's message, a string in the worker `ToolResult`.
+                context.tool_result = Some(success_tool_result(serde_json::Value::String(written.clone())));
+                Ok(Some(written))
             }
             Tool::Rhai { code, args } => {
                 // Render templates in args + code (same as pre-R-1.1
@@ -3219,7 +3269,9 @@ impl PlaybookRunner {
                             if self.chatty() {
                                 scrubbed_eprintln!("   Agent finished after {} turn(s)", session.turns());
                             }
-                            return Ok(Some(serde_json::to_string(&value)?));
+                            let text = serde_json::to_string(&value)?;
+                            context.tool_result = Some(success_tool_result(value));
+                            return Ok(Some(text));
                         }
                         noetl_tools::tools::AgentTurn::ToolCalls(calls) => {
                             let mut outputs = Vec::with_capacity(calls.len());
@@ -3456,7 +3508,7 @@ impl PlaybookRunner {
                 // The worker's `ToolResult::success(<noop result>)`: no
                 // streams, and a string result stays a string in `data`.
                 let value = noetl_executor::tools_bridge::noop_result(message.as_deref(), result);
-                context.tool_result = Some(serde_json::json!({"status": "success", "data": value.clone()}));
+                context.tool_result = Some(success_tool_result(value.clone()));
                 Ok(match value {
                     serde_json::Value::String(s) => Some(s),
                     other => Some(other.to_string()),
@@ -3497,6 +3549,8 @@ impl PlaybookRunner {
                     scrubbed_eprintln!("   WASM {} ({entry})", path.display());
                 }
                 let value = tool_io_block_in_place(|| crate::wasm_step::run_file(&path, &entry, &input))?;
+                // Typed: a text output stays a string in `data`.
+                context.tool_result = Some(success_tool_result(value.clone()));
                 Ok(Some(match value {
                     serde_json::Value::String(s) => s,
                     other => other.to_string(),
@@ -4234,6 +4288,26 @@ fn child_result(outcome: &RunOutcome, result_step: Option<&str>) -> Result<Optio
     }
 }
 
+/// A child step's result as a typed value, for the parent's `kind:
+/// playbook` envelope data: the step's recorded worker `data` when it is the
+/// string the result text holds (`"42"`, `"true"` stay strings), else the
+/// text parsed as JSON (a non-JSON text is a string).
+fn typed_step_value(
+    envelopes: &HashMap<String, serde_json::Value>,
+    step: Option<&str>,
+    text: &str,
+) -> serde_json::Value {
+    let recorded = step
+        .and_then(|name| envelopes.get(name))
+        .and_then(|e| e.pointer("/context/result/context/data"));
+    if let Some(serde_json::Value::String(s)) = recorded {
+        if s == text {
+            return serde_json::Value::String(s.clone());
+        }
+    }
+    serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.to_string()))
+}
+
 /// Variables a scoped binding replaced, to put back afterwards (`None`: the
 /// key did not exist), each with the step whose result had bound it, if any.
 #[derive(Default)]
@@ -4282,22 +4356,40 @@ fn bind_children_into(vars: &mut HashMap<String, String>, key: &str, value: &ser
 ///   "context": <the worker's serialized ToolResult>}}}
 /// ```
 ///
-/// where the `ToolResult` is `tool_result` (`BridgeOutcome::worker_result`:
-/// `status`, the raw tool `data`, and the top-level `stdout` / `stderr` /
-/// `exit_code` of the tools that set them), or, for a call without one
-/// (`kind: playbook`, `wasm`, `auth`, `sink`, `agent`), `{"status":
-/// "success", "data": <the step result>}`.  The nondeterministic fields
-/// (`context.command_id`, `context.call_index`, the tool's `duration_ms`)
-/// are left out.
+/// where the `ToolResult` is `tool_result`: `status`, the raw tool `data`
+/// (typed: a string result stays a string), and the top-level `stdout` /
+/// `stderr` / `exit_code` of the tools that set them.  Every tool kind sets
+/// it ([`PlaybookRunner::execute_tool`]: `BridgeOutcome::worker_result` for
+/// the bridged kinds, a `{"status": "success", "data": <value>}` built from
+/// the typed value for `noop`, `playbook`, `wasm`, `agent`, `auth`, `sink`,
+/// the per-task data for a pipeline).  Only a caller without one (unit tests
+/// through `set_step_result`, a merge that never saw an envelope) falls
+/// back to `{"status": "success", "data": <the parsed step result>}`.  The
+/// nondeterministic and server-only fields (`context.command_id`,
+/// `context.call_index`, the tool's `duration_ms`, `error`,
+/// `child_execution_id`) are left out.
 fn step_envelope(tool_result: Option<serde_json::Value>, result: &str) -> serde_json::Value {
     let tool_result = tool_result.unwrap_or_else(|| {
         let data = serde_json::from_str(result).unwrap_or_else(|_| serde_json::Value::String(result.to_string()));
         serde_json::json!({"status": "success", "data": data})
     });
+    tool_result_envelope(tool_result)
+}
+
+/// [`step_envelope`] around a worker `ToolResult`, also for a call that
+/// left no user result (`kind: playbook` with `return_result: false`: the
+/// worker still emits a successful `call.done`).
+fn tool_result_envelope(tool_result: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "status": "COMPLETED",
         "context": {"result": {"status": "success", "context": tool_result}},
     })
+}
+
+/// The worker's `ToolResult::success(<value>)` as serialized: `status` and
+/// the typed `data` (no streams).
+fn success_tool_result(data: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"status": "success", "data": data})
 }
 
 /// The server's `steps.<name>` for a loop step (noetl/cli#131): one
@@ -4810,6 +4902,7 @@ impl ExecutionContext {
     /// `final_step` run on this context sees them; later siblings fork from
     /// the snapshot taken before the first branch, so they still do not.
     fn absorb_outcome(&mut self, base: &Self, branch: Self) {
+        self.merge_result_less_envelopes(Some(base), &branch);
         for name in branch.executed_steps {
             if !self.executed_steps.contains(&name) {
                 self.executed_steps.push(name);
@@ -5049,6 +5142,35 @@ impl ExecutionContext {
         self.step_results.insert(step_name.clone(), result);
         self.last_result_step = Some(step_name);
         self.completions += 1;
+    }
+
+    /// Record the server `steps.<name>` envelope of a completion that left
+    /// no user result (`kind: playbook` with `return_result: false`): the
+    /// worker still emits a successful `call.done`, so the namespace binds
+    /// it; `<step>.*` and the step results are untouched.
+    fn record_step_envelope(&mut self, step_name: &str, envelope: serde_json::Value) {
+        self.envelopes.insert(step_name.to_string(), envelope);
+        self.bind_envelope(step_name);
+    }
+
+    /// Merge the envelopes `from` recorded for completions without a user
+    /// result ([`Self::record_step_envelope`]), which the result merges of
+    /// [`Self::absorb_outcome`] / [`Self::adopt_results`] do not see.
+    /// `base` is what `from` started from (`None`: compare with `self`).
+    fn merge_result_less_envelopes(&mut self, base: Option<&Self>, from: &Self) {
+        let mut names: Vec<&String> = from
+            .envelopes
+            .keys()
+            .filter(|name| !from.step_results.contains_key(*name))
+            .collect();
+        names.sort();
+        for name in names {
+            let envelope = &from.envelopes[name];
+            let known = base.unwrap_or(&*self).envelopes.get(name);
+            if known != Some(envelope) {
+                self.record_step_envelope(name, envelope.clone());
+            }
+        }
     }
 
     /// Bind a step result's variables, the shapes the server's template
@@ -5453,6 +5575,7 @@ impl ExecutionContext {
     /// run bookkeeping from `run`, so [`Self::absorb_outcome`] afterwards
     /// merges back only what the join and its successors did.
     fn adopt_results(&mut self, run: &Self) {
+        self.merge_result_less_envelopes(None, run);
         let mut results: Vec<(&String, &String)> = run.step_results.iter().collect();
         results.sort();
         for (name, value) in results {
@@ -7241,6 +7364,63 @@ workflow:
         join.adopt_results(&parent);
         assert_eq!(tool_field(&join, "a", "stdout").as_deref(), Some("a\n"));
         assert_eq!(join.envelopes, parent.envelopes);
+    }
+
+    /// A completion without a user result (`kind: playbook`,
+    /// `return_result: false`) records and binds its envelope only, and the
+    /// fan-out merges carry it like a result's.
+    #[test]
+    fn a_result_less_envelope_is_bound_and_merged() {
+        let mut parent = ExecutionContext::new();
+        let snapshot = parent.fork();
+        let mut branch = snapshot.fork();
+        branch.record_step_envelope("call", tool_result_envelope(serde_json::json!({"status": "success"})));
+        assert_eq!(bound(&branch, "steps.call.status").as_deref(), Some("COMPLETED"));
+        assert_eq!(
+            bound(&branch, "steps.call.context.result.context.status").as_deref(),
+            Some("success")
+        );
+        assert_eq!(bound(&branch, "steps.call.context.result.context.data"), None);
+        assert!(!branch.step_results.contains_key("call"));
+        assert!(!branch.executed_steps.contains(&"call".to_string()));
+        parent.absorb_outcome(&snapshot, branch);
+        assert_eq!(bound(&parent, "steps.call.status").as_deref(), Some("COMPLETED"));
+        assert!(!parent.step_results.contains_key("call"));
+        let mut join = snapshot.fork();
+        join.adopt_results(&parent);
+        assert_eq!(bound(&join, "steps.call.status").as_deref(), Some("COMPLETED"));
+        assert_eq!(join.envelopes, parent.envelopes);
+    }
+
+    /// A child playbook's result as the parent's envelope data: the child
+    /// step's recorded string stays a string (`"42"`, `"true"`); anything
+    /// else is the text parsed (or the text, when it is no JSON).
+    #[test]
+    fn a_child_result_keeps_its_recorded_string_type() {
+        let mut envelopes = HashMap::new();
+        envelopes.insert(
+            "s".to_string(),
+            tool_result_envelope(success_tool_result(serde_json::json!("42"))),
+        );
+        envelopes.insert(
+            "t".to_string(),
+            tool_result_envelope(success_tool_result(serde_json::json!("true"))),
+        );
+        envelopes.insert(
+            "n".to_string(),
+            tool_result_envelope(success_tool_result(serde_json::json!(42))),
+        );
+        assert_eq!(typed_step_value(&envelopes, Some("s"), "42"), serde_json::json!("42"));
+        assert_eq!(
+            typed_step_value(&envelopes, Some("t"), "true"),
+            serde_json::json!("true")
+        );
+        assert_eq!(typed_step_value(&envelopes, Some("n"), "42"), serde_json::json!(42));
+        assert_eq!(
+            typed_step_value(&envelopes, Some("missing"), r#"{"a":1}"#),
+            serde_json::json!({"a": 1})
+        );
+        assert_eq!(typed_step_value(&envelopes, None, "plain"), serde_json::json!("plain"));
     }
 
     /// A step named with a dot gets no `steps.<a.b>` keys (the server's

@@ -17,7 +17,15 @@
 //!   `steps`; a `set:` key `steps` wins over the namespace.
 //!
 //! None of these is a `local_runtime` finding any more (`--strict` runs
-//! every playbook here).
+//! these playbooks; every fixture starts at a step named `start`, since a
+//! workflow without one is a deprecation finding `--strict` refuses).  Only
+//! a `steps.<name>` read of a field the local envelope leaves out
+//! (`context.command_id`, ...) is one.
+//!
+//! Also: a call without a user result (`kind: playbook`, `return_result:
+//! false`) still has its envelope; a pipeline's envelope `data` is each
+//! task's raw worker `data`; a string result stays a string in `data`
+//! (`kind: wasm`, a child playbook).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -107,11 +115,25 @@ impl Run {
 
 /// Runs `HEADER` + `body` with `--json --strict`.
 fn run(name: &str, body: &str) -> Run {
+    run_with(name, body, &[], true)
+}
+
+/// Runs `HEADER` + `body` with `--json` (and `--strict` when `strict`),
+/// with `files` (name, content) written next to the playbook first.
+fn run_with(name: &str, body: &str, files: &[(&str, &str)], strict: bool) -> Run {
     let dir = scratch(name);
+    for (file, content) in files {
+        std::fs::write(dir.join(file), content).unwrap();
+    }
     let file = dir.join("p.yaml");
     std::fs::write(&file, format!("{HEADER}{body}")).unwrap();
     let file = file.to_string_lossy().into_owned();
-    let out = noetl(&dir, &["run", "-r", "local", "--json", "--strict", &file]);
+    let mut args = vec!["run", "-r", "local", "--json"];
+    if strict {
+        args.push("--strict");
+    }
+    args.push(&file);
+    let out = noetl(&dir, &args);
     std::fs::remove_dir_all(&dir).ok();
     Run {
         ok: out.status.success(),
@@ -178,11 +200,15 @@ fn every_alias_renders_in_shell_and_guards() {
 
 /// A shell step's envelope carries the worker's `ToolResult`: `data` (the
 /// `{exit_code, stdout, stderr}` object) and the same streams at top level
-/// (its nondeterministic `duration_ms` is left out: the unit tests).
+/// (its nondeterministic `duration_ms` is left out: the unit tests).  The
+/// streams are untrimmed (`out-131\n`), hence the `trim` filter.
 #[test]
 fn a_shell_step_envelope_has_data_and_top_level_streams() {
     let mut body = String::from(
         r#"workflow:
+  - step: start
+    tool: { kind: noop }
+    next: sh
   - step: sh
     tool: { kind: shell, command: "echo out-131; echo err-131 >&2" }
     next: use
@@ -195,9 +221,9 @@ fn a_shell_step_envelope_has_data_and_top_level_streams() {
     tool:
       kind: noop
       result:
-        stdout: "{{ steps.sh.context.result.context.stdout }}"
-        stderr: "{{ steps.sh.context.result.context.stderr }}"
-        data_stdout: "{{ steps.sh.context.result.context.data.stdout }}"
+        stdout: "{{ steps.sh.context.result.context.stdout | trim }}"
+        stderr: "{{ steps.sh.context.result.context.stderr | trim }}"
+        data_stdout: "{{ steps.sh.context.result.context.data.stdout | trim }}"
     next: g1
 "#,
     );
@@ -213,7 +239,12 @@ fn a_shell_step_envelope_has_data_and_top_level_streams() {
     assert_eq!(grabbed["stdout"], "out-131", "{}", run.all());
     assert_eq!(grabbed["stderr"], "err-131", "{}", run.all());
     assert_eq!(grabbed["data_stdout"], "out-131", "{}", run.all());
-    assert_eq!(run.executed(), ["sh", "use", "grab", "g1", "g2", "g3"], "{}", run.all());
+    assert_eq!(
+        run.executed(),
+        ["start", "sh", "use", "grab", "g1", "g2", "g3"],
+        "{}",
+        run.all()
+    );
 }
 
 /// A loop step's `steps.<name>` is one `{status: success, context: {status:
@@ -223,6 +254,9 @@ fn a_loop_step_envelope_is_one_entry_per_iteration() {
     let mut body = String::from(
         r#"workload: { items: [1, 2] }
 workflow:
+  - step: start
+    tool: { kind: noop }
+    next: each
   - step: each
     loop: { in: "{{ workload.items }}", iterator: item }
     tool: { kind: noop, result: { n: "{{ item }}" } }
@@ -243,7 +277,12 @@ workflow:
     let run = run("loop", &body);
     run.assert_ok();
     assert_eq!(run.echoed("use"), "success success", "{}", run.all());
-    assert_eq!(run.executed(), ["each", "use", "g1", "g2", "g4"], "{}", run.all());
+    assert_eq!(
+        run.executed(),
+        ["start", "each", "use", "g1", "g2", "g4"],
+        "{}",
+        run.all()
+    );
 }
 
 /// The `steps` namespace wins over a step named `steps` and a workload key
@@ -254,6 +293,9 @@ fn the_namespace_wins_over_a_step_and_a_workload_key_named_steps() {
     let mut body = String::from(
         r#"workload: { steps: { a: from-workload } }
 workflow:
+  - step: start
+    tool: { kind: noop }
+    next: a
   - step: a
     tool: { kind: noop, result: { x: 1 } }
     next: steps
@@ -276,7 +318,12 @@ workflow:
     let run = run("named-steps", &body);
     run.assert_ok();
     assert_eq!(run.echoed("use"), "COMPLETED 1 2 from-workload", "{}", run.all());
-    assert_eq!(run.executed(), ["a", "steps", "use", "g1", "g4"], "{}", run.all());
+    assert_eq!(
+        run.executed(),
+        ["start", "a", "steps", "use", "g1", "g4"],
+        "{}",
+        run.all()
+    );
 }
 
 /// A `set:` key `steps` (the server's durable `ctx`, laid over its context
@@ -285,6 +332,9 @@ workflow:
 fn a_set_key_steps_wins_over_the_namespace() {
     let mut body = String::from(
         r#"workflow:
+  - step: start
+    tool: { kind: noop }
+    next: a
   - step: a
     tool: { kind: noop, result: { x: 1 } }
     set: { ctx.steps: mine }
@@ -306,7 +356,7 @@ fn a_set_key_steps_wins_over_the_namespace() {
     let run = run("set-steps", &body);
     run.assert_ok();
     assert_eq!(run.echoed("use"), "mine 2", "{}", run.all());
-    assert_eq!(run.executed(), ["a", "b", "use", "g1"], "{}", run.all());
+    assert_eq!(run.executed(), ["start", "a", "b", "use", "g1"], "{}", run.all());
 }
 
 /// The `steps` namespace in the other expression sites: a loop `in:`, a
@@ -314,6 +364,9 @@ fn a_set_key_steps_wins_over_the_namespace() {
 #[test]
 fn the_namespace_resolves_in_loop_set_and_arc_set() {
     let body = r#"workflow:
+  - step: start
+    tool: { kind: noop }
+    next: src
   - step: src
     tool: { kind: noop, result: { items: [3, 4], label: L } }
     set: { ctx.label: "{{ steps.src.context.result.context.data.label }}" }
@@ -357,6 +410,9 @@ fn a_python_step_envelope_has_the_result_and_the_streams() {
     }
     let mut body = String::from(
         r#"workflow:
+  - step: start
+    tool: { kind: noop }
+    next: py
   - step: py
     tool:
       kind: python
@@ -369,7 +425,7 @@ fn a_python_step_envelope_has_the_result_and_the_streams() {
       kind: noop
       result:
         x: "{{ steps.py.context.result.context.data.x }}"
-        stdout: "{{ steps.py.context.result.context.stdout }}"
+        stdout: "{{ steps.py.context.result.context.stdout | trim }}"
         exit_code: "{{ steps.py.context.result.context.exit_code }}"
         user: "{{ py.x }} {{ py.data.x }}"
     next: g1
@@ -384,7 +440,7 @@ fn a_python_step_envelope_has_the_result_and_the_streams() {
         "{}",
         run.all()
     );
-    assert_eq!(run.executed(), ["py", "grab", "g1"], "{}", run.all());
+    assert_eq!(run.executed(), ["start", "py", "grab", "g1"], "{}", run.all());
 }
 
 /// `noetl dsl validate --runtime local` reports none of these references
@@ -397,6 +453,9 @@ fn validate_reports_no_finding_for_dotted_aliases() {
         &file,
         format!(
             "{HEADER}workflow:
+  - step: start
+    tool: {{ kind: noop }}
+    next: steps
   - step: steps
     tool: {{ kind: noop }}
     next: a
@@ -430,4 +489,251 @@ fn validate_reports_no_finding_for_dotted_aliases() {
     std::fs::remove_dir_all(&dir).ok();
     assert!(out.status.success(), "{all}");
     assert!(!all.contains("local_runtime"), "{all}");
+}
+
+/// `steps.<name>` reads of the fields the local envelope leaves out
+/// (`context.command_id`, `context.call_index`, the tool's `duration_ms`)
+/// are `local_runtime` findings: `--strict` refuses the run before any step
+/// runs, and `dsl validate --strict` fails; without `--strict` the run
+/// warns and goes on.
+#[test]
+fn omitted_envelope_fields_are_refused_by_strict() {
+    let body = r#"workflow:
+  - step: start
+    tool: { kind: noop, result: { x: 1 } }
+    next: use
+  - step: use
+    tool:
+      kind: shell
+      command: echo "{{ steps.start.context.command_id }} {{ steps.start.context.result.context.duration_ms }}"
+    next:
+      - step: done
+        when: "{{ steps.start.context.call_index == 0 }}"
+  - step: done
+    tool: { kind: noop }
+"#;
+    let strict = run("omitted-strict", body);
+    assert!(!strict.ok, "strict run succeeded:\n{}", strict.all());
+    let all = strict.all();
+    for field in [
+        "context.command_id",
+        "context.result.context.duration_ms",
+        "context.call_index",
+    ] {
+        assert!(all.contains(&format!("reads `{field}`")), "{field}:\n{all}");
+    }
+
+    let lax = run_with("omitted-lax", body, &[], false);
+    assert!(lax.ok, "run failed:\n{}", lax.all());
+    assert!(lax.executed().contains(&"use".to_string()), "{}", lax.all());
+
+    let dir = scratch("omitted-validate");
+    let file = dir.join("p.yaml");
+    std::fs::write(&file, format!("{HEADER}{body}")).unwrap();
+    let out = noetl(
+        &dir,
+        &[
+            "dsl",
+            "validate",
+            "--runtime",
+            "local",
+            "--strict",
+            file.to_str().unwrap(),
+        ],
+    );
+    let all = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(!out.status.success(), "{all}");
+    assert!(all.contains("reads `context.command_id`"), "{all}");
+}
+
+/// A `kind: playbook` call with `return_result: false` leaves no user result
+/// (`call.*` stays unbound), but the worker still emits a successful
+/// `call.done`: `steps.call` is the envelope, its `ToolResult` without
+/// `data`.
+#[test]
+fn a_call_without_a_result_still_has_its_envelope() {
+    let child = "apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: child }
+workflow:
+  - step: start
+    tool: { kind: noop, result: { c: 1 } }
+";
+    let mut body = String::from(
+        r#"workflow:
+  - step: start
+    tool: { kind: noop }
+    next: call
+  - step: call
+    tool: { kind: playbook, path: child.yaml, return_result: false }
+    next: use
+  - step: use
+    tool:
+      kind: noop
+      result:
+        status: "{{ steps.call.status }}"
+        inner: "{{ steps.call.context.result.status }}"
+        tool_result: "{{ steps.call.context.result.context }}"
+    next: g1
+"#,
+    );
+    body.push_str(&guard_chain(&[
+        "{{ steps.call.status == 'COMPLETED' }}",
+        "{{ steps.call.context.result.context.status == 'success' }}",
+        "{{ call.c == 1 }}",
+    ]));
+    let run = run_with("no-result", &body, &[("child.yaml", child)], false);
+    assert!(run.ok, "run failed:\n{}", run.all());
+    assert_eq!(
+        run.result("use"),
+        serde_json::json!({
+            "status": "COMPLETED",
+            "inner": "success",
+            "tool_result": {"status": "success"},
+        }),
+        "{}",
+        run.all()
+    );
+    let executed = run.executed();
+    assert!(executed.contains(&"g1".to_string()), "{}", run.all());
+    assert!(executed.contains(&"g2".to_string()), "{}", run.all());
+    assert!(
+        !executed.contains(&"g3".to_string()),
+        "`call.*` is unbound: {}",
+        run.all()
+    );
+}
+
+/// A pipeline's envelope `data` is the worker `task_sequence`'s: each task's
+/// raw `ToolResult.data` by label, not the local step result, which reparses
+/// a task's text (a wasm echo of the JSON string `"abc"`, quotes included,
+/// stays that string in `data`; the step result reads it as `abc`).
+#[cfg(unix)]
+#[test]
+fn a_pipeline_envelope_has_each_tasks_raw_data() {
+    let body = r#"workflow:
+  - step: start
+    tool:
+      - name: echo
+        kind: wasm
+        module: echo.wat
+        input: '"abc"'
+      - name: obj
+        kind: noop
+        result: { n: 1 }
+    next: grab
+  - step: grab
+    tool:
+      kind: noop
+      result:
+        tool_result: "{{ steps.start.context.result.context }}"
+"#;
+    let run = run_with(
+        "pipeline",
+        body,
+        &[("echo.wat", noetl_wasm_host::ECHO_PLUGIN_WAT)],
+        false,
+    );
+    assert!(run.ok, "run failed:\n{}", run.all());
+    assert_eq!(
+        run.result("grab")["tool_result"],
+        serde_json::json!({
+            "status": "success",
+            "data": {"echo": "\"abc\"", "obj": {"n": 1}},
+            "stdout": "",
+            "stderr": "",
+            "exit_code": 0,
+        }),
+        "{}",
+        run.all()
+    );
+    assert_eq!(
+        run.result("start"),
+        serde_json::json!({"echo": "abc", "obj": {"n": 1}}),
+        "{}",
+        run.all()
+    );
+}
+
+/// A string tool result stays a string in the envelope's `data`, even when
+/// its text parses as JSON: a wasm module's text output (the JSON string
+/// `"abc"`, quotes included) is not read back as `abc`.
+#[cfg(unix)]
+#[test]
+fn a_wasm_string_result_stays_a_string_in_the_envelope() {
+    let body = r#"workflow:
+  - step: start
+    tool: { kind: wasm, module: echo.wat, input: '"abc"' }
+    next: grab
+  - step: grab
+    tool:
+      kind: noop
+      result:
+        tool_result: "{{ steps.start.context.result.context }}"
+"#;
+    let run = run_with(
+        "wasm-string",
+        body,
+        &[("echo.wat", noetl_wasm_host::ECHO_PLUGIN_WAT)],
+        false,
+    );
+    assert!(run.ok, "run failed:\n{}", run.all());
+    assert_eq!(
+        run.result("grab")["tool_result"],
+        serde_json::json!({"status": "success", "data": "\"abc\""}),
+        "{}",
+        run.all()
+    );
+}
+
+/// A child playbook returning the string `"42"` (a python `result = "42"`):
+/// the parent's envelope `data` is that string, not the number 42.
+/// Skipped without the interpreter.
+#[test]
+fn a_child_playbook_string_result_stays_a_string_in_the_envelope() {
+    let python = noetl_executor::tools_bridge::default_python();
+    if !Command::new(&python)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        eprintln!("skipping: `{python}` is not on PATH");
+        return;
+    }
+    let child = "apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: child }
+workflow:
+  - step: start
+    tool:
+      kind: python
+      code: |
+        result = \"42\"
+";
+    let body = r#"workflow:
+  - step: start
+    tool: { kind: noop }
+    next: call
+  - step: call
+    tool: { kind: playbook, path: child.yaml, return_result: true }
+    next: grab
+  - step: grab
+    tool:
+      kind: noop
+      result:
+        tool_result: "{{ steps.call.context.result.context }}"
+"#;
+    let run = run_with("child-string", body, &[("child.yaml", child)], false);
+    assert!(run.ok, "run failed:\n{}", run.all());
+    assert_eq!(
+        run.result("grab")["tool_result"],
+        serde_json::json!({"status": "success", "data": "42"}),
+        "{}",
+        run.all()
+    );
 }

@@ -269,12 +269,25 @@ nothing binds). The innermost
   `exit_code` sit beside it for the tools whose worker result sets them
   (shell; python, with the script's printed output; http, with `exit_code: 0`
   and, for a JSON or text response, the response text as `stdout`; a
-  pipeline, with its last task's). A
-  step whose tool has no worker `ToolResult` locally (`kind: playbook`,
-  `wasm`, `agent`, `auth`, `sink`) gets `{"status": "success", "data":
-  <step result>}`. Left out, because they differ on every run: the
-  envelope's `context.command_id` and `context.call_index`, and the tool's
-  `duration_ms`.
+  pipeline, with its last task's). A pipeline's `data` is the worker
+  `task_sequence`'s, `{label: <each task's raw tool data>}` (an http task
+  without the `status` alias, a string task result still a string), which
+  can differ from the step result `<step>`. The other kinds (`kind:
+  playbook`, `wasm`, `agent`, `auth`, `sink`) have `{"status": "success",
+  "data": <the result>}`, with the result's own type: a child playbook
+  returning the string `"42"`, or a wasm module whose output is the JSON
+  string `"true"`, stays a string (not the number or boolean its text reads as).
+  A call that leaves no user result still completed on the server, so it
+  has its envelope too: `kind: playbook` with `return_result: false` gives
+  `steps.<step>.context.result.context` = `{"status": "success"}` (no
+  `data`), while `<step>.*` stays unbound. Left out, because they differ on
+  every run or exist only on the server: the envelope's
+  `context.command_id`, `context.call_index` and `context.error`, and the
+  tool's `duration_ms`, `error`, `child_execution_id` and
+  `pending_callback`. A `steps.<step>` reference to one of them (also
+  through a loop entry, `steps.each.0.context.command_id`) is a
+  `local_runtime` warning, and `--strict` refuses it; every other
+  `steps.<step>` path is not.
 - A loop step's `steps.<step>` is the list the server stores, one
   `{"status": "success", "context": {"status": "success"}}` per iteration
   (the per-iteration `command_id` left out), without the iterations' data:
@@ -939,7 +952,8 @@ names the server binds in guards ([#132](https://github.com/noetl/cli/issues/132
 for the http `status` alias and the redacted sensitive header values. The server's result aliases,
 `<step>.data` and the `steps.<name>` envelope, are bound since
 [#131](https://github.com/noetl/cli/issues/131) (see [Step result aliases](#step-result-aliases-noetlcli131)),
-without the envelope's nondeterministic fields.
+without the envelope's nondeterministic and server-only fields (a reference to one is a `local_runtime`
+warning).
 
 - Templates are rendered by the CLI's own `{{ ... }}` renderer, not
   minijinja. Filters and expressions beyond plain lookups, comparisons and
@@ -955,7 +969,9 @@ without the envelope's nondeterministic fields.
   [Step result aliases](#step-result-aliases-noetlcli131)). Both aliases are
   bound in dotted form only: a bracket form (`fetch['data'].id`,
   `steps['fetch'].status`) is a `local_runtime` warning, and `--strict`
-  refuses it. So is a step named `<other>.data`: locally its own fields win
+  refuses it. So is a `steps.<step>` read of an envelope field the local
+  runtime leaves out (`context.command_id`, `context.call_index`, the
+  tool's `duration_ms`, ...), and a step named `<other>.data`: locally its own fields win
   over `<other>`'s `data` alias in any completion order. A name it does not
   bind is left as literal text, not an error, except in a `when:` guard:
   there `{{ name }}` / `{{ a.b }}` that nothing binds is undefined and renders
