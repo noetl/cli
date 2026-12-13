@@ -308,19 +308,16 @@ nothing binds). The innermost
   `<step>.<label>.execution_id`, `<step>.data.<label>.execution_id`, the
   flattened `<step>.execution_id` (only when the server can flatten the
   pipeline map, i.e. no task, such as a `kind: noop` with `result: done`,
-  returns a non-object) and the step's own `<label>.execution_id` while
-  the label is bound: in a later task of the same pipeline (also in a loop
-  pipeline, where each iteration's later tasks read the earlier ones'
-  results), unless that task's `input:` binds a key of the same name,
-  which then reads the input outside the `input:` block itself. Once the
-  pipeline ends the labels are unbound again, so the step's `set:` /
-  `next:` / `case:`, its `when:`, an earlier task, the async task's own
-  configuration and other steps read the name as whatever variable it is
-  there, and are not checked for it (a loop step's own `steps.<step>`
-  entries and result list are not either). So is `output.execution_id` / `output.data.execution_id` in a
-  `set:` whose `output` is such a call's result: the async step's own
-  `set:` or an async pipeline task's `set:` (and, in a pipeline step's own
-  `set:`, `output.<label>.execution_id`).
+  returns a non-object), read from another step (a loop step's own
+  `steps.<step>` entries and result list are not checked). Inside a step
+  that contains an async `kind: playbook` call (its own `tool:` or any task
+  of its pipeline, in a loop or not), every `{{ }}` reference with a path
+  component named `execution_id` (`<label>.execution_id`,
+  `output.execution_id`, `box.child.execution_id`, `x['execution_id']`,
+  `rows[0].execution_id`), in any field of that step, is a `local_runtime`
+  warning, whatever it names: the local runtime does not track where the
+  async result is copied, so this is conservative (a bare `execution_id`
+  is not checked here).
 - A loop step's `steps.<step>` is the list the server stores, one
   `{"status": "success", "context": {"status": "success"}}` per iteration
   (the per-iteration `command_id` left out), without the iterations' data:
@@ -1066,6 +1063,7 @@ warning).
   `ctx.<workload key>` / `workload.<workload key>` match, and every other
   field read is always a `local_runtime` warning (`--strict` refuses it),
   also on the arcs of a step named `ctx` / `workload`.
+- In a step that contains an async kind: playbook call, --strict warns on every execution_id read in that step (conservative: the local runtime does not track where the async result is copied).
 - `when:` conditions understand `==`, `!=`, `in`, `not in`, `not`, `and`,
   `or`, parentheses and a truthy check. A relational operator (`<`, `>`,
   `<=`, `>=`) is not evaluated locally: the run stops with an error naming
