@@ -1056,7 +1056,7 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
         warnings.extend(aliases::colliding_name_findings(steps, &names));
         // References to the former local shell / duckdb / http result shapes
         // (noetl/cli#133).
-        warnings.extend(result_shapes::result_shape_findings(steps, &names));
+        warnings.extend(result_shapes::result_shape_findings(doc.get("workload"), steps, &names));
         // Guards mixing `{{ }}` with text are truthy text on the server (r10 #2).
         warnings.extend(guards::mixed_guard_findings(steps));
         // Guards naming what the server binds and the local runtime does not
