@@ -1943,7 +1943,12 @@ fn bind_step_args(
             ))
         }
     };
-    if let Some(have) = own.iter().find(|k| tool.contains_key(**k)) {
+    // A null `kind: python` `args:` / `input:` is absent: the distributed
+    // path omits it and injects the step `args`, so it is dropped here (the
+    // tool reads one of the two names) and the step map binds.
+    let null_is_absent = kind == "python";
+    let owns = |v: &Value| !(null_is_absent && v.is_null());
+    if let Some(have) = own.iter().find(|k| tool.get(**k).is_some_and(owns)) {
         return no_effect(format!(
             "step `args` is ignored because the tool sets its own `{have}` (the worker does the same); merge them \
              into the tool's `{have}`"
@@ -1965,6 +1970,9 @@ fn bind_step_args(
     } else {
         args.clone()
     };
+    for k in own {
+        tool.remove(*k);
+    }
     tool.insert(key(target), value);
     *changed = true;
     None
@@ -2940,6 +2948,34 @@ mod tests {
 
         // The deprecated step `input:` alias never reports "not read".
         assert!(bind_step_args("s", "workflow[0]", "input", &args, &mut tool, &mut changed).is_none());
+    }
+
+    /// A null `kind: python` `input:` / `args:` is absent, as on the
+    /// distributed path: the step `args` bind (Codex r8), and the null alias
+    /// is dropped so the tool has one input field.  A non-null one still owns
+    /// the input.
+    #[test]
+    fn null_python_input_is_absent_for_step_args() {
+        let args: Value = serde_yaml::from_str("{k: v}").unwrap();
+        for tool_yaml in [
+            "{kind: python, code: x, input: null}",
+            "{kind: python, code: x, args: null}",
+        ] {
+            let mut tool: Value = serde_yaml::from_str(tool_yaml).unwrap();
+            let mut changed = false;
+            assert!(bind_step_args("s", "workflow[0]", "args", &args, &mut tool, &mut changed).is_none());
+            assert!(changed, "{tool_yaml}");
+            let want: Value = serde_yaml::from_str("{kind: python, code: x, args: {k: v}}").unwrap();
+            assert_eq!(tool, want, "{tool_yaml}");
+        }
+        let mut tool: Value = serde_yaml::from_str("{kind: python, code: x, input: {a: b}}").unwrap();
+        let before = tool.clone();
+        let mut changed = false;
+        let f = bind_step_args("s", "workflow[0]", "args", &args, &mut tool, &mut changed)
+            .expect("tool owns input");
+        assert!(f.message.contains("`input`"), "{}", f.message);
+        assert!(!changed);
+        assert_eq!(tool, before);
     }
 
     #[test]

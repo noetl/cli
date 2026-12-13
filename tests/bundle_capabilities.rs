@@ -229,6 +229,60 @@ fn compile_types_blank_and_null_python_endpoints() {
     );
 }
 
+/// A python `code:` that is blank, `null` / `None`, or a template (it may
+/// render to one) is unset at run time and `script` runs instead, so compile
+/// analyses the fallback: it records the http host, and refuses a `file`
+/// source.  Literal code always wins, so its `script` records nothing.
+#[test]
+fn compile_analyses_python_script_when_code_may_be_unset() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("flow.yaml");
+    let step = |name: &str, code: &str, script: &str| {
+        format!("  - step: {name}\n    tool: {{ kind: python, code: {code}, script: {script} }}\n")
+    };
+    let http = |host: &str| format!("{{ source: {{ type: http, endpoint: \"https://{host}/s.py\" }} }}");
+    let head = "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata:\n  name: flow\nworkload: { c: x }\nworkflow:\n";
+    let yaml = [
+        head.to_string(),
+        step("a", "\"\"", &http("blank.example.com")),
+        step("b", "\"null\"", &http("null.example.com")),
+        step("c", "\" None \"", &http("none.example.com")),
+        step("d", "\"{{ workload.c }}\"", &http("templated.example.com")),
+        step("e", "\"print(1)\"", &http("literal.example.com")),
+    ]
+    .concat();
+    std::fs::write(&src, yaml).unwrap();
+    let c = compile(&CompileOptions {
+        input: src.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let b = bundle::read(&c.bytes).unwrap();
+    assert_eq!(
+        b.manifest.capabilities.hosts,
+        [
+            "blank.example.com",
+            "none.example.com",
+            "null.example.com",
+            "templated.example.com"
+        ]
+    );
+
+    for code in ["\"\"", "\"null\"", "\"{{ workload.c }}\""] {
+        let file = "{ uri: s.py, source: { type: file } }";
+        std::fs::write(&src, [head.to_string(), step("a", code, file)].concat()).unwrap();
+        let err = compile(&CompileOptions {
+            input: src.clone(),
+            ..Default::default()
+        })
+        .expect_err(code);
+        assert!(
+            format!("{err:#}").contains("script.source.type: file"),
+            "{code}: {err:#}"
+        );
+    }
+}
+
 /// With `--capabilities enforce`, a bundled python step whose templated
 /// `source.type` renders to `http` passes the host check (compile recorded
 /// the host) and gets as far as the fetch.

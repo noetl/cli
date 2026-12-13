@@ -175,9 +175,8 @@ pub fn compile(opts: &CompileOptions) -> Result<Compiled> {
                     let script = block.get("script");
                     let source = script.and_then(|s| s.get("source"));
                     let source_type = source.and_then(|s| s.get("type")).and_then(Value::as_str);
-                    let has_code = block.get("code").is_some_and(|c| !c.is_null());
                     match source_type.map(str::trim) {
-                        _ if has_code => {}
+                        _ if python_code_always_set(block.get("code")) => {}
                         Some("file") => bail!(
                             "{} step `{label}`: kind: python with `script.source.type: file` in a bundle is not \
                              supported yet: a bundle does not carry script files; use `code:`",
@@ -553,6 +552,20 @@ fn record_url_host(url: Option<&Value>, hosts: &mut BTreeSet<String>) {
 fn python_optional_string(v: Option<&Value>) -> Option<&Value> {
     let typed_string = |s: &str| noetl_executor::template::typed_value(s).is_string();
     v.filter(|v| v.as_str().is_some_and(typed_string))
+}
+
+/// Whether a `kind: python` `code:` always wins over `script:` at run time.
+/// The runner types the rendered code (`python_script_string`): blank or
+/// `null` / `None` is unset and `script` runs instead, so absent or null
+/// code, a string that types to null, or a template (it may render to one)
+/// can fall back.  Anything else that types to a non-string is refused at
+/// run time, never falling back.
+fn python_code_always_set(code: Option<&Value>) -> bool {
+    match code {
+        None | Some(Value::Null) => false,
+        Some(Value::String(c)) => !is_templated(c) && !noetl_executor::template::typed_value(c).is_null(),
+        Some(_) => true,
+    }
 }
 
 /// Whether `url` may be an `http(s)` URL once rendered: it is templated, or
