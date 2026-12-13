@@ -754,3 +754,30 @@ fn unrepairable_sources_are_refused_despite_templates() {
         assert!(!marker, "{script}: the first step ran before the refusal");
     }
 }
+
+/// A quoted literal source location that types as a non-string (`uri: "7"`,
+/// `endpoint: "true"`) would fail at dispatch; it is refused when the
+/// playbook loads, so the earlier side-effecting step never runs.
+#[test]
+fn typed_non_string_source_locations_are_refused_at_load() {
+    let cases = [
+        ("script: { uri: \"7\", source: { type: file } }", "`script.uri:` must be a string"),
+        (
+            "script: { uri: \"http://h/s.py\", source: { type: http, endpoint: \"true\" } }",
+            "`script.source.endpoint:` must be a string",
+        ),
+    ];
+    for (script, expected) in cases {
+        let dir = scratch("typedsrc");
+        let body = format!(
+            "workflow:\n  - step: first\n    tool: {{ kind: shell, command: \"touch marker\" }}\n    next: [ {{ step: \
+             second }} ]\n  - step: second\n    tool: {{ kind: python, {script} }}\n"
+        );
+        let out = run_in(&dir, &body, &[]);
+        let marker = dir.join("pb").join("marker").exists() || dir.join("marker").exists();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(!out.ok, "{script}: {}", out.all());
+        assert!(out.all().contains(expected), "{script}: {}", out.all());
+        assert!(!marker, "{script}: the first step ran before the refusal");
+    }
+}

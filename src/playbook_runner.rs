@@ -4241,7 +4241,7 @@ fn bind_children_into(vars: &mut HashMap<String, String>, key: &str, value: &ser
 /// or `null` is unset; a string stays as rendered (surrounding whitespace
 /// kept); a number, boolean or JSON container is refused, as the worker's
 /// `PythonConfig` deserialization refuses it.  `key` names the field.
-fn python_script_string(key: &str, rendered: &str) -> Result<Option<String>> {
+pub(crate) fn python_script_string(key: &str, rendered: &str) -> Result<Option<String>> {
     match noetl_executor::template::typed_value(rendered) {
         serde_json::Value::Null => Ok(None),
         serde_json::Value::String(s) => Ok(Some(s)),
