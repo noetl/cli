@@ -9896,7 +9896,10 @@ mod python_tests {
                 env.insert("PORT".to_string(), json!(8080));
             }
             let err = run(&tool).await.unwrap_err().to_string();
-            assert!(err.contains("python tool: env.PORT must be a string; got a number"), "{err}");
+            assert!(
+                err.contains("python tool: env.PORT must be a string; got a number"),
+                "{err}"
+            );
         });
     }
 
@@ -10024,7 +10027,10 @@ mod python_tests {
             let err = python_load_code(None, Some(&missing)).await.unwrap_err();
             assert!(matches!(err, ToolError::Io(_)) && err.is_retryable(), "{err}");
             let err = python_load_code(None, None).await.unwrap_err();
-            assert!(matches!(err, ToolError::Configuration(_)) && !err.is_retryable(), "{err}");
+            assert!(
+                matches!(err, ToolError::Configuration(_)) && !err.is_retryable(),
+                "{err}"
+            );
             assert_eq!(python_load_code(Some("x = 1"), None).await.unwrap(), "x = 1");
         });
     }
