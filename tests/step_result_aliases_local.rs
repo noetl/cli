@@ -553,8 +553,9 @@ fn omitted_envelope_fields_are_refused_by_strict() {
 
 /// A `kind: playbook` call with `return_result: false` leaves no user result
 /// (`call.*` stays unbound), but the worker still emits a successful
-/// `call.done`: `steps.call` is the envelope, its `ToolResult` without
-/// `data`.
+/// `call.done`: `steps.call` is the envelope, its `ToolResult` data the
+/// worker's async-start payload minus the server-only child `execution_id`,
+/// `{status: "started", path, async: true}` (codex r2 #1).
 #[test]
 fn a_call_without_a_result_still_has_its_envelope() {
     let child = "apiVersion: noetl.io/v2
@@ -585,6 +586,8 @@ workflow:
     body.push_str(&guard_chain(&[
         "{{ steps.call.status == 'COMPLETED' }}",
         "{{ steps.call.context.result.context.status == 'success' }}",
+        "{{ steps.call.context.result.context.data.status == 'started' }}",
+        "{{ steps.call.context.result.context.data.path == 'child.yaml' }}",
         "{{ call.c == 1 }}",
     ]));
     let run = run_with("no-result", &body, &[("child.yaml", child)], false);
@@ -594,17 +597,83 @@ workflow:
         serde_json::json!({
             "status": "COMPLETED",
             "inner": "success",
-            "tool_result": {"status": "success"},
+            "tool_result": {
+                "status": "success",
+                "data": {"status": "started", "path": "child.yaml", "async": true},
+            },
         }),
         "{}",
         run.all()
     );
     let executed = run.executed();
-    assert!(executed.contains(&"g1".to_string()), "{}", run.all());
-    assert!(executed.contains(&"g2".to_string()), "{}", run.all());
+    for guard in ["g1", "g2", "g3", "g4"] {
+        assert!(executed.contains(&guard.to_string()), "{guard}: {}", run.all());
+    }
     assert!(
-        !executed.contains(&"g3".to_string()),
+        !executed.contains(&"g5".to_string()),
         "`call.*` is unbound: {}",
+        run.all()
+    );
+}
+
+/// The server-only parts of a `kind: playbook` call's envelope (codex r2 #1,
+/// #3): the async call's child `execution_id` (data) and
+/// `child_execution_id` (ToolResult), and the stored-result reference
+/// (`context.result.reference`, any depth), are `local_runtime` findings
+/// `--strict` refuses; the deterministic `data.status` / `path` / `async`
+/// are not.
+#[test]
+fn server_only_playbook_call_fields_are_refused_by_strict() {
+    let child = "apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: child }
+workflow:
+  - step: start
+    tool: { kind: noop, result: { c: 1 } }
+";
+    let body = r#"workflow:
+  - step: start
+    tool: { kind: noop }
+    next: call
+  - step: call
+    tool: { kind: playbook, path: child.yaml }
+    next: use
+  - step: use
+    tool:
+      kind: shell
+      command: echo "{{ steps.call.context.result.context.data.execution_id }} {{ steps.call.context.result.context.child_execution_id }} {{ steps.call.context.result.reference.ref }}"
+"#;
+    let strict = run_with("call-strict", body, &[("child.yaml", child)], true);
+    assert!(!strict.ok, "strict run succeeded:\n{}", strict.all());
+    let all = strict.all();
+    for field in [
+        "context.result.context.data.execution_id",
+        "context.result.context.child_execution_id",
+        "context.result.reference",
+    ] {
+        assert!(all.contains(&format!("reads `{field}`")), "{field}:\n{all}");
+    }
+
+    let quiet = r#"workflow:
+  - step: start
+    tool: { kind: noop }
+    next: call
+  - step: call
+    tool: { kind: playbook, path: child.yaml }
+    next: use
+  - step: use
+    tool:
+      kind: noop
+      result:
+        status: "{{ steps.call.context.result.context.data.status }}"
+        path: "{{ steps.call.context.result.context.data.path }}"
+"#;
+    let run = run_with("call-quiet", quiet, &[("child.yaml", child)], true);
+    assert!(run.ok, "run failed:\n{}", run.all());
+    assert_eq!(
+        run.result("use"),
+        serde_json::json!({"status": "started", "path": "child.yaml"}),
+        "{}",
         run.all()
     );
 }

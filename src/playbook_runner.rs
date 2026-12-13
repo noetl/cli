@@ -2636,9 +2636,15 @@ impl PlaybookRunner {
                         scrubbed_eprintln!("   ⚠️  `result_step` is ignored without `return_result: true`");
                     }
                     // No user result, but the worker's call still succeeded:
-                    // its `ToolResult` (the server-only `child_execution_id`
-                    // left out, no data) still makes the step's envelope.
-                    context.tool_result = Some(serde_json::json!({"status": "success"}));
+                    // its async-start `ToolResult` still makes the step's
+                    // envelope.  The worker's data is `{status, execution_id,
+                    // path, async: true}` (noetl-tools `PlaybookTool`, status
+                    // the server's start response, `started` for a fresh
+                    // execution); the deterministic fields are mirrored, the
+                    // server-only child `execution_id` (data) and
+                    // `child_execution_id` (ToolResult) left out: the child
+                    // ran in-process (`dsl::aliases` reports reading them).
+                    context.tool_result = Some(success_tool_result(async_call_data(&rendered_path)));
                     return Ok(None);
                 }
                 let rendered_step = match result_step {
@@ -4289,8 +4295,10 @@ fn child_result(outcome: &RunOutcome, result_step: Option<&str>) -> Result<Optio
 }
 
 /// A child step's result as a typed value, for the parent's `kind:
-/// playbook` envelope data: the step's recorded worker `data` when it is the
-/// string the result text holds (`"42"`, `"true"` stay strings), else the
+/// playbook` envelope data: the step's recorded worker `data`, whatever its
+/// JSON type (an object, an array, a number, a bool, a string: `"42"` and
+/// `"true"` stay strings, `1.0` stays `1.0`), exactly what the worker
+/// reported.  Only a step without recorded data falls back to the result
 /// text parsed as JSON (a non-JSON text is a string).
 fn typed_step_value(
     envelopes: &HashMap<String, serde_json::Value>,
@@ -4300,12 +4308,10 @@ fn typed_step_value(
     let recorded = step
         .and_then(|name| envelopes.get(name))
         .and_then(|e| e.pointer("/context/result/context/data"));
-    if let Some(serde_json::Value::String(s)) = recorded {
-        if s == text {
-            return serde_json::Value::String(s.clone());
-        }
+    match recorded {
+        Some(data) => data.clone(),
+        None => serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.to_string())),
     }
-    serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.to_string()))
 }
 
 /// Variables a scoped binding replaced, to put back afterwards (`None`: the
@@ -4384,6 +4390,13 @@ fn tool_result_envelope(tool_result: serde_json::Value) -> serde_json::Value {
         "status": "COMPLETED",
         "context": {"result": {"status": "success", "context": tool_result}},
     })
+}
+
+/// The data of an async `kind: playbook` call (no `return_result: true`) as
+/// the worker reports it, minus the server-only child `execution_id`:
+/// `{"status": "started", "path": <the rendered path>, "async": true}`.
+fn async_call_data(path: &str) -> serde_json::Value {
+    serde_json::json!({"status": "started", "path": path, "async": true})
 }
 
 /// The worker's `ToolResult::success(<value>)` as serialized: `status` and
@@ -7393,8 +7406,9 @@ workflow:
     }
 
     /// A child playbook's result as the parent's envelope data: the child
-    /// step's recorded string stays a string (`"42"`, `"true"`); anything
-    /// else is the text parsed (or the text, when it is no JSON).
+    /// step's recorded string stays a string (`"42"`, `"true"`); a step
+    /// without recorded data falls back to the text parsed (or the text,
+    /// when it is no JSON).
     #[test]
     fn a_child_result_keeps_its_recorded_string_type() {
         let mut envelopes = HashMap::new();
@@ -7421,6 +7435,37 @@ workflow:
             serde_json::json!({"a": 1})
         );
         assert_eq!(typed_step_value(&envelopes, None, "plain"), serde_json::json!("plain"));
+    }
+
+    /// Recorded worker data wins for every JSON type (codex r2 #2): the
+    /// result text is never reparsed when the child step recorded data, even
+    /// when the text would parse to something else.
+    #[test]
+    fn a_child_result_reuses_recorded_data_of_every_type() {
+        let cases = [
+            serde_json::json!({"rows": [1, 2], "ok": true}),
+            serde_json::json!([{"id": 1}, "two", 3.5]),
+            serde_json::json!(7),
+            serde_json::json!(2.5),
+            serde_json::json!(false),
+            serde_json::json!("plain"),
+            serde_json::json!(null),
+        ];
+        for data in cases {
+            let mut envelopes = HashMap::new();
+            envelopes.insert("s".to_string(), tool_result_envelope(success_tool_result(data.clone())));
+            // A text that parses to a different value is ignored.
+            assert_eq!(typed_step_value(&envelopes, Some("s"), r#"{"stale": 1}"#), data);
+            assert_eq!(typed_step_value(&envelopes, Some("s"), "not json"), data);
+        }
+        // An envelope without data (a `kind: playbook` call without
+        // `return_result`) falls back to the text.
+        let mut envelopes = HashMap::new();
+        envelopes.insert(
+            "s".to_string(),
+            tool_result_envelope(serde_json::json!({"status": "success"})),
+        );
+        assert_eq!(typed_step_value(&envelopes, Some("s"), "[1]"), serde_json::json!([1]));
     }
 
     /// A step named with a dot gets no `steps.<a.b>` keys (the server's

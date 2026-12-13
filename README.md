@@ -277,16 +277,23 @@ nothing binds). The innermost
   "data": <the result>}`, with the result's own type: a child playbook
   returning the string `"42"`, or a wasm module whose output is the JSON
   string `"true"`, stays a string (not the number or boolean its text reads as).
+  A child playbook's `data` is always the selected child step's own recorded
+  worker `data`, whatever its JSON type (object, array, number, boolean,
+  string); the text result is only parsed when that step recorded no data.
   A call that leaves no user result still completed on the server, so it
-  has its envelope too: `kind: playbook` with `return_result: false` gives
-  `steps.<step>.context.result.context` = `{"status": "success"}` (no
-  `data`), while `<step>.*` stays unbound. Left out, because they differ on
-  every run or exist only on the server: the envelope's
-  `context.command_id`, `context.call_index` and `context.error`, and the
-  tool's `duration_ms`, `error`, `child_execution_id` and
-  `pending_callback`. A `steps.<step>` reference to one of them (also
-  through a loop entry, `steps.each.0.context.command_id`) is a
-  `local_runtime` warning, and `--strict` refuses it; every other
+  has its envelope too: `kind: playbook` without `return_result: true`
+  gives `steps.<step>.context.result.context` = `{"status": "success",
+  "data": {"status": "started", "path": "<the rendered path>", "async":
+  true}}`, the worker's async-start payload without the child
+  `execution_id` (the child ran in-process), while `<step>.*` stays
+  unbound. Left out, because they differ on every run or exist only on the
+  server: the envelope's `context.command_id`, `context.call_index` and
+  `context.error`, the stored-result reference `context.result.reference`
+  (and everything below it), the tool's `duration_ms`, `error`,
+  `child_execution_id` and `pending_callback`, and such an async
+  `kind: playbook` call's `data.execution_id`. A `steps.<step>` reference to
+  one of them (also through a loop entry, `steps.each.0.context.command_id`)
+  is a `local_runtime` warning, and `--strict` refuses it; every other
   `steps.<step>` path is not.
 - A loop step's `steps.<step>` is the list the server stores, one
   `{"status": "success", "context": {"status": "success"}}` per iteration
@@ -969,9 +976,14 @@ warning).
   [Step result aliases](#step-result-aliases-noetlcli131)). Both aliases are
   bound in dotted form only: a bracket form (`fetch['data'].id`,
   `steps['fetch'].status`) is a `local_runtime` warning, and `--strict`
-  refuses it. So is a `steps.<step>` read of an envelope field the local
-  runtime leaves out (`context.command_id`, `context.call_index`, the
-  tool's `duration_ms`, ...), and a step named `<other>.data`: locally its own fields win
+  refuses it; the warning suggests the dotted rewrite, except when a quoted
+  component is no dotted identifier (a step named `a.b` or `my-step`:
+  `steps.a.b` would read step `a`'s field `b`), where it recommends renaming
+  the step (letters, digits and `_`) or `--runtime distributed`. So is a
+  `steps.<step>` read of an envelope field the local runtime leaves out
+  (`context.command_id`, `context.call_index`, `context.result.reference`,
+  the tool's `duration_ms`, an async `kind: playbook` call's
+  `data.execution_id`, ...), and a step named `<other>.data`: locally its own fields win
   over `<other>`'s `data` alias in any completion order. A name it does not
   bind is left as literal text, not an error, except in a `when:` guard:
   there `{{ name }}` / `{{ a.b }}` that nothing binds is undefined and renders
