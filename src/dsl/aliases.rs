@@ -658,6 +658,10 @@ struct TaskPosition {
     input: HashSet<usize>,
     /// The keys `bind_task_input` binds from it.
     input_keys: HashSet<String>,
+    /// Those of [`Self::input_keys`] whose value copies an async result live where the
+    /// `input:` renders ([`copies_async_result`]): they hold that result in
+    /// the rest of the task, so they stay (or become) live there (codex r14).
+    input_live: HashSet<String>,
     /// The async labels bound when the task starts: those of the earlier
     /// tasks whose last task under the label is an async call (codex r8 #3)
     /// and that no later `set:` key rebound.
@@ -683,15 +687,35 @@ impl StepPositions {
                     ),
                     _ => (HashSet::new(), HashSet::new()),
                 };
+                // `bind_task_input` renders every value against the bindings
+                // before the task (`before`); a key whose value copies a live
+                // async result holds it in the rest of the task.
+                let input_live: HashSet<String> = match spec.get("input").or_else(|| spec.get("args")) {
+                    Some(Value::Mapping(map)) => map
+                        .iter()
+                        .filter(|(_, v)| copies_async_result(v, &before, false))
+                        .filter_map(|(k, _)| k.as_str())
+                        .map(str::to_string)
+                        .collect(),
+                    _ => HashSet::new(),
+                };
+                // What the task's tool fields and `set:` see live.
+                let in_task: HashSet<String> = before
+                    .difference(&input_keys)
+                    .chain(input_live.iter())
+                    .cloned()
+                    .collect();
                 tasks.push(TaskPosition {
                     leaves: leaf_addrs(item),
                     input,
                     input_keys,
+                    input_live,
                     before: before.clone(),
                 });
-                if let Some((label, spec)) = pipeline_task(item) {
+                let async_task = is_async_call(spec);
+                if let Some((label, _)) = pipeline_task(item) {
                     if !label.is_empty() {
-                        if is_async_call(spec) {
+                        if async_task {
                             before.insert(label.to_string());
                         } else {
                             before.remove(label);
@@ -700,10 +724,22 @@ impl StepPositions {
                 }
                 // `run_pipeline` then applies the task's rendered `set:`
                 // pairs over the label bindings: a key named like a label
-                // rebinds it for the later tasks.
+                // rebinds it for the later tasks.  The values render in the
+                // task's scope (`run_task`, `output` the task's result)
+                // before any is applied, so a value copying an async result
+                // live there (`output` of an async task, a live label, the
+                // key itself when live) keeps the key live, provenance
+                // propagating (codex r14); any other value (a literal, a
+                // template naming none of them) drops it.
                 if let Some(Value::Mapping(set)) = spec.get("set") {
-                    for key in set.keys().filter_map(Value::as_str) {
-                        before.remove(key);
+                    for (key, value) in set.iter().filter_map(|(k, v)| Some((k.as_str()?, v))) {
+                        if copies_async_result(value, &in_task, async_task) {
+                            if is_identifier(key) {
+                                before.insert(key.to_string());
+                            }
+                        } else {
+                            before.remove(key);
+                        }
                     }
                 }
             }
@@ -726,9 +762,12 @@ impl StepPositions {
     ///   any);
     /// - in the rest of task `k` (its tool fields and `set:`): the same,
     ///   minus the keys of its `input:`, which `bind_task_input` binds over
-    ///   them first;
+    ///   them first, plus those `input:` keys whose value copies a live
+    ///   async result ([`copies_async_result`]);
     /// - an earlier task's `set:` key named like a label rebinds it (applied
-    ///   after the label is bound), so it is not live in the later tasks;
+    ///   after the label is bound), so it is not live in the later tasks,
+    ///   unless its value copies an async result (`output` of an async task,
+    ///   a live label): then the key is live there, whatever its name;
     /// - anywhere else, none: `run_pipeline` restores the labels' previous
     ///   bindings when the task sequence ends, so the step's `set:`, `next:`,
     ///   `case:` (and `when:`, `args:`, `loop:`, other steps) see a label as
@@ -744,9 +783,32 @@ impl StepPositions {
         if task.input.contains(&at) {
             task.before.clone()
         } else {
-            task.before.difference(&task.input_keys).cloned().collect()
+            task.before
+                .difference(&task.input_keys)
+                .chain(task.input_live.iter())
+                .cloned()
+                .collect()
         }
     }
+}
+
+/// Whether a rebinding value (an `input:` or `set:` value, any shape) copies
+/// an async call's result: one of its `{{ }}` expressions references a name
+/// in `live` (the async labels bound where it renders) or, when `output` is
+/// an async call's result (`async_output`), `output`.  A plain literal, or
+/// templates naming none of them, copy nothing (codex r14).  Conservative:
+/// any reference to such a name counts, not only the bare name.
+fn copies_async_result(value: &Value, live: &HashSet<String>, async_output: bool) -> bool {
+    let mut leaves = Vec::new();
+    strings(value, "", &mut leaves);
+    leaves.iter().any(|(_, text)| {
+        expressions(text).into_iter().any(|expr| {
+            references(expr).into_iter().any(|(folded, _)| {
+                let head = folded.split('.').next().unwrap_or("");
+                live.contains(head) || (async_output && head == "output")
+            })
+        })
+    })
 }
 
 /// The addresses ([`leaf_addr`]) of the leaves of workflow step `step` that
@@ -2353,7 +2415,7 @@ mod tests {
       path: child.yaml
     - name: shadowed
       kind: shell
-      input: { child: { execution_id: "{{ child.execution_id }}" } }
+      input: { child: { execution_id: "x" }, note: "{{ child.execution_id }}" }
       command: "{{ child.execution_id }}"
       set: { ctx.a: "{{ child.data.execution_id }}" }
     - nested:
@@ -2382,7 +2444,7 @@ mod tests {
         assert_eq!(
             at,
             vec![
-                ("workflow[0].tool[1].input.child.execution_id", "child.execution_id"),
+                ("workflow[0].tool[1].input.note", "child.execution_id"),
                 ("workflow[0].tool[3].command", "child.data.execution_id"),
             ],
             "{got:#?}"
@@ -2390,7 +2452,7 @@ mod tests {
         let child = vec!["child".to_string()];
         let none: Vec<String> = Vec::new();
         let live = |path: &str| live_at(&steps[0], "workflow[0]", path);
-        assert_eq!(live("workflow[0].tool[1].input.child.execution_id"), child);
+        assert_eq!(live("workflow[0].tool[1].input.note"), child);
         assert_eq!(live("workflow[0].tool[1].command"), none);
         assert_eq!(live("workflow[0].tool[1].set.ctx.a"), none);
         assert_eq!(live("workflow[0].tool[2].nested.command"), none);
@@ -2400,5 +2462,131 @@ mod tests {
         // rebinds the label for the later tasks.
         assert_eq!(live("workflow[0].tool[4].set.child"), child);
         assert_eq!(live("workflow[0].tool[5].command"), none);
+    }
+
+    /// Codex r14 (round 15): a task's `set:` key rebinds a name for the later
+    /// tasks, but when its value copies an async result live where the
+    /// `set:` renders (the async task's own `output`, a live label, the key
+    /// itself) the name holds that result: it stays (or becomes) live.  Only
+    /// a value naming none of them (a literal, `{{ other }}`) drops it.
+    #[test]
+    fn a_set_key_copying_an_async_result_stays_live() {
+        let steps: Vec<Value> = serde_yaml::from_str(
+            r#"
+- step: pipe
+  tool:
+    - name: child
+      kind: playbook
+      path: child.yaml
+      set: { child: "{{ output }}", copy: "{{ output.data }}" }
+    - name: a
+      kind: shell
+      command: "{{ child.execution_id }} {{ copy.execution_id }}"
+    - name: self_copy
+      kind: noop
+      set: { child: "{{ child }}" }
+    - name: b
+      kind: shell
+      command: "{{ child.data.execution_id }}"
+    - name: other_copy
+      kind: noop
+      set: { child: "{{ copy | default({}) }}" }
+    - name: c
+      kind: shell
+      command: "{{ copy.data.execution_id }}"
+    - name: sync
+      kind: noop
+      set: { child: "{{ other }}", copy: "literal" }
+    - name: d
+      kind: shell
+      command: "{{ child.execution_id }} {{ copy.execution_id }}"
+    - name: sync_output
+      kind: shell
+      command: "true"
+      set: { child: "{{ output }}" }
+    - name: e
+      kind: shell
+      command: "{{ child.data.execution_id }}"
+"#,
+        )
+        .unwrap();
+        let both = vec!["child".to_string(), "copy".to_string()];
+        let none: Vec<String> = Vec::new();
+        let live = |path: &str| live_at(&steps[0], "workflow[0]", path);
+        // `output` of the async task itself: both keys hold its result.
+        assert_eq!(live("workflow[0].tool[1].command"), both);
+        // The key copying itself while live.
+        assert_eq!(live("workflow[0].tool[3].command"), both);
+        // The key copying another live name.
+        assert_eq!(live("workflow[0].tool[5].command"), both);
+        // A value naming no live async result drops the key.
+        assert_eq!(live("workflow[0].tool[7].command"), none);
+        // `output` of a non-async task copies nothing.
+        assert_eq!(live("workflow[0].tool[9].command"), none);
+        let got = alias_findings(&steps, &names_of(&steps));
+        let at: Vec<&str> = got.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            at,
+            vec![
+                "workflow[0].tool[1].command",
+                "workflow[0].tool[1].command",
+                "workflow[0].tool[3].command",
+                "workflow[0].tool[5].command",
+            ],
+            "{got:#?}"
+        );
+    }
+
+    /// Codex r14 (round 15): an `input:` key whose value copies a live async
+    /// label holds that result in the rest of the task (its tool fields and
+    /// `set:`), so the name stays live there; an `input:` value naming no
+    /// live label shadows it (quiet).  Either way the scope ends with the
+    /// task.
+    #[test]
+    fn an_input_key_copying_an_async_label_stays_live() {
+        let steps: Vec<Value> = serde_yaml::from_str(
+            r#"
+- step: pipe
+  tool:
+    - name: child
+      kind: playbook
+      path: child.yaml
+    - name: copied
+      kind: shell
+      input: { child: "{{ child }}", alias: "{{ child.data }}" }
+      command: "{{ child.execution_id }}"
+      set: { ctx.a: "{{ alias.execution_id }}" }
+    - name: shadowed
+      kind: shell
+      input: { child: "{{ other }}", alias: "x" }
+      command: "{{ child.data.execution_id }} {{ alias.execution_id }}"
+    - name: after
+      kind: shell
+      command: "{{ alias.execution_id }}"
+"#,
+        )
+        .unwrap();
+        let alias_child = vec!["alias".to_string(), "child".to_string()];
+        let child = vec!["child".to_string()];
+        let none: Vec<String> = Vec::new();
+        let live = |path: &str| live_at(&steps[0], "workflow[0]", path);
+        assert_eq!(live("workflow[0].tool[1].input.child"), child);
+        assert_eq!(live("workflow[0].tool[1].command"), alias_child);
+        assert_eq!(live("workflow[0].tool[1].set.ctx.a"), alias_child);
+        assert_eq!(live("workflow[0].tool[2].command"), none);
+        assert_eq!(live("workflow[0].tool[3].command"), child);
+        let got = alias_findings(&steps, &names_of(&steps));
+        let at: Vec<(&str, &str)> = got
+            .iter()
+            .map(|f| (f.path.as_str(), f.message.split('`').nth(1).unwrap()))
+            .collect();
+        assert_eq!(
+            at,
+            vec![
+                ("workflow[0].tool[1].command", "child.execution_id"),
+                ("workflow[0].tool[1].set.ctx.a", "alias.execution_id"),
+            ],
+            "{got:#?}"
+        );
     }
 }
