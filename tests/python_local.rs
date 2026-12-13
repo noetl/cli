@@ -761,7 +761,10 @@ fn unrepairable_sources_are_refused_despite_templates() {
 #[test]
 fn typed_non_string_source_locations_are_refused_at_load() {
     let cases = [
-        ("script: { uri: \"7\", source: { type: file } }", "`script.uri:` must be a string"),
+        (
+            "script: { uri: \"7\", source: { type: file } }",
+            "`script.uri:` must be a string",
+        ),
         (
             "script: { uri: \"http://h/s.py\", source: { type: http, endpoint: \"true\" } }",
             "`script.source.endpoint:` must be a string",
