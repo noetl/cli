@@ -4962,7 +4962,12 @@ mod tests {
     }
 
     /// `(case, tool kind, the tool's result, the local step result)`.
-    type ShapeCase = (&'static str, &'static str, ToolResult, std::result::Result<serde_json::Value, &'static str>);
+    type ShapeCase = (
+        &'static str,
+        &'static str,
+        ToolResult,
+        std::result::Result<serde_json::Value, &'static str>,
+    );
 
     /// The shared table of result shapes (noetl/cli#133): for each tool kind,
     /// a `ToolResult` as noetl-tools 6.4.0 builds it (shell

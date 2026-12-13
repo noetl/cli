@@ -259,7 +259,12 @@ async fn http_404_fails_the_step_like_the_worker() {
     tool: { kind: noop, result: { reached: true } }
 "#,
     );
-    let run = run("http-404", &body, &["--json"], &[("NOETL_CREDENTIAL_RESP_SECRET", SECRET)]);
+    let run = run(
+        "http-404",
+        &body,
+        &["--json"],
+        &[("NOETL_CREDENTIAL_RESP_SECRET", SECRET)],
+    );
     assert!(!run.ok, "a 404 must fail the run:\n{}", run.all());
     let all = run.all();
     assert!(all.contains("HTTP 404 response"), "{all}");
@@ -307,7 +312,12 @@ fn duckdb_results_are_the_tool_data() {
         return;
     }
     run.assert_ok();
-    assert_eq!(run.result("ins"), serde_json::json!({"affected_rows": 2}), "{}", run.all());
+    assert_eq!(
+        run.result("ins"),
+        serde_json::json!({"affected_rows": 2}),
+        "{}",
+        run.all()
+    );
     let rows = serde_json::json!([{"n": 1, "s": "a"}, {"n": 2, "s": "b"}]);
     assert_eq!(
         run.result("q"),
@@ -375,7 +385,14 @@ fn shape_findings(name: &str, body: &str) -> Vec<(String, String, String, String
     std::fs::write(&file, format!("{HEADER}{body}")).unwrap();
     let out = noetl(
         &dir,
-        &["dsl", "validate", "--runtime", "local", "--json", file.to_str().unwrap()],
+        &[
+            "dsl",
+            "validate",
+            "--runtime",
+            "local",
+            "--json",
+            file.to_str().unwrap(),
+        ],
         &[],
     );
     std::fs::remove_dir_all(&dir).ok();
@@ -418,7 +435,10 @@ fn validate_reports_references_to_the_former_shapes() {
         "{got:#?}"
     );
     assert!(got[0].3.contains("Use `req.status_code`"), "{got:#?}");
-    assert!(got[1].3.contains("(kind: shell)") && got[1].3.contains("`cmd.stdout`"), "{got:#?}");
+    assert!(
+        got[1].3.contains("(kind: shell)") && got[1].3.contains("`cmd.stdout`"),
+        "{got:#?}"
+    );
     assert!(got[2].3.contains("Read `q.rows`"), "{got:#?}");
     assert!(got[4].3.contains("`ddl.affected_rows`"), "{got:#?}");
 }

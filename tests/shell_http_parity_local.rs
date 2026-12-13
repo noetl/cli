@@ -487,9 +487,9 @@ async fn http_follow_redirects_false_fails_on_the_3xx() {
     tool: { kind: http, method: GET, url: "BASE/old" }
 "#,
     );
-    let run = run("redirect", &body, &[]);
-    run.assert_ok();
-    assert_http(&run.result("start"), 200, serde_json::json!({"landed": true}));
+    let followed = run("redirect", &body, &[]);
+    followed.assert_ok();
+    assert_http(&followed.result("start"), 200, serde_json::json!({"landed": true}));
 
     let body = with_base(
         &server,
@@ -652,7 +652,12 @@ async fn assert_authorized(label: &str, server: &MockServer, body: &str, env: &[
     let run = run_in(&dir, body, &["--json"], env);
     run.assert_ok();
     let result = run.result("start");
-    assert_eq!(result["status_code"], 200, "the server refused the header: {}", run.all());
+    assert_eq!(
+        result["status_code"],
+        200,
+        "the server refused the header: {}",
+        run.all()
+    );
     assert_eq!(result["status"], 200, "the status alias: {result}");
     assert_eq!(result["data"]["echo"], "[REDACTED]", "{result}");
     assert_eq!(result["body"]["echo"], "[REDACTED]", "{result}");
