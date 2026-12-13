@@ -646,3 +646,64 @@ fn blank_literal_source_type_is_inline() {
     run.assert_ok();
     assert_eq!(run.result("start"), serde_json::json!("inline"));
 }
+
+/// `input:` keys and string values keep their surrounding whitespace, as the
+/// distributed command renderer passes them (literal and templated).
+#[test]
+fn args_keep_surrounding_whitespace() {
+    if !have_python() {
+        return;
+    }
+    let run = run(
+        "argspad",
+        r#"workflow:
+  - step: start
+    tool:
+      kind: python
+      input:
+        lit: "  padded  "
+        tpl: " {{ workload.greeting }} "
+        " spaced key ": 1
+      code: |
+        result = {"lit": lit, "tpl": input_data["tpl"], "keys": sorted(input_data)}
+"#,
+        &[],
+    );
+    run.assert_ok();
+    assert_eq!(
+        run.result("start"),
+        serde_json::json!({"lit": "  padded  ", "tpl": " hello ", "keys": [" spaced key ", "lit", "tpl"]})
+    );
+}
+
+/// A templated `uri` does not defer a source error it cannot repair (an
+/// unknown literal `source.type`, an inline source without `code`), nor does
+/// a templated `source.type` that no type can load: the playbook is refused
+/// before any step runs, so the earlier side-effecting step never runs.
+#[test]
+fn unrepairable_sources_are_refused_despite_templates() {
+    let cases = [
+        (
+            "script: { uri: \"{{ workload.greeting }}\", source: { type: typo } }",
+            "`source.type: typo` is unknown",
+        ),
+        ("script: { uri: \"{{ workload.greeting }}\" }", "has no `code`"),
+        (
+            "script: { source: { type: \"{{ workload.greeting }}\" } }",
+            "is unknown",
+        ),
+    ];
+    for (script, expected) in cases {
+        let dir = scratch("unrepairable");
+        let body = format!(
+            "workflow:\n  - step: first\n    tool: {{ kind: shell, command: \"touch marker\" }}\n    next: [ {{ step: \
+             second }} ]\n  - step: second\n    tool: {{ kind: python, {script} }}\n"
+        );
+        let out = run_in(&dir, &body, &[]);
+        let marker = dir.join("pb").join("marker").exists() || dir.join("marker").exists();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(!out.ok, "{script}: {}", out.all());
+        assert!(out.all().contains(expected), "{script}: {}", out.all());
+        assert!(!marker, "{script}: the first step ran before the refusal");
+    }
+}

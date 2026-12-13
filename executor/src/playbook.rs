@@ -950,7 +950,8 @@ pub enum Tool {
         script: Option<PythonScript>,
         /// Arguments (`input:` is the DSL's spelling, `args:` the legacy
         /// alias; the worker aliases them the same way).  Values render typed,
-        /// structures are kept.  In a loop body the iteration's `<iterator>`,
+        /// structures are kept, and a key or value that stays a string keeps
+        /// its surrounding whitespace.  In a loop body the iteration's `<iterator>`,
         /// `_index` and `_total` are added (over authored keys), like the
         /// server's iteration command.
         #[serde(default, alias = "input")]

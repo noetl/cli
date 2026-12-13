@@ -192,6 +192,43 @@ fn compile_records_hosts_of_templated_python_source_types() {
     );
 }
 
+/// An http python source whose `endpoint` is a blank or `null` string is
+/// unset at run time (typed like the server types it), so the loader uses
+/// `script.uri`: compile records the URI's host, not nothing or `*`.
+#[test]
+fn compile_types_blank_and_null_python_endpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("flow.yaml");
+    let step = |name: &str, script: &str| format!("  - step: {name}\n    tool: {{ kind: python, script: {script} }}\n");
+    let yaml = [
+        "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata:\n  name: flow\nworkflow:\n".to_string(),
+        step(
+            "a",
+            "{ uri: \"https://blank.example.com/a.py\", source: { type: http, endpoint: \"\" } }",
+        ),
+        step(
+            "b",
+            "{ uri: \"https://null.example.com/b.py\", source: { type: http, endpoint: \"null\" } }",
+        ),
+        step(
+            "c",
+            "{ uri: \"https://none.example.com/c.py\", source: { type: http, endpoint: \" None \" } }",
+        ),
+    ]
+    .concat();
+    std::fs::write(&src, yaml).unwrap();
+    let c = compile(&CompileOptions {
+        input: src,
+        ..Default::default()
+    })
+    .unwrap();
+    let b = bundle::read(&c.bytes).unwrap();
+    assert_eq!(
+        b.manifest.capabilities.hosts,
+        ["blank.example.com", "none.example.com", "null.example.com"]
+    );
+}
+
 /// With `--capabilities enforce`, a bundled python step whose templated
 /// `source.type` renders to `http` passes the host check (compile recorded
 /// the host) and gets as far as the fetch.

@@ -1548,12 +1548,25 @@ fn python_script_literal_typed(
     out
 }
 
-/// Whether a `kind: python` `script:` block names its source with a template
-/// (then only the run can tell whether it loads).
-fn python_script_templated(script: &noetl_executor::playbook::PythonScript) -> bool {
-    let source = script.source.clone().unwrap_or_default();
-    let fields = [&script.uri, &source.source_type, &source.endpoint];
-    fields.iter().any(|v| v.as_deref().is_some_and(|x| x.contains("{{")))
+/// Whether a template can still repair a failed source classification of
+/// the (literal-typed) `script`, so only the run can tell whether it loads.
+/// Only a templated `source.type` can: a templated `uri` / `endpoint` is
+/// present, so it never fails the check, and an unknown literal type or a
+/// missing inline `code` stays wrong whatever renders.  Even then it defers
+/// only when some type the template may render to (`inline`, which a blank
+/// rendering also is, `file`, `gcs`, `http`) finds what it needs.
+fn python_source_deferred(script: &noetl_executor::playbook::PythonScript) -> bool {
+    let templated = script.source.as_ref().and_then(|s| s.source_type.as_deref());
+    if !templated.is_some_and(|t| t.contains("{{")) {
+        return false;
+    }
+    ["inline", "file", "gcs", "http"].into_iter().any(|kind| {
+        let mut candidate = script.clone();
+        if let Some(src) = candidate.source.as_mut() {
+            src.source_type = Some(kind.to_string());
+        }
+        noetl_executor::tools_bridge::python_source_kind(None, Some(&candidate)).is_ok()
+    })
 }
 
 /// Unknown keys in a `kind: python` tool's `script:` and `script.source:`
@@ -1983,12 +1996,13 @@ fn decode_tool(label: &str, path: &str, spec: &Value, errors: &mut Vec<String>) 
                 }
             }
             // A python source that cannot load (no code, an unknown
-            // `source.type`, a missing `uri`), unless a template decides it.
+            // `source.type`, a missing `uri`), unless a templated
+            // `source.type` may still render to one that loads.
             if let Tool::Python { code, script, .. } = &t {
                 let typed = script.as_ref().map(python_script_literal_typed);
                 let checked = noetl_executor::tools_bridge::python_source_kind(code.as_deref(), typed.as_ref());
-                let templated = script.as_ref().is_some_and(python_script_templated);
-                if let (Err(e), false) = (checked, templated) {
+                let deferred = typed.as_ref().is_some_and(python_source_deferred);
+                if let (Err(e), false) = (checked, deferred) {
                     errors.push(format!("step '{label}': {path}: {e}"));
                     return None;
                 }

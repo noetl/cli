@@ -2332,15 +2332,10 @@ impl PlaybookRunner {
                         PythonSourceKind::Inline(_) | PythonSourceKind::Gcs(_) => {}
                     }
                 }
-                let rendered_args = noetl_executor::template::render_value(
-                    &serde_json::to_value(args)?,
-                    &context.variables,
-                    &context.step_results,
-                )?;
-                let mut rendered_args: HashMap<String, serde_json::Value> = match rendered_args {
-                    serde_json::Value::Object(map) => map.into_iter().collect(),
-                    other => anyhow::bail!("python tool: `args:` must render to a map, got {other}"),
-                };
+                // `args:` / `input:` like the server's command builder: keys
+                // render as text, values typed, and a key or value that stays
+                // a string keeps its surrounding whitespace (no trim).
+                let mut rendered_args = self.render_string_map(args, context);
                 // A loop body: the iteration's bindings as globals, over the
                 // authored keys and never rendered (a string item holding
                 // `{{` stays as is), like the server's command builder.
@@ -3769,7 +3764,7 @@ impl PlaybookRunner {
             .expect("the verbatim renderer never fails")
     }
 
-    /// A string-keyed map (shell `env:`, http `form:`), rendered like the
+    /// A string-keyed map (shell `env:`, http `form:`, python `args:`), rendered like the
     /// server's command builder: keys render as text, each string value is
     /// rendered with [`Self::render_verbatim`] and typed by
     /// [`noetl_executor::template::typed_value`] (`"null"` or blank is null,
@@ -5278,6 +5273,27 @@ mod tests {
         let source = script.source.expect("source");
         assert_eq!(source.code.as_deref(), Some("   sub   "));
         assert_eq!(source.source_type.as_deref(), Some("inline"));
+    }
+
+    /// `kind: python` `args:` / `input:` keys and string values keep their
+    /// surrounding whitespace, as the distributed command renderer keeps
+    /// it; numeric text is still typed and structures recurse.
+    #[test]
+    fn python_args_keep_surrounding_whitespace() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let ctx = padded_ctx();
+        let Tool::Python { args, .. } = parity_tool(
+            "tool: {kind: python, code: 'pass', input: {lit: \"  padded  \", tpl: \" {{ pad }} \", \
+             \"{{ key }}\": x, n: \" 3 \", nested: {list: [\"  a  \", \"{{ pad }}\"]}}}",
+        ) else {
+            panic!("not a python tool")
+        };
+        let r = runner.render_string_map(&args, &ctx);
+        assert_eq!(r["lit"], serde_json::json!("  padded  "));
+        assert_eq!(r["tpl"], serde_json::json!("   sub   "));
+        assert_eq!(r[" K "], serde_json::json!("x"), "keys render verbatim too");
+        assert_eq!(r["n"], serde_json::json!(3), "numeric text is typed");
+        assert_eq!(r["nested"], serde_json::json!({"list": ["  a  ", "  sub  "]}));
     }
 
     /// The optional `script:` strings are typed like the server's rendered

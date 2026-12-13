@@ -185,9 +185,11 @@ pub fn compile(opts: &CompileOptions) -> Result<Compiled> {
                         ),
                         Some(t) if t == "http" || is_templated(t) => {
                             // The http loader's URL: `source.endpoint`, else
-                            // `script.uri`.
-                            let endpoint = source.and_then(|s| s.get("endpoint")).filter(|e| !e.is_null());
-                            let url = endpoint.or_else(|| script.and_then(|s| s.get("uri")));
+                            // `script.uri`, each typed like the runtime types
+                            // it (a blank or `null` string is unset).
+                            let endpoint = python_optional_string(source.and_then(|s| s.get("endpoint")));
+                            let uri = python_optional_string(script.and_then(|s| s.get("uri")));
+                            let url = endpoint.or(uri);
                             // Under a templated type, a literal `gs://` URL or
                             // file path is a gcs / file source, never fetched
                             // over http: it records nothing.
@@ -541,6 +543,16 @@ fn record_url_host(url: Option<&Value>, hosts: &mut BTreeSet<String>) {
         },
         None => {}
     }
+}
+
+/// An optional `kind: python` `script:` string as the runtime sees it (the
+/// server types it before noetl-tools reads it): absent, YAML null, or a
+/// string that is blank or `null` / `None` is unset, so the http loader
+/// falls back to `script.uri`.  A non-string value (refused at run time)
+/// is unset here too.
+fn python_optional_string(v: Option<&Value>) -> Option<&Value> {
+    let typed_string = |s: &str| noetl_executor::template::typed_value(s).is_string();
+    v.filter(|v| v.as_str().is_some_and(typed_string))
 }
 
 /// Whether `url` may be an `http(s)` URL once rendered: it is templated, or
