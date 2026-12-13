@@ -1528,32 +1528,38 @@ pub fn python_script_keys(block: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// A literal optional string of a `kind: python` tool (`code`, a `script`
+/// string) typed as at dispatch ([`crate::playbook_runner::python_script_string`]):
+/// blank / `null` / `None` is unset, a non-string (`"7"`, `"true"`) is
+/// refused with the dispatch error; a templated one is kept for dispatch.
+fn python_literal_typed(key: &str, v: &Option<String>) -> Result<Option<String>, String> {
+    match v {
+        Some(s) if s.contains("{{") => Ok(Some(s.clone())),
+        Some(s) => crate::playbook_runner::python_script_string(key, s)
+            .map(|t| t.map(|_| s.clone()))
+            .map_err(|e| e.to_string()),
+        None => Ok(None),
+    }
+}
+
 /// `script` with each optional string that the server would type as null
 /// (blank, `null`, `None`) unset, as at dispatch, so the load-time source
 /// check sees what the worker sees (`source.type: ""` is the default
-/// `inline`; a blank `source.endpoint` falls back to `script.uri`).  A
-/// literal that types as a non-string (`uri: "7"`, `endpoint: "true"`) is
-/// refused now, with the dispatch error, rather than after earlier steps
-/// ran; a templated one is left to dispatch.
+/// `inline`; a blank `source.endpoint` falls back to `script.uri`; a blank
+/// `source.code` is no code).  A literal that types as a non-string
+/// (`uri: "7"`, `endpoint: "true"`) is refused now, with the dispatch error,
+/// rather than after earlier steps ran; a templated one is left to dispatch.
 fn python_script_literal_typed(
     script: &noetl_executor::playbook::PythonScript,
 ) -> Result<noetl_executor::playbook::PythonScript, String> {
-    let typed = |key: &str, v: &Option<String>| -> Result<Option<String>, String> {
-        match v {
-            Some(s) if s.contains("{{") => Ok(Some(s.clone())),
-            Some(s) => crate::playbook_runner::python_script_string(key, s)
-                .map(|t| t.map(|_| s.clone()))
-                .map_err(|e| e.to_string()),
-            None => Ok(None),
-        }
-    };
     let mut out = script.clone();
-    out.uri = typed("script.uri", &script.uri)?;
+    out.uri = python_literal_typed("script.uri", &script.uri)?;
     if let Some(src) = out.source.as_mut() {
-        src.source_type = typed("script.source.type", &src.source_type)?;
-        src.endpoint = typed("script.source.endpoint", &src.endpoint)?;
-        src.method = typed("script.source.method", &src.method)?;
-        src.auth = typed("script.source.auth", &src.auth)?;
+        src.source_type = python_literal_typed("script.source.type", &src.source_type)?;
+        src.code = python_literal_typed("script.source.code", &src.code)?;
+        src.endpoint = python_literal_typed("script.source.endpoint", &src.endpoint)?;
+        src.method = python_literal_typed("script.source.method", &src.method)?;
+        src.auth = python_literal_typed("script.source.auth", &src.auth)?;
     }
     Ok(out)
 }
@@ -2009,6 +2015,14 @@ fn decode_tool(label: &str, path: &str, spec: &Value, errors: &mut Vec<String>) 
             // `source.type`, a missing `uri`), unless a templated
             // `source.type` may still render to one that loads.
             if let Tool::Python { code, script, .. } = &t {
+                // `code:` typed like the server: blank / `null` is no code.
+                let code = match python_literal_typed("code", code) {
+                    Ok(code) => code,
+                    Err(e) => {
+                        errors.push(format!("step '{label}': {path}: {e}"));
+                        return None;
+                    }
+                };
                 let typed = match script.as_ref().map(python_script_literal_typed).transpose() {
                     Ok(typed) => typed,
                     Err(e) => {

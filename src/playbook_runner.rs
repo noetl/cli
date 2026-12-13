@@ -2292,14 +2292,20 @@ impl PlaybookRunner {
                 // (`tools_bridge::run_python_process`).
                 //
                 // `code` (and an inline `script.source.code`) renders
-                // verbatim: no trim, no typing, so code without a template
-                // runs exactly as written.  `args` render typed like the
-                // server's command builder (structures kept); `env` like the
-                // shell `env:`; `cwd` / `timeout_seconds` like the shell
-                // options; `python` and the optional `script` strings typed
-                // like the server (blank / `null` is null).
+                // without a trim and is typed like the server's command
+                // builder types every config string (`python_script_string`):
+                // blank / `null` is unset (so a `script` source is used), a
+                // number / boolean / JSON structure is refused, and code that
+                // stays a string runs exactly as rendered.  `args` render
+                // typed like the server's command builder (structures kept);
+                // `env` like the shell `env:`; `cwd` / `timeout_seconds` like
+                // the shell options; `python` and the optional `script`
+                // strings typed like the server (blank / `null` is null).
                 use noetl_executor::tools_bridge::PythonSourceKind;
-                let rendered_code = code.as_ref().map(|c| self.render_verbatim(c, context));
+                let rendered_code = match code {
+                    Some(c) => python_script_string("code", &self.render_verbatim(c, context))?,
+                    None => None,
+                };
                 let mut rendered_script = match script {
                     Some(s) => Some(self.render_python_script(s, context)?),
                     None => None,
@@ -3802,12 +3808,13 @@ impl PlaybookRunner {
 
     /// A `kind: python` `script:` block, rendered like the server renders the
     /// python config before noetl-tools deserializes it: each optional
-    /// string (`uri`, `source.type` / `auth` / `endpoint` / `method`) is
-    /// rendered and typed ([`python_script_string`]), so one that renders
-    /// blank or `null` is unset (an `http` source with a blank `endpoint`
-    /// falls back to `script.uri`); `source.timeout` is rendered and left to
-    /// the bridge to type (`tools_bridge::python_script_typed`); an inline
-    /// `source.code` renders verbatim, never typed (like `code:`).
+    /// string (`uri`, `source.type` / `code` / `auth` / `endpoint` /
+    /// `method`) is rendered without a trim ([`Self::render_verbatim`]) and
+    /// typed ([`python_script_string`]), so one that renders blank or `null`
+    /// is unset (an `http` source with a blank `endpoint` falls back to
+    /// `script.uri`) and one that stays a string keeps its surrounding
+    /// whitespace; `source.timeout` is rendered and left to the bridge to
+    /// type (`tools_bridge::python_script_typed`).
     fn render_python_script(
         &self,
         script: &noetl_executor::playbook::PythonScript,
@@ -3815,14 +3822,14 @@ impl PlaybookRunner {
     ) -> Result<noetl_executor::playbook::PythonScript> {
         let render = |key: &str, v: &Option<String>| -> Result<Option<String>> {
             match v {
-                Some(s) => python_script_string(key, &self.render_template(s, context)?),
+                Some(s) => python_script_string(key, &self.render_verbatim(s, context)),
                 None => Ok(None),
             }
         };
         let source = match &script.source {
             Some(src) => Some(noetl_executor::playbook::PythonScriptSource {
                 source_type: render("script.source.type", &src.source_type)?,
-                code: src.code.as_ref().map(|c| self.render_verbatim(c, context)),
+                code: render("script.source.code", &src.code)?,
                 auth: render("script.source.auth", &src.auth)?,
                 endpoint: render("script.source.endpoint", &src.endpoint)?,
                 method: render("script.source.method", &src.method)?,
@@ -5255,9 +5262,9 @@ mod tests {
         assert_eq!(r["N"], serde_json::json!(7), "scalars pass through");
     }
 
-    /// `kind: python`: `code:` and an inline `source.code` render verbatim
-    /// (no trim, no typing); the other `script:` strings render like any
-    /// tool string.
+    /// `kind: python`: `code:` and every `script:` string render without a
+    /// trim (surrounding whitespace kept, as the distributed renderer keeps a
+    /// string that stays a string).
     #[test]
     fn python_code_renders_verbatim_and_script_strings_render() {
         let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
@@ -5271,9 +5278,8 @@ mod tests {
         };
         let code = code.expect("code");
         assert_eq!(runner.render_verbatim(&code, &ctx), "x = '  sub  ' ");
-        assert_eq!(runner.render_verbatim("42", &ctx), "42", "never typed");
         let script = runner.render_python_script(&script.expect("script"), &ctx).unwrap();
-        assert_eq!(script.uri.as_deref(), Some("sub"));
+        assert_eq!(script.uri.as_deref(), Some("   sub   "), "not trimmed");
         let source = script.source.expect("source");
         assert_eq!(source.code.as_deref(), Some("   sub   "));
         assert_eq!(source.source_type.as_deref(), Some("inline"));
@@ -5302,9 +5308,9 @@ mod tests {
 
     /// The optional `script:` strings are typed like the server's rendered
     /// config: one that renders blank or `null` is unset (so an `http`
-    /// source falls back to `script.uri`), a number is refused, and an
-    /// inline `source.code` is never typed.  `source.timeout` renders for the
-    /// bridge to type.
+    /// source falls back to `script.uri`), a number is refused, and so is an
+    /// inline `source.code` that types as one.  `source.timeout` renders for
+    /// the bridge to type.
     #[test]
     fn python_script_optional_strings_are_null_typed() {
         use noetl_executor::tools_bridge::{python_source_kind, PythonSourceKind};
@@ -5329,7 +5335,7 @@ mod tests {
         let fallback = PythonSourceKind::Http("http://h/s.py".to_string());
         assert_eq!(kind, fallback, "falls back to script.uri like noetl-tools");
 
-        let tool = parity_tool("tool: {kind: python, script: {uri: '{{ blank }}', source: {type: '', code: '0'}}}");
+        let tool = parity_tool("tool: {kind: python, script: {uri: '{{ blank }}', source: {type: '', code: 'pass'}}}");
         let Tool::Python { script, .. } = tool else {
             panic!("not a python tool")
         };
@@ -5337,7 +5343,22 @@ mod tests {
         assert_eq!(script.uri, None);
         let source = script.source.expect("source");
         assert_eq!(source.source_type, None, "a blank type is the default inline");
-        assert_eq!(source.code.as_deref(), Some("0"), "code stays verbatim, never typed");
+        assert_eq!(source.code.as_deref(), Some("pass"));
+
+        for code in ["'{{ blank }}'", "'null'", "' '"] {
+            let tool = parity_tool(&format!("tool: {{kind: python, script: {{source: {{code: {code}}}}}}}"));
+            let Tool::Python { script, .. } = tool else {
+                panic!("not a python tool")
+            };
+            let script = runner.render_python_script(&script.expect("script"), &ctx).unwrap();
+            assert_eq!(script.source.expect("source").code, None, "{code}: blank / null code is unset");
+        }
+        let tool = parity_tool("tool: {kind: python, script: {source: {code: '{{ secs }}'}}}");
+        let Tool::Python { script, .. } = tool else {
+            panic!("not a python tool")
+        };
+        let err = runner.render_python_script(&script.expect("script"), &ctx).unwrap_err().to_string();
+        assert!(err.contains("`script.source.code:` must be a string"), "{err}");
 
         let tool = parity_tool("tool: {kind: python, script: {uri: x, source: {type: http, endpoint: '{{ secs }}'}}}");
         let Tool::Python { script, .. } = tool else {

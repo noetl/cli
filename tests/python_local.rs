@@ -784,3 +784,111 @@ fn typed_non_string_source_locations_are_refused_at_load() {
         assert!(!marker, "{script}: the first step ran before the refusal");
     }
 }
+
+/// `code:` is typed like the server types every config string: one that
+/// renders blank or `null` (literal or templated) is no code, so the
+/// configured `script` source runs instead of an empty script.
+#[test]
+fn blank_or_null_code_falls_back_to_the_script() {
+    if !have_python() {
+        return;
+    }
+    let run = run(
+        "blankcode",
+        r#"workflow:
+  - step: first
+    tool: { kind: python, code: "result = {'c': ''}" }
+    next: [ { step: literal } ]
+  - step: literal
+    tool:
+      kind: python
+      code: "null"
+      script: { source: { type: inline, code: "result = 'from script'" } }
+    next: [ { step: templated } ]
+  - step: templated
+    tool:
+      kind: python
+      code: "{{ first.c }}"
+      script: { source: { type: inline, code: "result = 'templated fallback'" } }
+"#,
+        &[],
+    );
+    run.assert_ok();
+    assert_eq!(run.result("literal"), serde_json::json!("from script"));
+    assert_eq!(run.result("templated"), serde_json::json!("templated fallback"));
+}
+
+/// A `code:` that types as a number or boolean is refused, as the worker's
+/// `PythonConfig` refuses it: a literal one when the playbook loads, a
+/// templated one at dispatch.
+#[test]
+fn non_string_code_is_refused() {
+    let dir = scratch("numcode");
+    let literal = run_in(
+        &dir,
+        r#"workflow:
+  - step: start
+    tool: { kind: python, code: "42" }
+"#,
+        &[],
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(!literal.ok, "{}", literal.all());
+    assert!(literal.all().contains("`code:` must be a string"), "{}", literal.all());
+
+    if !have_python() {
+        return;
+    }
+    let templated = run(
+        "numcodetpl",
+        r#"workflow:
+  - step: start
+    tool: { kind: python, code: "{{ workload.factor }}" }
+"#,
+        &[],
+    );
+    assert!(!templated.ok, "{}", templated.all());
+    assert!(templated.all().contains("`code:` must be a string"), "{}", templated.all());
+}
+
+/// The `script:` strings keep their surrounding whitespace, as the
+/// distributed renderer keeps a string that stays a string: a padded `uri`
+/// names the padded file, and a padded templated `source.type` is unknown.
+#[test]
+fn script_strings_keep_surrounding_whitespace() {
+    if !have_python() {
+        return;
+    }
+    let dir = scratch("scriptpad");
+    std::fs::write(dir.join("pb").join(" calc.py "), "result = 'padded file'\n").unwrap();
+    std::fs::write(dir.join("pb").join("calc.py"), "result = 'trimmed file'\n").unwrap();
+    let run = run_in(
+        &dir,
+        r#"workflow:
+  - step: start
+    tool:
+      kind: python
+      script: { uri: " calc.py ", source: { type: file } }
+"#,
+        &[],
+    );
+    run.assert_ok();
+    assert_eq!(run.result("start"), serde_json::json!("padded file"));
+
+    let padded_type = run_in(
+        &dir,
+        r#"workflow:
+  - step: first
+    tool: { kind: python, code: "result = {'t': ' file '}" }
+    next: [ { step: second } ]
+  - step: second
+    tool:
+      kind: python
+      script: { uri: calc.py, source: { type: "{{ first.t }}" } }
+"#,
+        &[],
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(!padded_type.ok, "{}", padded_type.all());
+    assert!(padded_type.all().contains("`source.type:  file ` is unknown"), "{}", padded_type.all());
+}

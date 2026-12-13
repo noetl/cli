@@ -526,8 +526,11 @@ The keys are `PythonConfig`'s, plus `retry:`. A misspelt key is a
   unused, as on the worker. A
   source that cannot load (no code, an unknown `type`, a missing `uri`) is a
   load-time error unless a template decides it. Code (`code:` and
-  `source.code`) is rendered verbatim: it is not trimmed or typed, and code
-  without `{{` runs exactly as written.
+  `source.code`) and the other `script:` strings are rendered without a trim
+  and typed the way the server types every config string: one that renders
+  blank or `null` is unset (a blank `code:` falls back to `script`), one that
+  reads as a number, boolean or JSON structure is refused, and a string keeps
+  its surrounding whitespace, so code runs exactly as rendered.
 - **Inside the script.** The wrapper reads `{args, variables, execution_id,
   step, server_url}` as JSON on stdin. Each arg is a global, and the whole
   map is `input_data`. A top-level `return` sets the result. If the code sets
