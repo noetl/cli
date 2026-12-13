@@ -63,6 +63,9 @@
 //! (the runner and `noetl dsl validate` apply it).
 
 mod aliases;
+/// Whether a step name is a dotted identifier (`[A-Za-z_][A-Za-z0-9_]*`),
+/// the only names the local runtime binds under `steps.<name>`.
+pub(crate) use aliases::is_identifier as is_step_identifier;
 mod guards;
 mod result_shapes;
 pub mod validate;

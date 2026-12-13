@@ -280,21 +280,31 @@ nothing binds). The innermost
   A child playbook's `data` is always the selected child step's own recorded
   worker `data`, whatever its JSON type (object, array, number, boolean,
   string); the text result is only parsed when that step recorded no data.
-  A call that leaves no user result still completed on the server, so it
-  has its envelope too: `kind: playbook` without `return_result: true`
-  gives `steps.<step>.context.result.context` = `{"status": "success",
-  "data": {"status": "started", "path": "<the rendered path>", "async":
-  true}}`, the worker's async-start payload without the child
-  `execution_id` (the child ran in-process), while `<step>.*` stays
-  unbound. Left out, because they differ on every run or exist only on the
+  A `kind: playbook` call without `return_result: true` (omitted or
+  false) is async on the server: the worker's `PlaybookTool` returns the
+  start payload `{status, execution_id, path, async: true}`. Locally the
+  call's result is that payload without the child `execution_id` (the
+  child ran in-process), `{"status": "started", "path": "<the rendered
+  path>", "async": true}`, so `<step>.status`, `<step>.data.path` and, in a
+  pipeline, the task's value (`{{ <label>.status }}` in a later task,
+  `<step>.<label>.status`) read it as on the server; the child's own result
+  is not the call's. It is the envelope `data` too:
+  `steps.<step>.context.result.context` = `{"status": "success", "data":
+  {"status": "started", "path": "<the rendered path>", "async": true}}`.
+  Left out, because they differ on every run or exist only on the
   server: the envelope's `context.command_id`, `context.call_index` and
   `context.error`, the stored-result reference `context.result.reference`
   (and everything below it), the tool's `duration_ms`, `error`,
   `child_execution_id` and `pending_callback`, and such an async
-  `kind: playbook` call's `data.execution_id`. A `steps.<step>` reference to
-  one of them (also through a loop entry, `steps.each.0.context.command_id`)
-  is a `local_runtime` warning, and `--strict` refuses it; every other
-  `steps.<step>` path is not.
+  `kind: playbook` call's `data.execution_id` (for a pipeline task,
+  `data.<label>.execution_id`). A `steps.<step>` reference to one of them
+  (also through a loop entry, `steps.each.0.context.command_id`) is a
+  `local_runtime` warning, and `--strict` refuses it; every other
+  `steps.<step>` path is not. So is a result reference to the async call's
+  `execution_id`: `<step>.execution_id`, `<step>.data.execution_id`, for a
+  pipeline task `<step>.<label>.execution_id`,
+  `<step>.data.<label>.execution_id`, the flattened `<step>.execution_id`
+  and a later task's `<label>.execution_id`.
 - A loop step's `steps.<step>` is the list the server stores, one
   `{"status": "success", "context": {"status": "success"}}` per iteration
   (the per-iteration `command_id` left out), without the iterations' data:
@@ -307,8 +317,13 @@ over a workload key `steps` (only `{{ workload.steps }}` reads it) and over
 a parent playbook's steps in a sub-playbook; a `set:` key `steps` (`set:
 {ctx.steps: ...}`, the server's persisted context, laid over everything) wins
 over the namespace, and so do a transition's arc `set:` / target `args` key
-`steps` until the target completes. A step with a dot in its name has no
-`steps.<a.b>` binding (the server's `steps.a.b` reads step `a`'s envelope).
+`steps` until the target completes. A step whose name is no dotted
+identifier (letters, digits and `_`, not starting with a digit) has no
+`steps.<name>` binding: the server's `steps.a.b` reads step `a`'s
+envelope, and its `steps.my-step` is a subtraction. A dotted reference to
+such a step (`steps.my-step.status`, `steps.1st.status`) is a
+`local_runtime` warning recommending a rename, like the bracket form
+`steps['my-step']`.
 Plain templates reach `steps.<step>.context.result.context.data` as deep as
 `<step>.data` (four levels below `data`); a guard reaches any depth,
 array indexes included. The whole map, a bare `{{ steps }}`, is bound in
@@ -975,15 +990,19 @@ warning).
   `<step>.data.x`). `steps.<step>` is the server's stored envelope (see
   [Step result aliases](#step-result-aliases-noetlcli131)). Both aliases are
   bound in dotted form only: a bracket form (`fetch['data'].id`,
-  `steps['fetch'].status`) is a `local_runtime` warning, and `--strict`
-  refuses it; the warning suggests the dotted rewrite, except when a quoted
+  `steps['fetch'].status`), and any indexed or unquoted subscript of the
+  namespace (`steps.each[0].status`, `steps[name]`, `steps.a[x]`), is a
+  `local_runtime` warning, and `--strict` refuses it; the warning suggests
+  the dotted rewrite (`steps.each.0.status`; none for a computed
+  subscript), except when a quoted
   component is no dotted identifier (a step named `a.b` or `my-step`:
   `steps.a.b` would read step `a`'s field `b`), where it recommends renaming
   the step (letters, digits and `_`) or `--runtime distributed`. So is a
   `steps.<step>` read of an envelope field the local runtime leaves out
   (`context.command_id`, `context.call_index`, `context.result.reference`,
-  the tool's `duration_ms`, an async `kind: playbook` call's
-  `data.execution_id`, ...), and a step named `<other>.data`: locally its own fields win
+  the tool's `duration_ms`, an async `kind: playbook` call's or pipeline
+  task's `execution_id`, ...), a dotted `steps.<name>` reference to a step
+  whose name is no dotted identifier (`steps.my-step`), and a step named `<other>.data`: locally its own fields win
   over `<other>`'s `data` alias in any completion order. A name it does not
   bind is left as literal text, not an error, except in a `when:` guard:
   there `{{ name }}` / `{{ a.b }}` that nothing binds is undefined and renders

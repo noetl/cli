@@ -13,24 +13,35 @@
 //! envelope leaves out ([`omitted_envelope_field`]: `context.command_id`,
 //! `context.call_index`, the stored-result `context.result.reference`, the
 //! tool's `duration_ms`, an async `kind: playbook` call's `execution_id`,
-//! ...).  A bracket form whose quoted component is no dotted identifier
+//! ...), also inside a pipeline task's data, and a step-result reference to
+//! an async call's `execution_id` (`<call>.execution_id`,
+//! [`async_result_field`]).  So is an indexed or unquoted subscript of the
+//! namespace (`steps.each[0].status`, `steps[name]`), which ends the dotted
+//! reference.  A bracket form whose quoted component is no dotted identifier
 //! (`steps['a.b']`) has no dotted rewrite: its finding recommends renaming
-//! the step instead.  A step named
+//! the step instead, as does a dotted reference to a step whose name is no
+//! dotted identifier (`steps.my-step.status`; the local runtime binds no
+//! `steps.<name>` for such a step).  A step named
 //! `<other>.data` is one too ([`colliding_name_findings`]): locally its own
 //! fields win over `<other>`'s alias.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_yaml::Value;
 
 use super::{Finding, RULE_LOCAL_RUNTIME};
 
 /// Every bracket-form reference to a result alias (`steps[...]`,
-/// `<known-step>['data']`) and every `steps.<name>` reference to an omitted
-/// envelope field ([`omitted_envelope_field`]) inside a `{{ }}` expression
-/// of each workflow step, once per step and reference.
+/// `<known-step>['data']`), every indexed or unquoted subscript of the
+/// `steps` namespace (`steps.each[0].status`, `steps[name]`), every dotted
+/// `steps.<name>` reference to a step whose name is no dotted identifier
+/// (`steps.my-step.status`), every `steps.<name>` reference to an omitted
+/// envelope field ([`omitted_envelope_field`]) and every result reference to
+/// an async `kind: playbook` call's child `execution_id`
+/// ([`async_result_field`]) inside a `{{ }}` expression of each workflow
+/// step, once per step and reference.
 pub(super) fn alias_findings(workflow: &[Value], step_names: &HashSet<String>) -> Vec<Finding> {
-    let async_calls = async_playbook_steps(workflow);
+    let async_calls = async_playbook_calls(workflow);
     let mut out = Vec::new();
     for (i, step) in workflow.iter().enumerate() {
         let Some(map) = step.as_mapping() else { continue };
@@ -43,33 +54,8 @@ pub(super) fn alias_findings(workflow: &[Value], step_names: &HashSet<String>) -
         for (path, text) in leaves {
             for expr in expressions(text) {
                 for (folded, raw) in references(expr) {
-                    let bracket = raw != folded && is_result_alias(&folded, step_names);
-                    let omitted = omitted_envelope_field(&folded, &async_calls);
-                    if !(bracket || omitted.is_some()) || !seen.insert(raw.to_string()) {
-                        continue;
-                    }
-                    // A bracket form is reported as such (its dotted rewrite,
-                    // if it reads an omitted field, is reported once written).
-                    let message = match (omitted, undotted_component(raw)) {
-                        (Some(field), _) if !bracket => format!(
-                            "`{raw}` reads `{field}` of the server's `steps.<name>` envelope, a server-only \
-                             or nondeterministic field the local runtime leaves out, so it is undefined \
-                             locally. Run it with `--runtime distributed`"
-                        ),
-                        // No dotted rewrite reads the same path (`steps.a.b`
-                        // is step `a`'s `b`, codex r2 #4).
-                        (_, Some(name)) => format!(
-                            "`{raw}`: the local runtime binds the server's result aliases (`steps.<name>`, \
-                             `<name>.data`) only in dotted form, so this bracket form stays unresolved text, \
-                             and `{name}` is no dotted identifier, so no dotted form reads the same path. \
-                             Rename the step (letters, digits and `_`), or run it with `--runtime distributed`"
-                        ),
-                        _ => format!(
-                            "`{raw}`: the local runtime binds the server's result aliases (`steps.<name>`, \
-                             `<name>.data`) only in dotted form, so this bracket form stays unresolved text. \
-                             Write `{folded}`, or run it with `--runtime distributed`"
-                        ),
-                    };
+                    let found = reference_finding(expr, &folded, raw, label, step_names, &async_calls, &mut seen);
+                    let Some(message) = found else { continue };
                     out.push(Finding {
                         rule: RULE_LOCAL_RUNTIME,
                         step: Some(label.to_string()),
@@ -81,6 +67,196 @@ pub(super) fn alias_findings(workflow: &[Value], step_names: &HashSet<String>) -
         }
     }
     out
+}
+
+/// The finding message for one reference ([`references`]: `folded` from
+/// `raw`, a slice of `expr`) in step `step`, if it is one and was not
+/// reported for this step yet (`seen`).
+fn reference_finding(
+    expr: &str,
+    folded: &str,
+    raw: &str,
+    step: &str,
+    step_names: &HashSet<String>,
+    async_calls: &AsyncCalls,
+    seen: &mut HashSet<String>,
+) -> Option<String> {
+    let offset = raw.as_ptr() as usize - expr.as_ptr() as usize;
+    let namespace = folded == "steps" || folded.starts_with("steps.");
+    // An indexed or unquoted subscript (`steps.each[0].status`,
+    // `steps[name]`, `steps['a'][0]`) ends the dotted reference, so the
+    // local renderer, which binds dotted keys only, never resolves it
+    // (codex r3 #2).
+    if namespace {
+        if let Some(end) = subscript_tail(expr, offset + raw.len()) {
+            let shown = expr[offset..end].trim();
+            if !seen.insert(shown.to_string()) {
+                return None;
+            }
+            return Some(match dotted_rewrite(shown) {
+                Some(dotted) => format!(
+                    "`{shown}`: the local runtime binds the `steps.<name>` envelope only by dotted keys \
+                     (a loop entry as `steps.<name>.0`), so this subscript stays unresolved text. Write \
+                     `{dotted}`, or run it with `--runtime distributed`"
+                ),
+                None => format!(
+                    "`{shown}`: the local runtime binds the `steps.<name>` envelope only by dotted keys, so \
+                     this computed subscript stays unresolved text, and no dotted form reads it. Run it with \
+                     `--runtime distributed`"
+                ),
+            });
+        }
+    }
+    // A dotted reference to a step named `my-step` or `1st`: the local
+    // runtime binds no `steps.<name>` for it (codex r3 #3), and on the server
+    // `steps.my-step` is a subtraction.
+    if raw == folded {
+        if let Some(name) = unsafe_step_name(expr, offset, raw, step_names) {
+            let shown = format!("steps.{name}");
+            if !seen.insert(shown.clone()) {
+                return None;
+            }
+            return Some(format!(
+                "`{shown}`: `{name}` is no dotted identifier, so the local runtime binds no `steps.{name}` \
+                 envelope, and no dotted form reads it on the server either. Rename the step (letters, \
+                 digits and `_`), or run it with `--runtime distributed`"
+            ));
+        }
+    }
+    let bracket = raw != folded && is_result_alias(folded, step_names);
+    let omitted = omitted_envelope_field(folded, async_calls);
+    let async_result = async_result_field(folded, step, async_calls);
+    if !(bracket || omitted.is_some() || async_result) || !seen.insert(raw.to_string()) {
+        return None;
+    }
+    // A bracket form is reported as such (its dotted rewrite, if it reads an
+    // omitted field, is reported once written).
+    Some(match (omitted, undotted_component(raw)) {
+        (Some(field), _) if !bracket => format!(
+            "`{raw}` reads `{field}` of the server's `steps.<name>` envelope, a server-only or \
+             nondeterministic field the local runtime leaves out, so it is undefined locally. Run it with \
+             `--runtime distributed`"
+        ),
+        _ if async_result && !bracket => format!(
+            "`{raw}` reads the child `execution_id` of an async `kind: playbook` call, which only the \
+             server has (the local child runs in-process), so it is undefined locally. Run it with \
+             `--runtime distributed`"
+        ),
+        // No dotted rewrite reads the same path (`steps.a.b` is step `a`'s
+        // `b`, codex r2 #4).
+        (_, Some(name)) => format!(
+            "`{raw}`: the local runtime binds the server's result aliases (`steps.<name>`, `<name>.data`) \
+             only in dotted form, so this bracket form stays unresolved text, and `{name}` is no dotted \
+             identifier, so no dotted form reads the same path. Rename the step (letters, digits and `_`), \
+             or run it with `--runtime distributed`"
+        ),
+        _ => format!(
+            "`{raw}`: the local runtime binds the server's result aliases (`steps.<name>`, `<name>.data`) \
+             only in dotted form, so this bracket form stays unresolved text. Write `{folded}`, or run it \
+             with `--runtime distributed`"
+        ),
+    })
+}
+
+/// The end of the subscripts right after a reference ending at byte `at`
+/// (spaces allowed before the first `[`): every `[...]` group (nested
+/// brackets and quoted text included) and the dotted names between and after
+/// them; `None` when no `[` follows.
+fn subscript_tail(expr: &str, at: usize) -> Option<usize> {
+    let bytes = expr.as_bytes();
+    let rest = expr.get(at..)?;
+    let mut i = at + (rest.len() - rest.trim_start().len());
+    if bytes.get(i) != Some(&b'[') {
+        return None;
+    }
+    while bytes.get(i) == Some(&b'[') {
+        let mut depth = 0usize;
+        let mut quote: Option<u8> = None;
+        loop {
+            let Some(&c) = bytes.get(i) else {
+                return Some(expr.len());
+            };
+            i += 1;
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), _) => {}
+                (None, b'\'' | b'"') => quote = Some(c),
+                (None, b'[') => depth += 1,
+                (None, b']') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') {
+            i += 1;
+        }
+    }
+    Some(expr[..i].trim_end_matches('.').len())
+}
+
+/// The dotted spelling of a subscripted `steps` reference, when every
+/// subscript is a literal index (`[0]`) or a quoted dotted identifier
+/// (`['a']`): `steps.each[0].status` -> `steps.each.0.status`.
+fn dotted_rewrite(shown: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = shown;
+    while let Some(c) = rest.chars().next() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
+            out.push(c);
+            rest = &rest[1..];
+        } else if c.is_whitespace() {
+            rest = &rest[c.len_utf8()..];
+        } else if c == '[' {
+            let close = rest.find(']')?;
+            let inner = rest[1..close].trim();
+            let name = if !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit()) {
+                inner
+            } else {
+                let q = inner.chars().next().filter(|q| *q == '\'' || *q == '"')?;
+                let name = inner.strip_prefix(q)?.strip_suffix(q)?;
+                if !is_identifier(name) {
+                    return None;
+                }
+                name
+            };
+            out.push('.');
+            out.push_str(name);
+            rest = &rest[close + 1..];
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// A step name that is no dotted identifier (`my-step`, `1st`), read by a
+/// dotted `steps.<name>` reference (`raw`, at byte `offset` of `expr`): the
+/// expression text right after `steps.` starts with the name, followed by
+/// no identifier character.  A dotted name of identifiers (`a.b`) is not
+/// one: there the server's `steps.a.b` reads step `a`'s `b`.  The longest
+/// such name.
+fn unsafe_step_name<'a>(expr: &str, offset: usize, raw: &str, step_names: &'a HashSet<String>) -> Option<&'a str> {
+    if !raw.starts_with("steps.") {
+        return None;
+    }
+    let after = &expr[offset + "steps.".len()..];
+    step_names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !name.split('.').all(is_identifier))
+        .filter(|name| {
+            after.strip_prefix(*name).is_some_and(|tail| {
+                !tail
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+        })
+        .max_by_key(|name| name.len())
 }
 
 /// A step whose name collides with another step's result alias `<other>.data`
@@ -144,8 +320,8 @@ pub(super) fn is_result_alias(reference: &str, step_names: &HashSet<String>) -> 
 ///   nondeterministic or server-only fields `duration_ms`, `error`,
 ///   `child_execution_id`, `pending_callback`.
 ///
-/// Plus, for an async `kind: playbook` call ([`async_playbook_steps`]),
-/// [`ASYNC_CALL_OMITTED_FIELD`].
+/// Plus, for an async `kind: playbook` call ([`AsyncCalls`]), its child
+/// `execution_id` ([`ASYNC_CALL_OMITTED_FIELD`]).
 const OMITTED_ENVELOPE_FIELDS: &[&[&str]] = &[
     &["context", "command_id"],
     &["context", "call_index"],
@@ -163,34 +339,80 @@ const OMITTED_ENVELOPE_FIELDS: &[&[&str]] = &[
 /// the child runs in-process and has no server execution id.
 const ASYNC_CALL_OMITTED_FIELD: &[&str] = &["context", "result", "context", "data", "execution_id"];
 
-/// The steps that are async `kind: playbook` calls: `tool.kind: playbook`
-/// without `return_result: true`.
-pub(super) fn async_playbook_steps(workflow: &[Value]) -> HashSet<String> {
-    workflow
-        .iter()
-        .filter_map(|step| {
-            let tool = step.get("tool")?;
-            if tool.get("kind").and_then(Value::as_str) != Some("playbook") {
-                return None;
+/// The async `kind: playbook` calls (`kind: playbook` without
+/// `return_result: true`) of a workflow, whose child `execution_id` the
+/// local runtime leaves out.  Loop steps are left out: their `steps.<name>`
+/// entries carry no data, and their result is the iteration list.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct AsyncCalls {
+    /// The steps whose tool is one.
+    pub steps: HashSet<String>,
+    /// Each tool-pipeline step with the labels of its tasks that are one
+    /// (codex r3 #4).
+    pub tasks: HashMap<String, HashSet<String>>,
+}
+
+/// Whether a tool map is an async `kind: playbook` call.
+fn is_async_call(tool: &Value) -> bool {
+    if tool.get("kind").and_then(Value::as_str) != Some("playbook") {
+        return false;
+    }
+    let returns = match tool.get("return_result") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    };
+    !returns
+}
+
+/// The [`AsyncCalls`] of a workflow: steps whose `tool:` is one, and the
+/// labelled tasks of a `tool: [...]` pipeline that are one (flat `{name:
+/// <label>, kind: playbook, ...}` or nested `{<label>: {kind: playbook,
+/// ...}}`, the shapes `load_local` reads).
+pub(super) fn async_playbook_calls(workflow: &[Value]) -> AsyncCalls {
+    let mut calls = AsyncCalls::default();
+    for step in workflow {
+        let Some(name) = step.get("step").and_then(Value::as_str) else {
+            continue;
+        };
+        if step.get("loop").is_some_and(|l| !l.is_null()) {
+            continue;
+        }
+        match step.get("tool") {
+            Some(Value::Sequence(items)) => {
+                let labels: HashSet<String> = items
+                    .iter()
+                    .filter_map(|item| {
+                        let (label, spec) = if super::pipeline_item_is_flat(item) {
+                            (item.get("name").and_then(Value::as_str)?, item)
+                        } else {
+                            let map = item.as_mapping().filter(|m| m.len() == 1)?;
+                            let (k, v) = map.iter().next()?;
+                            (k.as_str()?, v)
+                        };
+                        (!label.is_empty() && is_async_call(spec)).then(|| label.to_string())
+                    })
+                    .collect();
+                if !labels.is_empty() {
+                    calls.tasks.insert(name.to_string(), labels);
+                }
             }
-            let returns = match tool.get("return_result") {
-                Some(Value::Bool(b)) => *b,
-                Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
-                _ => false,
-            };
-            if returns {
-                return None;
+            Some(tool) if is_async_call(tool) => {
+                calls.steps.insert(name.to_string());
             }
-            step.get("step").and_then(Value::as_str).map(str::to_string)
-        })
-        .collect()
+            _ => {}
+        }
+    }
+    calls
 }
 
 /// The omitted envelope field (`context.command_id`, ...) a dotted
 /// `steps.<name>...` reference reads, at or below it; `None` for any other
-/// reference.  `async_calls` are the async `kind: playbook` steps
-/// ([`async_playbook_steps`]), whose data's `execution_id` is omitted too.
-pub(super) fn omitted_envelope_field(reference: &str, async_calls: &HashSet<String>) -> Option<String> {
+/// reference.  For the async `kind: playbook` calls ([`AsyncCalls`]), the
+/// child `execution_id` in the step's data
+/// (`context.result.context.data.execution_id`) or in a pipeline task's
+/// (`context.result.context.data.<label>.execution_id`) is omitted too.
+pub(super) fn omitted_envelope_field(reference: &str, async_calls: &AsyncCalls) -> Option<String> {
     let parts: Vec<&str> = reference.split('.').collect();
     if parts.len() < 3 || parts[0] != "steps" {
         return None;
@@ -201,13 +423,58 @@ pub(super) fn omitted_envelope_field(reference: &str, async_calls: &HashSet<Stri
     if per_iteration {
         rest = &rest[1..];
     }
-    let async_field = (!per_iteration && async_calls.contains(parts[1])).then_some(ASYNC_CALL_OMITTED_FIELD);
-    OMITTED_ENVELOPE_FIELDS
-        .iter()
-        .copied()
-        .chain(async_field)
-        .find(|field| rest.starts_with(field))
-        .map(|field| field.join("."))
+    if let Some(field) = OMITTED_ENVELOPE_FIELDS.iter().find(|field| rest.starts_with(field)) {
+        return Some(field.join("."));
+    }
+    if per_iteration {
+        return None;
+    }
+    if async_calls.steps.contains(parts[1]) && rest.starts_with(ASYNC_CALL_OMITTED_FIELD) {
+        return Some(ASYNC_CALL_OMITTED_FIELD.join("."));
+    }
+    let labels = async_calls.tasks.get(parts[1])?;
+    let data = &ASYNC_CALL_OMITTED_FIELD[..4];
+    match rest.strip_prefix(data)? {
+        [label, "execution_id", ..] if labels.contains(*label) => {
+            Some(format!("{}.{label}.execution_id", data.join(".")))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a dotted step-result reference reads the child `execution_id` of
+/// an async `kind: playbook` call ([`AsyncCalls`]), which the local result
+/// (`{status: "started", path, async: true}`) leaves out:
+///
+/// - `<call>.execution_id`, `<call>.data.execution_id`;
+/// - for a pipeline step `<pipe>` with such a task `<label>`:
+///   `<pipe>.<label>.execution_id`, `<pipe>.data.<label>.execution_id`,
+///   the flattened `<pipe>.execution_id` / `<pipe>.data.execution_id` (an
+///   all-object pipeline map is flattened as on the server), and, inside
+///   `<pipe>` itself (`step`), the later tasks' `<label>.execution_id` /
+///   `<label>.data.execution_id`.
+pub(super) fn async_result_field(reference: &str, step: &str, async_calls: &AsyncCalls) -> bool {
+    let parts: Vec<&str> = reference.split('.').collect();
+    let reads_id = |rest: &[&str]| matches!(rest, ["execution_id", ..] | ["data", "execution_id", ..]);
+    let Some((head, rest)) = parts.split_first() else {
+        return false;
+    };
+    if async_calls.steps.contains(*head) && reads_id(rest) {
+        return true;
+    }
+    if let Some(labels) = async_calls.tasks.get(*head) {
+        let below = match rest {
+            ["data", label, below @ ..] | [label, below @ ..] if labels.contains(*label) => below,
+            _ => rest,
+        };
+        if matches!(below, ["execution_id", ..]) || reads_id(rest) {
+            return true;
+        }
+    }
+    async_calls
+        .tasks
+        .get(step)
+        .is_some_and(|labels| labels.contains(*head) && reads_id(rest))
 }
 
 /// The first quoted subscript component of a bracket-form reference that is
@@ -231,7 +498,7 @@ fn undotted_component(raw: &str) -> Option<&str> {
 }
 
 /// Whether `name` can be a dotted reference component: `[A-Za-z_][A-Za-z0-9_]*`.
-fn is_identifier(name: &str) -> bool {
+pub(crate) fn is_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -436,7 +703,7 @@ mod tests {
             ("a.context.command_id", None),
         ] {
             assert_eq!(
-                omitted_envelope_field(reference, &HashSet::new()).as_deref(),
+                omitted_envelope_field(reference, &AsyncCalls::default()).as_deref(),
                 field,
                 "{reference}"
             );
@@ -504,7 +771,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            async_playbook_steps(&steps),
+            async_playbook_calls(&steps).steps,
             ["call", "off"].iter().map(|s| s.to_string()).collect::<HashSet<_>>()
         );
         let names: HashSet<String> = steps.iter().map(|s| s["step"].as_str().unwrap().to_string()).collect();
@@ -634,5 +901,225 @@ mod tests {
             assert!(got[1].1.contains("only in dotted form"), "{got:#?}");
             assert!(got[1].1.contains("Write `fetch.data.id`"), "{got:#?}");
         }
+    }
+
+    fn quoted(got: &[Finding]) -> Vec<&str> {
+        got.iter().map(|f| f.message.split('`').nth(1).unwrap()).collect()
+    }
+
+    fn names_of(steps: &[Value]) -> HashSet<String> {
+        steps.iter().map(|s| s["step"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// Codex r3 #2: an indexed or unquoted subscript of the `steps`
+    /// namespace ends the dotted reference, so the local renderer never
+    /// resolves it: a finding with the dotted rewrite when every subscript
+    /// is a literal index or a quoted identifier, without one for a computed
+    /// subscript.  The quoted form keeps its own finding; dotted forms are
+    /// quiet.
+    #[test]
+    fn indexed_and_unquoted_namespace_subscripts_are_reported() {
+        let steps: Vec<Value> = serde_yaml::from_str(
+            r#"
+- step: each
+- step: a
+- step: s
+  tool:
+    kind: shell
+    command: "{{ steps.each[0].status }} {{ steps[name] }} {{ steps.a['x'] }} {{ steps.a[x].y }} {{ steps['a'][0] }} {{ steps.each [ 1 ] }} {{ steps.each.0.status }} {{ steps.a.status }} {{ xs[0].data }}"
+"#,
+        )
+        .unwrap();
+        let got = alias_findings(&steps, &names_of(&steps));
+        assert_eq!(
+            quoted(&got),
+            vec![
+                "steps.each[0].status",
+                "steps[name]",
+                "steps.a['x']",
+                "steps.a[x].y",
+                "steps['a'][0]",
+                "steps.each [ 1 ]",
+            ],
+            "{got:#?}"
+        );
+        assert!(got.iter().all(|f| f.rule == RULE_LOCAL_RUNTIME), "{got:#?}");
+        assert!(got[0].message.contains("Write `steps.each.0.status`"), "{got:#?}");
+        assert!(got[1].message.contains("computed subscript"), "{got:#?}");
+        assert!(!got[1].message.contains("Write `"), "{got:#?}");
+        assert!(got[2].message.contains("Write `steps.a.x`"), "{got:#?}");
+        assert!(got[3].message.contains("computed subscript"), "{got:#?}");
+        assert!(got[4].message.contains("Write `steps.a.0`"), "{got:#?}");
+        assert!(got[5].message.contains("Write `steps.each.1`"), "{got:#?}");
+    }
+
+    #[test]
+    fn subscript_tails_and_dotted_rewrites() {
+        let tail = |expr: &str, at: usize| subscript_tail(expr, at).map(|end| &expr[..end]);
+        assert_eq!(tail("steps.each[0].status == 1", 10), Some("steps.each[0].status"));
+        assert_eq!(tail("steps[a[0]].x ", 5), Some("steps[a[0]].x"));
+        assert_eq!(tail("steps['a]'][1]", 5), Some("steps['a]'][1]"));
+        assert_eq!(tail("steps.a.b ", 9), None);
+        assert_eq!(tail("steps[0", 5), Some("steps[0"));
+        assert_eq!(
+            dotted_rewrite("steps.each[0].status").as_deref(),
+            Some("steps.each.0.status")
+        );
+        assert_eq!(dotted_rewrite("steps['a'][\"b\"]").as_deref(), Some("steps.a.b"));
+        assert_eq!(dotted_rewrite("steps[name]"), None);
+        assert_eq!(dotted_rewrite("steps['a.b']"), None);
+        assert_eq!(dotted_rewrite("steps[-1]"), None);
+    }
+
+    /// Codex r3 #3: the local runtime binds no `steps.<name>` for a step
+    /// whose name is no dotted identifier, so a dotted reference to one
+    /// (`steps.my-step.status`, a subtraction on the server;
+    /// `steps.1st.status`) recommends a rename; a dotted name of identifiers
+    /// (`steps.a.b`: step `a`'s `b` on the server) and identifier names are
+    /// quiet.
+    #[test]
+    fn a_dotted_reference_to_an_unsafe_step_name_recommends_a_rename() {
+        let steps: Vec<Value> = serde_yaml::from_str(
+            r#"
+- step: my-step
+- step: my-step-two
+- step: 1st
+- step: a
+- step: a.b
+- step: s
+  tool:
+    kind: shell
+    command: "{{ steps.my-step.status }} {{ steps.my-step-two.context }} {{ steps.1st.status }} {{ steps.a.b }} {{ steps.a.status }} {{ steps.my }}"
+  next:
+    - step: s
+      when: "{{ steps.my-step.status == 'COMPLETED' }}"
+"#,
+        )
+        .unwrap();
+        let got = alias_findings(&steps, &names_of(&steps));
+        let at: Vec<(&str, &str)> = got
+            .iter()
+            .map(|f| (f.path.as_str(), f.message.split('`').nth(1).unwrap()))
+            .collect();
+        assert_eq!(
+            at,
+            vec![
+                ("workflow[5].tool.command", "steps.my-step"),
+                ("workflow[5].tool.command", "steps.my-step-two"),
+                ("workflow[5].tool.command", "steps.1st"),
+            ],
+            "{got:#?}"
+        );
+        assert!(got.iter().all(|f| f.rule == RULE_LOCAL_RUNTIME), "{got:#?}");
+        assert!(got.iter().all(|f| f.message.contains("Rename the step")), "{got:#?}");
+        assert!(got[0].message.contains("`my-step` is no dotted identifier"), "{got:#?}");
+    }
+
+    /// Codex r3 #4: an async `kind: playbook` task of a tool pipeline (flat
+    /// or nested, by label) has no child `execution_id` in the pipeline's
+    /// envelope data (`steps.<pipe>.context.result.context.data.<label>`)
+    /// or in its result (`<pipe>.<label>`, `<pipe>.data.<label>`, the
+    /// flattened `<pipe>.execution_id`, a later task's `<label>`); a
+    /// `return_result: true` task, a loop step and other fields are quiet.
+    #[test]
+    fn an_async_playbook_pipeline_tasks_execution_id_is_reported() {
+        let steps: Vec<Value> = serde_yaml::from_str(
+            r#"
+- step: pipe
+  tool:
+    - name: go
+      kind: playbook
+      path: child.yaml
+    - sync: { kind: playbook, path: child.yaml, return_result: true }
+    - nested: { kind: playbook, path: child.yaml }
+    - name: echo
+      kind: shell
+      command: "{{ go.execution_id }} {{ go.data.execution_id }} {{ go.status }}"
+- step: each
+  loop: { in: "{{ [1] }}", iterator: i }
+  tool: { kind: playbook, path: child.yaml }
+- step: s
+  tool:
+    kind: shell
+    command: "{{ steps.pipe.context.result.context.data.go.execution_id }} {{ steps.pipe.context.result.context.data.nested.execution_id }} {{ steps.pipe.context.result.context.data.sync.execution_id }} {{ steps.pipe.context.result.context.data.go.status }} {{ pipe.go.execution_id }} {{ pipe.data.nested.execution_id }} {{ pipe.execution_id }} {{ pipe.go.path }} {{ go.execution_id }} {{ each.execution_id }}"
+"#,
+        )
+        .unwrap();
+        let calls = async_playbook_calls(&steps);
+        assert!(calls.steps.is_empty(), "{calls:?}");
+        assert_eq!(
+            calls.tasks,
+            HashMap::from([(
+                "pipe".to_string(),
+                ["go", "nested"].iter().map(|s| s.to_string()).collect::<HashSet<_>>()
+            )])
+        );
+        let got = alias_findings(&steps, &names_of(&steps));
+        let at: Vec<(&str, &str)> = got
+            .iter()
+            .map(|f| (f.path.as_str(), f.message.split('`').nth(1).unwrap()))
+            .collect();
+        assert_eq!(
+            at,
+            vec![
+                ("workflow[0].tool[3].command", "go.execution_id"),
+                ("workflow[0].tool[3].command", "go.data.execution_id"),
+                (
+                    "workflow[2].tool.command",
+                    "steps.pipe.context.result.context.data.go.execution_id"
+                ),
+                (
+                    "workflow[2].tool.command",
+                    "steps.pipe.context.result.context.data.nested.execution_id"
+                ),
+                ("workflow[2].tool.command", "pipe.go.execution_id"),
+                ("workflow[2].tool.command", "pipe.data.nested.execution_id"),
+                ("workflow[2].tool.command", "pipe.execution_id"),
+            ],
+            "{got:#?}"
+        );
+        assert!(got.iter().all(|f| f.rule == RULE_LOCAL_RUNTIME), "{got:#?}");
+        assert!(
+            got[2]
+                .message
+                .contains("reads `context.result.context.data.go.execution_id`"),
+            "{got:#?}"
+        );
+        assert!(got[0].message.contains("child `execution_id` of an async"), "{got:#?}");
+    }
+
+    /// Codex r3 #1: an async call's result is its start payload `{status,
+    /// path, async}` locally, the worker's minus the child `execution_id`:
+    /// `<call>.execution_id` / `<call>.data.execution_id` are findings, its
+    /// other fields and a `return_result: true` call's are not.
+    #[test]
+    fn an_async_playbook_calls_result_execution_id_is_reported() {
+        let steps: Vec<Value> = serde_yaml::from_str(
+            r#"
+- step: call
+  tool: { kind: playbook, path: child.yaml }
+- step: sync
+  tool: { kind: playbook, path: child.yaml, return_result: true }
+- step: s
+  tool:
+    kind: shell
+    command: "{{ call.execution_id }} {{ call.data.execution_id }} {{ call.status }} {{ call.data.path }} {{ sync.execution_id }} {{ call['data'].execution_id }}"
+"#,
+        )
+        .unwrap();
+        let got = alias_findings(&steps, &names_of(&steps));
+        assert_eq!(
+            quoted(&got),
+            vec![
+                "call.execution_id",
+                "call.data.execution_id",
+                "call['data'].execution_id"
+            ],
+            "{got:#?}"
+        );
+        assert!(got[0].message.contains("child `execution_id` of an async"), "{got:#?}");
+        assert!(got[1].message.contains("child `execution_id` of an async"), "{got:#?}");
+        // The bracket form is reported as such.
+        assert!(got[2].message.contains("Write `call.data.execution_id`"), "{got:#?}");
     }
 }

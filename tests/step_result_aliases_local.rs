@@ -22,8 +22,9 @@
 //! a `steps.<name>` read of a field the local envelope leaves out
 //! (`context.command_id`, ...) is one.
 //!
-//! Also: a call without a user result (`kind: playbook`, `return_result:
-//! false`) still has its envelope; a pipeline's envelope `data` is each
+//! Also: an async `kind: playbook` call (no `return_result: true`) has its
+//! start payload as result and envelope data; a step name that is no dotted
+//! identifier has no `steps.<name>` binding; a pipeline's envelope `data` is each
 //! task's raw worker `data`; a string result stays a string in `data`
 //! (`kind: wasm`, a child playbook).
 
@@ -551,13 +552,97 @@ fn omitted_envelope_fields_are_refused_by_strict() {
     assert!(all.contains("reads `context.command_id`"), "{all}");
 }
 
-/// A `kind: playbook` call with `return_result: false` leaves no user result
-/// (`call.*` stays unbound), but the worker still emits a successful
-/// `call.done`: `steps.call` is the envelope, its `ToolResult` data the
-/// worker's async-start payload minus the server-only child `execution_id`,
-/// `{status: "started", path, async: true}` (codex r2 #1).
+/// An async `kind: playbook` call (`return_result` omitted or false) has
+/// the worker's async-start payload, minus the server-only child
+/// `execution_id`, as its result and its envelope data both (codex r3 #1):
+/// `call.*` / `call.data.*` and `steps.call.context.result.context.data.*`
+/// are `{status: "started", path, async: true}`, as with the distributed
+/// `PlaybookTool`; the child's own data does not leak into `call.*`.
 #[test]
-fn a_call_without_a_result_still_has_its_envelope() {
+fn an_async_call_has_its_start_payload_as_result_and_envelope_data() {
+    let child = "apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: child }
+workflow:
+  - step: start
+    tool: { kind: noop, result: { c: 1 } }
+";
+    for return_result in ["", ", return_result: false"] {
+        let mut body = format!(
+            r#"workflow:
+  - step: start
+    tool: {{ kind: noop }}
+    next: call
+  - step: call
+    tool: {{ kind: playbook, path: child.yaml{return_result} }}
+    next: use
+  - step: use
+    tool:
+      kind: noop
+      result:
+        status: "{{{{ steps.call.status }}}}"
+        inner: "{{{{ steps.call.context.result.status }}}}"
+        tool_result: "{{{{ steps.call.context.result.context }}}}"
+        call_status: "{{{{ call.status }}}}"
+        call_path: "{{{{ call.data.path }}}}"
+    next: g1
+"#
+        );
+        body.push_str(&guard_chain(&[
+            "{{ steps.call.status == 'COMPLETED' }}",
+            "{{ steps.call.context.result.context.status == 'success' }}",
+            "{{ steps.call.context.result.context.data.status == 'started' }}",
+            "{{ steps.call.context.result.context.data.path == 'child.yaml' }}",
+            "{{ call.status == 'started' }}",
+            "{{ call.data.path == 'child.yaml' }}",
+            "{{ call.async }}",
+            "{{ call.c == 1 }}",
+        ]));
+        let run = run_with("async-call", &body, &[("child.yaml", child)], true);
+        run.assert_ok();
+        assert_eq!(
+            run.result("call"),
+            serde_json::json!({"status": "started", "path": "child.yaml", "async": true}),
+            "{return_result:?}: {}",
+            run.all()
+        );
+        assert_eq!(
+            run.result("use"),
+            serde_json::json!({
+                "status": "COMPLETED",
+                "inner": "success",
+                "tool_result": {
+                    "status": "success",
+                    "data": {"status": "started", "path": "child.yaml", "async": true},
+                },
+                "call_status": "started",
+                "call_path": "child.yaml",
+            }),
+            "{return_result:?}: {}",
+            run.all()
+        );
+        let executed = run.executed();
+        for guard in ["g1", "g2", "g3", "g4", "g5", "g6", "g7"] {
+            assert!(
+                executed.contains(&guard.to_string()),
+                "{return_result:?} {guard}: {}",
+                run.all()
+            );
+        }
+        assert!(
+            !executed.contains(&"g8".to_string()),
+            "{return_result:?}: the child's data is not the call's: {}",
+            run.all()
+        );
+    }
+}
+
+/// An async `kind: playbook` pipeline task's value is its start payload too
+/// (codex r3 #1), as the worker's `task_sequence` sees the `PlaybookTool`
+/// result: a later task reads `{{ go.status }}`, the step result is
+/// `{go: {status, path, async}, ...}`, the envelope data the same by label.
+#[test]
+fn an_async_pipeline_task_has_its_start_payload_as_value() {
     let child = "apiVersion: noetl.io/v2
 kind: Playbook
 metadata: { name: child }
@@ -568,52 +653,75 @@ workflow:
     let mut body = String::from(
         r#"workflow:
   - step: start
-    tool: { kind: noop }
-    next: call
-  - step: call
-    tool: { kind: playbook, path: child.yaml, return_result: false }
-    next: use
-  - step: use
     tool:
-      kind: noop
-      result:
-        status: "{{ steps.call.status }}"
-        inner: "{{ steps.call.context.result.status }}"
-        tool_result: "{{ steps.call.context.result.context }}"
+      - name: go
+        kind: playbook
+        path: child.yaml
+      - name: seen
+        kind: noop
+        result:
+          status: "{{ go.status }}"
+          path: "{{ go.data.path }}"
     next: g1
 "#,
     );
     body.push_str(&guard_chain(&[
-        "{{ steps.call.status == 'COMPLETED' }}",
-        "{{ steps.call.context.result.context.status == 'success' }}",
-        "{{ steps.call.context.result.context.data.status == 'started' }}",
-        "{{ steps.call.context.result.context.data.path == 'child.yaml' }}",
-        "{{ call.c == 1 }}",
+        "{{ start.go.status == 'started' }}",
+        "{{ steps.start.context.result.context.data.go.path == 'child.yaml' }}",
     ]));
-    let run = run_with("no-result", &body, &[("child.yaml", child)], false);
-    assert!(run.ok, "run failed:\n{}", run.all());
+    let run = run_with("async-task", &body, &[("child.yaml", child)], true);
+    run.assert_ok();
     assert_eq!(
-        run.result("use"),
+        run.result("start"),
         serde_json::json!({
-            "status": "COMPLETED",
-            "inner": "success",
-            "tool_result": {
-                "status": "success",
-                "data": {"status": "started", "path": "child.yaml", "async": true},
-            },
+            "go": {"status": "started", "path": "child.yaml", "async": true},
+            "seen": {"status": "started", "path": "child.yaml"},
         }),
         "{}",
         run.all()
     );
     let executed = run.executed();
-    for guard in ["g1", "g2", "g3", "g4"] {
+    for guard in ["g1", "g2"] {
         assert!(executed.contains(&guard.to_string()), "{guard}: {}", run.all());
     }
+}
+
+/// A step whose name is no dotted identifier (`my-step`) has no local
+/// `steps.<name>` binding (codex r3 #3); a reference to it, dotted or
+/// bracketed, is a `local_runtime` finding recommending a rename, which
+/// `--strict` refuses.  Its own `<step>` result is unaffected.
+#[test]
+fn an_unsafe_step_name_has_no_namespace_binding() {
+    let body = r#"workflow:
+  - step: start
+    tool: { kind: noop, result: { x: 1 } }
+    next: my-step
+  - step: my-step
+    tool: { kind: noop, result: { y: 2 } }
+    next: use
+  - step: use
+    tool:
+      kind: noop
+      result:
+        dotted: "{{ steps.my-step.status }}"
+        bracket: "{{ steps['my-step'].status }}"
+"#;
+    let strict = run_with("unsafe-strict", body, &[], true);
+    assert!(!strict.ok, "strict run succeeded:\n{}", strict.all());
+    let all = strict.all();
     assert!(
-        !executed.contains(&"g5".to_string()),
-        "`call.*` is unbound: {}",
-        run.all()
+        all.contains("`steps.my-step`: `my-step` is no dotted identifier"),
+        "{all}"
     );
+    assert!(all.contains("Rename the step"), "{all}");
+
+    let run = run_with("unsafe", body, &[], false);
+    assert!(run.ok, "run failed:\n{}", run.all());
+    assert_eq!(run.result("my-step"), serde_json::json!({"y": 2}), "{}", run.all());
+    let used = run.result("use");
+    // Nothing binds `steps.my-step.*` locally: both stay unresolved text.
+    assert_ne!(used["dotted"], serde_json::json!("COMPLETED"), "{}", run.all());
+    assert_ne!(used["bracket"], serde_json::json!("COMPLETED"), "{}", run.all());
 }
 
 /// The server-only parts of a `kind: playbook` call's envelope (codex r2 #1,

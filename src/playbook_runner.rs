@@ -1398,9 +1398,10 @@ impl PlaybookRunner {
         // The server's `steps.<name>` for this completion (noetl/cli#131): a
         // loop step's is one entry per iteration, whatever its body's tool.
         // A call without a user result still completed on the server (the
-        // worker's successful `call.done`; e.g. `kind: playbook` with
-        // `return_result: false`): it gets an envelope from its worker
-        // `ToolResult` all the same, with no result binding.
+        // worker's successful `call.done`): it gets an envelope from its
+        // worker `ToolResult` all the same, with no result binding.  (An
+        // async `kind: playbook` call has its start payload as its result,
+        // codex r3 #1.)
         let tool_result = context.tool_result.take();
         let envelope = match (&step.r#loop, step_result.as_deref()) {
             (Some(_), Some(result)) => Some(loop_envelope(result)),
@@ -2635,17 +2636,20 @@ impl PlaybookRunner {
                     if result_step.is_some() && !self.quiet {
                         scrubbed_eprintln!("   ⚠️  `result_step` is ignored without `return_result: true`");
                     }
-                    // No user result, but the worker's call still succeeded:
-                    // its async-start `ToolResult` still makes the step's
-                    // envelope.  The worker's data is `{status, execution_id,
-                    // path, async: true}` (noetl-tools `PlaybookTool`, status
-                    // the server's start response, `started` for a fresh
-                    // execution); the deterministic fields are mirrored, the
+                    // The worker's async start: noetl-tools `PlaybookTool`
+                    // returns `ToolResult::success({status, execution_id,
+                    // path, async: true})` (status the server's start
+                    // response, `started` for a fresh execution), which is
+                    // the step's result (`call.*`, `call.data.*`, a pipeline
+                    // task's value) as well as its envelope data (codex r3
+                    // #1).  The deterministic fields are mirrored, the
                     // server-only child `execution_id` (data) and
                     // `child_execution_id` (ToolResult) left out: the child
                     // ran in-process (`dsl::aliases` reports reading them).
-                    context.tool_result = Some(success_tool_result(async_call_data(&rendered_path)));
-                    return Ok(None);
+                    let data = async_call_data(&rendered_path);
+                    let text = data.to_string();
+                    context.tool_result = Some(success_tool_result(data));
+                    return Ok(Some(text));
                 }
                 let rendered_step = match result_step {
                     Some(s) => Some(self.render_template(s, context)?),
@@ -4383,8 +4387,7 @@ fn step_envelope(tool_result: Option<serde_json::Value>, result: &str) -> serde_
 }
 
 /// [`step_envelope`] around a worker `ToolResult`, also for a call that
-/// left no user result (`kind: playbook` with `return_result: false`: the
-/// worker still emits a successful `call.done`).
+/// left no user result (the worker still emits a successful `call.done`).
 fn tool_result_envelope(tool_result: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "status": "COMPLETED",
@@ -4395,6 +4398,7 @@ fn tool_result_envelope(tool_result: serde_json::Value) -> serde_json::Value {
 /// The data of an async `kind: playbook` call (no `return_result: true`) as
 /// the worker reports it, minus the server-only child `execution_id`:
 /// `{"status": "started", "path": <the rendered path>, "async": true}`.
+/// It is the step's result and its envelope's `data` both.
 fn async_call_data(path: &str) -> serde_json::Value {
     serde_json::json!({"status": "started", "path": path, "async": true})
 }
@@ -5158,9 +5162,9 @@ impl ExecutionContext {
     }
 
     /// Record the server `steps.<name>` envelope of a completion that left
-    /// no user result (`kind: playbook` with `return_result: false`): the
-    /// worker still emits a successful `call.done`, so the namespace binds
-    /// it; `<step>.*` and the step results are untouched.
+    /// no user result: the worker still emits a successful `call.done`, so
+    /// the namespace binds it; `<step>.*` and the step results are
+    /// untouched.
     fn record_step_envelope(&mut self, step_name: &str, envelope: serde_json::Value) {
         self.envelopes.insert(step_name.to_string(), envelope);
         self.bind_envelope(step_name);
@@ -5211,9 +5215,10 @@ impl ExecutionContext {
     ///   the server, `steps` is a namespace that wins over a step named
     ///   `steps` (or `steps.<x>`), which binds no `steps.*` key of its own,
     ///   and loses only to a `set:` / transition key `steps`
-    ///   ([`Self::steps_overridden`]).  A dotted step name (`a.b`) has no
-    ///   `steps.a.b` binding: the server's `steps.a.b` reads step `a`'s
-    ///   envelope, never `steps["a.b"]`.
+    ///   ([`Self::steps_overridden`]).  A step name that is no dotted
+    ///   identifier has no `steps.<name>` binding: the server's `steps.a.b`
+    ///   reads step `a`'s envelope, never `steps["a.b"]`, and its
+    ///   `steps.my-step` is a subtraction (codex r3 #3).
     ///
     /// Only `<step>.*` and `steps.<step>.*` keys are written, so steps never
     /// overwrite each other's keys, whatever order they complete or merge in.
@@ -5295,9 +5300,12 @@ impl ExecutionContext {
 
     /// Bind `steps.<step>` to the step's recorded envelope, replacing what
     /// was there (see [`Self::bind_result`]); nothing while a `set:` key
-    /// `steps` wins, or for a dotted step name.
+    /// `steps` wins, or for a step name that is no dotted identifier (`a.b`,
+    /// `my-step`, `1st`: no dotted reference reads it on the server, codex
+    /// r3 #3; `dsl::aliases` reports the references and recommends a
+    /// rename).
     fn bind_envelope(&mut self, step_name: &str) {
-        if self.steps_overridden() || step_name.contains('.') {
+        if self.steps_overridden() || !dsl::is_step_identifier(step_name) {
             return;
         }
         let Some(envelope) = self.envelopes.get(step_name) else {
@@ -5434,7 +5442,7 @@ impl ExecutionContext {
                 // envelope as the templates bind it.
                 fresh.insert("steps".to_string(), self.namespace_value().to_string());
                 for (name, envelope) in &self.envelopes {
-                    if !name.contains('.') {
+                    if dsl::is_step_identifier(name) {
                         bind_envelope_into(&mut fresh, &format!("steps.{name}"), envelope);
                     }
                 }
@@ -7379,8 +7387,8 @@ workflow:
         assert_eq!(join.envelopes, parent.envelopes);
     }
 
-    /// A completion without a user result (`kind: playbook`,
-    /// `return_result: false`) records and binds its envelope only, and the
+    /// A completion without a user result records and binds its envelope
+    /// only, and the
     /// fan-out merges carry it like a result's.
     #[test]
     fn a_result_less_envelope_is_bound_and_merged() {
@@ -7480,6 +7488,36 @@ workflow:
         assert_eq!(tool_field(&ctx, "a", "data.x").as_deref(), Some("1"));
         ctx.set_step_result("a".into(), r#"{"x":3}"#.into());
         assert_eq!(bound(&ctx, "a.b.y").as_deref(), Some("2"));
+    }
+
+    /// Codex r3 #3: a step name that is no dotted identifier (a hyphen, a
+    /// leading digit, a space) gets no `steps.<name>` keys either, in the
+    /// template context or a guard's; its own `<step>.*` result keys and an
+    /// identifier-named step's envelope are bound as before.
+    #[test]
+    fn an_unsafe_step_name_is_not_bound_in_the_namespace() {
+        let mut ctx = ExecutionContext::new();
+        for name in ["my-step", "1st", "a b", "ok_1"] {
+            ctx.set_step_result(name.into(), r#"{"x":1}"#.into());
+        }
+        for name in ["my-step", "1st", "a b"] {
+            let prefix = format!("steps.{name}");
+            let keys: Vec<&String> = ctx.variables.keys().filter(|k| k.starts_with(&prefix)).collect();
+            assert!(keys.is_empty(), "{name}: {keys:?}");
+            assert_eq!(bound(&ctx, &format!("{name}.x")).as_deref(), Some("1"), "{name}");
+        }
+        assert_eq!(bound(&ctx, "steps.ok_1.status").as_deref(), Some("COMPLETED"));
+        let guard = ctx.guard_variables("{{ steps.ok_1.status == 'COMPLETED' }}", false);
+        assert_eq!(guard.get("steps.ok_1.status").map(String::as_str), Some("COMPLETED"));
+        let unsafe_keys: Vec<&String> = guard
+            .keys()
+            .filter(|k| {
+                ["steps.my-step", "steps.1st", "steps.a b"]
+                    .iter()
+                    .any(|p| k.starts_with(p))
+            })
+            .collect();
+        assert!(unsafe_keys.is_empty(), "{unsafe_keys:?}");
     }
 
     /// Review r2 #2: the FIRST binding drops alias keys already present (a
