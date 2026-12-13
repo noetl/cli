@@ -327,79 +327,6 @@ pub(super) fn colliding_name_findings(workflow: &[Value], step_names: &HashSet<S
     out
 }
 
-/// A workload key, or a `set:` target (`ctx.steps.<x>` or a bare
-/// `steps.<x>`, in any `set:` map of a workflow step: the step's, a
-/// pipeline task's, an arc's), literally rooted at `steps.`.  On the server
-/// such a key is a separate top-level key that never merges into the
-/// `steps` namespace, so `{{ steps.<x> }}` reads step `<x>`'s envelope, not
-/// the key; only an exact key `steps` overrides the namespace.  The local
-/// runtime follows that (a workload key `steps.<x>` binds only
-/// `workload.steps.<x>`), but a `set:` value stays readable under
-/// `steps.<x>` until step `<x>` completes.  One `local_runtime` finding per
-/// key (noetl/cli#131, codex r10).
-pub(super) fn steps_key_findings(workload: Option<&Value>, workflow: &[Value]) -> Vec<Finding> {
-    let message = |key: &str| {
-        format!(
-            "the key `{key}` collides with the server's `steps` namespace: the server keeps it as a separate \
-             top-level key, so `{{{{ steps.<name> }}}}` reads the step's envelope, never this value, and the \
-             local runtime does not bind it there either once the step completes. Rename the key"
-        )
-    };
-    let mut out = Vec::new();
-    if let Some(Value::Mapping(map)) = workload {
-        for k in map.keys().filter_map(Value::as_str) {
-            if k.starts_with("steps.") {
-                out.push(Finding {
-                    rule: RULE_LOCAL_RUNTIME,
-                    step: None,
-                    path: format!("workload.{k}"),
-                    message: message(k),
-                });
-            }
-        }
-    }
-    for (i, step) in workflow.iter().enumerate() {
-        let label = step.get("step").and_then(Value::as_str).map(str::to_string);
-        let mut targets = Vec::new();
-        set_targets(step, &format!("workflow[{i}]"), &mut targets);
-        for (path, key) in targets {
-            if key.strip_prefix("ctx.").unwrap_or(&key).starts_with("steps.") {
-                out.push(Finding {
-                    rule: RULE_LOCAL_RUNTIME,
-                    step: label.clone(),
-                    path,
-                    message: message(&key),
-                });
-            }
-        }
-    }
-    out
-}
-
-/// The keys of every `set:` map at or below `value`, with their paths.
-fn set_targets(value: &Value, path: &str, out: &mut Vec<(String, String)>) {
-    match value {
-        Value::Sequence(items) => {
-            for (j, item) in items.iter().enumerate() {
-                set_targets(item, &format!("{path}[{j}]"), out);
-            }
-        }
-        Value::Mapping(map) => {
-            for (k, v) in map {
-                let Some(k) = k.as_str() else { continue };
-                if let ("set", Value::Mapping(set)) = (k, v) {
-                    for key in set.keys().filter_map(Value::as_str) {
-                        out.push((format!("{path}.set.{key}"), key.to_string()));
-                    }
-                }
-                set_targets(v, &format!("{path}.{k}"), out);
-            }
-        }
-        Value::Tagged(t) => set_targets(&t.value, path, out),
-        _ => {}
-    }
-}
-
 /// Whether a dotted reference is a server result alias: `steps.<x>...` or
 /// `<known-step>.data...`.
 pub(super) fn is_result_alias(reference: &str, step_names: &HashSet<String>) -> bool {
@@ -954,52 +881,6 @@ fn quoted_subscript(expr: &str, at: usize) -> Option<(&str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Codex r10: a workload key or `set:` target literally rooted at
-    /// `steps.` is one finding each; an exact key `steps`, `workload.steps`
-    /// and other targets are quiet.
-    #[test]
-    fn literal_steps_dotted_keys_are_reported() {
-        let workload: Value = serde_yaml::from_str("steps: 1\nsteps.a: 2\nstepsx: 3\n").unwrap();
-        let yaml = r#"
-- step: s
-  set:
-    ctx.steps.a: 1
-    ctx.steps: 2
-    steps.b: 3
-    ctx.stepsx.c: 4
-    workload.steps.d: 5
-  tool:
-    - t:
-        kind: noop
-        set:
-          ctx.steps.e: 6
-  next:
-    arcs:
-      - step: end
-        set:
-          ctx.steps.f: 7
-- step: end
-"#;
-        let steps: Vec<Value> = serde_yaml::from_str(yaml).unwrap();
-        let got = steps_key_findings(Some(&workload), &steps);
-        let mut at: Vec<&str> = got.iter().map(|f| f.path.as_str()).collect();
-        at.sort();
-        assert_eq!(
-            at,
-            [
-                "workflow[0].next.arcs[0].set.ctx.steps.f",
-                "workflow[0].set.ctx.steps.a",
-                "workflow[0].set.steps.b",
-                "workflow[0].tool[0].t.set.ctx.steps.e",
-                "workload.steps.a",
-            ]
-        );
-        assert!(got.iter().all(|f| f.rule == RULE_LOCAL_RUNTIME));
-        assert!(got[0].message.contains("`steps.a`"), "{}", got[0].message);
-        assert!(got[0].message.contains("{{ steps.<name> }}"), "{}", got[0].message);
-        assert_eq!(got[1].step.as_deref(), Some("s"));
-    }
 
     /// Review r7 #2: a step named `<other>.data` (at any depth) is one
     /// finding naming both steps; other dotted names are quiet, and so are

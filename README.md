@@ -336,8 +336,8 @@ literally rooted at `steps.` (a workload key `steps.a`, a `set:` target
 into the namespace, so `{{ steps.a }}` reads step `a`'s envelope, not the
 key. Locally a workload key `steps.a` binds only `{{ workload.steps.a }}`,
 and a `set:` value is replaced by the envelope once step `a` completes (it
-is readable as `steps.a` only before that). Such a key is a
-`local_runtime` warning recommending a rename. A step whose name is no dotted
+is readable as `steps.a` only before that). Such a key is not validated
+(see Known differences). A step whose name is no dotted
 identifier (letters, digits and `_`, not starting with a digit) has no
 `steps.<name>` binding: the server's `steps.a.b` reads step `a`'s
 envelope, and its `steps.my-step` is a subtraction. A dotted reference to
@@ -1022,11 +1022,12 @@ warning).
   (`context.command_id`, `context.call_index`, `context.result.reference`,
   the tool's `duration_ms`, an async `kind: playbook` call's or pipeline
   task's `execution_id`, ...), a dotted `steps.<name>` reference to a step
-  whose name is no dotted identifier (`steps.my-step`), a step named `<other>.data`: locally its own fields win
-  over `<other>`'s `data` alias in any completion order, and a workload key or
-  `set:` target literally rooted at `steps.` (`steps.a`, `ctx.steps.a`):
-  it never overrides the `steps` namespace on the server, while locally a
-  `set:` value is readable as `steps.a` until step `a` completes. A name it does not
+  whose name is no dotted identifier (`steps.my-step`), and a step named `<other>.data`: locally its own fields win
+  over `<other>`'s `data` alias in any completion order. A workload key, `set:`
+  target or transition arg literally named `steps` or rooted at `steps.`
+  collides with the server's `steps` namespace; the local runtime does not
+  validate this (the server keeps such dotted keys separate from the `steps`
+  object). Avoid such names. A name it does not
   bind is left as literal text, not an error, except in a `when:` guard:
   there `{{ name }}` / `{{ a.b }}` that nothing binds is undefined and renders
   empty, so the guard is false, as on the server. A guard also sees what the

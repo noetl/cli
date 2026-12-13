@@ -4590,7 +4590,7 @@ fn replace_root(
 /// (noetl/cli#131).  So is a key literally named `steps.<x>`: on the server
 /// it is a separate top-level key that never merges into the namespace, so
 /// `{{ steps.<x> }}` reads the envelope, never the workload value (the DSL
-/// reports such a key as a `local_runtime` finding).
+/// does not validate such keys; README Known differences).
 fn bind_workload_keys(
     context: &mut ExecutionContext,
     workload: &serde_json::Map<String, serde_json::Value>,
@@ -7421,10 +7421,7 @@ workflow:
         assert_eq!(bound(&ctx, "steps.a.mine"), None);
         assert_eq!(bound(&ctx, "steps.a.status").as_deref(), Some("COMPLETED"));
         assert_eq!(bound(&ctx, "steps.b.status").as_deref(), Some("COMPLETED"));
-        assert_eq!(
-            bound(&ctx, "steps.b.context.result.status").as_deref(),
-            Some("success")
-        );
+        assert_eq!(bound(&ctx, "steps.b.context.result.status").as_deref(), Some("success"));
     }
 
     /// Fan-out isolation: a branch's envelope reaches the parent through

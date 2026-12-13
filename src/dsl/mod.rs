@@ -1055,8 +1055,6 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
         warnings.extend(aliases::alias_findings(steps, &names));
         // A step named `<other>.data` collides with a result alias.
         warnings.extend(aliases::colliding_name_findings(steps, &names));
-        // A workload key or `set:` target literally rooted at `steps.`.
-        warnings.extend(aliases::steps_key_findings(doc.get("workload"), steps));
         // References to the former local shell / duckdb / http result shapes
         // (noetl/cli#133).
         warnings.extend(result_shapes::result_shape_findings(doc.get("workload"), steps, &names));
