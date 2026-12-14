@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.26.0](https://github.com/noetl/cli/compare/v9.25.0...v9.26.0) (2026-12-14)
+
+### Features
+
+* bind the server's steps.<name> and <step>.data result aliases locally ([#191](https://github.com/noetl/cli/issues/191)) ([44d2df7](https://github.com/noetl/cli/commit/44d2df77e3e41e09d56e0ad47a22432303b80096)), closes [#131](https://github.com/noetl/cli/issues/131)
+
 ## [9.25.0](https://github.com/noetl/cli/compare/v9.24.0...v9.25.0) (2026-12-13)
 
 ### Features
