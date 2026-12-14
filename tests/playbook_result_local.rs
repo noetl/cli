@@ -1,6 +1,7 @@
 //! `kind: playbook` on the local runtime hands the child's result to the
 //! parent when `return_result: true` (same field as the cluster's
-//! noetl-tools `PlaybookConfig`), and stays result-less without it.
+//! noetl-tools `PlaybookConfig`); without it the call is async and its
+//! result is the start payload `{status: "started", path, async: true}`.
 //!
 //! A child step's result has the worker's shape (noetl/cli#133): a shell
 //! step's is the `{"exit_code", "stdout", "stderr"}` object, so the child's
@@ -138,8 +139,13 @@ workflow:
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Without `return_result: true` the call is async on the server: the
+/// worker's `PlaybookTool` returns the start payload `{status, execution_id,
+/// path, async: true}`, which is the step's result.  Locally it is the same
+/// minus the server-only child `execution_id` (codex r3 #1), never the
+/// child's own result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn without_return_result_the_step_has_no_result() {
+async fn without_return_result_the_step_result_is_the_start_payload() {
     let (dir, parent) = fixture(
         "legacy",
         r#"
@@ -161,14 +167,12 @@ workflow:
     );
     let outcome = run(parent).expect("parent runs");
     assert_eq!(outcome.status, "ok");
-    assert!(
-        !outcome.step_results.contains_key("call"),
-        "legacy behaviour: no result without return_result, got {:?}",
-        outcome.step_results
-    );
-    // The last step with a result is the (tool-less, so noop) `start`.
+    let payload = serde_json::json!({"status": "started", "path": "child.yaml", "async": true});
+    let call: serde_json::Value = serde_json::from_str(&outcome.step_results["call"]).unwrap();
+    assert_eq!(call, payload, "{:?}", outcome.step_results);
+    // The last step with a result is the call.
     let last: serde_json::Value = serde_json::from_str(outcome.final_result.as_deref().unwrap()).unwrap();
-    assert_eq!(last, serde_json::json!({"status": "ok", "message": "noop"}));
+    assert_eq!(last, payload);
     std::fs::remove_dir_all(&dir).ok();
 }
 

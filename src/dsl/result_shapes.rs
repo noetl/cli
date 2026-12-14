@@ -53,6 +53,14 @@
 //! local runtime leaves it unresolved, and [`super::aliases::alias_findings`]
 //! already reports it ("only in dotted form").
 //!
+//! Nor is `steps.<step>...`: it reads the server's stored envelope (the
+//! worker's `ToolResult` under `context.result.context`), which the local
+//! runtime binds with the server's shape (noetl/cli#131), not the step's
+//! user data, so no former local shape applies.  It is never owned by
+//! `<step>` here: a `steps` / `steps.<x>...` reference is skipped before
+//! step ownership, so a step named `steps` or `steps.a` (the namespace wins
+//! over it) never makes `{{ steps.a.status }}` a finding (codex r6 #3).
+//!
 //! A step's own result exists only after it completes, so a reference to
 //! the step's own label is checked only in its `set:`, `next:` and legacy
 //! `case:` (evaluated after the tool ran); in its `when:`, `loop:`, `tool:`,
@@ -62,7 +70,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_yaml::Value;
 
-use super::aliases::{expressions, is_result_alias, references, strings};
+use super::aliases::{expressions, guard_leaves, is_result_alias, leaf_addr, references, strings};
 use super::{Finding, RULE_LOCAL_RUNTIME};
 
 /// The tool kinds whose result shape changed.
@@ -107,12 +115,20 @@ pub(super) fn result_shape_findings(
         let mut seen: HashSet<String> = HashSet::new();
         let mut leaves = Vec::new();
         strings(step, &base, &mut leaves);
+        // Guards by DSL position, not by a key named `when` (codex r13 #1).
+        let guards = guard_leaves(step);
         for (path, text) in leaves {
             let completed = after_completion.iter().any(|f| under_path(&path, f));
             let in_tool = under_path(&path, &tool_field);
-            let in_guard = is_guard(&path);
+            let in_guard = guards.contains(&leaf_addr(text));
             for expr in expressions(text) {
                 for (folded, raw) in references(expr) {
+                    // `steps.<x>...` reads the namespace, which wins over any
+                    // step named `steps` or `steps.<x>` (codex r6 #3): never
+                    // a shaped step's result.
+                    if folded == "steps" || folded.starts_with("steps.") {
+                        continue;
+                    }
                     let Some((owner, rest)) = owning_step(&folded, step_names) else {
                         continue;
                     };
@@ -165,14 +181,6 @@ pub(super) fn result_shape_findings(
 fn under_path(path: &str, field: &str) -> bool {
     path.strip_prefix(field)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
-}
-
-/// Whether leaf `path` is in a `when:` guard (a step's, an arc's or a legacy
-/// `case:` entry's), where a completed step's result replaces its whole root
-/// in the guard context.
-fn is_guard(path: &str) -> bool {
-    path.split('.')
-        .any(|segment| segment == "when" || segment.starts_with("when["))
 }
 
 /// Whether `expr` is the lone dotted token `raw` (`{{ a.b }}` /
@@ -388,6 +396,53 @@ mod tests {
 
     fn pair(p: &str, r: &str) -> (String, String) {
         (p.to_string(), r.to_string())
+    }
+
+    /// noetl/cli#131: `steps.<step>` reads the envelope, bound with the
+    /// server's shape, so no reference to it is an old-shape finding, even
+    /// one spelled like a former shape (`steps.cmd.result`, `steps.q.0`).
+    #[test]
+    fn steps_namespace_references_are_not_shape_findings() {
+        let got = findings(
+            r#"
+- step: cmd
+  tool: { kind: shell, command: echo hi }
+- step: q
+  tool: { kind: duckdb, query: "select 1" }
+- step: h
+  tool: { kind: http, url: "http://example.invalid" }
+- step: use
+  tool:
+    kind: noop
+    message: "{{ steps.cmd.result }} {{ steps.cmd.context.result.context.stdout }} {{ steps.q.0 }} {{ steps.h.status }}"
+  next:
+    - step: end
+      when: "{{ steps.cmd.status == 'COMPLETED' and steps.h.context.result.context.data.status_code == 200 }}"
+- step: end
+  tool: { kind: noop }
+"#,
+        );
+        assert!(got.is_empty(), "{got:#?}");
+    }
+
+    /// Codex r6 #3: a shaped step literally named `steps.a` (or `steps`)
+    /// does not own `steps.a...` references: the namespace wins, so
+    /// `{{ steps.a.status }}` reads step `a`'s envelope, not an old shape.
+    #[test]
+    fn a_step_named_like_a_namespace_path_owns_no_steps_reference() {
+        let got = findings(
+            r#"
+- step: steps.a
+  tool: { kind: shell, command: echo hi }
+- step: a
+  tool: { kind: noop }
+- step: use
+  tool:
+    kind: noop
+    message: "{{ steps.a.status }} {{ steps.a }} {{ steps.a.result }} {{ steps.a.foo }}"
+"#,
+        );
+        assert!(got.is_empty(), "{got:#?}");
     }
 
     #[test]

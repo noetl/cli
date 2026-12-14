@@ -63,6 +63,9 @@
 //! (the runner and `noetl dsl validate` apply it).
 
 mod aliases;
+/// Whether a step name is a dotted identifier (`[A-Za-z_][A-Za-z0-9_]*`),
+/// the only names the local runtime binds under `steps.<name>`.
+pub(crate) use aliases::is_identifier as is_step_identifier;
 mod guards;
 mod result_shapes;
 pub mod validate;
@@ -1047,12 +1050,10 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
     }
     if let Some(Value::Sequence(steps)) = doc.get("workflow") {
         let names: HashSet<String> = core.workflow.iter().map(|s| s.step.clone()).collect();
-        // `steps.<x>` (the server's result envelope) is not bound locally, and
-        // `<step>.data` is bound in dotted form only (noetl/cli#131).
+        // `steps.<name>` and `<step>.data` are bound in dotted form only, and
+        // the envelope's server-only fields not at all (noetl/cli#131).
         warnings.extend(aliases::alias_findings(steps, &names));
-        // A step named `steps` shadows the server's result namespace locally.
-        warnings.extend(aliases::steps_named_step_findings(steps));
-        // A step named `<other>.data` / `steps.<x>` collides with a result alias.
+        // A step named `<other>.data` collides with a result alias.
         warnings.extend(aliases::colliding_name_findings(steps, &names));
         // References to the former local shell / duckdb / http result shapes
         // (noetl/cli#133).
@@ -1064,7 +1065,6 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
         warnings.extend(guards::unbound_guard_findings(
             doc.get("workload"),
             steps,
-            &names,
             core.metadata.path.is_some(),
         ));
     }

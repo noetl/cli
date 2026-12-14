@@ -271,7 +271,14 @@ name = "noetl-executor"
 # `PythonConfig.env`), and its `file` / `gcs` / `http` loaders, run inside
 # each `retry:` attempt; the bridge spawns the interpreter in its own process group so a
 # `timeout_seconds` kills its children too (`tools_bridge::python_*`).
-version = "0.31.0"
+# 0.32.0 — `BridgeOutcome::worker_result` (a 0.x MINOR: a new field on a
+# public struct): the worker's serialized `ToolResult` of a successful call
+# (`status`, `data`, top-level `stdout` / `stderr` / `exit_code` where the
+# tool sets them), which the CLI local runtime wraps into the server's
+# `steps.<name>` envelope (noetl/cli#131); and `template::render_template`
+# no longer reads `steps.result` (or `steps.<x>.result`) from a step named
+# `steps` (`steps.<x>`): the server's `steps` namespace wins over it.
+version = "0.32.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"

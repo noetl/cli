@@ -9,7 +9,7 @@
 //! what the author meant, and the branch taken changed, each such guard is a
 //! `local_runtime` finding, refused by `--strict`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 use serde_yaml::Value;
 
@@ -77,9 +77,9 @@ const RUN_METADATA: &[&str] = &["execution_id", "catalog_id", "version"];
 /// `ctx` / `workload`, and a path at any depth, including under the
 /// `<step>.data` alias.  What is left: `execution_id`, `catalog_id`,
 /// `version`, `path` without `metadata.path`, and `event` anywhere but a loop
-/// step's `next:`.  `steps.*` (the result envelope), a bracket-form
-/// `<step>['data']`, and `keychain.*` are findings elsewhere.  Dotted
-/// `<step>.data` is bound.
+/// step's `next:`.  A bracket-form result alias (`steps['a']`,
+/// `<step>['data']`) and `keychain.*` are findings elsewhere.  Dotted
+/// `<step>.data` and `steps.<step>...` (the envelope) are bound.
 ///
 /// Review r5: the run metadata names (and `path` without `metadata.path`)
 /// are findings even when a workload / `set` key has the same name, because
@@ -102,7 +102,6 @@ const RUN_METADATA: &[&str] = &["execution_id", "catalog_id", "version"];
 pub(super) fn unbound_guard_findings(
     workload: Option<&Value>,
     workflow: &[Value],
-    step_names: &HashSet<String>,
     has_metadata_path: bool,
 ) -> Vec<Finding> {
     let bound = locally_bound_names(workload, workflow);
@@ -136,7 +135,6 @@ pub(super) fn unbound_guard_findings(
             let ctx = LeafContext {
                 label,
                 bound: &bound,
-                step_names,
                 workload_keys: &workload_keys,
             };
             out.extend(leaf_findings(&ctx, &path, text, scope));
@@ -149,7 +147,6 @@ pub(super) fn unbound_guard_findings(
 struct LeafContext<'a> {
     label: &'a str,
     bound: &'a BTreeSet<String>,
-    step_names: &'a HashSet<String>,
     workload_keys: &'a BTreeSet<String>,
 }
 
@@ -164,7 +161,7 @@ fn leaf_findings(ctx: &LeafContext, path: &str, text: &str, scope: GuardScope) -
                 if !fields.contains(&reference) {
                     fields.push(reference);
                 }
-            } else if server_only(&reference, ctx.bound, ctx.step_names, scope) && !names.contains(&reference) {
+            } else if server_only(&reference, ctx.bound, scope) && !names.contains(&reference) {
                 names.push(reference);
             }
         }
@@ -227,13 +224,15 @@ struct GuardScope<'a> {
 
 /// Whether `reference` (a dotted path) is bound on the server but not by the
 /// local runtime.
-fn server_only(reference: &str, bound: &BTreeSet<String>, step_names: &HashSet<String>, scope: GuardScope) -> bool {
+fn server_only(reference: &str, bound: &BTreeSet<String>, scope: GuardScope) -> bool {
     let head = reference.split('.').next().unwrap_or(reference);
     if head == "keychain" {
         return false; // reported by the keychain finding
     }
-    // The server's `steps.<name>` envelope is the alias finding's (noetl/cli#131).
-    if !step_names.contains("steps") && aliases::is_namespace(reference) {
+    // The server's `steps` namespace is bound locally, at any depth, over a
+    // step or workload key so named (noetl/cli#131); its bracket form is the
+    // alias finding's.
+    if head == "steps" {
         return false;
     }
     if scope.immediate.contains(head) {
@@ -373,11 +372,7 @@ mod tests {
     fn unbound_with(workload: &str, yaml: &str, has_metadata_path: bool) -> Vec<(String, String, String)> {
         let workload: Value = serde_yaml::from_str(workload).unwrap();
         let steps: Vec<Value> = serde_yaml::from_str(yaml).unwrap();
-        let names: HashSet<String> = steps
-            .iter()
-            .filter_map(|s| s.get("step").and_then(Value::as_str).map(str::to_string))
-            .collect();
-        unbound_guard_findings(Some(&workload), &steps, &names, has_metadata_path)
+        unbound_guard_findings(Some(&workload), &steps, has_metadata_path)
             .into_iter()
             .map(|f| (f.step.unwrap(), f.path, f.message))
             .collect()
@@ -700,10 +695,9 @@ mod tests {
         assert!(got.is_empty(), "{got:#?}");
     }
 
-    /// `<step>.data` is bound locally (noetl/cli#131), and a guard resolves a
-    /// path below the bind depth (noetl/cli#132), so neither depth is an
-    /// unbound finding.  `steps.*` (the server's envelope) is the alias
-    /// finding's, at any depth, not this check's.
+    /// `<step>.data` and `steps.<step>` are bound locally (noetl/cli#131),
+    /// and a guard resolves a path below the bind depth (noetl/cli#132), so
+    /// neither depth is an unbound finding.
     #[test]
     fn result_aliases_are_not_unbound_guard_findings() {
         let got = unbound(
