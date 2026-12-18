@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.26.2](https://github.com/noetl/cli/compare/v9.26.1...v9.26.2) (2026-12-18)
+
+### Bug Fixes
+
+* write config.yaml with 0600 permissions (audit F8) ([#193](https://github.com/noetl/cli/issues/193)) ([d7195a3](https://github.com/noetl/cli/commit/d7195a3cc26e23a8a6f76fc5b29aabc3ff74ef80)), closes [noetl/noetl#84](https://github.com/noetl/noetl/issues/84)
+
 ## [9.26.1](https://github.com/noetl/cli/compare/v9.26.0...v9.26.1) (2026-12-18)
 
 ### Bug Fixes
