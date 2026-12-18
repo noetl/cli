@@ -162,6 +162,7 @@ step runs. The local runtime then executes it with the server's semantics:
 | a tool key the local tool does not read (`kind: shell` with `commmand:`, a worker-only field) | A `local_runtime` warning naming the key path and the keys the local tool reads. The server passes every tool key through to the worker, so only the local runtime can tell |
 | root `keychain:` | Resolved when a step first references `keychain.<alias>`, in the server's order: a stored credential named `<alias>` (local credential store), else the entry's `credential:` (from the local store) or `provider: gcp` (`map:` or a single secret, via ADC). Values are scrubbed from all output. `aws` / `azure` / `vault` / `k8s` are a `local_runtime` finding (`--strict` refuses them); an alias that does not resolve fails the step. See [docs/keychain.md](docs/keychain.md) |
 | step `spec.timeout`, `spec.on_error` | Not applied (the server ignores them too): one `local_runtime` warning each |
+| step `spec.policy` / `spec.policy.admit` | Refused at load time, before any step runs (step admission policy is not implemented by the local runtime, nor by the server; use step-level `when:`). `spec.policy: null` is not refused ([#113](https://github.com/noetl/cli/issues/113)) |
 
 **Shell migration note.** Up to CLI 8.0.x, the CLI split a multi-line `command:`
 or `cmds:` string on newlines and ran each line as its own process, stopping
