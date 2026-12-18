@@ -54,7 +54,8 @@
 //!    (unknown keys, ignored fields) become [`Finding`]s too.
 //! 4. **Local runtime limits.** What the local runtime cannot run with server
 //!    semantics is refused at load time (`loop.spec.mode: cursor`, tool
-//!    `eval:`, tool `spec.policy`); what it runs differently is a finding
+//!    `eval:`, tool `spec.policy`, step `spec.policy` such as
+//!    `spec.policy.admit`, noetl/cli#113); what it runs differently is a finding
 //!    (`parallel` loops run sequentially, step `spec.timeout` / `on_error`,
 //!    references to the former local shell / duckdb / http result shapes,
 //!    noetl/cli#133).
@@ -961,7 +962,15 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
         }
     };
     let mut core = parsed.playbook;
+    // Step `spec.policy` (noetl/cli#113): refused below; the core's own
+    // `unknown_key` finding for the same path would only repeat it.
+    let policy_refusals = step_policy_refusals(&doc);
     for w in parsed.warnings {
+        if w.rule == noetl_orchestrate_core::parse::RULE_UNKNOWN_KEY
+            && policy_refusals.iter().any(|(path, _)| *path == w.path)
+        {
+            continue;
+        }
         // Step `vars`: same finding, but the local runtime still applies it.
         if w.rule == noetl_orchestrate_core::parse::RULE_IGNORED_FIELD && w.path.ends_with(".vars") {
             let label = w.step.clone().unwrap_or_default();
@@ -1048,6 +1057,7 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
             }
         }
     }
+    errors.extend(policy_refusals.into_iter().map(|(_, e)| e));
     if let Some(Value::Sequence(steps)) = doc.get("workflow") {
         let names: HashSet<String> = core.workflow.iter().map(|s| s.step.clone()).collect();
         // `steps.<name>` and `<step>.data` are bound in dotted form only, and
@@ -1102,6 +1112,70 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
         executor,
         warnings,
     })
+}
+
+/// `v` without its custom tags (`!tag {..}` -> `{..}`), at the top only.
+fn untagged(v: &Value) -> &Value {
+    match v {
+        Value::Tagged(t) => untagged(&t.value),
+        v => v,
+    }
+}
+
+/// Step-level `spec.policy` (noetl/cli#113), one `(path, error)` per workflow
+/// step that sets it to anything but `null`.
+///
+/// The playbook grammar's step spec has only `next_mode`, `timeout` and
+/// `on_error`: the core drops `spec.policy` (an `unknown_key` finding) and
+/// nothing evaluates it, here or on the server (noetl/docs `step_spec.md`:
+/// "step.spec.policy.admit is not implemented; use step.when"). Running the
+/// step would ignore the gate, so the local runtime refuses the playbook
+/// (fail closed) before any step runs. Tool-level `spec.policy` is
+/// [`refuse_flow_control`]'s; `executor.spec.policy` is a finding.
+///
+/// Read from the document the core parsed (step and spec keys normalized by
+/// [`normalize_doc_keys`]); a tagged step, spec or policy map is looked into,
+/// as the core does.
+fn step_policy_refusals(doc: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(Value::Sequence(steps)) = doc.get("workflow").map(untagged) else {
+        return out;
+    };
+    for (i, step) in steps.iter().enumerate() {
+        let Some(policy) = untagged(step)
+            .as_mapping()
+            .and_then(|m| m.get("spec"))
+            .and_then(|spec| untagged(spec).as_mapping())
+            .and_then(|spec| spec.get("policy"))
+        else {
+            continue;
+        };
+        let policy = untagged(policy);
+        if policy.is_null() {
+            continue;
+        }
+        let label = step_label(untagged(step), i);
+        let path = format!("workflow[{i}].spec.policy");
+        let admit = policy
+            .as_mapping()
+            .is_some_and(|m| m.keys().any(|k| untagged(k).as_str() == Some("admit")));
+        let message = if admit {
+            format!(
+                "step '{label}': {path}: step admission policy (`spec.policy.admit`) is not implemented by the local \
+                 runtime (nor by the server), so the step would run ungated; refusing to run it. Use step-level \
+                 `when:` for a guard, or remove `spec.policy`"
+            )
+        } else {
+            format!(
+                "step '{label}': {path}: a step-level `spec.policy` is not implemented by the local runtime (nor by \
+                 the server: a step `spec` has only `next_mode`, `timeout` and `on_error`), so the local runtime \
+                 cannot apply it and the step would run unchecked; refusing to run it. Use step-level `when:` for a \
+                 guard, or remove `spec.policy`"
+            )
+        };
+        out.push((path, message));
+    }
+    out
 }
 
 /// `workflow[<i>].spec.timeout` / `workflow[<i>].spec.on_error`.
@@ -2716,6 +2790,111 @@ mod tests {
         assert_eq!(
             rules(&pb),
             vec![(RULE_LOCAL_RUNTIME, "workflow[0].loop.spec.mode".to_string())]
+        );
+    }
+
+    /// noetl/cli#113: a step-level `spec.policy` (the reported `admit`
+    /// spellings, or any other non-null shape) is refused at load time, one
+    /// error per step, without the core's `unknown_key` finding for the same
+    /// path; `spec.policy: null` loads.
+    #[test]
+    fn step_spec_policy_is_refused() {
+        for policy in [
+            r#"{admit: {when: '{{ "a" == "b" }}'}}"#,
+            "{admit: {allow: false, reason: denied}}",
+            "{admit: {rules: [{allow: false, reason: denied}]}}",
+            "{admit: null}",
+        ] {
+            let err = load(&format!(
+                "workflow:\n  - step: start\n    tool: {{kind: noop}}\n    next: gated\n  - step: gated\n    spec: {{policy: {policy}}}\n    tool: {{kind: noop}}\n",
+            ))
+            .unwrap_err();
+            assert_eq!(err.errors.len(), 1, "{policy}: {err}");
+            let msg = &err.errors[0];
+            assert!(
+                msg.starts_with("step 'gated': workflow[1].spec.policy: "),
+                "{policy}: {msg}"
+            );
+            assert!(msg.contains("`spec.policy.admit`"), "{policy}: {msg}");
+            assert!(msg.contains("refusing to run it"), "{policy}: {msg}");
+            assert!(
+                !err.warnings.iter().any(|w| w.path == "workflow[1].spec.policy"),
+                "{policy}: no duplicate core finding: {:?}",
+                err.warnings
+            );
+        }
+        // Another non-null shape: still refused, naming `spec.policy`.
+        for policy in ["{rules: [{allow: false}]}", "deny", "[]", "false"] {
+            let err = load(&format!(
+                "workflow:\n  - step: start\n    spec: {{policy: {policy}}}\n    tool: {{kind: noop}}\n",
+            ))
+            .unwrap_err();
+            assert_eq!(err.errors.len(), 1, "{policy}: {err}");
+            let msg = &err.errors[0];
+            assert!(
+                msg.starts_with("step 'start': workflow[0].spec.policy: "),
+                "{policy}: {msg}"
+            );
+            assert!(msg.contains("step-level `spec.policy`"), "{policy}: {msg}");
+            assert!(!msg.contains("spec.policy.admit"), "{policy}: {msg}");
+        }
+        // One error per offending step, beside the step's other spec keys.
+        let err = load(
+            "workflow:\n  - step: start\n    spec: {next_mode: exclusive, policy: {admit: {allow: false}}}\n    tool: {kind: noop}\n    next: b\n  - step: b\n    spec: {policy: {admit: {allow: false}}}\n    tool: {kind: noop}\n",
+        )
+        .unwrap_err();
+        assert_eq!(err.errors.len(), 2, "{err}");
+        assert!(err.errors[0].contains("workflow[0].spec.policy"), "{err}");
+        assert!(err.errors[1].contains("workflow[1].spec.policy"), "{err}");
+        // A tagged key (`!t policy`) is normalized to `policy` first.
+        let err = load(
+            "workflow:\n  - step: start\n    spec: {!t policy: {admit: {allow: false}}}\n    tool: {kind: noop}\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("workflow[0].spec.policy"), "{err}");
+        // A tagged policy map is looked into (the core reads a tagged map as
+        // the map); the playbook is refused either way.
+        let err = load(
+            "workflow:\n  - step: start\n    spec: {policy: !custom {admit: {allow: false}}}\n    tool: {kind: noop}\n",
+        );
+        assert!(err.is_err(), "a tagged policy must not load");
+        let doc: Value = serde_yaml::from_str(
+            "workflow:\n  - !s {step: start, spec: !t {policy: !p {!a admit: {allow: false}}}}\n  - {step: b, spec: {policy: null}}\n",
+        )
+        .unwrap();
+        let got = step_policy_refusals(&doc);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, "workflow[0].spec.policy");
+        assert!(
+            got[0].1.starts_with("step 'start': workflow[0].spec.policy: "),
+            "{}",
+            got[0].1
+        );
+        assert!(got[0].1.contains("`spec.policy.admit`"), "{}", got[0].1);
+        // `null` is no policy.
+        load("workflow:\n  - step: start\n    spec: {policy: null}\n    tool: {kind: noop}\n").expect("loads");
+        load("workflow:\n  - step: start\n    spec: {policy: ~, next_mode: exclusive}\n    tool: {kind: noop}\n")
+            .expect("loads");
+    }
+
+    /// Tool-level `spec.policy` keeps its own error; `executor.spec.policy`
+    /// stays a finding (noetl/cli#113 changes neither).
+    #[test]
+    fn tool_and_executor_spec_policy_are_unchanged() {
+        let err =
+            load("workflow:\n  - step: start\n    tool: {kind: noop, spec: {policy: {rules: []}}}\n").unwrap_err();
+        assert!(err.to_string().contains("tool policy rules are not supported"), "{err}");
+        assert!(!err.to_string().contains("step admission policy"), "{err}");
+        let pb = load(
+            "executor: {profile: local, spec: {policy: {limits: {max_steps: 3}}}}\nworkflow:\n  - step: start\n    tool: {kind: noop}\n",
+        )
+        .expect("loads");
+        assert!(
+            pb.warnings
+                .iter()
+                .any(|w| w.path == "executor.spec.policy" && w.rule == RULE_LOCAL_RUNTIME),
+            "{:?}",
+            pb.warnings
         );
     }
 
