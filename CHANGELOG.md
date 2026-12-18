@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.26.1](https://github.com/noetl/cli/compare/v9.26.0...v9.26.1) (2026-12-18)
+
+### Bug Fixes
+
+* refuse step spec.policy.admit in the local runtime ([#113](https://github.com/noetl/cli/issues/113)) ([#192](https://github.com/noetl/cli/issues/192)) ([a0ac968](https://github.com/noetl/cli/commit/a0ac968613da8130053d85c77abd490f9f1179c2))
+
 ## [9.26.0](https://github.com/noetl/cli/compare/v9.25.0...v9.26.0) (2026-12-14)
 
 ### Features
