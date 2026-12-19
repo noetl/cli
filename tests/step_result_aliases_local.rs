@@ -395,6 +395,43 @@ fn the_namespace_resolves_in_loop_set_and_arc_set() {
     assert_eq!(run.echoed("use"), "L", "{}", run.all());
 }
 
+/// Codex r2 #1: the server's `steps` namespace exists in the first step,
+/// before any step completed: an empty map (`length` 0, a mapping, `{}` as
+/// JSON) in a tool template, a loop `in:` and the loop body; once a step
+/// completed, a bare `steps` is the map of the envelopes.
+#[test]
+fn the_namespace_is_an_empty_map_in_the_first_step() {
+    let body = r#"workflow:
+  - step: start
+    tool:
+      kind: shell
+      command: echo "{{ steps | length }} {{ steps is mapping }} {{ steps | tojson }}"
+    next: later
+  - step: later
+    tool:
+      kind: shell
+      command: echo "{{ steps | length }} {{ steps | keys | join(',') }} {{ steps.start.status }}"
+"#;
+    let first = run("first-step", body);
+    first.assert_ok();
+    assert_eq!(first.echoed("start"), "0 True {}", "{}", first.all());
+    assert_eq!(first.echoed("later"), "1 start COMPLETED", "{}", first.all());
+
+    let body = r#"workflow:
+  - step: start
+    loop: { in: "{{ [steps | length, steps | length + 1] }}", iterator: item }
+    tool: { kind: noop, result: { v: "{{ item }}", n: "{{ steps | length }}", m: "{{ steps is mapping }}" } }
+"#;
+    let looped = run("first-loop", body);
+    looped.assert_ok();
+    assert_eq!(
+        looped.result("start"),
+        serde_json::json!([{"v": 0, "n": 0, "m": true}, {"v": 1, "n": 0, "m": true}]),
+        "{}",
+        looped.all()
+    );
+}
+
 /// A python step's envelope: the captured `result` as `data` (a string stays
 /// a string) and the run's visible stdout at top level.  Skipped without
 /// the interpreter.
@@ -715,12 +752,18 @@ fn an_unsafe_step_name_has_no_namespace_binding() {
     );
     assert!(all.contains("Rename the step"), "{all}");
 
-    let run = run_with("unsafe", body, &[], false);
+    // The dotted form is a subtraction (`steps.my - step.status`), as on the
+    // server: minijinja refuses `undefined - undefined`, so the run fails
+    // (noetl/cli#130).
+    let dotted = run_with("unsafe-dotted", body, &[], false);
+    assert!(!dotted.ok, "the dotted form rendered:\n{}", dotted.all());
+
+    let lax = body.replace("        dotted: \"{{ steps.my-step.status }}\"\n", "");
+    let run = run_with("unsafe", &lax, &[], false);
     assert!(run.ok, "run failed:\n{}", run.all());
     assert_eq!(run.result("my-step"), serde_json::json!({"y": 2}), "{}", run.all());
     let used = run.result("use");
-    // Nothing binds `steps.my-step.*` locally: both stay unresolved text.
-    assert_ne!(used["dotted"], serde_json::json!("COMPLETED"), "{}", run.all());
+    // Nothing binds `steps.my-step.*` locally: the bracket form renders empty.
     assert_ne!(used["bracket"], serde_json::json!("COMPLETED"), "{}", run.all());
 }
 
@@ -913,4 +956,96 @@ workflow:
         "{}",
         run.all()
     );
+}
+
+/// Codex r3 #1: a completed step's result replaces a workload key of the
+/// same name in templates, as it does in the guards and on the server: with
+/// workload `fetch: old` and step `fetch` returning `{x: 1}`, `{{ fetch }}`
+/// is the step's result and `{{ fetch.x }}`, `{{ fetch.data.x }}` and
+/// `{{ fetch.result }}` read it (the scalar parent used to hide them);
+/// `{{ workload.fetch }}` still reads the workload key.
+#[test]
+fn a_step_result_replaces_a_same_named_workload_key_in_templates() {
+    let mut body = String::from(
+        r#"workload: { fetch: old }
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next: fetch
+  - step: fetch
+    tool: { kind: noop, result: { x: 1 } }
+    next: grab
+  - step: grab
+    tool:
+      kind: noop
+      result:
+        bare: "{{ fetch }}"
+        mapping: "{{ fetch is mapping }}"
+        x: "{{ fetch.x }}"
+        data_x: "{{ fetch.data.x }}"
+        result: "{{ fetch.result }}"
+        workload: "{{ workload.fetch }}"
+    next: use
+  - step: use
+    tool:
+      kind: shell
+      command: echo "{{ fetch.x }} {{ fetch.data.x }} {{ fetch is mapping }} {{ workload.fetch }}"
+    next: g1
+"#,
+    );
+    body.push_str(&guard_chain(&[
+        "{{ fetch.x == 1 }}",
+        "{{ fetch.data.x == 1 }}",
+        "{{ fetch is mapping }}",
+        "{{ fetch == 'old' }}",
+        "{{ workload.fetch == 'old' }}",
+    ]));
+    let run = run_with("workload-root", &body, &[], false);
+    assert!(run.ok, "run failed:\n{}", run.all());
+    let grabbed = run.result("grab");
+    assert_eq!(grabbed["bare"]["x"], 1, "{}", run.all());
+    assert_eq!(grabbed["bare"]["data"]["x"], 1, "{}", run.all());
+    assert_eq!(grabbed["mapping"], true, "{}", run.all());
+    assert_eq!(grabbed["x"], 1, "{}", run.all());
+    assert_eq!(grabbed["data_x"], 1, "{}", run.all());
+    assert_eq!(grabbed["result"], serde_json::json!({"x": 1}), "{}", run.all());
+    assert_eq!(grabbed["workload"], "old", "{}", run.all());
+    // The templates agree with the guards: g4 (`fetch == 'old'`) is the
+    // only one false.
+    assert_eq!(run.echoed("use"), "1 1 True old", "{}", run.all());
+    assert_eq!(
+        run.executed(),
+        ["start", "fetch", "grab", "use", "g1", "g2", "g3", "g5"],
+        "{}",
+        run.all()
+    );
+}
+
+/// Codex r3 #1: a `set:` written to a step's name before the step completes
+/// still wins over its result (the server lays `set:` over the step
+/// results), in templates and guards alike.
+#[test]
+fn a_set_key_still_wins_over_a_same_named_step_result() {
+    let mut body = String::from(
+        r#"workload: { fetch: old }
+workflow:
+  - step: start
+    tool: { kind: noop }
+    set: { ctx.fetch: from-set }
+    next: fetch
+  - step: fetch
+    tool: { kind: noop, result: { x: 1 } }
+    next: use
+  - step: use
+    tool:
+      kind: shell
+      command: echo "{{ fetch }} [{{ fetch.x }}]"
+    next: g1
+"#,
+    );
+    body.push_str(&guard_chain(&["{{ fetch == 'from-set' }}", "{{ fetch.x == 1 }}"]));
+    let run = run_with("set-root", &body, &[], false);
+    assert!(run.ok, "run failed:\n{}", run.all());
+    assert_eq!(run.echoed("use"), "from-set []", "{}", run.all());
+    assert_eq!(run.executed(), ["start", "fetch", "use", "g1"], "{}", run.all());
 }

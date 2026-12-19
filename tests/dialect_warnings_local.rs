@@ -479,52 +479,53 @@ fn fan_out_result_aliases_reach_the_final_step() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// noetl/cli#131: the local renderer binds `<step>.data` and `steps.<name>`
-/// in dotted form only, so a bracket-form `start['data'].id` or
-/// `steps['start']` is one `local_runtime` finding each, for `run` and `dsl
-/// validate --runtime local`; `--strict` refuses them before any step runs.
-/// The dotted forms stay quiet (`steps.start.id` reads the envelope, which
-/// has no `id`, on both runtimes).
+/// noetl/cli#131, codex r8 #1: the minijinja renderer reads `<step>.data`
+/// and `steps.<name>` as nested objects, so a bracket form in a template
+/// (`steps["start"].status`, `start['data'].exit_code`,
+/// `steps['start']['context']`) resolves as on the server and is no
+/// finding.  A `when:` guard is read by the local condition evaluator, by
+/// dotted keys only, so a bracket form there (`steps['start']`) is still one
+/// `local_runtime` finding, for `run` and `dsl validate --runtime local`;
+/// `--strict` refuses it before any step runs.
 #[test]
-fn bracket_form_result_aliases_are_findings() {
+fn bracket_form_result_aliases_resolve_in_templates_and_warn_in_guards() {
     let dir = scratch("bracket-aliases");
     let mut yaml = header("dialect_bracket_aliases", &dir);
     yaml.push_str("  - step: start\n");
     yaml.push_str(&touch("STARTED"));
     yaml.push_str(
-        r#"    next:
-      - step: use
-        when: "{{ steps['start'] }}"
+        r#"    next: use
   - step: use
     tool:
       kind: shell
       cmds:
-        - echo "{{ steps["start"].id }} {{ start['data'].id }} {{ steps.start.id }}"
+        - echo "{{ steps["start"].status }} {{ start['data'].exit_code }} {{ steps['start']['context'].result.status }}" > "{{ workload.out }}/ECHO"
+    next:
+      - step: guarded
+        when: "{{ steps['start'] }}"
+  - step: guarded
+    tool: {kind: noop}
 "#,
     );
     let pb = dir.join("playbook.yaml");
     std::fs::write(&pb, yaml).unwrap();
     let pb_s = pb.to_str().unwrap();
-    let wanted = [
-        ("`steps['start']`", "only in dotted form"),
-        ("`steps[\"start\"].id`", "only in dotted form"),
-        ("`start['data'].id`", "only in dotted form"),
-    ];
+    let (want, why) = ("`steps['start']`", "`when:` guard");
 
     let out = noetl_run(&dir, &pb, &[], &[]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "run failed:\n{stderr}");
+    let echoed = std::fs::read_to_string(dir.join("ECHO")).expect("the use step ran");
+    assert_eq!(echoed.trim(), "COMPLETED 0 success", "{stderr}");
     let lines = dialect_lines(&stderr);
-    assert_eq!(lines.len(), 3, "{stderr}");
-    for (line, (want, why)) in lines.iter().zip(wanted) {
-        assert!(line.contains(want) && line.contains(why), "{want}: {stderr}");
-    }
+    assert_eq!(lines.len(), 1, "{stderr}");
+    assert!(lines[0].contains(want) && lines[0].contains(why), "{stderr}");
 
     std::fs::remove_file(dir.join("STARTED")).ok();
     let out = noetl_run(&dir, &pb, &["--strict"], &[]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "strict run succeeded:\n{stderr}");
-    assert!(stderr.contains("refuses 3 construct(s)"), "{stderr}");
+    assert!(stderr.contains("refuses 1 construct(s)"), "{stderr}");
     assert!(!dir.join("STARTED").exists(), "a step ran before the strict check");
 
     let val = noetl_validate(&dir, &["--json", pb_s]);
@@ -537,15 +538,13 @@ fn bracket_form_result_aliases_are_findings() {
         .filter(|w| w["rule"] == "local_runtime")
         .map(|w| w["message"].as_str().unwrap())
         .collect();
-    assert_eq!(messages.len(), 3, "{v:#}");
-    for (message, (want, why)) in messages.iter().zip(wanted) {
-        assert!(message.contains(want) && message.contains(why), "{want}: {v:#}");
-    }
+    assert_eq!(messages.len(), 1, "{v:#}");
+    assert!(messages[0].contains(want) && messages[0].contains(why), "{v:#}");
 
     let val = noetl_validate(&dir, &["--strict", pb_s]);
     let val_out = String::from_utf8_lossy(&val.stdout);
     assert!(!val.status.success(), "validate --strict accepted it:\n{val_out}");
-    assert!(val_out.contains("strict mode refuses 3 warning(s)"), "{val_out}");
+    assert!(val_out.contains("strict mode refuses 1 warning(s)"), "{val_out}");
     std::fs::remove_dir_all(&dir).ok();
 }
 

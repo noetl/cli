@@ -506,8 +506,9 @@ async fn target_list_follows_step_next_mode_and_merges_args() {
     let o = run_ok(pb);
     assert_eq!(o.executed_steps, vec!["start", "a", "b"]);
     // Codex r3: the server merges target `args` as top-level keys only
-    // (`ctx.k` through its render-time `ctx` shim); there is no `args.k`.
-    assert_eq!(stdout_of(&o, "a"), "hi-hi-[{{ args.greeting }}]");
+    // (`ctx.k` through its render-time `ctx` shim); there is no `args.k`,
+    // which renders empty (chainable undefined, noetl/cli#130).
+    assert_eq!(stdout_of(&o, "a"), "hi-hi-[]");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -538,7 +539,7 @@ async fn fan_out_branches_do_not_see_each_others_bindings() {
     let o = run_ok(router);
     assert_eq!(o.executed_steps, vec!["start", "a", "b"]);
     assert_eq!(stdout_of(&o, "a"), "a A", "the arc `set` reaches its own target");
-    assert_eq!(stdout_of(&o, "b"), "b [{{ from_arc }}] [{{ from_a }}]");
+    assert_eq!(stdout_of(&o, "b"), "b [] []", "undefined in the sibling: empty");
 
     let targets = write(
         &dir,
@@ -558,7 +559,7 @@ async fn fan_out_branches_do_not_see_each_others_bindings() {
     );
     let o = run_ok(targets);
     assert_eq!(stdout_of(&o, "a"), "a one");
-    assert_eq!(stdout_of(&o, "b"), "b [{{ k }}] [{{ ctx.k }}]");
+    assert_eq!(stdout_of(&o, "b"), "b [] []");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -612,7 +613,7 @@ async fn fan_out_branches_do_not_see_each_others_results() {
     );
     let o = run_ok(pb);
     assert_eq!(o.executed_steps, vec!["start", "a", "b"]);
-    assert_eq!(stdout_of(&o, "b"), "b [{{ a.result }}] [{{ a.v }}] [s]");
+    assert_eq!(stdout_of(&o, "b"), "b [] [] [s]", "a sibling's result renders empty");
     assert!(result(&o, "a").contains("\"v\""), "a's result is kept");
     assert_eq!(o.final_result.as_deref().map(str::trim), Some(result(&o, "b")));
     std::fs::remove_dir_all(&dir).ok();
@@ -656,7 +657,7 @@ async fn a_false_step_when_follows_the_skipped_steps_next() {
         vec!["start", "after"],
         "first match only, gated skipped"
     );
-    assert_eq!(stdout_of(&o, "after"), "after-skip-[{{ leaked }}]");
+    assert_eq!(stdout_of(&o, "after"), "after-skip-[]");
 
     // No matching transition after the skip ends the branch.
     let pb = write(
@@ -839,8 +840,9 @@ workflow:
 /// `task_sequence` reads each task's own `input:`, not the envelope `args`;
 /// a tool with its own input keeps it.  Templates see no `args` variable on
 /// the worker (its render context is the server's `render_context` plus the
-/// `ctx`/`workload` shims), so `{{ args.k }}` stays unresolved here too.  The
-/// local runtime does the same and says so; `--strict` refuses it.
+/// `ctx`/`workload` shims), so `{{ args.k }}` renders empty here too (chainable
+/// undefined).  The local runtime does the same and says so; `--strict`
+/// refuses it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn step_args_a_tool_does_not_read_follow_the_worker_and_are_findings() {
     let dir = scratch("step-args-unread");
@@ -898,10 +900,10 @@ async fn step_args_a_tool_does_not_read_follow_the_worker_and_are_findings() {
     );
 
     let o = run_ok(pb.clone());
-    assert_eq!(stdout_of(&o, "start"), "[{{ k }}][{{ args.k }}]");
+    assert_eq!(stdout_of(&o, "start"), "[][]");
     assert_eq!(stdout_of(&o, "own"), "from-tool");
     let piped: serde_json::Value = serde_json::from_str(result(&o, "piped")).unwrap();
-    assert_eq!(stdouts(&piped), serde_json::json!({"only": "[{{ k }}]"}));
+    assert_eq!(stdouts(&piped), serde_json::json!({"only": "[]"}));
 
     let out = noetl(&dir, &["run", "-r", "local", "--strict", pb.to_str().unwrap()]);
     assert!(!out.status.success());
@@ -1183,7 +1185,7 @@ workflow:
     tool:
       kind: shell
       cmds:
-        - echo '{{ payload }}|{{ arc }}|{{ payload.total }}|{{ n }}|{{ ctx.n }}'
+        - echo '{{ payload | tojson }}|{{ arc | tojson }}|{{ payload.total }}|{{ n }}|{{ ctx.n }}'
 "#,
     );
     let o = run_ok(pb);
@@ -1239,7 +1241,7 @@ async fn pipeline_runs_in_order_with_forward_data_by_label() {
     );
     assert_eq!(
         stdout_of(&o, "after"),
-        "[{{ carried }}] got 1",
+        "[] got 1",
         "task `set` does not outlive the step; the step result exposes each label"
     );
     std::fs::remove_dir_all(&dir).ok();
@@ -1312,7 +1314,7 @@ async fn a_pipeline_task_set_nests_dotted_keys_like_the_worker() {
     let acc: serde_json::Value = serde_json::from_str(parts[0]).unwrap();
     assert_eq!(acc, serde_json::json!({"n": 1, "deep": {"k": "x"}, "m": 2}));
     assert_eq!(parts[1], "1 x 2");
-    assert_eq!(parts[2], "plain [{{ flat.sub }}]");
+    assert_eq!(parts[2], "plain []");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1351,8 +1353,8 @@ workflow:
     );
     let o = run_ok(pb);
     let r = stdouts(&serde_json::from_str(result(&o, "start")).unwrap());
-    assert_eq!(r["say"], "got child [{{ target }}]", "{r}");
-    assert_eq!(r["later"], "[{{ who }}]", "a task's input is gone after the task");
+    assert_eq!(r["say"], "got child []", "{r}");
+    assert_eq!(r["later"], "[]", "a task's input is gone after the task");
     std::fs::remove_dir_all(&dir).ok();
 }
 

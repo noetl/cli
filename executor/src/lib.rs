@@ -25,7 +25,9 @@
 //!
 //! - [`playbook`] — Pydantic-like YAML playbook types (R-1.1 PR-2a).
 //! - [`template`] — `render_template`, `render_template_with_result`,
-//!   `get_json_path`, `json_to_rhai`, `rhai_to_json_string` (R-1.1 PR-2b).
+//!   `render_value`, ... with the server's minijinja `TemplateRenderer`
+//!   (noetl/cli#130); `get_json_path`, `json_to_rhai`, `rhai_to_json_string`
+//!   (R-1.1 PR-2b).
 //! - [`condition`] — `evaluate_condition`, `evaluate_rhai_condition`
 //!   (R-1.1 PR-2b).
 //! - [`capabilities`] — `validate_capabilities` + `ValidationReport`
