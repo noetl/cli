@@ -1339,15 +1339,24 @@ impl std::fmt::Debug for SecretString {
     }
 }
 
+/// Whether an option string is left for the runner to render at dispatch
+/// rather than checked as a literal now: it holds a template opener (`{{` or
+/// `{%`, so a statement-only `{% if %}…{% endif %}` counts like an
+/// expression).  An opener without its closer is deferred too, so the
+/// renderer refuses it at dispatch as an unclosed tag, like everywhere else.
+fn defers_to_template(s: &str) -> bool {
+    s.contains("{{") || s.contains("{%")
+}
+
 /// A `kind: postgres` `as_objects:`: a boolean, a template string (holding
-/// `{{`) rendered at dispatch, or a literal `true` / `True` / `false` /
-/// `False` string (what the server's renderer types as a boolean).
+/// `{{` or `{%`) rendered at dispatch, or a literal `true` / `True` /
+/// `false` / `False` string (what the server's renderer types as a boolean).
 fn pg_as_objects<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
     match Option::<serde_yaml::Value>::deserialize(d)? {
         None | Some(serde_yaml::Value::Null) => Ok(None),
         Some(serde_yaml::Value::Bool(b)) => Ok(Some(serde_json::Value::Bool(b))),
         Some(serde_yaml::Value::String(s))
-            if s.contains("{{") || matches!(s.trim(), "true" | "True" | "false" | "False") =>
+            if defers_to_template(&s) || matches!(s.trim(), "true" | "True" | "false" | "False") =>
         {
             Ok(Some(serde_json::Value::String(s)))
         }
@@ -1434,7 +1443,7 @@ pub enum TemplateOr<T> {
 }
 
 /// A template-capable scalar option as written: unset / null is `None`; a
-/// string holding `{{` is kept for the runner to render (checked at
+/// string holding `{{` or `{%` is kept for the runner to render (checked at
 /// dispatch); anything else must pass `check` now, so a bad literal fails
 /// at load as before.
 fn template_scalar<'de, D: serde::Deserializer<'de>>(
@@ -1445,7 +1454,7 @@ fn template_scalar<'de, D: serde::Deserializer<'de>>(
         None | Some(serde_yaml::Value::Null) => return Ok(None),
         Some(v) => serde_json::to_value(v).map_err(serde::de::Error::custom)?,
     };
-    if !matches!(&value, serde_json::Value::String(s) if s.contains("{{")) {
+    if !matches!(&value, serde_json::Value::String(s) if defers_to_template(s)) {
         check(&value).map_err(serde::de::Error::custom)?;
     }
     Ok(Some(value))

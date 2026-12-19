@@ -190,7 +190,8 @@ level, so `{{ request.status_code }}`, `{{ query.rows }}` or
 | `duckdb` | `{"columns": [...], "rows": [{...}], "row_count": N}` for a `SELECT` / `WITH`, otherwise `{"affected_rows": N}` | none |
 
 Each field is bound as `<step>.<field>` (`{{ cmd.stdout }}`,
-`{{ req.headers.content-type }}`, `{{ q.row_count }}`), and `<step>.data`
+`{{ req.headers['content-type'] }}`: a name with `-` needs the subscript,
+as on the server, where `a.b-c` is a subtraction; `{{ q.row_count }}`), and `<step>.data`
 is the whole object for shell and duckdb, and the response body for http
 (`{{ req.data.id }}`, its own `data` field, as on the server). `<step>.result`
 is the whole object as JSON text. A template renders trimmed as a whole, so
@@ -224,14 +225,26 @@ Migration, old form → new form:
 | `H.status` (http) | `H.status_code` (the alias still works locally) |
 | branching on a 4xx / 5xx `H.status` | the step now fails: handle the failure as on the server |
 
-Locally a plain template binds object fields, not array items: read a row in
-a `when:` guard as `Q.rows.0.<column>` (guards resolve array indexes), or
-loop over `{{ Q.rows }}`.
+Templates index arrays as on the server (`{{ Q.rows[0].n }}`,
+`{{ Q.rows.0.n }}`, `{{ Q.rows | length }}`), and a `when:` guard reads a row
+as `Q.rows.0.<column>`; or loop over `{{ Q.rows }}`.
 
 `noetl dsl validate --runtime local` (and `noetl run`, as warnings) reports
 each reference to an old form as a `local_runtime` finding, once per
 referencing step and reference, for steps whose `tool:` is one shell,
-duckdb or http tool without `loop:`; `--strict` refuses them. A loop step's
+duckdb or http tool without `loop:`; `--strict` refuses them. The check
+reads `{{ }}` expressions and `{% %}` statement operands (`{% if cmd.result
+%}`) alike. A name a template statement declares (a `{% for %}` target,
+`loop`, a `{% set %}` / `{% with %}` name, a macro's name and parameters, a
+call block's parameters, an imported name) is a template local inside its
+scope, never a step's result: `{% for cmd in rows %}{{ cmd.order_id }}{%
+endfor %}` is quiet, while `{{ cmd.order_id }}` after the loop is checked.
+Destructuring targets (`{% set (cmd, n) = pair %}`) count too. A name assigned
+in an `{% if %}` branch is a local after the `{% endif %}` only when every
+branch, an `{% else %}` included, assigns it, and a call block's parameters
+are not locals in its callable (`{% call(cmd) w(cmd.x) %}` checks `cmd.x`). A
+workload key named like the step does not hide the
+warning: the completed step's result replaces that workload key. A loop step's
 result is the list of iteration results, so its references are not checked.
 Neither are `steps.<step>` references: they read the envelope below, which
 has the server's shape. That holds even for a shell, duckdb or http step
@@ -263,8 +276,8 @@ tool fields alike:
   field), `{{ steps.fetch.context.result.status }}` is `success`, and
   `{{ steps.fetch.context.result.context.data.id }}` is the raw tool data's
   `id`. `{{ steps.fetch.id }}` has no value on either runtime (a guard on it
-is false; locally a plain template leaves it as literal text, like any name
-nothing binds). The innermost
+is false, and a plain template renders it empty, like any name nothing
+binds: chainable undefined, noetl/cli#130). The innermost
   `context` is the worker's `ToolResult`: `data` is the tool's data as the
   worker returns it (for http without the local `status` alias, with the
   same redacted header values as `<step>.headers`; for `kind: noop` its
@@ -345,11 +358,12 @@ envelope, and its `steps.my-step` is a subtraction. A dotted reference to
 such a step (`steps.my-step.status`, `steps.1st.status`) is a
 `local_runtime` warning recommending a rename, like the bracket form
 `steps['my-step']`.
-Plain templates reach `steps.<step>.context.result.context.data` as deep as
-`<step>.data` (four levels below `data`); a guard reaches any depth,
-array indexes included. The whole map, a bare `{{ steps }}`, is bound in
-guards (and in the whole `{{ ctx }}`) only; a plain template leaves it as
-literal text.
+Templates and guards reach `steps.<step>.context.result.context.data` at
+any depth, array indexes included. A bare `{{ steps }}` in a template is the
+map of the bound envelopes (in a guard, and in the whole `{{ ctx }}`, the
+server's whole namespace); before any step completes it is `{}`, as on the
+server, so `{{ steps | length }}` is `0` and `steps is mapping` holds in the
+first step too.
 
 What the server rejects but the local runtime still runs prints a
 `warning[dialect]:` line to stderr, naming the file and the step:
@@ -575,7 +589,11 @@ or run.
   `"007"`, `""`, `"null"`, `"True"`, `"1.50"`, a number wider than 64 bits and
   a JSON text (whitespace, key order, `\u00e9` escapes, `{{ }}`, quotes and
   backslashes included) all reach the database exactly as written or as the
-  variable holds them. Only a native YAML number, boolean or null keeps its
+  variable holds them. That includes a variable with fields of its own (an
+  object result `fetch.data` next to `fetch.data.id`): `"prefix={{ fetch.data }}"`
+  or `"{{ fetch.data | string }}"` binds its exact JSON text, while
+  `"{{ fetch.data.id }}"` reads the field (`| fromjson` parses the text when
+  a template needs the data). Only a native YAML number, boolean or null keeps its
   type (`params: [42, true, null]`; a number binds as `bigint`); a YAML list
   or map binds as its JSON text. **Known divergence:** the server's command
   builder retypes rendered strings (`"007"` becomes the number 7, `"true"` a
@@ -998,31 +1016,54 @@ for the http `status` alias and the redacted sensitive header values. The server
 without the envelope's nondeterministic and server-only fields (a reference to one is a `local_runtime`
 warning).
 
-- Templates are rendered by the CLI's own `{{ ... }}` renderer, not
-  minijinja. Filters and expressions beyond plain lookups, comparisons and
-  `in` may render differently. Parity is planned as a follow-up.
+- Templates render with the server's own minijinja renderer
+  (`noetl-orchestrate-core`'s `TemplateRenderer`, noetl/cli#130): the same
+  filters (`tojson`, `b64encode`, `default`, `length`, `keys`, `items`,
+  `get`, ... and minijinja's built-ins), tests (`is defined`, `is number`,
+  ...), `{% if %}` / `{% for %}` / `{% set %}`, comments and expressions, and
+  chainable undefined (`{{ missing }}` renders `""`; up to CLI 9.26.x it
+  stayed verbatim). A malformed template, or an unknown filter or test, fails
+  the step. Remaining differences: the local context is built from the
+  runtime's string bindings, so a value the runtime holds as text with no
+  recorded type is read by its spelling (a JSON object / array text is the
+  container, `true` / `false` a boolean, a canonical number a number;
+  workload values and step result fields keep their own types); text with
+  a `{{` or `{%` but no closing `}}` / `%}` is an error locally (the server
+  passes it through as text); a templated tool field is still trimmed
+  except where whitespace is data (secrets, `env:`, `json:`, `args:`, python
+  code); `kind: postgres` params render every variable as its text, never
+  retyped; and `when:` guards keep the local condition evaluator.
 - Plain lookups resolve only names the local runtime binds: workload keys
-  (`k`, `workload.k`, `ctx.k`), `set` / target-`args` keys, loop bindings and
+  (`k`, `workload.k`, `ctx.k`; as on the server, a key literally named
+  `workload` is only `workload.workload`, the bare `workload` staying the
+  whole workload, an explicit empty `workload: {}` is bound as the empty
+  `workload` object, and a key literally named `ctx` is the whole `ctx`),
+  `set` / target-`args` keys, loop bindings and
   step results as `<step>.result`, `<step>.<field>` and, as on the server,
   (for an object result without its own `data` field) `<step>.data` /
   `<step>.data.<field>`. As on the server, an object result whose values
   are all objects (a pipeline's `{label: result}` map) also exposes each
   value's fields directly (`{t: {x: 1}}` gives `<step>.x` and
   `<step>.data.x`). `steps.<step>` is the server's stored envelope (see
-  [Step result aliases](#step-result-aliases-noetlcli131)). Both aliases are
-  bound in dotted form only: a bracket form (`fetch['data'].id`,
-  `steps['fetch'].status`), and any indexed or unquoted subscript of the
-  namespace (`steps.each[0].status`, `steps[name]`, `steps.a[x]`), is a
-  `local_runtime` warning, and `--strict` refuses it; the warning suggests
-  the dotted rewrite (`steps.each.0.status`; none for a computed
-  subscript), except when a quoted
-  component is no dotted identifier (a step named `a.b` or `my-step`:
-  `steps.a.b` would read step `a`'s field `b`), where it recommends renaming
-  the step (letters, digits and `_`) or `--runtime distributed`. So is a
+  [Step result aliases](#step-result-aliases-noetlcli131)). Templates read
+  both aliases as nested objects, so a bracket form (`fetch['data'].id`,
+  `steps['fetch'].status`) and an indexed or computed subscript of the
+  namespace (`steps.each[0].status`, `steps[name]`) resolve as on the
+  server, and are checked like the dotted path they read. A `when:` guard is
+  evaluated by the local condition evaluator, which binds them in dotted
+  form only: there such a subscript is a `local_runtime` warning, and
+  `--strict` refuses it; the warning suggests the dotted rewrite
+  (`steps.each.0.status`; none for a computed subscript). A bracket form
+  naming a step whose name is no dotted identifier (`steps['a.b']`,
+  `steps['my-step']`: the local runtime binds no `steps.<name>` for it) is a
+  warning everywhere, recommending renaming the step (letters, digits and
+  `_`) or `--runtime distributed`. So is a
   `steps.<step>` read of an envelope field the local runtime leaves out
   (`context.command_id`, `context.call_index`, `context.result.reference`,
   the tool's `duration_ms`, an async `kind: playbook` call's or pipeline
-  task's `execution_id`, ...), a dotted `steps.<name>` reference to a step
+  task's `execution_id`, ...; after a computed subscript such as
+  `steps[target].context.command_id`, conservatively, as if it named any
+  workflow step), a dotted `steps.<name>` reference to a step
   whose name is no dotted identifier (`steps.my-step`), and a step named `<other>.data`: locally its own fields win
   over `<other>`'s `data` alias in any completion order. A workload key, `set:`
   target or transition arg literally named `steps` or rooted at `steps.`

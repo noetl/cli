@@ -637,8 +637,9 @@ struct Transition {
     /// rendering), like the server's `with_params`.
     args: Option<HashMap<String, serde_json::Value>>,
     /// Router-arc `set`, already rendered against the producing step's
-    /// context: `(key, value)` pairs, scope prefix still on the key.
-    set: Vec<(String, String)>,
+    /// context: `(key, value)` pairs, scope prefix still on the key, the
+    /// value typed as rendered (a null stays null, codex r6 #2).
+    set: Vec<(String, serde_json::Value)>,
 }
 
 /// The ONE envelope scrubber for a [`RunOutcome`] (see [`PlaybookRunner::run`]):
@@ -739,6 +740,11 @@ pub struct PlaybookRunner {
     /// A sub-playbook's view of its parent's context (local-runtime
     /// behaviour): seeded first, so the child's own workload aliases win.
     inherited: HashMap<String, String>,
+    /// The parent's per-key type records (`typed`, `collections`) for the
+    /// inherited keys, so a child reads an inherited string `"true"` / `"42"`
+    /// or list with the parent's types (Codex r4 #1).  Each record only
+    /// applies while the key still holds the text it was recorded with.
+    inherited_types: InheritedTypes,
     verbose: bool,
     target: Option<String>,
     merge: bool,
@@ -778,6 +784,7 @@ impl PlaybookRunner {
             playbook_path,
             workload_overrides: serde_json::Map::new(),
             inherited: HashMap::new(),
+            inherited_types: InheritedTypes::default(),
             verbose: false,
             target: None,
             merge: false,
@@ -822,9 +829,14 @@ impl PlaybookRunner {
         self
     }
 
-    /// The parent's context, for a sub-playbook run in-process.
-    pub(crate) fn with_inherited_context(mut self, vars: HashMap<String, String>) -> Self {
-        self.inherited = vars;
+    /// The parent's context, for a sub-playbook run in-process: its
+    /// variables and the type records that go with them.
+    fn with_inherited_context(mut self, parent: &ExecutionContext) -> Self {
+        self.inherited = parent.variables.clone();
+        self.inherited_types = InheritedTypes {
+            typed: parent.typed.clone(),
+            collections: parent.collections.clone(),
+        };
         self
     }
 
@@ -1031,6 +1043,15 @@ impl PlaybookRunner {
                 continue;
             }
             context.set_variable(k.clone(), v.clone());
+            // The parent's type of the key comes along (a string `"true"`
+            // stays a string); the child's own workload, bound next, and its
+            // `set:` replace it like any rebinding (Codex r4 #1).
+            if let Some(record) = self.inherited_types.typed.get(k).filter(|(text, _)| text == v) {
+                context.typed.insert(k.clone(), record.clone());
+            }
+            if let Some(record) = self.inherited_types.collections.get(k).filter(|(text, _)| text == v) {
+                context.collections.insert(k.clone(), record.clone());
+            }
         }
         let workload = effective_workload(playbook.core.workload.as_ref(), &self.workload_overrides);
         // What a guard's `{{ path }}` / `{{ workload }}` resolve to when nothing
@@ -1316,8 +1337,12 @@ impl PlaybookRunner {
                 serde_json::Value::String(s) => s.clone(),
                 v => v.to_string(),
             };
+            // Typed bindings (root and fields): a string credential whose
+            // text reads as another type (`true`, `42`) stays that string and
+            // renders its exact bytes.
             context.bind_children(&key, &value, 0);
-            context.set_variable(key, text);
+            context.put(key.clone(), text.clone());
+            context.remember_type(&key, text, &value);
             context.keychain_resolved.insert(alias);
         }
         Ok(())
@@ -1454,7 +1479,7 @@ impl PlaybookRunner {
         // completing step's context, with the step's result as `output`
         // (and `result`), then written with the scope prefix stripped.
         if let Some(set_vars) = &step.set_vars {
-            let rendered = self.render_set(set_vars, step_result.as_deref(), context)?;
+            let rendered = self.render_set_values(set_vars, step_result.as_deref(), context)?;
             apply_set(context, &rendered, true);
         }
 
@@ -1660,8 +1685,8 @@ impl PlaybookRunner {
     /// `ConditionEvaluator::evaluate_loop`: a list as-is, a map as
     /// `[{key, value}, ...]`, a number `n` as `0..n`, a string that is not a
     /// JSON array split on commas and newlines (never read as YAML, see
-    /// [`loop_value`]); `null` / a boolean / an unresolved reference is an
-    /// error.  `in: "{{ key }}"` naming a workload list or map iterates that
+    /// [`Self::loop_text_value`]); `null` / a boolean / an unresolved
+    /// reference is an error.  `in: "{{ key }}"` naming a workload list or map iterates that
     /// value, as on the server (the string context holds it as YAML text).
     fn loop_items(&self, step_name: &str, in_expr: &str, context: &ExecutionContext) -> Result<Vec<serde_json::Value>> {
         let reference = in_expr
@@ -1697,30 +1722,20 @@ impl PlaybookRunner {
         }
     }
 
-    /// The value of a loop `in:` rendered as text (see [`loop_value`]).
+    /// The value of a loop `in:` as the server's core renderer types it
+    /// (`render_to_value`, noetl/cli#130): a JSON container text or a lone
+    /// `{{ list }}` is the container, a number a number, blank or an
+    /// undefined name null (refused by [`Self::loop_items`]), any other text a
+    /// string (split there).  `{{ [1, 2] }}` and `{{ range(3) | list }}` work.
     fn loop_text_value(&self, step_name: &str, in_expr: &str, context: &ExecutionContext) -> Result<serde_json::Value> {
-        let rendered = self.render_template(in_expr, context)?;
-        let text = rendered.trim();
-        // A literal inside braces (`{{ [1, 2] }}`) is not a variable the
-        // renderer knows, so it comes back untouched: read the literal.
-        let text = match text.strip_prefix("{{").and_then(|t| t.strip_suffix("}}")) {
-            Some(inner) => {
-                let inner = inner.trim();
-                if inner.starts_with('[') || inner.starts_with('{') || inner.parse::<f64>().is_ok() {
-                    inner
-                } else {
-                    anyhow::bail!(
-                        "loop step '{step_name}': Loop expression '{in_expr}' references `{inner}`, which is not \
-                         defined (the local runtime renders `in:` with its own template engine)"
-                    );
-                }
-            }
-            None => text,
-        };
-        if text.contains("{{") {
-            anyhow::bail!("loop step '{step_name}': Loop expression '{in_expr}' did not resolve (got `{text}`)");
-        }
-        Ok(loop_value(text))
+        noetl_executor::template::render_to_value_typed(
+            in_expr,
+            &context.variables,
+            &context.step_results,
+            None,
+            &|key, text| context.typed_binding(key, text),
+        )
+        .with_context(|| format!("loop step '{step_name}': cannot render Loop expression '{in_expr}'"))
     }
 
     /// A tool pipeline (`tool: [...]`), like the worker's `task_sequence`:
@@ -1879,21 +1894,9 @@ impl PlaybookRunner {
     /// Render a `set:` block: each value is a template (or a structure of
     /// templates) rendered against the context, with `result` / `output`
     /// bound to the producing result.  Returns `(key, rendered)` pairs in key
-    /// order; the scope prefix stays on the key.
-    fn render_set(
-        &self,
-        set_vars: &HashMap<String, serde_json::Value>,
-        result: Option<&str>,
-        context: &mut ExecutionContext,
-    ) -> Result<Vec<(String, String)>> {
-        Ok(self
-            .render_set_values(set_vars, result, context)?
-            .into_iter()
-            .map(|(k, v)| (k, json_to_text(&v)))
-            .collect())
-    }
-
-    /// [`Self::render_set`] with the rendered values as typed JSON.
+    /// order, the scope prefix still on the key and the value typed JSON
+    /// (a `null`, or a template rendering blank, is null: bound with its
+    /// type, it reads as undefined the way the server's does, codex r6 #2).
     fn render_set_values(
         &self,
         set_vars: &HashMap<String, serde_json::Value>,
@@ -1939,7 +1942,7 @@ impl PlaybookRunner {
         context: &ExecutionContext,
         result: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value> {
-        noetl_executor::template::render_value_with(value, &|s| self.render_template_with_result(s, context, result))
+        self.render_value(value, context, result)
     }
 
     /// Evaluate a step's `next:` with the server's rules
@@ -2030,7 +2033,7 @@ impl PlaybookRunner {
                             continue;
                         }
                         let set = match &arc.set_vars {
-                            Some(s) => self.render_set(s, None, context)?,
+                            Some(s) => self.render_set_values(s, None, context)?,
                             None => Vec::new(),
                         };
                         out.push(Transition {
@@ -2309,7 +2312,7 @@ impl PlaybookRunner {
                 // objects / arrays.  A value from a credential or the
                 // keychain was registered with the scrubber when it resolved;
                 // the env map itself is never printed.
-                let rendered_env = self.render_string_map(env, context);
+                let rendered_env = self.render_string_map(env, context)?;
                 let rendered_shell = match shell {
                     Some(sh) => {
                         let sh = self.render_template(sh, context)?;
@@ -2322,9 +2325,9 @@ impl PlaybookRunner {
                     cmds: rendered_cmds,
                     cwd: rendered_cwd,
                     env: rendered_env,
-                    timeout_seconds: self.render_scalar_option(timeout_seconds, context),
+                    timeout_seconds: self.render_scalar_option(timeout_seconds, context)?,
                     shell: rendered_shell,
-                    capture: self.render_scalar_option(capture, context),
+                    capture: self.render_scalar_option(capture, context)?,
                 };
                 let bridge_ctx = noetl_executor::tools_bridge::BridgeContext {
                     execution_id: 0,
@@ -2370,7 +2373,7 @@ impl PlaybookRunner {
                 // strings typed like the server (blank / `null` is null).
                 use noetl_executor::tools_bridge::PythonSourceKind;
                 let rendered_code = match code {
-                    Some(c) => python_script_string("code", &self.render_verbatim(c, context))?,
+                    Some(c) => python_script_string("code", &self.render_verbatim(c, context)?)?,
                     None => None,
                 };
                 let mut rendered_script = match script {
@@ -2408,7 +2411,7 @@ impl PlaybookRunner {
                 // `args:` / `input:` like the server's command builder: keys
                 // render as text, values typed, and a key or value that stays
                 // a string keeps its surrounding whitespace (no trim).
-                let mut rendered_args = self.render_string_map(args, context);
+                let mut rendered_args = self.render_string_map(args, context)?;
                 // A loop body: the iteration's bindings as globals, over the
                 // authored keys and never rendered (a string item holding
                 // `{{` stays as is), like the server's command builder.
@@ -2447,8 +2450,8 @@ impl PlaybookRunner {
                     script: rendered_script,
                     args: rendered_args,
                     python: rendered_python,
-                    env: self.render_string_map(env, context),
-                    timeout_seconds: self.render_scalar_option(timeout_seconds, context),
+                    env: self.render_string_map(env, context)?,
+                    timeout_seconds: self.render_scalar_option(timeout_seconds, context)?,
                     cwd: rendered_cwd,
                 };
                 let bridge_ctx = noetl_executor::tools_bridge::BridgeContext {
@@ -2529,11 +2532,7 @@ impl PlaybookRunner {
                 // (`"{{ count }}"` bound to 3 is the number 3, `"true"` a
                 // boolean, a JSON container text the container).
                 let rendered_body = match body {
-                    Some(b) => Some(noetl_executor::template::render_value(
-                        b,
-                        &context.variables,
-                        &context.step_results,
-                    )?),
+                    Some(b) => Some(self.render_value(b, context, None)?),
                     None => None,
                 };
 
@@ -2542,8 +2541,11 @@ impl PlaybookRunner {
                 // leaves them; `form:` keys and string values render the same
                 // way (a value typed to null drops the field, noetl-tools
                 // coerces numbers / bools to text).
-                let rendered_json = json.as_ref().map(|j| self.render_value_verbatim(j, context));
-                let rendered_form = form.as_ref().map(|f| self.render_string_map(f, context));
+                let rendered_json = json
+                    .as_ref()
+                    .map(|j| self.render_value_verbatim(j, context))
+                    .transpose()?;
+                let rendered_form = form.as_ref().map(|f| self.render_string_map(f, context)).transpose()?;
 
                 let rendered_tool = Tool::Http {
                     method: method.clone(),
@@ -2553,9 +2555,9 @@ impl PlaybookRunner {
                     body: rendered_body,
                     json: rendered_json,
                     form: rendered_form,
-                    timeout_seconds: self.render_scalar_option(timeout_seconds, context),
-                    follow_redirects: self.render_scalar_option(follow_redirects, context),
-                    response_type: self.render_scalar_option(response_type, context),
+                    timeout_seconds: self.render_scalar_option(timeout_seconds, context)?,
+                    follow_redirects: self.render_scalar_option(follow_redirects, context)?,
+                    response_type: self.render_scalar_option(response_type, context)?,
                     expose_response_headers: *expose_response_headers,
                     auth: match auth {
                         Some(a) => Some(self.render_http_auth(a, context)?),
@@ -2632,7 +2634,7 @@ impl PlaybookRunner {
                 // on stdout. Sub-playbook outcomes are folded into the
                 // parent's step_results via the caller's code below.
                 let sub_runner = PlaybookRunner::new(playbook_path)
-                    .with_inherited_context(context.variables.clone())
+                    .with_inherited_context(context)
                     .with_workload(overrides)
                     .with_verbose(self.verbose)
                     .with_quiet(self.quiet)
@@ -2708,7 +2710,7 @@ impl PlaybookRunner {
                 // builder: `{{ n }}` bound to 3 is the number 3.
                 let rendered_params: Vec<serde_json::Value> = params
                     .iter()
-                    .map(|p| noetl_executor::template::render_value(p, &context.variables, &context.step_results))
+                    .map(|p| self.render_value(p, context, None))
                     .collect::<Result<Vec<_>>>()?;
 
                 // Ensure parent directory exists — matches the CLI's
@@ -2784,16 +2786,7 @@ impl PlaybookRunner {
                 // rendered without the trim the other fields get, and left
                 // untouched when it holds no `{{` (noetl/cli#145).
                 let opt_secret =
-                    |v: &Option<noetl_executor::playbook::SecretString>| -> Option<noetl_executor::playbook::SecretString> {
-                        v.as_ref().map(|s| {
-                            noetl_executor::template::render_template_verbatim(
-                                s.expose(),
-                                &context.variables,
-                                &context.step_results,
-                            )
-                            .into()
-                        })
-                    };
+                    |v: &Option<noetl_executor::playbook::SecretString>| self.render_secret(v.as_ref(), context);
                 // `as_objects:` may be a template; the bridge checks the
                 // rendered value is a boolean.
                 let rendered_as_objects = match as_objects {
@@ -2810,8 +2803,8 @@ impl PlaybookRunner {
                 };
                 let rendered_auth = opt(auth)?;
                 let rendered_credential = opt(credential)?;
-                let rendered_connection_string = opt_secret(connection_string);
-                let rendered_password = opt_secret(password);
+                let rendered_connection_string = opt_secret(connection_string)?;
+                let rendered_password = opt_secret(password)?;
                 // Registered as soon as they are rendered, BEFORE anything
                 // below can print or fail with them (the connection-source
                 // check, the chatty line, a connect error).
@@ -3427,16 +3420,7 @@ impl PlaybookRunner {
                 };
                 // Secrets are data to their last byte (as for postgres).
                 let secret =
-                    |v: &Option<noetl_executor::playbook::SecretString>| -> Option<noetl_executor::playbook::SecretString> {
-                        v.as_ref().map(|s| {
-                            noetl_executor::template::render_template_verbatim(
-                                s.expose(),
-                                &context.variables,
-                                &context.step_results,
-                            )
-                            .into()
-                        })
-                    };
+                    |v: &Option<noetl_executor::playbook::SecretString>| self.render_secret(v.as_ref(), context);
                 let rendered_tool = Tool::Subscription {
                     source: self.render_template(source, context)?,
                     operation: opt(operation)?,
@@ -3448,8 +3432,8 @@ impl PlaybookRunner {
                     nack_delay_ms: yaml(nack_delay_ms)?,
                     url: opt(url)?,
                     user: opt(user)?,
-                    password: secret(password),
-                    token: secret(token),
+                    password: secret(password)?,
+                    token: secret(token)?,
                     stream: opt(stream)?,
                     consumer: opt(consumer)?,
                     subscription: opt(subscription)?,
@@ -3638,7 +3622,7 @@ impl PlaybookRunner {
         }
 
         let sub_runner = PlaybookRunner::new(playbook_path)
-            .with_inherited_context(context.variables.clone())
+            .with_inherited_context(context)
             .with_workload(overrides)
             .with_verbose(self.verbose)
             .with_quiet(self.quiet)
@@ -3692,7 +3676,7 @@ impl PlaybookRunner {
         let Ok(json) = serde_json::to_value(value) else {
             return self.render_yaml_value(value, context);
         };
-        let rendered = noetl_executor::template::render_value(&json, &context.variables, &context.step_results)?;
+        let rendered = self.render_value(&json, context, None)?;
         Ok(serde_yaml::to_value(rendered)?)
     }
 
@@ -3851,34 +3835,55 @@ impl PlaybookRunner {
                 Some(u) => Some(self.render_template(u, context)?),
                 None => None,
             },
-            password: a.password.as_ref().map(|p| {
-                noetl_executor::template::render_template_verbatim(
-                    p.expose(),
-                    &context.variables,
-                    &context.step_results,
-                )
-                .into()
-            }),
+            password: self.render_secret(a.password.as_ref(), context)?,
             ..a.clone()
         })
+    }
+
+    /// A secret (password, token, connection string) is data to its last
+    /// byte: rendered with [`Self::render_verbatim`] (no trim, a trailing line
+    /// break kept), untouched without template syntax.
+    fn render_secret(
+        &self,
+        secret: Option<&noetl_executor::playbook::SecretString>,
+        context: &ExecutionContext,
+    ) -> Result<Option<noetl_executor::playbook::SecretString>> {
+        secret
+            .map(|s| self.render_verbatim(s.expose(), context).map(Into::into))
+            .transpose()
     }
 
     /// Render without the trim [`Self::render_template`] applies: a string
     /// holding no `{{` is returned as written, otherwise its tokens are
     /// substituted and the surrounding whitespace (literal or substituted)
     /// is kept, as the distributed config renderer keeps it.
-    fn render_verbatim(&self, template: &str, context: &ExecutionContext) -> String {
-        noetl_executor::template::render_template_verbatim(template, &context.variables, &context.step_results)
+    fn render_verbatim(&self, template: &str, context: &ExecutionContext) -> Result<String> {
+        noetl_executor::template::render_template_verbatim_typed(
+            template,
+            &context.variables,
+            &context.step_results,
+            &|key, text| context.typed_binding(key, text),
+        )
     }
 
     /// A tool-config structure typed like [`noetl_executor::template::render_value`]
     /// (strings become numbers / booleans / null / JSON containers where
-    /// they read as such, keys are rendered, containers recurse), but every
-    /// string is rendered with [`Self::render_verbatim`], so `"  padded  "`
-    /// stays `"  padded  "`.  Used for http `json:`.
-    fn render_value_verbatim(&self, value: &serde_json::Value, context: &ExecutionContext) -> serde_json::Value {
-        noetl_executor::template::render_value_with(value, &|s| Ok(self.render_verbatim(s, context)))
-            .expect("the verbatim renderer never fails")
+    /// they read as such, keys are rendered, containers recurse, a lone
+    /// `{{ obj }}` holding a `null` field stays that object), but a leaf that
+    /// stays a string is not trimmed, so `"  padded  "` stays `"  padded  "`
+    /// ([`noetl_executor::template::render_value_verbatim_typed`]).  Used for
+    /// http `json:` and the string maps.
+    fn render_value_verbatim(
+        &self,
+        value: &serde_json::Value,
+        context: &ExecutionContext,
+    ) -> Result<serde_json::Value> {
+        noetl_executor::template::render_value_verbatim_typed(
+            value,
+            &context.variables,
+            &context.step_results,
+            &|key, text| context.typed_binding(key, text),
+        )
     }
 
     /// A string-keyed map (shell `env:`, http `form:`, python `args:`), rendered like the
@@ -3892,9 +3897,14 @@ impl PlaybookRunner {
         &self,
         map: &HashMap<String, serde_json::Value>,
         context: &ExecutionContext,
-    ) -> HashMap<String, serde_json::Value> {
+    ) -> Result<HashMap<String, serde_json::Value>> {
         map.iter()
-            .map(|(k, v)| (self.render_verbatim(k, context), self.render_value_verbatim(v, context)))
+            .map(|(k, v)| {
+                Ok((
+                    self.render_verbatim(k, context)?,
+                    self.render_value_verbatim(v, context)?,
+                ))
+            })
             .collect()
     }
 
@@ -3906,11 +3916,11 @@ impl PlaybookRunner {
         &self,
         value: &Option<serde_json::Value>,
         context: &ExecutionContext,
-    ) -> Option<serde_json::Value> {
-        match value {
-            Some(serde_json::Value::String(s)) => Some(serde_json::Value::String(self.render_verbatim(s, context))),
+    ) -> Result<Option<serde_json::Value>> {
+        Ok(match value {
+            Some(serde_json::Value::String(s)) => Some(serde_json::Value::String(self.render_verbatim(s, context)?)),
             other => other.clone(),
-        }
+        })
     }
 
     /// A `kind: python` `script:` block, rendered like the server renders the
@@ -3929,7 +3939,7 @@ impl PlaybookRunner {
     ) -> Result<noetl_executor::playbook::PythonScript> {
         let render = |key: &str, v: &Option<String>| -> Result<Option<String>> {
             match v {
-                Some(s) => python_script_string(key, &self.render_verbatim(s, context)),
+                Some(s) => python_script_string(key, &self.render_verbatim(s, context)?),
                 None => Ok(None),
             }
         };
@@ -3940,7 +3950,7 @@ impl PlaybookRunner {
                 auth: render("script.source.auth", &src.auth)?,
                 endpoint: render("script.source.endpoint", &src.endpoint)?,
                 method: render("script.source.method", &src.method)?,
-                timeout: self.render_scalar_option(&src.timeout, context),
+                timeout: self.render_scalar_option(&src.timeout, context)?,
             }),
             None => None,
         };
@@ -3950,24 +3960,46 @@ impl PlaybookRunner {
         })
     }
 
+    /// Render a template with the server's minijinja renderer
+    /// (`noetl_executor::template`, noetl/cli#130) over this context, the
+    /// workload's own types included ([`ExecutionContext::typed_binding`]).
     fn render_template(&self, template: &str, context: &ExecutionContext) -> Result<String> {
-        // R-1.1 PR-2b: body extracted to noetl_executor::template.
-        noetl_executor::template::render_template(template, &context.variables, &context.step_results)
+        self.render_template_with_result(template, context, None)
     }
 
-    /// Render template with access to JSON result via result.path notation
+    /// [`Self::render_template`] with `{{ result }}` bound to `result_json`
+    /// (`{{ result.body.name }}`, `{{ result.items[0].id }}`).
     fn render_template_with_result(
         &self,
         template: &str,
         context: &ExecutionContext,
         result_json: Option<&serde_json::Value>,
     ) -> Result<String> {
-        // R-1.1 PR-2b: body extracted to noetl_executor::template.
-        noetl_executor::template::render_template_with_result(
+        noetl_executor::template::render_template_typed(
             template,
             &context.variables,
             &context.step_results,
             result_json,
+            &|key, text| context.typed_binding(key, text),
+        )
+    }
+
+    /// Render a structure like the server's command builder (core
+    /// `TemplateRenderer::render_value`): keys rendered as text, each string
+    /// leaf rendered once and typed (a lone `{{ obj }}` holding a `null`
+    /// field round-trips through `| tojson`), containers recurse.
+    fn render_value(
+        &self,
+        value: &serde_json::Value,
+        context: &ExecutionContext,
+        result_json: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        noetl_executor::template::render_value_typed(
+            value,
+            &context.variables,
+            &context.step_results,
+            result_json,
+            &|key, text| context.typed_binding(key, text),
         )
     }
 
@@ -4137,36 +4169,6 @@ pub(crate) fn case_then_errors(playbook: &LocalPlaybook) -> Vec<String> {
     walk.errors
 }
 
-/// The value of a rendered loop `in:` text, as the server's
-/// `TemplateRenderer::render_to_value` reads it (orchestrate-core 0.2.1):
-/// text wrapped in `{}` / `[]` that is valid JSON is that container; `true` /
-/// `True` / `false` / `False` is a boolean; an `i64` or finite `f64` is a
-/// number; `null`, `None` or empty text is null; anything else, including a
-/// container-shaped text that is not JSON (`[a, b]`, YAML), is the string
-/// (review r8 #2: no YAML reading).  The server's `| tojson` re-render of a
-/// single `{{ expr }}` is a template-engine matter and is not reproduced.
-fn loop_value(text: &str) -> serde_json::Value {
-    let trimmed = text.trim();
-    if (trimmed.starts_with('{') && trimmed.ends_with('}')) || (trimmed.starts_with('[') && trimmed.ends_with(']')) {
-        if let Ok(v) = serde_json::from_str(trimmed) {
-            return v;
-        }
-    }
-    match trimmed {
-        "true" | "True" => return serde_json::Value::Bool(true),
-        "false" | "False" => return serde_json::Value::Bool(false),
-        "null" | "None" | "" => return serde_json::Value::Null,
-        _ => {}
-    }
-    if let Ok(i) = trimmed.parse::<i64>() {
-        return serde_json::Value::Number(i.into());
-    }
-    if let Some(n) = trimmed.parse::<f64>().ok().and_then(serde_json::Number::from_f64) {
-        return serde_json::Value::Number(n);
-    }
-    serde_json::Value::String(text.to_string())
-}
-
 /// Apply rendered `set:` mutations with the server's scope rule
 /// (`state::apply_set_mutations`): `ctx.x`, `iter.x` and `step.x` write the
 /// bare key `x`; any other key (bare, or dotted with another prefix) is
@@ -4177,7 +4179,14 @@ fn loop_value(text: &str) -> serde_json::Value {
 /// context.  An arc's `set:` is not (noetl/cli#132 review r4 #2, r6 #2): it
 /// only overlays the target's context.  Every such overlay is snapshotted,
 /// including a name the arc added, and restored when the target completes.
-fn apply_set(context: &mut ExecutionContext, rendered: &[(String, String)], durable: bool) {
+///
+/// Each value is bound typed ([`ExecutionContext::bind`]): its text, the
+/// fields of an object, and a type record when the text alone would read as
+/// something else.  So a null (text `""`) is null to templates, which the
+/// server's renderer reads as undefined (`cursor is defined` is false,
+/// `cursor | default('d')` falls back), not the defined string `""` (codex
+/// r6 #2); an arc overlay saves and restores the records with the keys.
+fn apply_set(context: &mut ExecutionContext, rendered: &[(String, serde_json::Value)], durable: bool) {
     for (key, value) in rendered {
         let bare = match key.split_once('.') {
             Some(("ctx" | "iter" | "step", bare)) => bare.to_string(),
@@ -4192,8 +4201,8 @@ fn apply_set(context: &mut ExecutionContext, rendered: &[(String, String)], dura
         // back when the target completes.
         clear_root_owned(context, &format!("ctx.{bare}"));
         clear_root_owned(context, &bare);
-        context.bind_str(&format!("ctx.{bare}"), value);
-        context.bind_str(&bare, value);
+        context.bind(&format!("ctx.{bare}"), value);
+        context.bind(&bare, value);
         if durable {
             context.persisted.insert(bare.clone());
         }
@@ -4326,18 +4335,44 @@ fn typed_step_value(
     }
 }
 
-/// Variables a scoped binding replaced, to put back afterwards (`None`: the
-/// key did not exist), each with the step whose result had bound it, if any.
+/// A parent's `typed` and `collections` records, handed to a sub-playbook
+/// ([`PlaybookRunner::with_inherited_context`]).
 #[derive(Default)]
-struct Saved(Vec<(String, Option<String>, Option<String>)>);
+struct InheritedTypes {
+    typed: HashMap<String, (String, serde_json::Value)>,
+    collections: HashMap<String, (String, serde_json::Value)>,
+}
 
-/// One durable binding a transition overlaid: the key, its text, and the step
-/// whose result owned it, if any.
+/// A `typed` or `collections` record a key held (`(bound text, value)`).
+type TypedRecord = Option<(String, serde_json::Value)>;
+
+/// The type records a key held (its `typed` and `collections` records),
+/// saved and put back with the key so a scoped overwrite does not lose its
+/// type: a workload list shadowed by a loop iterator or a transition arg is
+/// a list again once the scope ends (codex r5 #2).
+#[derive(Clone, Default)]
+struct TypeRecords {
+    typed: TypedRecord,
+    collection: TypedRecord,
+}
+
+/// One variable a scoped binding replaced: the key, its text (`None`: the
+/// key did not exist), the step whose result had bound it, if any, and its
+/// type records.
+type SavedBinding = (String, Option<String>, Option<String>, TypeRecords);
+
+/// Variables a scoped binding replaced, to put back afterwards.
+#[derive(Default)]
+struct Saved(Vec<SavedBinding>);
+
+/// One durable binding a transition overlaid: the key, its text, the step
+/// whose result owned it, if any, and its type records.
 #[derive(Clone)]
 struct DurableBinding {
     key: String,
     value: String,
     owner: Option<String>,
+    types: TypeRecords,
 }
 
 /// One transition overlay of durable `set:` bindings, restored when the
@@ -4554,11 +4589,24 @@ fn clear_root(vars: &mut HashMap<String, String>, root: &str) {
 
 /// [`clear_root`] on the context, also dropping those keys' step-result
 /// ownership so a later re-run does not treat the replacement as the old
-/// result's field.
+/// result's field, and their type records (a scoped overlay saved them
+/// first and puts them back with the keys).
 fn clear_root_owned(context: &mut ExecutionContext, root: &str) {
     clear_root(&mut context.variables, root);
     let child = format!("{root}.");
-    context.result_owner.retain(|k, _| k != root && !k.starts_with(&child));
+    let keep = |k: &String| k != root && !k.starts_with(&child);
+    context.result_owner.retain(|k, _| keep(k));
+    context.typed.retain(|k, _| keep(k));
+    context.collections.retain(|k, _| keep(k));
+}
+
+/// Put a saved `typed` / `collections` record back for `key` (none saved:
+/// the key has none).
+fn restore_typed(typed: &mut HashMap<String, (String, serde_json::Value)>, key: &str, record: TypedRecord) {
+    match record {
+        Some(record) => typed.insert(key.to_string(), record),
+        None => typed.remove(key),
+    };
 }
 
 /// Whether `key` is `root` or one of its descendants.
@@ -4599,23 +4647,60 @@ fn replace_root(
 /// it is a separate top-level key that never merges into the namespace, so
 /// `{{ steps.<x> }}` reads the envelope, never the workload value (the DSL
 /// does not validate such keys; README Known differences).
+///
+/// A key literally named `workload` is only `workload.workload`: the server
+/// inserts the whole workload object as `workload` after the bare keys, so
+/// the bare `workload` (and `ctx.workload`, the shim's copy of that context
+/// entry) is the whole workload and `{{ workload.name }}` still reads the
+/// key `name` (codex r9 #1).  A key literally named `ctx` is the whole `ctx`:
+/// the server's `ctx` shim only fills an unbound `ctx`, so no `ctx.<key>`
+/// is bound beside it.
 fn bind_workload_keys(
     context: &mut ExecutionContext,
     workload: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<()> {
+    let ctx_key = workload.contains_key("ctx");
     for (key, value) in workload {
         let value_str = workload_value_text(value)?;
         for k in [key.clone(), format!("workload.{key}"), format!("ctx.{key}")] {
-            if under_root(&k, "steps") || under_root(&k, "ctx.steps") {
+            let replaced = under_root(&k, "steps")
+                || under_root(&k, "ctx.steps")
+                || (ctx_key && k.starts_with("ctx."))
+                || k == "workload"
+                || k == "ctx.workload";
+            if replaced {
                 continue;
             }
             context.bind_children(&k, value, 0);
+            context.set_variable(k.clone(), value_str.clone());
+            // Recorded after the write: a write drops the key's record
+            // (`ExecutionContext::put`).
             if value.is_array() || value.is_object() {
                 context
                     .collections
                     .insert(k.clone(), (value_str.clone(), value.clone()));
             }
-            context.set_variable(k, value_str.clone());
+            // A string `"42"`, a boolean, null: the template context sees
+            // the workload's own type, as on the server (noetl/cli#130).
+            context.remember_type(&k, value_str.clone(), value);
+        }
+    }
+    // The whole workload as the bare `workload` (and `ctx.workload`), as the
+    // server's `build_context` inserts it whenever the playbook has one:
+    // over a key so named (above), and for an explicit empty `workload: {}`,
+    // which no `workload.<key>` binding makes a namespace (codex r10 #2).
+    // Otherwise the `workload.<key>` bindings already are its fields.
+    let explicit_empty = workload.is_empty() && context.workload_text.is_some();
+    if workload.contains_key("workload") || explicit_empty {
+        let whole = serde_json::Value::Object(workload.clone());
+        let text = workload_value_text(&whole)?;
+        let ctx_copy = (!ctx_key).then_some("ctx.workload");
+        for k in std::iter::once("workload").chain(ctx_copy) {
+            if k != "workload" {
+                context.bind_children(k, &whole, 0);
+            }
+            context.set_variable(k.to_string(), text.clone());
+            context.collections.insert(k.to_string(), (text.clone(), whole.clone()));
         }
     }
     Ok(())
@@ -4796,6 +4881,12 @@ struct ExecutionContext {
     /// a loop `in: "{{ key }}"` reads the value itself, like the server,
     /// where the variable is the container (review r8 #2).
     collections: HashMap<String, (String, serde_json::Value)>,
+    /// Keys bound from a JSON scalar whose text the template context would
+    /// read as another type: `key -> (bound text, value)` (the string
+    /// `"42"`, a boolean `true` from the workload, null).  Consulted, with
+    /// `collections`, while the key still holds that text, so templates see
+    /// the server's types (noetl/cli#130, [`Self::typed_binding`]).
+    typed: HashMap<String, (String, serde_json::Value)>,
     /// The playbook's `metadata.path`: the server's `path` in a guard.
     metadata_path: Option<String>,
     /// The effective workload as JSON text: the server's `workload` in a
@@ -4855,6 +4946,7 @@ impl ExecutionContext {
             last_result_step: None,
             completions: 0,
             collections: HashMap::new(),
+            typed: HashMap::new(),
             metadata_path: None,
             workload_text: None,
             persisted: HashSet::new(),
@@ -4883,7 +4975,7 @@ impl ExecutionContext {
         if self.shadowed(step, key) {
             return;
         }
-        self.put(key.to_string(), json_to_text(value));
+        self.put_json(key, value);
         if depth >= BIND_DEPTH {
             return;
         }
@@ -4907,6 +4999,7 @@ impl ExecutionContext {
             last_result_step: self.last_result_step.clone(),
             completions: self.completions,
             collections: self.collections.clone(),
+            typed: self.typed.clone(),
             metadata_path: self.metadata_path.clone(),
             workload_text: self.workload_text.clone(),
             persisted: self.persisted.clone(),
@@ -4967,7 +5060,8 @@ impl ExecutionContext {
     }
 
     /// The list or map a workload key was bound to, while the key still
-    /// holds that binding (a later `set` of the key replaces it).
+    /// holds that binding (any later write of the key drops the record, even
+    /// one of the same text; the text check is a second guard).
     fn collection(&self, key: &str) -> Option<&serde_json::Value> {
         let (text, value) = self.collections.get(key)?;
         (self.variables.get(key) == Some(text)).then_some(value)
@@ -4977,10 +5071,68 @@ impl ExecutionContext {
         self.put(key, value);
     }
 
-    /// Write a variable; the key is no longer a step result's binding.
+    /// Write a variable; the key is no longer a step result's binding, and
+    /// no type record it had applies any more (`typed`, `collections`): a
+    /// rebinding to the same text is still a new binding (codex r5 #2), so
+    /// a caller that binds a typed value records it after the write.
     fn put(&mut self, key: String, text: String) {
         self.result_owner.remove(&key);
+        self.typed.remove(&key);
+        self.collections.remove(&key);
         self.variables.insert(key, text);
+    }
+
+    /// Drop a binding with its step-result ownership and type records
+    /// (`typed`, `collections`): a discarded result binding leaves no orphan
+    /// record behind (codex r9 #3).  A scoped overlay saves them first and
+    /// puts them back with the key ([`Self::restore`]).
+    fn unbind(&mut self, key: &str) {
+        self.variables.remove(key);
+        self.result_owner.remove(key);
+        self.typed.remove(key);
+        self.collections.remove(key);
+    }
+
+    /// The type records `key` holds now, to save with its text.
+    fn type_records(&self, key: &str) -> TypeRecords {
+        TypeRecords {
+            typed: self.typed.get(key).cloned(),
+            collection: self.collections.get(key).cloned(),
+        }
+    }
+
+    /// Put saved type records back for `key`.
+    fn restore_type_records(&mut self, key: &str, records: TypeRecords) {
+        restore_typed(&mut self.typed, key, records.typed);
+        restore_typed(&mut self.collections, key, records.collection);
+    }
+
+    /// [`Self::put`] a JSON value's text, remembering the value in `typed`
+    /// when the text alone would be read as another type (a scalar only: a
+    /// container's JSON text reads back as itself).
+    fn put_json(&mut self, key: &str, value: &serde_json::Value) {
+        let text = json_to_text(value);
+        self.put(key.to_string(), text.clone());
+        self.remember_type(key, text, value);
+    }
+
+    /// Record `value` as what `key` (holding `text`) means to templates, if
+    /// [`noetl_executor::template::context_value`] would read `text` as
+    /// something else.
+    fn remember_type(&mut self, key: &str, text: String, value: &serde_json::Value) {
+        if !value.is_array() && !value.is_object() && noetl_executor::template::context_value(&text) != *value {
+            self.typed.insert(key.to_string(), (text, value.clone()));
+        }
+    }
+
+    /// The JSON value a key holding `text` stands for, when the context
+    /// knows it: a workload list or map, or a recorded scalar
+    /// (`collections`, `typed`).  The template renderer's
+    /// [`noetl_executor::template::TypedLookup`].
+    fn typed_binding(&self, key: &str, text: &str) -> Option<serde_json::Value> {
+        [&self.collections, &self.typed]
+            .into_iter()
+            .find_map(|map| map.get(key).filter(|(bound, _)| bound == text).map(|(_, v)| v.clone()))
     }
 
     /// Before a transition overlays `name`: remember the bindings it would
@@ -5002,6 +5154,7 @@ impl ExecutionContext {
             .into_iter()
             .map(|(key, value)| DurableBinding {
                 owner: self.result_owner.get(&key).cloned(),
+                types: self.type_records(&key),
                 key,
                 value,
             })
@@ -5023,6 +5176,7 @@ impl ExecutionContext {
             clear_root_owned(self, &format!("ctx.{}", overlay.name));
             for binding in overlay.saved {
                 self.variables.insert(binding.key.clone(), binding.value);
+                self.restore_type_records(&binding.key, binding.types);
                 match binding.owner {
                     Some(step) => {
                         self.result_owner.insert(binding.key, step);
@@ -5047,7 +5201,7 @@ impl ExecutionContext {
     /// the string templates can reach `{{ item.id }}` the way the server's
     /// Jinja context does.
     fn bind(&mut self, key: &str, value: &serde_json::Value) {
-        self.put(key.to_string(), json_to_text(value));
+        self.put_json(key, value);
         self.bind_children(key, value, 0);
     }
 
@@ -5059,19 +5213,8 @@ impl ExecutionContext {
         if let serde_json::Value::Object(map) = value {
             for (k, v) in map {
                 let child = format!("{key}.{k}");
-                self.put(child.clone(), json_to_text(v));
+                self.put_json(&child, v);
                 self.bind_children(&child, v, depth + 1);
-            }
-        }
-    }
-
-    /// Bind `key` to rendered text; text holding a JSON object also binds its
-    /// fields.
-    fn bind_str(&mut self, key: &str, text: &str) {
-        self.put(key.to_string(), text.to_string());
-        if text.trim_start().starts_with('{') {
-            if let Ok(v @ serde_json::Value::Object(_)) = serde_json::from_str::<serde_json::Value>(text) {
-                self.bind_children(key, &v, 0);
             }
         }
     }
@@ -5125,21 +5268,23 @@ impl ExecutionContext {
     /// Save the current value of each key not saved yet.
     fn remember(&self, keys: Vec<String>, saved: &mut Saved) {
         for k in keys {
-            if !saved.0.iter().any(|(s, _, _)| s == &k) {
+            if !saved.0.iter().any(|(s, _, _, _)| s == &k) {
                 let old = self.variables.get(&k).cloned();
                 let owner = self.result_owner.get(&k).cloned();
-                saved.0.push((k, old, owner));
+                let types = self.type_records(&k);
+                saved.0.push((k, old, owner, types));
             }
         }
     }
 
     /// Put back what a scoped binding replaced.
     fn restore(&mut self, saved: Saved) {
-        for (k, old, owner) in saved.0.into_iter().rev() {
+        for (k, old, owner, types) in saved.0.into_iter().rev() {
             match owner {
                 Some(step) => self.result_owner.insert(k.clone(), step),
                 None => self.result_owner.remove(&k),
             };
+            self.restore_type_records(&k, types);
             match old {
                 Some(v) => self.variables.insert(k, v),
                 None => self.variables.remove(&k),
@@ -5259,6 +5404,7 @@ impl ExecutionContext {
             return;
         }
         let object = result_object(result).map(|o| flatten_task_sequence_data(&o));
+        self.drop_replaced_root(step_name);
         self.unbind_previous_result(step_name);
         let data = format!("{step_name}.data");
         let below = format!("{data}.");
@@ -5269,7 +5415,7 @@ impl ExecutionContext {
             .cloned()
             .collect();
         for k in stale {
-            self.variables.remove(&k);
+            self.unbind(&k);
         }
         if let Some(serde_json::Value::Object(map)) = &object {
             for (k, v) in map {
@@ -5281,7 +5427,7 @@ impl ExecutionContext {
                     self.bind_data(step_name, &key, v, 0);
                     continue;
                 }
-                self.put(key.clone(), json_to_text(v));
+                self.put_json(&key, v);
                 self.bind_children(&key, v, 1);
             }
             if !map.contains_key("data") {
@@ -5300,6 +5446,50 @@ impl ExecutionContext {
             }
         }
         self.put(format!("{step_name}.result"), result.to_string());
+    }
+
+    /// Before [`Self::bind_result`] binds a step: drop a workload (or
+    /// inherited) binding of the step's own name, the bare key and every
+    /// descendant (codex r3 #1).  The server lays each completed step's result
+    /// over the workload keys, so with workload `fetch: old` and step `fetch`
+    /// returning `{x: 1}`, `{{ fetch.x }}`, `{{ fetch.data.x }}` and
+    /// `{{ fetch.result }}` read the step, in templates as in the guards
+    /// ([`Self::guard_variables`] already layers them that way), instead of
+    /// the scalar parent hiding its dotted children.
+    ///
+    /// [`Self::bind_result`] never writes a bare `<step>` key, so one present
+    /// came from another layer.  Kept: a name a `set:` or a transition's
+    /// `args` wrote (laid over the step results on the server, so it wins),
+    /// a dotted `set:` key under the name (`ctx.fetch.ok`) and its children,
+    /// and the keys a step named `<step>.data` owns ([`Self::shadowed`]).  A
+    /// dotted step name (`fetch.data`) replaces nothing: it never is a root.
+    fn drop_replaced_root(&mut self, step_name: &str) {
+        if step_name.contains('.')
+            || !self.variables.contains_key(step_name)
+            || self.persisted.contains(step_name)
+            || self.immediate.contains(step_name)
+        {
+            return;
+        }
+        let set_below: Vec<&String> = self
+            .persisted
+            .iter()
+            .chain(&self.immediate)
+            .filter(|key| key.len() > step_name.len() && under_root(key, step_name))
+            .collect();
+        let gone: Vec<String> = self
+            .variables
+            .keys()
+            .filter(|k| {
+                under_root(k, step_name)
+                    && !self.shadowed(step_name, k)
+                    && !set_below.iter().any(|key| under_root(k, key))
+            })
+            .cloned()
+            .collect();
+        for key in gone {
+            self.unbind(&key);
+        }
     }
 
     /// Whether a `set:` (durable, or a transition's) or a transition's
@@ -5365,7 +5555,7 @@ impl ExecutionContext {
             }
         });
         for key in owned {
-            self.variables.remove(&key);
+            self.unbind(&key);
         }
     }
 
@@ -5633,6 +5823,16 @@ impl ExecutionContext {
 mod tests {
     use super::*;
 
+    /// Rendered `set:` pairs: each text as the renderer types it
+    /// ([`noetl_executor::template::typed_value`], what
+    /// [`PlaybookRunner::render_set_values`] returns for it).
+    fn set_pairs(pairs: &[(&str, &str)]) -> Vec<(String, serde_json::Value)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), noetl_executor::template::typed_value(v)))
+            .collect()
+    }
+
     #[test]
     fn http_basic_auth_password_keeps_surrounding_whitespace() {
         let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
@@ -5672,7 +5872,7 @@ mod tests {
         ) else {
             panic!("not a shell tool")
         };
-        let r = runner.render_string_map(&env, &ctx);
+        let r = runner.render_string_map(&env, &ctx).unwrap();
         assert_eq!(r["LIT"], serde_json::json!("  padded  "));
         assert_eq!(r["TPL"], serde_json::json!("   sub   "));
         assert_eq!(r[" K "], serde_json::json!("x"), "keys render verbatim too");
@@ -5694,7 +5894,7 @@ mod tests {
             panic!("not a python tool")
         };
         let code = code.expect("code");
-        assert_eq!(runner.render_verbatim(&code, &ctx), "x = '  sub  ' ");
+        assert_eq!(runner.render_verbatim(&code, &ctx).unwrap(), "x = '  sub  ' ");
         let script = runner.render_python_script(&script.expect("script"), &ctx).unwrap();
         assert_eq!(script.uri.as_deref(), Some("   sub   "), "not trimmed");
         let source = script.source.expect("source");
@@ -5715,7 +5915,7 @@ mod tests {
         ) else {
             panic!("not a python tool")
         };
-        let r = runner.render_string_map(&args, &ctx);
+        let r = runner.render_string_map(&args, &ctx).unwrap();
         assert_eq!(r["lit"], serde_json::json!("  padded  "));
         assert_eq!(r["tpl"], serde_json::json!("   sub   "));
         assert_eq!(r[" K "], serde_json::json!("x"), "keys render verbatim too");
@@ -5817,7 +6017,7 @@ mod tests {
         ) else {
             panic!("not an http tool with json")
         };
-        let r = runner.render_value_verbatim(&json, &ctx);
+        let r = runner.render_value_verbatim(&json, &ctx).unwrap();
         assert_eq!(
             r,
             serde_json::json!({
@@ -5830,11 +6030,15 @@ mod tests {
         );
         // A top-level string body, literal and templated.
         assert_eq!(
-            runner.render_value_verbatim(&serde_json::json!("  top  "), &ctx),
+            runner
+                .render_value_verbatim(&serde_json::json!("  top  "), &ctx)
+                .unwrap(),
             serde_json::json!("  top  ")
         );
         assert_eq!(
-            runner.render_value_verbatim(&serde_json::json!("{{ pad }}"), &ctx),
+            runner
+                .render_value_verbatim(&serde_json::json!("{{ pad }}"), &ctx)
+                .unwrap(),
             serde_json::json!("  sub  ")
         );
     }
@@ -5849,7 +6053,7 @@ mod tests {
         ) else {
             panic!("not an http tool with form")
         };
-        let r = runner.render_string_map(&form, &ctx);
+        let r = runner.render_string_map(&form, &ctx).unwrap();
         assert_eq!(r["lit"], serde_json::json!("  padded  "));
         assert_eq!(r["tpl"], serde_json::json!("  sub  "));
         assert_eq!(r[" K "], serde_json::json!("v"));
@@ -5871,7 +6075,7 @@ mod tests {
         ) else {
             panic!("not a shell tool")
         };
-        let r = runner.render_string_map(&env, &ctx);
+        let r = runner.render_string_map(&env, &ctx).unwrap();
         assert_eq!(r["NONE"], serde_json::Value::Null);
         assert_eq!(r["LIT_NULL"], serde_json::Value::Null, "literal strings are typed too");
         assert_eq!(r["COUNT"], serde_json::json!(3));
@@ -5896,7 +6100,7 @@ mod tests {
         else {
             panic!("not a shell tool")
         };
-        let r = runner.render_string_map(&env, &ctx);
+        let r = runner.render_string_map(&env, &ctx).unwrap();
         assert_eq!(r["OBJ"], serde_json::json!({"a": 1}));
         let err = noetl_executor::tools_bridge::shell_env(&r).unwrap_err().to_string();
         assert!(err.contains("env.OBJ") && err.contains("object"), "{err}");
@@ -5907,7 +6111,7 @@ mod tests {
         ) else {
             panic!("not an http tool with form")
         };
-        let r = runner.render_string_map(&form, &ctx);
+        let r = runner.render_string_map(&form, &ctx).unwrap();
         assert_eq!(r["gone"], serde_json::Value::Null, "noetl-tools drops a null field");
         assert_eq!(r["n"], serde_json::json!(3));
         assert_eq!(r["tpl"], serde_json::json!("  sub  "));
@@ -5919,10 +6123,13 @@ mod tests {
         let mut ctx = ExecutionContext::new();
         ctx.set_variable("t".into(), "30".into());
         let tpl = Some(serde_json::json!("{{ t }}"));
-        assert_eq!(runner.render_scalar_option(&tpl, &ctx), Some(serde_json::json!("30")));
+        assert_eq!(
+            runner.render_scalar_option(&tpl, &ctx).unwrap(),
+            Some(serde_json::json!("30"))
+        );
         let lit = Some(serde_json::json!(false));
-        assert_eq!(runner.render_scalar_option(&lit, &ctx), lit);
-        assert_eq!(runner.render_scalar_option(&None, &ctx), None);
+        assert_eq!(runner.render_scalar_option(&lit, &ctx).unwrap(), lit);
+        assert_eq!(runner.render_scalar_option(&None, &ctx).unwrap(), None);
     }
 
     #[test]
@@ -6268,8 +6475,10 @@ workflow:
         assert!(!guard(&ctx, "{{ list.rows.x.a }}"));
         let rows = serde_json::json!([{"a": {"b": {"c": {"d": {"e": "deep"}}}}}]);
         ctx.bind_children("rows", &rows, 0);
-        ctx.collections.insert("rows".into(), ("- a: ...".into(), rows));
+        // Recorded after the write, as `bind_workload_keys` does: a write
+        // drops the key's collection record (codex r5 #2).
         ctx.set_variable("rows".into(), "- a: ...".into());
+        ctx.collections.insert("rows".into(), ("- a: ...".into(), rows));
         assert!(guard(&ctx, "{{ rows.0.a.b.c.d.e == 'deep' }}"));
         assert!(!guard(&ctx, "{{ rows.1.a.b.c.d.e }}"));
     }
@@ -6314,7 +6523,7 @@ workflow:
         // wins over a step name but `metadata.path` wins over it.
         apply_set(
             &mut ctx,
-            &[("ctx.fetch".into(), "persisted".into()), ("path".into(), "set".into())],
+            &set_pairs(&[("ctx.fetch", "persisted"), ("path", "set")]),
             true,
         );
         assert!(guard(&ctx, "{{ fetch == 'persisted' }}"));
@@ -6367,10 +6576,7 @@ workflow:
         let mut ctx = ExecutionContext::new();
         apply_set(
             &mut ctx,
-            &[
-                ("ctx.mode".into(), "persisted".into()),
-                ("ctx.cfg".into(), r#"{"a":1}"#.into()),
-            ],
+            &set_pairs(&[("ctx.mode", "persisted"), ("ctx.cfg", r#"{"a":1}"#)]),
             true,
         );
         let mut args = HashMap::new();
@@ -6379,7 +6585,7 @@ workflow:
         let t = Transition {
             step: "next".into(),
             args: Some(args),
-            set: vec![("ctx.cfg.c".into(), "3".into()), ("ctx.fresh".into(), "arc".into())],
+            set: set_pairs(&[("ctx.cfg.c", "3"), ("ctx.fresh", "arc")]),
         };
         runner.apply_transition(&t, &mut ctx);
         assert!(guard(&ctx, "{{ mode == 'temporary' and ctx.mode == 'temporary' }}"));
@@ -6419,10 +6625,7 @@ workflow:
         let t = Transition {
             step: "next".into(),
             args: Some(args),
-            set: vec![
-                ("ctx.cfg".into(), r#"{"b":2}"#.into()),
-                ("ctx.fresh".into(), "arc".into()),
-            ],
+            set: set_pairs(&[("ctx.cfg", r#"{"b":2}"#), ("ctx.fresh", "arc")]),
         };
         runner.apply_transition(&t, &mut ctx);
         assert!(guard(
@@ -6492,7 +6695,7 @@ workflow:
         assert!(guard(&ctx, "{{ workload and not workload.ok }}"));
         assert!(!guard(&ctx, "{{ workload.a }}"));
 
-        apply_set(&mut ctx, &[("ctx.x".into(), "1".into())], true);
+        apply_set(&mut ctx, &set_pairs(&[("ctx.x", "1")]), true);
         assert!(guard(&ctx, "{{ ctx.a == 1 and ctx.x == 1 }}"));
         ctx.set_step_result("ctx".into(), r#"{"y":2}"#.into());
         assert!(guard(&ctx, "{{ ctx.y == 2 }}"));
@@ -6516,7 +6719,7 @@ workflow:
         // `set:` scalar over a result object.
         ctx.set_step_result("fetch".into(), r#"{"ok":true,"n":{"m":1}}"#.into());
         assert!(guard(&ctx, "{{ fetch.ok and fetch.n.m == 1 }}"));
-        apply_set(&mut ctx, &[("ctx.fetch".into(), "false".into())], true);
+        apply_set(&mut ctx, &set_pairs(&[("ctx.fetch", "false")]), true);
         assert!(!guard(&ctx, "{{ fetch }}"));
         assert!(!guard(&ctx, "{{ fetch.ok }}"));
         assert!(!guard(&ctx, "{{ fetch.n.m }}"));
@@ -6526,15 +6729,15 @@ workflow:
         assert!(!guard(&ctx, "{{ fetch }}"));
 
         // `set:` object over object, `ctx.<name>` too.
-        apply_set(&mut ctx, &[("ctx.cfg".into(), r#"{"a":{"b":1}}"#.into())], true);
+        apply_set(&mut ctx, &set_pairs(&[("ctx.cfg", r#"{"a":{"b":1}}"#)]), true);
         assert!(guard(&ctx, "{{ cfg.a.b == 1 and ctx.cfg.a.b == 1 }}"));
-        apply_set(&mut ctx, &[("ctx.cfg".into(), r#"{"c":2}"#.into())], true);
+        apply_set(&mut ctx, &set_pairs(&[("ctx.cfg", r#"{"c":2}"#)]), true);
         assert!(guard(&ctx, "{{ cfg.c == 2 and ctx.cfg.c == 2 }}"));
         for name in ["cfg.a", "cfg.a.b", "ctx.cfg.a", "ctx.cfg.a.b"] {
             assert!(!guard(&ctx, &format!("{{{{ {name} }}}}")), "{name}");
         }
         // `set:` scalar over object under `ctx.`.
-        apply_set(&mut ctx, &[("ctx.cfg".into(), "0".into())], true);
+        apply_set(&mut ctx, &set_pairs(&[("ctx.cfg", "0")]), true);
         assert!(!guard(&ctx, "{{ cfg.c }}"));
         assert!(!guard(&ctx, "{{ ctx.cfg.c }}"));
 
@@ -6725,13 +6928,13 @@ workflow:
         let mut ctx = ExecutionContext::new();
         apply_set(
             &mut ctx,
-            &[
-                ("ctx.a".into(), "1".into()),
-                ("iter.b".into(), "2".into()),
-                ("step.c".into(), "3".into()),
-                ("d".into(), "4".into()),
-                ("other.e".into(), "5".into()),
-            ],
+            &set_pairs(&[
+                ("ctx.a", "1"),
+                ("iter.b", "2"),
+                ("step.c", "3"),
+                ("d", "4"),
+                ("other.e", "5"),
+            ]),
             true,
         );
         for (k, v) in [
@@ -7090,13 +7293,17 @@ workflow:
         };
         let steps_first = run(("steps", named_steps), ("result", result_step));
         let result_first = run(("result", result_step), ("steps", named_steps));
-        let envelope = step_envelope(None, result_step).to_string();
+        // The envelope renders as minijinja's map repr (key order is the
+        // core context's, not fixed), so compare it as a value: it holds only
+        // strings, numbers and maps, so the repr is valid JSON.
+        let envelope = step_envelope(None, result_step);
+        let rendered = |template: &str, ctx: &ExecutionContext| -> serde_json::Value {
+            serde_json::from_str(&runner.render_template(template, ctx).unwrap()).unwrap()
+        };
         for ctx in [&steps_first, &result_first] {
-            assert_eq!(runner.render_template("{{ steps.result }}", ctx).unwrap(), envelope);
-            assert_eq!(
-                runner.render_template("{{ steps.result | trim }}", ctx).unwrap(),
-                envelope
-            );
+            assert_eq!(rendered("{{ steps.result }}", ctx), envelope);
+            assert_eq!(rendered("{{ steps.result | trim }}", ctx), envelope);
+            assert_eq!(rendered("{{ steps.result | tojson }}", ctx), envelope);
             assert!(runner
                 .evaluate_guard("{{ steps.result.context.result.context.data.x == 2 }}", ctx)
                 .unwrap());
@@ -7312,6 +7519,131 @@ workflow:
         assert_eq!(tool_field(&ctx, "a", "data.z").as_deref(), Some("2"));
     }
 
+    /// codex r9 #1: a workload key literally named `workload` does not hide
+    /// the namespace: as on the server (orchestrate-core `build_context`
+    /// inserts the whole workload as `workload` after the bare keys), the
+    /// bare `workload` and `ctx.workload` are the whole workload object, the
+    /// key itself is `workload.workload`, and a step named `workload` still
+    /// replaces the root once it completes.
+    #[test]
+    fn the_workload_namespace_wins_over_a_workload_key_workload() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let render = |ctx: &ExecutionContext, t: &str| runner.render_template(t, ctx).unwrap();
+        let mut ctx = ExecutionContext::new();
+        let workload = serde_json::json!({"workload": "marker", "name": "Alice", "count": "42"});
+        ctx.workload_text = Some(workload.to_string());
+        bind_workload_keys(&mut ctx, workload.as_object().unwrap()).unwrap();
+        assert_eq!(render(&ctx, "{{ workload.name }}"), "Alice");
+        assert_eq!(render(&ctx, "{{ workload.workload }}"), "marker");
+        assert_eq!(render(&ctx, "{{ workload.count is string }}"), "True");
+        assert_eq!(render(&ctx, "{{ workload is mapping }}"), "True");
+        assert_eq!(render(&ctx, "{{ workload | length }}"), "3");
+        assert_eq!(render(&ctx, "{{ ctx.workload.name }}|{{ ctx.name }}"), "Alice|Alice");
+        assert!(runner.evaluate_guard("{{ workload.name == 'Alice' }}", &ctx).unwrap());
+
+        ctx.set_step_result("workload".into(), r#"{"x":1}"#.into());
+        assert_eq!(render(&ctx, "{{ workload.x }}"), "1");
+        assert_eq!(render(&ctx, "{{ workload.name is defined }}"), "False");
+        assert!(!ctx.collections.contains_key("workload"), "the dropped root's record");
+    }
+
+    /// codex r9 #3: a back-edge re-run whose result keys change leaves no
+    /// orphan type record of the discarded bindings (`<step>.<field>`,
+    /// `<step>.data.<field>`), so `typed` does not grow with each shape; the
+    /// current result's records stay.
+    #[test]
+    fn a_changing_shape_rerun_leaves_no_orphan_type_records() {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_step_result("s".into(), r#"{"k0":"42","n0":{"m":"true"}}"#.into());
+        let (typed, collections) = (ctx.typed.len(), ctx.collections.len());
+        assert!(ctx.typed.contains_key("s.k0") && ctx.typed.contains_key("s.data.n0.m"));
+        for i in 1..50 {
+            ctx.set_step_result("s".into(), format!(r#"{{"k{i}":"42","n{i}":{{"m":"true"}}}}"#));
+        }
+        assert_eq!((ctx.typed.len(), ctx.collections.len()), (typed, collections));
+        assert!(!ctx.typed.contains_key("s.k0"));
+        assert!(!ctx.typed.contains_key("s.data.n0.m"));
+        for key in ["s.k49", "s.n49.m", "s.data.k49", "s.data.n49.m"] {
+            let (text, _) = ctx.typed.get(key).expect(key);
+            assert_eq!(bound(&ctx, key).as_ref(), Some(text), "{key}");
+        }
+        // Every record belongs to a binding still present.
+        assert!(ctx.typed.keys().all(|k| ctx.variables.contains_key(k)));
+
+        // A workload key replaced by the step so named loses its records too.
+        let workload = serde_json::json!({"t": {"flag": "yes", "n": "7"}});
+        bind_workload_keys(&mut ctx, workload.as_object().unwrap()).unwrap();
+        assert!(ctx.typed.contains_key("t.n") && ctx.collections.contains_key("t"));
+        ctx.set_step_result("t".into(), r#"{"other":1}"#.into());
+        assert!(!ctx.typed.contains_key("t.n") && !ctx.collections.contains_key("t"));
+        assert!(ctx.typed.contains_key("workload.t.n"), "another root's record stays");
+    }
+
+    /// codex r9 #1: a workload key literally named `ctx` is the whole `ctx`
+    /// (the server's `ctx` shim only fills an unbound `ctx`), so no other
+    /// workload key appears under it; `workload.ctx` is the key's value.
+    #[test]
+    fn a_workload_key_ctx_is_the_whole_ctx() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let render = |ctx: &ExecutionContext, t: &str| runner.render_template(t, ctx).unwrap();
+        let mut ctx = ExecutionContext::new();
+        let workload = serde_json::json!({"ctx": {"a": 1}, "name": "Alice"});
+        ctx.workload_text = Some(workload.to_string());
+        bind_workload_keys(&mut ctx, workload.as_object().unwrap()).unwrap();
+        assert_eq!(bound(&ctx, "ctx.name"), None);
+        assert_eq!(bound(&ctx, "ctx.ctx"), None);
+        assert_eq!(render(&ctx, "{{ ctx.a }}|{{ ctx.name is defined }}"), "1|False");
+        assert_eq!(render(&ctx, "{{ workload.ctx.a }}|{{ workload.name }}"), "1|Alice");
+        assert_eq!(render(&ctx, "{{ name }}"), "Alice");
+        assert!(!runner.evaluate_guard("{{ ctx.name == 'Alice' }}", &ctx).unwrap());
+    }
+
+    /// codex r10 #2: an explicit empty `workload: {}` is the whole (empty)
+    /// workload object, as the server's `build_context` inserts it whenever
+    /// the playbook has a workload, so `workload is defined` / `is mapping`
+    /// hold locally too.  A playbook without a workload binds none, and a
+    /// step named `workload` still replaces the root.
+    #[test]
+    fn an_explicit_empty_workload_is_the_workload_namespace() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let render = |ctx: &ExecutionContext, t: &str| runner.render_template(t, ctx).unwrap();
+        let empty = serde_json::Map::new();
+        let mut ctx = ExecutionContext::new();
+        ctx.workload_text = Some("{}".into());
+        bind_workload_keys(&mut ctx, &empty).unwrap();
+        assert_eq!(bound(&ctx, "workload").as_deref(), Some("{}"));
+        assert_eq!(
+            render(
+                &ctx,
+                "{{ workload is defined }}|{{ workload is mapping }}|{{ workload | length }}"
+            ),
+            "True|True|0"
+        );
+        assert_eq!(render(&ctx, "{{ ctx.workload is mapping }}"), "True");
+        assert!(runner.evaluate_guard("{{ workload is mapping }}", &ctx).unwrap());
+
+        // No workload at all: nothing is bound.
+        let mut none = ExecutionContext::new();
+        bind_workload_keys(&mut none, &empty).unwrap();
+        assert_eq!(bound(&none, "workload"), None);
+        assert_eq!(bound(&none, "ctx.workload"), None);
+
+        // A non-empty workload's namespace is its `workload.<key>` bindings.
+        let mut named = ExecutionContext::new();
+        let workload = serde_json::json!({"name": "Alice"});
+        named.workload_text = Some(workload.to_string());
+        bind_workload_keys(&mut named, workload.as_object().unwrap()).unwrap();
+        assert_eq!(bound(&named, "workload"), None);
+        assert_eq!(
+            render(&named, "{{ workload is mapping }}|{{ workload.name }}"),
+            "True|Alice"
+        );
+
+        ctx.set_step_result("workload".into(), r#"{"x":1}"#.into());
+        assert_eq!(render(&ctx, "{{ workload.x }}"), "1");
+        assert!(!ctx.collections.contains_key("workload"), "the dropped root's record");
+    }
+
     /// A workload key `steps` is only `workload.steps`: the namespace
     /// replaces it, in templates and guards, before and after a step
     /// completes.
@@ -7347,7 +7679,7 @@ workflow:
         let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
         let mut ctx = ExecutionContext::new();
         ctx.set_step_result("a".into(), r#"{"id":1}"#.into());
-        apply_set(&mut ctx, &[("steps".into(), r#"{"mine":1}"#.into())], true);
+        apply_set(&mut ctx, &set_pairs(&[("steps", r#"{"mine":1}"#)]), true);
         assert_eq!(bound(&ctx, "steps.mine").as_deref(), Some("1"));
         assert_eq!(bound(&ctx, "steps.a.status"), None);
         ctx.immediate.clear();
@@ -7360,7 +7692,7 @@ workflow:
 
         let mut ctx = ExecutionContext::new();
         ctx.set_step_result("a".into(), r#"{"id":1}"#.into());
-        apply_set(&mut ctx, &[("steps".into(), "over".into())], false);
+        apply_set(&mut ctx, &set_pairs(&[("steps", "over")]), false);
         assert_eq!(bound(&ctx, "steps").as_deref(), Some("over"));
         assert_eq!(bound(&ctx, "steps.a.status"), None);
         assert!(runner.evaluate_guard("{{ steps == 'over' }}", &ctx).unwrap());
@@ -7387,7 +7719,7 @@ workflow:
         let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
         let mut ctx = ExecutionContext::new();
         ctx.set_step_result("a".into(), r#"{"id":1}"#.into());
-        apply_set(&mut ctx, &[("ctx.cfg".into(), r#"{"old":1}"#.into())], true);
+        apply_set(&mut ctx, &set_pairs(&[("ctx.cfg", r#"{"old":1}"#)]), true);
         ctx.immediate.clear();
         assert_eq!(bound(&ctx, "steps.a.status").as_deref(), Some("COMPLETED"));
         let mut args = HashMap::new();
@@ -7442,10 +7774,7 @@ workflow:
 
         apply_set(
             &mut ctx,
-            &[
-                ("ctx.steps.a".into(), r#"{"mine":1}"#.into()),
-                ("ctx.steps.b.status".into(), "mine".into()),
-            ],
+            &set_pairs(&[("ctx.steps.a", r#"{"mine":1}"#), ("ctx.steps.b.status", "mine")]),
             true,
         );
         assert!(ctx.persisted.contains("steps.a"));
@@ -7467,7 +7796,7 @@ workflow:
             .unwrap());
 
         // A transition's `steps` overlay ends with a namespace rebind.
-        apply_set(&mut ctx, &[("steps".into(), "over".into())], false);
+        apply_set(&mut ctx, &set_pairs(&[("steps", "over")]), false);
         assert_eq!(bound(&ctx, "steps").as_deref(), Some("over"));
         ctx.restore_overlaid();
         ctx.immediate.clear();
@@ -7650,6 +7979,41 @@ workflow:
         assert_eq!(bound(&ctx, "a.data.id").as_deref(), Some("1"));
     }
 
+    /// Codex r3 #1: a workload scalar or object of a step's name is replaced
+    /// by the step's result (bare key and fields), so templates read the
+    /// step's fields; a `set:` of the name keeps its binding.
+    #[test]
+    fn a_step_result_replaces_a_same_named_workload_root() {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_variable("fetch".into(), "old".into());
+        ctx.bind("cfg", &serde_json::json!({"w": 1}));
+        ctx.set_variable("workload.fetch".into(), "old".into());
+        ctx.set_step_result("fetch".into(), r#"{"x":1}"#.into());
+        ctx.set_step_result("cfg".into(), r#"{"s":2}"#.into());
+        assert_eq!(bound(&ctx, "fetch"), None);
+        assert_eq!(bound(&ctx, "fetch.x").as_deref(), Some("1"));
+        assert_eq!(bound(&ctx, "fetch.data.x").as_deref(), Some("1"));
+        assert_eq!(bound(&ctx, "fetch.result").as_deref(), Some(r#"{"x":1}"#));
+        assert_eq!(bound(&ctx, "cfg"), None);
+        assert_eq!(bound(&ctx, "cfg.w"), None, "the workload's field is gone");
+        assert_eq!(bound(&ctx, "cfg.s").as_deref(), Some("2"));
+        assert_eq!(bound(&ctx, "workload.fetch").as_deref(), Some("old"));
+        let rendered = noetl_executor::template::render_template(
+            "{{ fetch.x }}|{{ fetch.data.x }}|{{ cfg.s }}|[{{ cfg.w }}]|{{ workload.fetch }}",
+            &ctx.variables,
+            &ctx.step_results,
+        )
+        .unwrap();
+        assert_eq!(rendered, "1|1|2|[]|old");
+
+        let mut ctx = ExecutionContext::new();
+        ctx.set_variable("fetch".into(), "old".into());
+        apply_set(&mut ctx, &set_pairs(&[("ctx.fetch", "persisted")]), true);
+        ctx.immediate.clear();
+        ctx.set_step_result("fetch".into(), r#"{"x":1}"#.into());
+        assert_eq!(bound(&ctx, "fetch").as_deref(), Some("persisted"));
+    }
+
     /// Review r2 #1: results absorbed from fan-out branches are bound in the
     /// parent context (a `final_step` runs on it), while a later sibling,
     /// forked from the snapshot, still does not see an earlier one's.
@@ -7779,5 +8143,254 @@ workflow:
         child.set_variable("keychain.kcrun_other".into(), "parent-value-0c4f".into());
         let tool: Tool = serde_yaml::from_str(&format!("{PG}auth: kcrun_other")).unwrap();
         assert!(runner.resolve_auth_keychain(&tool, &mut child).unwrap().is_empty());
+    }
+
+    /// Codex r1 P2: a scoped overwrite (a loop iterator or pipeline binding
+    /// through `Saved`, a transition arg or arc `set:` through the overlay)
+    /// of a typed workload scalar puts its type record back with its text, so
+    /// the string `"42"` is still a string after the scope ends.
+    #[test]
+    fn scoped_overwrites_restore_type_records() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let check = |ctx: &ExecutionContext| {
+            runner
+                .render_template("{{ code is string }}|{{ code is number }}|{{ code }}", ctx)
+                .unwrap()
+        };
+        let mut ctx = ExecutionContext::new();
+        ctx.put_json("code", &serde_json::json!("42"));
+        assert_eq!(check(&ctx), "True|False|42");
+
+        // Loop iterator / pipeline binding.
+        let mut saved = Saved::default();
+        ctx.bind_tracked("code", &serde_json::json!(7), &mut saved);
+        assert_eq!(check(&ctx), "False|True|7");
+        ctx.restore(saved);
+        assert_eq!(check(&ctx), "True|False|42", "after a Saved scope");
+
+        // A shadow holding the same text: the record must come back too.
+        let mut saved = Saved::default();
+        ctx.bind_tracked("code", &serde_json::json!(42), &mut saved);
+        assert_eq!(check(&ctx), "False|True|42");
+        ctx.restore(saved);
+        assert_eq!(check(&ctx), "True|False|42", "after a same-text Saved scope");
+
+        // Transition arc `set:` (a non-durable overlay).
+        apply_set(&mut ctx, &set_pairs(&[("code", "42")]), false);
+        assert_eq!(check(&ctx), "False|True|42");
+        ctx.restore_overlaid();
+        assert_eq!(check(&ctx), "True|False|42", "after an arc set overlay");
+
+        // Transition `args:` (the overlay `apply_transition` lays).
+        ctx.save_overlaid("code");
+        clear_root_owned(&mut ctx, "code");
+        ctx.bind("code", &serde_json::json!(42));
+        assert_eq!(check(&ctx), "False|True|42");
+        ctx.restore_overlaid();
+        assert_eq!(check(&ctx), "True|False|42", "after a transition args overlay");
+    }
+
+    /// Codex r5 #2: a write of a workload list's key drops its collection
+    /// record even when the new text is the list's own YAML text, so the key
+    /// is the new string (templates, a loop `in:`); a scoped overwrite (a
+    /// `Saved` binding, a transition args or arc `set:` overlay) saves the
+    /// record and puts it back with the text.
+    #[test]
+    fn same_text_rebinding_drops_the_collection_record() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let check = |ctx: &ExecutionContext| {
+            runner
+                .render_template(
+                    "{{ items is sequence }}|{{ items is string }}|{{ items | length }}",
+                    ctx,
+                )
+                .unwrap()
+        };
+        let fresh = || {
+            let mut ctx = ExecutionContext::new();
+            let workload = serde_json::json!({"items": ["a"]});
+            bind_workload_keys(&mut ctx, workload.as_object().unwrap()).unwrap();
+            ctx
+        };
+        let text = "- a".to_string();
+
+        let mut ctx = fresh();
+        assert_eq!(ctx.variables.get("items"), Some(&text), "the YAML text form");
+        assert_eq!(check(&ctx), "True|False|1");
+        assert_eq!(ctx.collection("items"), Some(&serde_json::json!(["a"])));
+
+        // Scoped overwrites with the same text: a string inside, the list after.
+        let mut saved = Saved::default();
+        ctx.bind_tracked("items", &serde_json::json!(text), &mut saved);
+        assert_eq!(check(&ctx), "False|True|3", "inside a Saved scope");
+        assert_eq!(ctx.collection("items"), None);
+        ctx.restore(saved);
+        assert_eq!(check(&ctx), "True|False|1", "after a Saved scope");
+
+        apply_set(&mut ctx, &set_pairs(&[("items", text.as_str())]), false);
+        assert_eq!(check(&ctx), "False|True|3", "inside an arc set overlay");
+        ctx.restore_overlaid();
+        assert_eq!(check(&ctx), "True|False|1", "after an arc set overlay");
+
+        ctx.save_overlaid("items");
+        clear_root_owned(&mut ctx, "items");
+        ctx.bind("items", &serde_json::json!(text));
+        assert_eq!(check(&ctx), "False|True|3", "inside a transition args overlay");
+        ctx.restore_overlaid();
+        assert_eq!(check(&ctx), "True|False|1", "after a transition args overlay");
+        assert_eq!(ctx.collection("items"), Some(&serde_json::json!(["a"])));
+
+        // A durable `set:` (`items` and `ctx.items`) of the same text is the
+        // string from then on, also for a loop `in:`.
+        apply_set(&mut ctx, &set_pairs(&[("ctx.items", text.as_str())]), true);
+        assert_eq!(check(&ctx), "False|True|3");
+        assert_eq!(ctx.collection("items"), None);
+        assert_eq!(ctx.collection("ctx.items"), None);
+        assert_eq!(
+            runner.loop_items("each", "{{ items }}", &ctx).unwrap(),
+            vec![serde_json::json!("- a")]
+        );
+        // `workload.items`, which the `set:` does not write, is still the list.
+        assert_eq!(ctx.collection("workload.items"), Some(&serde_json::json!(["a"])));
+
+        // A plain write (`put`) of the same text drops the record too.
+        let mut ctx = fresh();
+        ctx.set_variable("items".to_string(), text.clone());
+        assert_eq!(ctx.collection("items"), None);
+        assert_eq!(check(&ctx), "False|True|3");
+    }
+
+    /// Codex r1 P2: a resolved string credential whose text reads as another
+    /// type (`true`, `false`, `42`) is bound typed, root and object fields,
+    /// so it renders its exact bytes, not `True` / `False`.
+    #[test]
+    fn keychain_string_credentials_render_their_exact_bytes() {
+        let _l = noetl_executor::secret_scrubber::test_lock();
+        let _g = noetl_executor::secret_scrubber::begin_run();
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let spec = |name: &str, credential: &str| noetl_executor::keychain::KeychainSpec {
+            name: name.into(),
+            provider: None,
+            credential: Some(credential.into()),
+            map: None,
+            region: None,
+            residency: "none".into(),
+            allowed_regions: Vec::new(),
+        };
+        let specs = vec![
+            spec("kctyped_t", "kctyped_t_stored"),
+            spec("kctyped_f", "kctyped_f_stored"),
+            spec("kctyped_n", "kctyped_n_stored"),
+            spec("kctyped_obj", "kctyped_obj_stored"),
+        ];
+        let stored = [
+            ("kctyped_t_stored", "true"),
+            ("kctyped_f_stored", "false"),
+            ("kctyped_n_stored", "42"),
+            ("kctyped_obj_stored", r#"{"flag":"false","n":"007","on":"true"}"#),
+        ];
+        let envs: Vec<String> = stored
+            .iter()
+            .map(|(name, value)| {
+                let env = noetl_executor::local_credentials::env_var(name);
+                std::env::set_var(&env, value);
+                env
+            })
+            .collect();
+        let mut ctx = ExecutionContext::new();
+        let aliases = specs.iter().map(|s| s.name.clone()).collect();
+        let got = runner.resolve_keychain_aliases(&specs, aliases, &mut ctx);
+        for env in &envs {
+            std::env::remove_var(env);
+        }
+        got.unwrap();
+
+        let template = "Bearer {{ keychain.kctyped_t }}|{{ keychain.kctyped_f }}|{{ keychain.kctyped_n }}|\
+                        {{ keychain.kctyped_obj.flag }}|{{ keychain.kctyped_obj.on }}|\
+                        {{ keychain.kctyped_t is string }}";
+        let want = "Bearer true|false|42|false|true|True";
+        assert_eq!(runner.render_template(template, &ctx).unwrap(), want);
+        assert_eq!(runner.render_verbatim(template, &ctx).unwrap(), want);
+    }
+
+    /// Codex r6 #2: a `set:` value that renders null (a literal `null`, a
+    /// template rendering blank) is bound with its type, so later templates
+    /// read it the server's way (a JSON null is undefined there): `is
+    /// defined` and `is none` are false, `default` falls back.  A step `set:`
+    /// keeps it, an arc `set:` overlay saves and restores the type records
+    /// with the keys, and a pipeline task `set:` binds it typed too.
+    #[test]
+    fn set_null_values_read_as_undefined() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let check = |ctx: &ExecutionContext, key: &str| {
+            let template = format!(
+                "{{{{ {key} is defined }}}}|{{{{ {key} is none }}}}|{{{{ {key} | default('d') }}}}|[{{{{ {key} }}}}]"
+            );
+            runner.render_template(&template, ctx).unwrap()
+        };
+        let undefined = "False|False|d|[]";
+        let mut ctx = ExecutionContext::new();
+
+        // Step `set:` (durable).
+        let set = serde_json::json!({
+            "ctx.cursor": null,
+            "blank": "{{ missing }}",
+            "kept": "x",
+            "obj": {"next": null, "n": 1}
+        });
+        let set: HashMap<String, serde_json::Value> = serde_json::from_value(set).unwrap();
+        let rendered = runner.render_set_values(&set, None, &mut ctx).unwrap();
+        let value = |key: &str| rendered.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        assert_eq!(value("ctx.cursor"), Some(serde_json::Value::Null));
+        assert_eq!(value("blank"), Some(serde_json::Value::Null));
+        apply_set(&mut ctx, &rendered, true);
+        ctx.immediate.clear();
+        for key in ["cursor", "ctx.cursor", "blank", "ctx.blank", "obj.next"] {
+            assert_eq!(check(&ctx, key), undefined, "{key}");
+        }
+        assert_eq!(check(&ctx, "kept"), "True|False|x|[x]");
+        assert_eq!(
+            runner
+                .render_template("{{ obj.n }}|{{ obj.next | default('end') }}", &ctx)
+                .unwrap(),
+            "1|end"
+        );
+
+        // Arc `set:` (an overlay): a value over the durable null, and a null
+        // over a durable value and over a new name.
+        apply_set(&mut ctx, &set_pairs(&[("ctx.page", "7")]), true);
+        ctx.immediate.clear();
+        let arc = serde_json::json!({
+            "cursor": "abc",
+            "ctx.page": "{{ missing }}",
+            "fresh": null
+        });
+        let arc: HashMap<String, serde_json::Value> = serde_json::from_value(arc).unwrap();
+        let t = Transition {
+            step: "next".into(),
+            args: None,
+            set: runner.render_set_values(&arc, None, &mut ctx).unwrap(),
+        };
+        runner.apply_transition(&t, &mut ctx);
+        assert_eq!(check(&ctx, "cursor"), "True|False|abc|[abc]");
+        assert_eq!(check(&ctx, "page"), undefined);
+        assert_eq!(check(&ctx, "ctx.page"), undefined);
+        assert_eq!(check(&ctx, "fresh"), undefined);
+        assert!(ctx.typed.contains_key("fresh"), "the overlay's null is typed");
+        ctx.restore_overlaid();
+        ctx.immediate.clear();
+        assert_eq!(check(&ctx, "cursor"), undefined, "the durable null is back, typed");
+        assert_eq!(check(&ctx, "ctx.cursor"), undefined);
+        assert_eq!(check(&ctx, "page"), "True|False|7|[7]");
+        assert!(!ctx.variables.contains_key("fresh") && !ctx.typed.contains_key("fresh"));
+
+        // Pipeline task `set:` (a `Saved` scope), bare and nested.
+        let mut saved = Saved::default();
+        ctx.set_nested_tracked("kept", serde_json::Value::Null, &mut saved);
+        ctx.set_nested_tracked("deep.next", serde_json::Value::Null, &mut saved);
+        assert_eq!(check(&ctx, "kept"), undefined);
+        assert_eq!(check(&ctx, "deep.next"), undefined);
+        ctx.restore(saved);
+        assert_eq!(check(&ctx, "kept"), "True|False|x|[x]");
     }
 }

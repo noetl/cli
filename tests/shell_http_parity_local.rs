@@ -701,11 +701,11 @@ async fn http_f17_sensitive_response_headers_are_redacted_everywhere() {
     tool:
       kind: noop
       result:
-        alias_cookie: "{{ req.headers.set-cookie }}"
-        alias_password: "{{ req.headers.x-db-password }}"
-        alias_trace: "{{ req.headers.x-trace }}"
-        env_cookie: "{{ steps.req.context.result.context.data.headers.set-cookie }}"
-        env_session: "{{ steps.req.context.result.context.data.headers.x-upstream-session-id }}"
+        alias_cookie: "{{ req.headers['set-cookie'] }}"
+        alias_password: "{{ req.headers['x-db-password'] }}"
+        alias_trace: "{{ req.headers['x-trace'] }}"
+        env_cookie: "{{ steps.req.context.result.context.data.headers['set-cookie'] }}"
+        env_session: "{{ steps.req.context.result.context.data.headers['x-upstream-session-id'] }}"
         env_link: "{{ steps.req.context.result.context.data.headers.link }}"
 "#,
     );

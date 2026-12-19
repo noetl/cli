@@ -201,8 +201,8 @@ async fn http_200_result_is_the_worker_envelope_with_the_status_alias() {
       kind: noop
       result:
         status_code: "{{ req.status_code }}"
-        content_type: "{{ req.headers.content-type }}"
-        request_id: "{{ req.headers.x-request-id }}"
+        content_type: "{{ req.headers['content-type'] }}"
+        request_id: "{{ req.headers['x-request-id'] }}"
         data_name: "{{ req.data.name }}"
         body_id: "{{ req.body.id }}"
         status_alias: "{{ req.status }}"

@@ -259,10 +259,13 @@ workflow:
     let outcome = run(exact, &exact_vars).expect("the byte-exact playbook runs");
     let row = &json(&outcome, "start")["rows"][0];
     for (i, v) in exact_values.iter().enumerate() {
-        for col in [format!("lit{i}"), format!("var{i}")] {
+        // A literal param is a template like any other (noetl/cli#130): its
+        // unbound `{{ x }}` renders empty; a lone bound `{{ xN }}` is exact.
+        let literal = v.replace("{{ x }}", "");
+        for (col, want) in [(format!("lit{i}"), literal.as_str()), (format!("var{i}"), *v)] {
             assert_eq!(
                 row[&col].as_str(),
-                Some(*v),
+                Some(want),
                 "`{col}` came back changed: sent {v:?}, got {}",
                 row[&col]
             );

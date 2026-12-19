@@ -287,7 +287,27 @@ name = "noetl-executor"
 # ending in `-token` / `-secret` / `-password` / `-api-key` / `-session-id` /
 # `-authorization` is redacted too.  The `token` / `secret` substring rule
 # and the `[REDACTED]` marker are unchanged.
-version = "0.32.1"
+# 0.33.0 — minijinja template parity with the server (noetl/cli#130; a 0.x
+# MINOR: behaviour and signature changes).  `template` renders with
+# `noetl-orchestrate-core`'s `template::TemplateRenderer`, the server's exact
+# minijinja environment (chainable undefined, its 21 filters and 7 tests,
+# `{% if %}` / `{% for %}` / `{% set %}`, expressions), instead of the regex
+# renderer.  The flat string context becomes a JSON context (dotted keys
+# nested, JSON texts parsed, canonical numbers typed, `true` / `false`
+# booleans; `TypedLookup` lets the caller name a key's real type).
+# Migration: an undefined `{{ missing }}` now renders `""` instead of staying
+# verbatim; `{{x}}` renders without the spaces; a malformed template or an
+# unknown filter / test is an error; a boolean renders `True` / `False` and a
+# whole list or map renders as minijinja prints it.  `render_template_verbatim`
+# returns `Result`; `render_value` is the core's (`render_to_value`, with its
+# `| tojson` retry); new `render_template_typed`, `render_value_typed`,
+# `render_to_value_typed`, `render_template_verbatim_typed`,
+# `render_template_as_text` (`kind: postgres` params, never retyped),
+# `template_context`, `context_value`, `renderer`.  Guards keep their
+# evaluator; `render_template_tokens_with` renders filter tokens with the
+# core renderer.  Adds `noetl-orchestrate-core =0.3.1` (already in the CLI's
+# dependency tree at that pin).
+version = "0.33.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
@@ -345,6 +365,10 @@ tracing = "0.1"
 # playbook_runner.rs per § H.10.3 of Appendix H).
 regex = "1.10"
 rhai = { version = "1.18", features = ["sync"] }
+# The server's template renderer (`template::TemplateRenderer`, minijinja),
+# so local rendering matches `noetl/server` (noetl/cli#130).  Same exact pin
+# as the `noetl` crate's dependency; no `json-schema` feature needed here.
+noetl-orchestrate-core = "=0.3.1"
 
 # Tool registry (R-1.1 PR-2c-1 per Appendix H § H.10.4).  Pinned to
 # match `repos/worker` so both binaries that depend on noetl-executor
