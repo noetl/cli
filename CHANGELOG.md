@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.26.3](https://github.com/noetl/cli/compare/v9.26.2...v9.26.3) (2026-12-19)
+
+### Bug Fixes
+
+* redact sensitive HTTP response headers locally (audit F17) ([#194](https://github.com/noetl/cli/issues/194)) ([c1b5018](https://github.com/noetl/cli/commit/c1b50186cb88b0bec655ea7f36cffca81536c3b3)), closes [noetl/tools#142](https://github.com/noetl/tools/issues/142) [noetl/cli#133](https://github.com/noetl/cli/issues/133) [#188](https://github.com/noetl/cli/issues/188) [noetl/noetl#84](https://github.com/noetl/noetl/issues/84)
+
 ## [9.26.2](https://github.com/noetl/cli/compare/v9.26.1...v9.26.2) (2026-12-18)
 
 ### Bug Fixes
