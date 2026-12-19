@@ -605,6 +605,155 @@ async fn http_response_headers_are_always_present_and_redacted() {
     run.assert_clean("hdr-token-8e2f");
 }
 
+/// Response header names the audit F17 policy redacts (noetl-tools 6.4.1+,
+/// plus the CLI's `token` / `secret` substring rule): every exact name,
+/// `_` spellings and the suffix rule.
+const F17_SENSITIVE: &[&str] = &[
+    "set-cookie",
+    "set-cookie2",
+    "cookie",
+    "authorization",
+    "proxy-authorization",
+    "www-authenticate",
+    "proxy-authenticate",
+    "authentication-info",
+    "proxy-authentication-info",
+    "x-auth-token",
+    "x-access-token",
+    "x-refresh-token",
+    "x-session-token",
+    "x-csrf-token",
+    "x-xsrf-token",
+    "x-api-key",
+    "apikey",
+    "x-apikey",
+    "x-amz-security-token",
+    "x-goog-upload-url",
+    "mcp-session-id",
+    "session-id",
+    "sessionid",
+    "x-session-id",
+    "x-sessionid",
+    "set_cookie",
+    "x_auth_token",
+    "foo_session_id",
+    "x_db_password",
+    "x-custom-token",
+    "x-client-secret",
+    "x-db-password",
+    "x-partner-api-key",
+    "x-upstream-session-id",
+    "x-amzn-remapped-authorization",
+    "x-forwarded-authorization",
+    "tokens-x",
+];
+
+/// Near misses and ordinary / URL-bearing headers: shown as received.
+const F17_VISIBLE: &[&str] = &[
+    "set-cookies",
+    "x-session-idle",
+    "apikeys",
+    "x-apikey-id",
+    "authorization-hint",
+    "x-trace",
+    "location",
+    "content-location",
+    "link",
+];
+
+/// The value a test response gives header `name`.
+fn f17_value(name: &str) -> String {
+    format!("f17val-{}-c4d1", name.replace('_', "u"))
+}
+
+fn f17_response(status: u16) -> ResponseTemplate {
+    let mut response = ResponseTemplate::new(status).set_body_json(serde_json::json!({"ok": status == 200}));
+    for name in F17_SENSITIVE.iter().chain(F17_VISIBLE) {
+        response = response.insert_header(*name, f17_value(name).as_str());
+    }
+    response
+}
+
+/// Audit F17: every sensitive response header is `[REDACTED]` in the step
+/// result, in `<step>.headers` and in the `steps.<name>` envelope; near
+/// misses and URL-bearing headers stay visible; a non-2xx error shows none
+/// of them; no sensitive value reaches stdout or stderr.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_f17_sensitive_response_headers_are_redacted_everywhere() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ok"))
+        .respond_with(f17_response(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/denied"))
+        .respond_with(f17_response(401))
+        .mount(&server)
+        .await;
+    let body = with_base(
+        &server,
+        r#"workflow:
+  - step: req
+    tool: { kind: http, method: GET, url: "BASE/ok" }
+    next: [ { step: check } ]
+  - step: check
+    tool:
+      kind: noop
+      result:
+        alias_cookie: "{{ req.headers.set-cookie }}"
+        alias_password: "{{ req.headers.x-db-password }}"
+        alias_trace: "{{ req.headers.x-trace }}"
+        env_cookie: "{{ steps.req.context.result.context.data.headers.set-cookie }}"
+        env_session: "{{ steps.req.context.result.context.data.headers.x-upstream-session-id }}"
+        env_link: "{{ steps.req.context.result.context.data.headers.link }}"
+"#,
+    );
+    let ok = run("f17-headers", &body, &[]);
+    ok.assert_ok();
+    let req = ok.result("req");
+    assert_http(&req, 200, serde_json::json!({"ok": true}));
+    let headers = req["headers"].as_object().unwrap();
+    for name in F17_SENSITIVE {
+        assert_eq!(headers[*name], "[REDACTED]", "{name}: {req}");
+    }
+    for name in F17_VISIBLE {
+        assert_eq!(headers[*name], f17_value(name), "{name}: {req}");
+    }
+    let link = f17_value("link");
+    let trace = f17_value("x-trace");
+    assert_eq!(
+        ok.result("check"),
+        serde_json::json!({
+            "alias_cookie": "[REDACTED]",
+            "alias_password": "[REDACTED]",
+            "alias_trace": trace,
+            "env_cookie": "[REDACTED]",
+            "env_session": "[REDACTED]",
+            "env_link": link,
+        }),
+        "{}",
+        ok.all()
+    );
+    for name in F17_SENSITIVE {
+        ok.assert_clean(&f17_value(name));
+    }
+
+    let body = with_base(
+        &server,
+        r#"workflow:
+  - step: req
+    tool: { kind: http, method: GET, url: "BASE/denied" }
+"#,
+    );
+    let denied = run("f17-denied", &body, &[]);
+    assert!(!denied.ok, "a 401 must fail the step:\n{}", denied.all());
+    assert!(denied.all().contains("HTTP 401 response"), "{}", denied.all());
+    for name in F17_SENSITIVE.iter().chain(F17_VISIBLE) {
+        denied.assert_clean(&f17_value(name));
+    }
+}
+
 // ---- kind: http: auth ------------------------------------------------------
 
 /// Answers with the request's `Authorization` header in the body, so a run

@@ -2401,29 +2401,89 @@ pub fn http_check_body_fields(body: bool, json: bool, form: bool) -> Result<()> 
     Ok(())
 }
 
-/// Response headers whose value is always shown as `[REDACTED]` in an
-/// http step result's `headers` (noetl/cli#133), besides any name holding `token` or
-/// `secret`.
+/// Response headers whose value is always shown as `[REDACTED]` in an http
+/// step result's `headers` (noetl/cli#133, audit F17): session cookies,
+/// credentials, auth challenges / continuations, API keys, security and
+/// upload-session tokens, and session ids.  The names are compared after
+/// [`normalize_response_header_name`] (lowercase, `_` as `-`).  The list is a
+/// superset of noetl-tools' F17 policy (noetl/tools#142, noetl-tools 6.4.1+),
+/// which this crate does not get from the pinned noetl-tools 6.4.0.
 const SENSITIVE_RESPONSE_HEADERS: &[&str] = &[
     "set-cookie",
+    "set-cookie2",
     "cookie",
     "authorization",
     "proxy-authorization",
     "www-authenticate",
     "proxy-authenticate",
+    "authentication-info",
+    "proxy-authentication-info",
+    "x-auth-token",
+    "x-access-token",
+    "x-refresh-token",
+    "x-session-token",
+    "x-csrf-token",
+    "x-xsrf-token",
     "x-api-key",
+    "apikey",
+    "x-apikey",
+    "x-amz-security-token",
+    // A resumable-upload session URL: whoever holds it can write the upload.
+    "x-goog-upload-url",
+    "mcp-session-id",
+    "session-id",
+    "sessionid",
+    "x-session-id",
+    "x-sessionid",
 ];
 
-/// Whether a response header's value is never shown (see
-/// [`SENSITIVE_RESPONSE_HEADERS`]); `name` is lowercase.
+/// Suffixes that make a (normalised) response header name sensitive when
+/// something precedes them (`x-db-password`, `x-partner-api-key`,
+/// `x-upstream-session-id`, `x-amzn-remapped-authorization`), as in
+/// noetl-tools' F17 policy.  A bare `-password` is not caught by this rule.
+const SENSITIVE_RESPONSE_HEADER_SUFFIXES: &[&str] = &[
+    "-token",
+    "-secret",
+    "-password",
+    "-api-key",
+    "-session-id",
+    "-authorization",
+];
+
+/// A response header name as [`is_sensitive_response_header`] compares it:
+/// ASCII-lowercased, `_` turned into `-` (`Set_Cookie` is `set-cookie`).
+/// Only for the check: the result keeps the lowercased name as its key.
+fn normalize_response_header_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if c == '_' { '-' } else { c.to_ascii_lowercase() })
+        .collect()
+}
+
+/// Whether a response header's value is never shown: after
+/// [`normalize_response_header_name`], an exact
+/// [`SENSITIVE_RESPONSE_HEADERS`] name, a name ending in one of
+/// [`SENSITIVE_RESPONSE_HEADER_SUFFIXES`] after a non-empty prefix, or any
+/// name containing `token` or `secret` (the CLI's own, broader rule since
+/// noetl/cli#133, kept: it also catches `token`, `tokens-x` or
+/// `x-secret-hint`).  Near misses stay visible (`set-cookies`,
+/// `x-session-idle`, `apikeys`, `authorization-hint`, `location`).
 fn is_sensitive_response_header(name: &str) -> bool {
-    SENSITIVE_RESPONSE_HEADERS.contains(&name) || name.contains("token") || name.contains("secret")
+    let name = normalize_response_header_name(name);
+    SENSITIVE_RESPONSE_HEADERS.contains(&name.as_str())
+        || SENSITIVE_RESPONSE_HEADER_SUFFIXES
+            .iter()
+            .any(|suffix| name.len() > suffix.len() && name.ends_with(suffix))
+        || name.contains("token")
+        || name.contains("secret")
 }
 
 /// noetl-tools' response `headers` map as the result's `headers` object:
-/// names lowercased, a sensitive header's value `[REDACTED]`
-/// ([`is_sensitive_response_header`]), every other value scrubbed of the
-/// run's secrets.  Missing or malformed headers are `{}`.
+/// names lowercased (the keys; `_` is kept), a sensitive header's value
+/// `[REDACTED]` ([`is_sensitive_response_header`], the audit F17 policy),
+/// every other value (`location`, `link`, ...) scrubbed of the run's
+/// registered secrets.  Missing or malformed headers are `{}`.  The local
+/// result and the worker-shaped `steps.<name>` view both come from this one
+/// value ([`http_step_result`]).
 fn redact_response_headers(headers: Option<&serde_json::Value>) -> serde_json::Value {
     let mut out = serde_json::Map::new();
     if let Some(map) = headers.and_then(|h| h.as_object()) {
@@ -9331,6 +9391,302 @@ mod shell_http_parity_tests {
         }
         assert!(h.get("Authorization").is_none(), "names are lowercased");
         assert_eq!(h["x-echo"], "value [REDACTED]");
+    }
+
+    /// Every exact name of the audit F17 policy (noetl-tools 6.4.1+), the
+    /// CLI's [`SENSITIVE_RESPONSE_HEADERS`] superset.
+    const F17_EXACT_SENSITIVE: [&str; 25] = [
+        "set-cookie",
+        "set-cookie2",
+        "cookie",
+        "authorization",
+        "proxy-authorization",
+        "www-authenticate",
+        "proxy-authenticate",
+        "authentication-info",
+        "proxy-authentication-info",
+        "x-auth-token",
+        "x-access-token",
+        "x-refresh-token",
+        "x-session-token",
+        "x-csrf-token",
+        "x-xsrf-token",
+        "x-api-key",
+        "apikey",
+        "x-apikey",
+        "x-amz-security-token",
+        "x-goog-upload-url",
+        "mcp-session-id",
+        "session-id",
+        "sessionid",
+        "x-session-id",
+        "x-sessionid",
+    ];
+
+    /// `name` in alternating ASCII case (`SeT-CoOkIe`).
+    fn mixed_case(name: &str) -> String {
+        name.chars()
+            .enumerate()
+            .map(|(i, c)| if i % 2 == 0 { c.to_ascii_uppercase() } else { c })
+            .collect()
+    }
+
+    /// The redacted `headers` of a successful response carrying `names`, each
+    /// with the value `v-<name>`.
+    fn redacted_headers_of(names: &[&str]) -> serde_json::Value {
+        let map: serde_json::Map<String, serde_json::Value> = names
+            .iter()
+            .map(|n| (n.to_string(), serde_json::json!(format!("v-{n}"))))
+            .collect();
+        redact_response_headers(Some(&serde_json::Value::Object(map)))
+    }
+
+    #[test]
+    fn f17_every_exact_sensitive_name_is_redacted_in_any_case() {
+        for name in F17_EXACT_SENSITIVE {
+            assert!(
+                SENSITIVE_RESPONSE_HEADERS.contains(&name),
+                "{name} missing from the list"
+            );
+            for spelling in [name.to_string(), name.to_ascii_uppercase(), mixed_case(name)] {
+                assert!(is_sensitive_response_header(&spelling), "{spelling}");
+                let h = redacted_headers_of(&[spelling.as_str()]);
+                assert_eq!(h, serde_json::json!({ name: "[REDACTED]" }), "{spelling}");
+            }
+        }
+    }
+
+    #[test]
+    fn f17_underscore_spellings_are_redacted_under_the_lowercased_key() {
+        for (name, key) in [
+            ("set_cookie", "set_cookie"),
+            ("Set_Cookie", "set_cookie"),
+            ("x_auth_token", "x_auth_token"),
+            ("foo_session_id", "foo_session_id"),
+            ("x_db_password", "x_db_password"),
+            ("MCP_Session_Id", "mcp_session_id"),
+            ("x_goog_upload_url", "x_goog_upload_url"),
+            ("proxy_authentication_info", "proxy_authentication_info"),
+        ] {
+            assert!(is_sensitive_response_header(name), "{name}");
+            // The key keeps its `_`: only the check normalises it.
+            assert_eq!(
+                redacted_headers_of(&[name]),
+                serde_json::json!({ key: "[REDACTED]" }),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn f17_suffix_rule_redacts_prefixed_names() {
+        for name in [
+            "x-custom-token",
+            "x-client-secret",
+            "x-db-password",
+            "X-DB-Password",
+            "x-partner-api-key",
+            "x-upstream-session-id",
+            "x-amzn-remapped-authorization",
+            "x-forwarded-authorization",
+            "a-password",
+            "a-api-key",
+            "a-session-id",
+            "a-authorization",
+        ] {
+            assert!(is_sensitive_response_header(name), "{name}");
+            assert_eq!(
+                redacted_headers_of(&[name])[name.to_ascii_lowercase()],
+                "[REDACTED]",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn f17_keeps_the_token_and_secret_substring_rule() {
+        // noetl/cli#133's rule, broader than noetl-tools': kept.
+        for name in [
+            "token",
+            "tokens-x",
+            "api-token-x",
+            "x-token-expiry",
+            "-token",
+            "secret",
+            "x-secret-hint",
+            "x-client-secret",
+            "clientsecret",
+            "x_secret_ref",
+        ] {
+            assert!(is_sensitive_response_header(name), "{name}");
+            assert_eq!(redacted_headers_of(&[name])[name], "[REDACTED]", "{name}");
+        }
+    }
+
+    #[test]
+    fn f17_near_misses_stay_visible() {
+        for name in [
+            "set-cookies",
+            "x-set-cookie-policy",
+            "x-session-idle",
+            "apikeys",
+            "x-apikey-id",
+            "authorization-hint",
+            "cookie-policy",
+            "session",
+            "x-session",
+            "password",
+            // A bare suffix has no prefix: not the suffix rule (noetl-tools
+            // agrees), and none of these holds `token` / `secret`.
+            "-password",
+            "-api-key",
+            "-session-id",
+            "-authorization",
+            "content-type",
+            "location",
+            "x-trace",
+            "x-request-id",
+            "etag",
+        ] {
+            assert!(!is_sensitive_response_header(name), "{name}");
+            assert_eq!(redacted_headers_of(&[name])[name], format!("v-{name}"), "{name}");
+        }
+    }
+
+    #[test]
+    fn f17_url_bearing_headers_pass_through_scrubbed_of_run_secrets_only() {
+        let _l = crate::secret_scrubber::test_lock();
+        let _g = crate::secret_scrubber::begin_run();
+        crate::secret_scrubber::register("f17-url-secret-91ab");
+        let headers = serde_json::json!({
+            "Location": "https://api.example.test/next?page=2",
+            "Content-Location": "https://api.example.test/item?sig=f17-url-secret-91ab",
+            "Link": "<https://api.example.test/p?cursor=abc>; rel=\"next\"",
+            "Content-Type": "text/plain",
+            "X-Trace": "trace-1",
+            "Content-Length": 12,
+        });
+        let h = redact_response_headers(Some(&headers));
+        assert_eq!(
+            h,
+            serde_json::json!({
+                "location": "https://api.example.test/next?page=2",
+                "content-location": "https://api.example.test/item?sig=[REDACTED]",
+                "link": "<https://api.example.test/p?cursor=abc>; rel=\"next\"",
+                "content-type": "text/plain",
+                "x-trace": "trace-1",
+                "content-length": "12",
+            })
+        );
+    }
+
+    #[test]
+    fn f17_missing_or_malformed_headers_are_an_empty_object() {
+        assert_eq!(redact_response_headers(None), serde_json::json!({}));
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!("set-cookie: sid=1"),
+            serde_json::json!(["set-cookie", "sid=1"]),
+            serde_json::json!(7),
+        ] {
+            assert_eq!(redact_response_headers(Some(&bad)), serde_json::json!({}), "{bad}");
+        }
+        // A success without `headers` still has `headers: {}`.
+        let result = ToolResult::success(serde_json::json!({"status_code": 200, "body": "x"}));
+        let out = http_step_result(result).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out.result.unwrap()).unwrap();
+        assert_eq!(v["headers"], serde_json::json!({}));
+        assert_eq!(out.worker_result.unwrap()["data"]["headers"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn f17_worker_result_view_carries_the_same_redacted_headers() {
+        let mut headers = serde_json::Map::new();
+        for name in F17_EXACT_SENSITIVE {
+            headers.insert(mixed_case(name), serde_json::json!(format!("leak-{name}")));
+        }
+        for name in [
+            "X_DB_Password",
+            "x-upstream-session-id",
+            "x-custom-token",
+            "Content-Type",
+        ] {
+            headers.insert(name.to_string(), serde_json::json!(format!("leak-{name}")));
+        }
+        let out = http_step_result(http_result(serde_json::Value::Object(headers))).unwrap();
+        let local: serde_json::Value = serde_json::from_str(out.result.as_deref().unwrap()).unwrap();
+        let worker = out.worker_result.expect("a success has a worker result");
+        assert_eq!(worker["status"], "success");
+        assert_eq!(
+            worker["data"]["headers"], local["headers"],
+            "both views share one value"
+        );
+        assert!(
+            worker["data"].get("status").is_none(),
+            "no local alias in the worker view"
+        );
+        let h = local["headers"].as_object().unwrap();
+        assert_eq!(h.len(), F17_EXACT_SENSITIVE.len() + 4);
+        for (name, value) in h {
+            if name == "content-type" {
+                assert_eq!(value, "leak-Content-Type");
+            } else {
+                assert_eq!(value, "[REDACTED]", "{name}");
+            }
+        }
+        for view in [out.result.as_deref().unwrap().to_string(), worker.to_string()] {
+            // Only the non-sensitive `content-type` value is shown.
+            assert_eq!(view.matches("leak-").count(), 1, "{view}");
+            assert!(view.contains("leak-Content-Type"), "{view}");
+        }
+    }
+
+    #[test]
+    fn f17_a_non_2xx_error_never_holds_a_response_header_value() {
+        let mut headers = serde_json::Map::new();
+        for name in
+            F17_EXACT_SENSITIVE
+                .iter()
+                .copied()
+                .chain(["x-db-password", "x_partner_api_key", "token", "location"])
+        {
+            headers.insert(name.to_string(), serde_json::json!(format!("hdr-val-{name}-4f2")));
+        }
+        for code in [302u16, 401, 403, 500] {
+            let result = ToolResult::error(format!("HTTP {code} response"))
+                .with_data(serde_json::json!({
+                    "status_code": code,
+                    "headers": headers.clone(),
+                    "data": {"error": "denied"},
+                    "body": {"error": "denied"},
+                }))
+                .with_exit_code(1);
+            let err = http_step_result(result).unwrap_err().to_string();
+            assert!(err.starts_with(&format!("HTTP {code} response")), "{err}");
+            assert!(!err.contains("hdr-val-"), "a header value in the error: {err}");
+        }
+    }
+
+    #[test]
+    fn f17_expose_response_headers_is_a_bool_only() {
+        // A deprecated no-op bool locally; the noetl-tools 6.4.1+ list form
+        // (an opt-in to reveal named headers) is not accepted, so it cannot
+        // be mistaken for one: a list or a string is a load-time error.
+        for value in ["[set-cookie]", "set-cookie", "\"true\"", "{a: 1}"] {
+            let yaml = format!("kind: http\nurl: https://x\nexpose_response_headers: {value}\n");
+            let err = serde_yaml::from_str::<Tool>(&yaml).unwrap_err().to_string();
+            assert!(err.contains("expected a boolean"), "{value}: {err}");
+        }
+        for (value, expected) in [("true", true), ("false", false)] {
+            let yaml = format!("kind: http\nurl: https://x\nexpose_response_headers: {value}\n");
+            match serde_yaml::from_str::<Tool>(&yaml).unwrap() {
+                Tool::Http {
+                    expose_response_headers,
+                    ..
+                } => assert_eq!(expose_response_headers, expected),
+                other => panic!("expected http, got {other:?}"),
+            }
+        }
     }
 
     #[test]

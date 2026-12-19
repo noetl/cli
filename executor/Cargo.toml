@@ -278,7 +278,16 @@ name = "noetl-executor"
 # `steps.<name>` envelope (noetl/cli#131); and `template::render_template`
 # no longer reads `steps.result` (or `steps.<x>.result`) from a step named
 # `steps` (`steps.<x>`): the server's `steps` namespace wins over it.
-version = "0.32.0"
+# 0.32.1 — security (a PATCH, audit F17): a `kind: http` result's response
+# headers are redacted at least as strictly as noetl-tools 6.4.1+ (which
+# this crate does not pin): names compared lowercased with `_` as `-`; the
+# exact list adds `set-cookie2`, `authentication-info`,
+# `proxy-authentication-info`, `x-*-token`, `apikey` / `x-apikey`,
+# `x-amz-security-token`, `x-goog-upload-url` and session-id headers; any name
+# ending in `-token` / `-secret` / `-password` / `-api-key` / `-session-id` /
+# `-authorization` is redacted too.  The `token` / `secret` substring rule
+# and the `[REDACTED]` marker are unchanged.
+version = "0.32.1"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/cli"
