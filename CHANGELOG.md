@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.27.0](https://github.com/noetl/cli/compare/v9.26.3...v9.27.0) (2026-12-20)
+
+### Features
+
+* replace local template renderer with minijinja for server parity ([#195](https://github.com/noetl/cli/issues/195)) ([aa8a17b](https://github.com/noetl/cli/commit/aa8a17b3e9363b0034329ffb5ead690470e56608)), closes [#130](https://github.com/noetl/cli/issues/130)
+
 ## [9.26.3](https://github.com/noetl/cli/compare/v9.26.2...v9.26.3) (2026-12-19)
 
 ### Bug Fixes
