@@ -107,11 +107,17 @@ fn connection_string_makes_the_explicit_fields_a_finding() {
     );
 }
 
-/// `as_objects:` may be a template (server-valid); a literal that is not a
-/// boolean is refused at load, locally and under --strict.
+/// `as_objects:` may be a template (server-valid), a statement-only one
+/// (`{% if %}`) too (codex r5 #1); a literal that is not a boolean is refused
+/// at load, locally and under --strict.
 #[test]
 fn as_objects_takes_a_template() {
-    for v in ["\"{{ workload.objects }}\"", "true", "\"False\""] {
+    for v in [
+        "\"{{ workload.objects }}\"",
+        "\"{% if workload.objects %}true{% else %}false{% endif %}\"",
+        "true",
+        "\"False\"",
+    ] {
         let text = issue_playbook(&format!("      as_objects: {v}\n"));
         for strict in [false, true] {
             let (errors, warnings) = validate(&text, Runtime::Local, strict);
@@ -151,7 +157,11 @@ fn a_literal_schema_must_be_identifiers() {
         "{errors:?}"
     );
     assert!(errors.iter().all(|e| !e.contains("hunter2")), "{errors:?}");
-    for ok in ["app, public", "\"{{ workload.schema }}\""] {
+    for ok in [
+        "app, public",
+        "\"{{ workload.schema }}\"",
+        "\"{% if workload.schema %}app{% else %}public{% endif %}\"",
+    ] {
         let (errors, warnings) = validate(&issue_playbook(&format!("      schema: {ok}\n")), Runtime::Local, true);
         assert!(
             errors.is_empty() && warnings.is_empty(),

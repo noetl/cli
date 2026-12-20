@@ -3482,12 +3482,20 @@ pub fn postgres_as_objects(value: Option<&serde_json::Value>) -> Result<bool> {
 /// Render the `params:` of a `kind: postgres` step once, without retyping.
 ///
 /// Every YAML string element (and every string inside a YAML list / map
-/// element) is rendered as text: its `{{ ... }}` tokens are substituted (one
-/// pass, a substituted value is never re-scanned, an unknown token stays as
-/// written) and the result is kept byte for byte, untrimmed and never parsed.
-/// So `"007"`, `""`, `"null"`, `"True"`, `"1.50"`, a number wider than 64
-/// bits and a JSON text all bind as the exact text, whether written literally
-/// or substituted from a variable.  A string with no `{{` is not touched.
+/// element) is rendered as text by the server's minijinja renderer
+/// ([`crate::template::render_template_as_text`], noetl/cli#130): one pass,
+/// a substituted value is never re-scanned, and the result is kept byte for
+/// byte, untrimmed and never parsed.  Every template variable is its text
+/// there, so `"007"`, `""`, `"null"`, `"True"`, `"false"`, `"1.50"`, a
+/// number wider than 64 bits and a JSON text all bind as the exact text,
+/// whether written literally, substituted alone (`"{{ v }}"`) or inside other
+/// text (`"<{{ v }}>"`), also a key with dotted children (an object result
+/// `fetch.data` next to `fetch.data.id`: `"prefix={{ fetch.data }}"` is the
+/// exact JSON text, `"{{ fetch.data.id }}"` the field).  Filters and
+/// expressions work (`"{{ code | upper }}"`, `"{{ a ~ '-' ~ b }}"`; parse a
+/// JSON text with `| fromjson`); an undefined name renders empty and a
+/// malformed template is an error.  A string without template
+/// syntax is not touched.
 ///
 /// Types come only from the YAML itself: a native number / boolean / null
 /// element binds with that type (`params: [42, true, null]`).  The template
@@ -3501,32 +3509,32 @@ pub fn postgres_render_params(
     variables: &HashMap<String, String>,
     step_results: &HashMap<String, String>,
 ) -> Result<Vec<serde_json::Value>> {
-    fn text(s: &str, variables: &HashMap<String, String>, step_results: &HashMap<String, String>) -> String {
-        if !s.contains("{{") {
-            return s.to_string();
-        }
-        crate::template::render_template_tokens_with(s, variables, step_results, &|v| Some(v.to_string()))
-            .map(|(rendered, _)| rendered)
-            .unwrap_or_else(|_| s.to_string())
-    }
     fn walk(
         v: &serde_json::Value,
         variables: &HashMap<String, String>,
         step_results: &HashMap<String, String>,
-    ) -> serde_json::Value {
+    ) -> Result<serde_json::Value> {
         use serde_json::Value as J;
-        match v {
-            J::String(s) => J::String(text(s, variables, step_results)),
-            J::Array(items) => J::Array(items.iter().map(|i| walk(i, variables, step_results)).collect()),
-            J::Object(map) => J::Object(
-                map.iter()
-                    .map(|(k, v)| (text(k, variables, step_results), walk(v, variables, step_results)))
-                    .collect(),
+        let text = |s: &str| crate::template::render_template_as_text(s, variables, step_results);
+        Ok(match v {
+            J::String(s) => J::String(text(s)?),
+            J::Array(items) => J::Array(
+                items
+                    .iter()
+                    .map(|i| walk(i, variables, step_results))
+                    .collect::<Result<_>>()?,
             ),
+            J::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (k, v) in map {
+                    out.insert(text(k)?, walk(v, variables, step_results)?);
+                }
+                J::Object(out)
+            }
             other => other.clone(),
-        }
+        })
     }
-    Ok(params.iter().map(|p| walk(p, variables, step_results)).collect())
+    params.iter().map(|p| walk(p, variables, step_results)).collect()
 }
 
 /// Hand `value` to noetl-tools verbatim through its own template pass.
@@ -8080,7 +8088,9 @@ params: ["{{ tenant_id }}", "{{ fetch.body }}"]
 
         let rendered = postgres_render_params(&step_params, &vars, &step_results).unwrap();
         let mut expected: Vec<serde_json::Value> = Vec::new();
-        expected.extend(cases.iter().map(|c| serde_json::json!(c)));
+        // A literal is a template too (noetl/cli#130): the JSON text's
+        // unbound `{{ x }}` renders empty, the rest is kept byte for byte.
+        expected.extend(cases.iter().map(|c| serde_json::json!(c.replace("{{ x }}", ""))));
         expected.extend(cases.iter().map(|c| serde_json::json!(c)));
         expected.extend(cases.iter().map(|c| serde_json::json!(format!("<{c}>"))));
         expected.extend([serde_json::json!(42), serde_json::json!(true), serde_json::json!(null)]);
@@ -8108,6 +8118,66 @@ params: ["{{ tenant_id }}", "{{ fetch.body }}"]
         assert_eq!(rendered[0], serde_json::json!({"k": "007", "n": 1}));
         let view = tool_view(&pg_tool(rendered, "host=h"), &vars);
         assert_eq!(view["params"][0], serde_json::json!(r#"{"k":"007","n":1}"#));
+    }
+
+    /// Codex r2 #1 / #2: a parent key with dotted children (an object or
+    /// array result and its fields, as the runner binds them) is its exact
+    /// text in any param expression, booleans, nulls and odd spacing kept,
+    /// while its fields still resolve; and the `steps` namespace is an empty
+    /// map before any step completes.
+    #[test]
+    fn a_parent_with_children_keeps_its_exact_text_in_params() {
+        let data = "{\"id\": 7 , \"ok\":true,\"gone\" :null, \"rows\":[ {\"n\":1} ,false ]}";
+        let rows = "[ {\"n\":1} ,false ]";
+        let mut vars = HashMap::new();
+        for (k, v) in [
+            ("fetch.data", data),
+            ("fetch.data.id", "7"),
+            ("fetch.data.ok", "true"),
+            ("fetch.data.gone", ""),
+            ("fetch.data.rows", rows),
+            ("fetch.data.rows.0", r#"{"n":1}"#),
+            ("fetch.data.rows.0.n", "1"),
+            ("fetch.data.rows.1", "false"),
+        ] {
+            vars.insert(k.to_string(), v.to_string());
+        }
+        let step_results = HashMap::new();
+        let params: Vec<serde_json::Value> = [
+            "prefix={{ fetch.data }}",
+            "{{ fetch.data | string }}",
+            "{{ fetch.data ~ '!' }}",
+            "{{ fetch.data }}",
+            "<{{ fetch.data.rows }}>",
+            "{{ fetch.data.id }}/{{ fetch.data.ok }}/{{ fetch.data.rows.1 }}/[{{ fetch.data.gone }}]",
+            "{{ fetch.data.rows.0.n }}",
+            "{{ steps | length }} {{ steps is mapping }}",
+        ]
+        .iter()
+        .map(|t| serde_json::json!(t))
+        .collect();
+        let rendered = postgres_render_params(&params, &vars, &step_results).unwrap();
+        let expected = [
+            format!("prefix={data}"),
+            data.to_string(),
+            format!("{data}!"),
+            data.to_string(),
+            format!("<{rows}>"),
+            "7/true/false/[]".to_string(),
+            "1".to_string(),
+            "0 True".to_string(),
+        ];
+        let got: Vec<&str> = rendered.iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(got, expected);
+
+        let view = tool_view(&pg_tool(rendered, "host=h"), &vars);
+        let arrived: Vec<&str> = view["params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(arrived, expected, "byte-exact through the tool's own render");
     }
 
     /// The `{{ }}`-in-a-JSON-text hazard: the escape used for other kinds
@@ -9264,6 +9334,53 @@ mod shell_http_parity_tests {
             let err = serde_yaml::from_str::<Tool>(yaml).unwrap_err().to_string();
             assert!(err.contains(needle), "{yaml}: {err}");
         }
+    }
+
+    /// Codex r5 #1: a statement-only template (`{% … %}`, no `{{`) in a
+    /// typed option is deferred to dispatch like an expression template, so
+    /// the renderer's block support reaches it; its rendered value is then
+    /// checked as usual.  An unclosed `{%` is deferred too (the renderer
+    /// refuses it at dispatch, as it refuses an unclosed `{{`); a literal
+    /// without any opener is still checked at load.
+    #[test]
+    fn typed_options_accept_statement_only_templates() {
+        use serde_json::json;
+        let block = "\"{% if flag %}true{% else %}false{% endif %}\"";
+        let seconds = "\"{% if slow %}60{% else %}5{% endif %}\"";
+        let kind = "\"{% if raw %}text{% else %}json{% endif %}\"";
+        for yaml in [
+            format!("kind: shell\ncommand: x\ncapture: {block}\ntimeout_seconds: {seconds}\n"),
+            format!("kind: http\nurl: https://x\nfollow_redirects: {block}\ntimeout_seconds: {seconds}\n"),
+            format!("kind: http\nurl: https://x\nresponse_type: {kind}\n"),
+            format!("kind: python\ncode: x\ntimeout_seconds: {seconds}\n"),
+            format!("kind: python\nscript:\n  source: {{ type: http, endpoint: \"https://x\", timeout: {seconds} }}\n"),
+            format!("kind: postgres\ncommand: select 1\nas_objects: {block}\n"),
+            "kind: shell\ncommand: x\ncapture: \"{% if flag\"\n".to_string(),
+            "kind: postgres\ncommand: select 1\nas_objects: \"{% if flag\"\n".to_string(),
+        ] {
+            let decoded = serde_yaml::from_str::<Tool>(&yaml);
+            assert!(decoded.is_ok(), "{yaml}: {:?}", decoded.err());
+        }
+        // Still checked at load: literals without a template opener.
+        for (yaml, needle) in [
+            ("kind: shell\ncommand: x\ncapture: \"if flag %}true\"\n", "capture"),
+            (
+                "kind: postgres\ncommand: select 1\nas_objects: \"% true %\"\n",
+                "as_objects",
+            ),
+        ] {
+            let err = serde_yaml::from_str::<Tool>(yaml).unwrap_err().to_string();
+            assert!(err.contains(needle), "{yaml}: {err}");
+        }
+
+        // Rendered at dispatch, the block types like any other template.
+        let vars: HashMap<String, String> = [("flag".to_string(), "false".to_string())].into();
+        let render = |t: &str| json!(crate::template::render_template(t, &vars, &HashMap::new()).unwrap());
+        let flag = render("{% if flag %}true{% else %}false{% endif %}");
+        assert!(!postgres_as_objects(Some(&flag)).unwrap());
+        assert_eq!(option_bool(Some(&flag), "capture"), Ok(Some(false)));
+        let seconds = render("{% if flag %}60{% else %}5{% endif %}");
+        assert_eq!(option_timeout_seconds(Some(&seconds)), Ok(Some(5)));
     }
 
     #[test]

@@ -25,17 +25,23 @@
 //! exact reference path is guaranteed to exist whenever the referencing
 //! expression is evaluated, so the runtime resolves it from that binding
 //! instead of the step result. Anything order- or path-dependent keeps the
-//! warning. The guaranteed bindings, each for a reference that is a lone
-//! token (`{{ <path> }}` or `{{ <path> | <filter> }}`, which the renderer
-//! looks up as one flat variable key) outside a `when:` guard (where the
-//! step's result replaces its whole root):
+//! warning. The guaranteed bindings, each for a reference outside a `when:`
+//! guard (where the step's result replaces its whole root), in any
+//! expression form: the renderer's context materializes every bound key, so
+//! `{{ <path> }}`, `{{ <path> == 1 }}`, a bracket form (`cmd['order_id']`)
+//! or a filter with arguments all read the binding (codex r11 #1):
 //!
-//! - a workload key spelled exactly as the reference (`cmd` for `{{ cmd }}`,
-//!   a literal dotted key `cmd.order_id` for `{{ cmd.order_id }}`): bound
-//!   for every step, and not rewritten by the step result, except below
-//!   `<step>.result` / `<step>.data` and an http step's `status`, which the
-//!   result binds (so those are never suppressed). Fields nested in a
-//!   workload value do not count (an override can replace the value);
+//! - a workload key spelled exactly as the reference (a literal dotted key
+//!   `cmd.order_id` for `{{ cmd.order_id }}`): bound for every step, and not
+//!   rewritten by the step result, except below `<step>.result` /
+//!   `<step>.data` and an http step's `status`, which the result binds (so
+//!   those are never suppressed), and except when the workload also has a
+//!   key named like the (undotted) step: the completed step replaces that
+//!   workload root, the bare key and every key below it (codex r8 #3,
+//!   `drop_replaced_root`), so neither `{{ cmd }}` with workload `cmd` nor
+//!   `{{ cmd.order_id }}` with workload `cmd` and `cmd.order_id` is
+//!   suppressed. Fields nested in a workload value do not count (an override
+//!   can replace the value);
 //! - in the step's own `tool:`, its CLI-only step-level `input:` key `k`,
 //!   for exactly `input.k`;
 //! - in the step's own `tool:`, its loop iterator, for exactly that name.
@@ -45,13 +51,24 @@
 //! `set:` (a step can be entered by another arc, or directly), a pipeline
 //! task's label / `input:` / `set:` (available only from that task on), or
 //! a binding of an ancestor path (`cmd` does not bind `cmd.order_id`: the
-//! renderer looks up the flat key). A plain `{{ <step>.result }}` token is
-//! never shadowed: `noetl_executor::template::resolve_plain` reads
-//! `<step>.result` from the step results before any variable.
+//! renderer looks up the flat key). `<step>.result` is never shadowed, in
+//! any form (a plain token, a filter, an unspaced or bracket token; codex
+//! r12 #1): the renderer's context binds it from the step results after
+//! every variable, and `noetl_executor::template::resolve_plain` reads it
+//! from the step results before any variable, so neither a workload key nor
+//! an `input:` key or loop iterator spelled `<step>.result` hides it.
 //!
-//! A bracket-form result alias (`<step>['data']...`) is not checked here: the
-//! local runtime leaves it unresolved, and [`super::aliases::alias_findings`]
-//! already reports it ("only in dotted form").
+//! A bracket form (`<step>['data'].id`, `<step>['stdout']`) in a template is
+//! checked as the dotted path it reads: minijinja resolves it the same way
+//! (codex r8 #1). A bracket-form result alias in a `when:` guard is not: the
+//! local condition evaluator leaves it unresolved, and
+//! [`super::aliases::alias_findings`] already reports it. Statement operands
+//! (`{% if cmd.result %}`, `{% for r in q %}`) are checked like `{{ }}`
+//! bodies (codex r8 #2). A template local (`{% for cmd in rows %}{{
+//! cmd.order_id }}{% endfor %}`, a `set` / `with` name, a macro parameter)
+//! is no step reference inside its scope (codex r10 #1), a destructured
+//! name included; a name an `{% if %}` branch assigns only where it is
+//! assigned on every path (codex r11 #3, #4).
 //!
 //! Nor is `steps.<step>...`: it reads the server's stored envelope (the
 //! worker's `ToolResult` under `context.result.context`), which the local
@@ -70,7 +87,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_yaml::Value;
 
-use super::aliases::{expressions, guard_leaves, is_result_alias, leaf_addr, references, strings};
+use super::aliases::{expressions, guard_leaves, is_local, is_result_alias, leaf_addr, references, strings};
 use super::{Finding, RULE_LOCAL_RUNTIME};
 
 /// The tool kinds whose result shape changed.
@@ -84,7 +101,8 @@ enum Shape {
 /// The fields of a shell step's result object (also its `data` alias's).
 const SHELL_FIELDS: &[&str] = &["exit_code", "stdout", "stderr"];
 
-/// Every reference, inside a `{{ }}` expression of any workflow step, that
+/// Every reference, inside an expression (`{{ }}` or a `{% %}` operand) of
+/// any workflow step, that
 /// reads a shell / duckdb / http step's result in the local runtime's former
 /// shape (see the module docs).
 pub(super) fn result_shape_findings(
@@ -121,8 +139,13 @@ pub(super) fn result_shape_findings(
             let completed = after_completion.iter().any(|f| under_path(&path, f));
             let in_tool = under_path(&path, &tool_field);
             let in_guard = guards.contains(&leaf_addr(text));
-            for expr in expressions(text) {
+            for (expr, locals) in expressions(text) {
                 for (folded, raw) in references(expr) {
+                    // A template local (`{% for cmd in rows %}{{ cmd.x }}`)
+                    // is never a step's result (codex r10 #1).
+                    if is_local(&folded, &locals) {
+                        continue;
+                    }
                     // `steps.<x>...` reads the namespace, which wins over any
                     // step named `steps` or `steps.<x>` (codex r6 #3): never
                     // a shaped step's result.
@@ -136,23 +159,30 @@ pub(super) fn result_shape_findings(
                     if owner == label && !completed {
                         continue;
                     }
-                    // A bracket-form result alias (`<step>['data']...`) is
-                    // never resolved locally: it stays unresolved text and is
-                    // already a finding (`alias_findings`, "only in dotted
-                    // form"), not a read of any result shape.
-                    if raw != folded && is_result_alias(&folded, step_names) {
+                    // A bracket-form result alias (`<step>['data']...`) in a
+                    // guard is never resolved by the local condition
+                    // evaluator: it is already a finding (`alias_findings`),
+                    // not a read of any result shape.  In a template it reads
+                    // the dotted path it spells (codex r8 #1).
+                    if in_guard && raw != folded && is_result_alias(&folded, step_names) {
                         continue;
                     }
-                    // `resolve_plain` reads a plain `{{ <step>.result }}` from
-                    // the step results first; nothing shadows it (review P2).
-                    // Otherwise only a binding of this exact path that is
-                    // guaranteed to exist here does (see the module docs).
-                    let plain_result = rest == "result" && raw == folded && expr == format!(" {raw} ");
-                    let guaranteed = !plain_result
-                        && !in_guard
-                        && lone_token(expr, raw, &folded)
-                        && ((workload_keys.contains(folded.as_str()) && !result_binds(*shape, rest))
-                            || (in_tool && (input_keys.contains(&folded) || iterator == Some(folded.as_str()))));
+                    // `<step>.result` is never shadowed, in any form: the
+                    // context binds it from the step results after every
+                    // variable, and `resolve_plain` reads it from them first
+                    // (review P2, codex r12 #1).  Otherwise only a binding of
+                    // this exact path that is guaranteed to exist here does
+                    // (see the module docs).
+                    let result_path = rest == "result";
+                    let workload_bound = workload_keys.contains(folded.as_str())
+                        && !result_binds(*shape, rest)
+                        && !replaces_workload_root(owner, &workload_keys);
+                    let tool_bound = in_tool && (input_keys.contains(&folded) || iterator == Some(folded.as_str()));
+                    // The context materializes every bound key, so the exact
+                    // binding is what any expression form reads there
+                    // (`{{ cmd.order_id == 1 }}`, `{{ cmd['order_id'] }}`, a
+                    // filter with arguments; codex r11 #1).
+                    let guaranteed = !result_path && !in_guard && (workload_bound || tool_bound);
                     if guaranteed {
                         continue;
                     }
@@ -183,21 +213,6 @@ fn under_path(path: &str, field: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
 }
 
-/// Whether `expr` is the lone dotted token `raw` (`{{ a.b }}` /
-/// `{{a.b}}`), optionally with one filter (`{{ a.b | trim }}`): the forms the
-/// renderer resolves by looking up `raw` as one flat variable key.
-fn lone_token(expr: &str, raw: &str, folded: &str) -> bool {
-    if raw != folded {
-        return false;
-    }
-    let (head, filter) = match expr.split_once('|') {
-        Some((head, filter)) => (head, Some(filter.trim())),
-        None => (expr, None),
-    };
-    head.trim() == raw
-        && filter.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-}
-
 /// Whether the local runtime's result binding of a `shape` step writes (or
 /// drops) the variable `<step>.<rest>`, so a workload key of that spelling
 /// does not survive the step: `<step>.result`, everything below
@@ -205,6 +220,15 @@ fn lone_token(expr: &str, raw: &str, folded: &str) -> bool {
 fn result_binds(shape: Shape, rest: &str) -> bool {
     let field = rest.split('.').next().unwrap_or_default();
     shape == Shape::Http || field == "result" || field == "data"
+}
+
+/// Whether completing step `owner` drops the workload's bindings under its
+/// name: a workload key named exactly like an undotted step is replaced by
+/// the step's result, with every key below it (`drop_replaced_root`, codex
+/// r3 #1), so no workload key rooted there survives the step (codex r8 #3).
+/// A dotted step name replaces nothing.
+fn replaces_workload_root(owner: &str, workload_keys: &HashSet<&str>) -> bool {
+    !owner.contains('.') && workload_keys.contains(owner)
 }
 
 /// The workload's top-level keys, as written: each binds exactly that flat
@@ -638,12 +662,8 @@ mod tests {
     /// binding hides it, not even a workload key spelled `cmd.result`.
     #[test]
     fn plain_result_tokens_are_never_shadowed() {
-        let got = findings_with(Some("{ cmd: x, cmd.result: y }"), &shadow_yaml("", ""));
-        assert_eq!(
-            quoted(&got),
-            in_use(&["cmd.result", "cmd.order_id", "input.k"]),
-            "{got:#?}"
-        );
+        let got = findings_with(Some("{ cmd.result: y }"), &shadow_yaml("", ""));
+        assert_eq!(quoted(&got), in_use(ALL), "{got:#?}");
         // The loop iterator neither.
         let got = findings(
             r#"
@@ -689,19 +709,80 @@ mod tests {
         }
     }
 
-    /// Codex P2 round 3 (concrete paths): a workload key binds exactly the
-    /// flat variable spelled like it. `cmd` binds `{{ cmd }}` only, never
-    /// `cmd.order_id` (the renderer looks up the flat key `cmd.order_id`,
-    /// which a scalar `cmd` does not provide), and a field nested in a
-    /// workload value does not count either.
+    /// Codex r12 #1: the context binds `<step>.result` from the step results
+    /// after every variable, so an `input:` key `result` (or a loop iterator
+    /// spelled `input.result`) never shadows a shaped step `input`'s result,
+    /// in any expression form; its other exact keys still do (codex r11 #1).
     #[test]
-    fn workload_keys_bind_only_their_exact_path() {
-        let got = findings_with(Some("{ cmd: x, input: { k: 1 } }"), &shadow_yaml("", ""));
+    fn tool_bindings_never_shadow_a_result_path() {
+        let yaml = r#"
+- step: input
+  tool: { kind: shell, command: echo hi }
+- step: use
+  input: { result: 1, k: 2 }
+  tool:
+    kind: noop
+    plain: "{{ input.result }}"
+    filter: "{{ input.result | trim }}"
+    unspaced: "{{input.result}}"
+    bracket: "{{ input['result'] }}"
+    cmp: "{{ input.result == 1 }}"
+    stmt: "{% if input.result %}yes{% endif %}"
+    k: "{{ input.k | trim }} {{input.k}} {{ input['k'] }}"
+"#;
+        let got = findings(yaml);
         assert_eq!(
             quoted(&got),
-            in_use(&["cmd.result", "cmd.order_id", "input.k"]),
+            vec![
+                pair("workflow[1].tool.plain", "input.result"),
+                pair("workflow[1].tool.bracket", "input['result']"),
+            ],
             "{got:#?}"
         );
+        // Each form is reported on its own (`seen` dedupes by spelling).
+        for message in [
+            "{{ input.result | trim }}",
+            "{{input.result}}",
+            "{{ input.result == 1 }}",
+            "{% if input.result %}yes{% endif %}",
+        ] {
+            let yaml = format!(
+                "
+- step: input
+  tool: {{ kind: shell, command: echo hi }}
+- step: use
+  input: {{ result: 1 }}
+  tool: {{ kind: noop, message: \"{message}\" }}
+"
+            );
+            assert_eq!(findings(&yaml).len(), 1, "{message}");
+        }
+        // A loop iterator spelled `<step>.result` neither.
+        let got = findings(
+            r#"
+- step: cmd
+  tool: { kind: shell, command: echo hi }
+- step: use
+  loop: { in: "{{ workload.items }}", iterator: cmd.result }
+  tool: { kind: noop, message: "{{ cmd.result | trim }}" }
+"#,
+        );
+        assert_eq!(
+            quoted(&got),
+            vec![pair("workflow[1].tool.message", "cmd.result")],
+            "{got:#?}"
+        );
+    }
+
+    /// Codex P2 round 3 (concrete paths): a workload key binds exactly the
+    /// path spelled like it, never `cmd.order_id` for a workload `cmd`, and a
+    /// field nested in a workload value does not count either.
+    #[test]
+    fn workload_keys_bind_only_their_exact_path() {
+        // Workload `cmd` is replaced by step `cmd`'s result once it completes
+        // (codex r8 #3), so it shadows nothing.
+        let got = findings_with(Some("{ cmd: x, input: { k: 1 } }"), &shadow_yaml("", ""));
+        assert_eq!(quoted(&got), in_use(ALL), "{got:#?}");
         // Literal dotted keys bind exactly those paths.
         let got = findings_with(Some("{ cmd.order_id: 1, input.k: 2 }"), &shadow_yaml("", ""));
         assert_eq!(quoted(&got), in_use(&["cmd", "cmd.result"]), "{got:#?}");
@@ -712,11 +793,37 @@ mod tests {
         assert_eq!(quoted(&got), in_use(ALL), "{got:#?}");
     }
 
-    /// The workload binding suppresses only a lone token outside a guard,
-    /// and never a path the step's result binds (`<step>.data.*`, an http
-    /// step's `status`).
+    /// Codex r8 #3: a completed shell / http / duckdb step replaces a
+    /// workload key named like it, the bare key and every key below it
+    /// (`drop_replaced_root`), so a later `{{ cmd }}` reads the step's new
+    /// result shape: neither `cmd` nor a literal `cmd.order_id` next to it
+    /// suppresses the warning.  Without a workload `cmd` the literal key
+    /// survives the step and still does; a dotted step name replaces
+    /// nothing, so its exact workload key still shadows.
     #[test]
-    fn workload_keys_do_not_bind_guards_expressions_or_result_paths() {
+    fn a_workload_root_replaced_by_the_step_does_not_shadow() {
+        let got = findings_with(Some("{ cmd: x }"), &shadow_yaml("", ""));
+        assert_eq!(quoted(&got), in_use(ALL), "{got:#?}");
+        assert!(got[0].message.contains("Read `cmd.stdout`"), "{got:#?}");
+        let got = findings_with(Some("{ cmd: x, cmd.order_id: 1, input.k: 2 }"), &shadow_yaml("", ""));
+        assert_eq!(quoted(&got), in_use(&["cmd", "cmd.result", "cmd.order_id"]), "{got:#?}");
+        let got = findings_with(Some("{ cmd.order_id: 1, input: x, input.k: 2 }"), &shadow_yaml("", ""));
+        assert_eq!(quoted(&got), in_use(&["cmd", "cmd.result", "input.k"]), "{got:#?}");
+        let dotted = r#"
+- step: a.b
+  tool: { kind: shell, command: echo hi }
+- step: use
+  tool: { kind: noop, message: "{{ a.b }}" }
+"#;
+        assert!(findings_with(Some("{ a.b: x }"), dotted).is_empty());
+        assert_eq!(findings(dotted).len(), 1);
+    }
+
+    /// The workload binding suppresses only outside a guard, and never a
+    /// path the step's result binds (`<step>.data.*`, an http step's
+    /// `status`).
+    #[test]
+    fn workload_keys_do_not_bind_guards_or_result_paths() {
         let got = findings_with(
             Some("{ cmd.order_id: 1, cmd.data.order_id: 2, req.status: 3 }"),
             r#"
@@ -731,7 +838,6 @@ mod tests {
   tool:
     kind: noop
     ok: "{{ cmd.order_id }} {{ cmd.order_id | trim }}"
-    expr: "{{ cmd.order_id == 1 }}"
     data: "{{ cmd.data.order_id }}"
     http: "{{ req.status }}"
 "#,
@@ -740,12 +846,53 @@ mod tests {
             quoted(&got),
             vec![
                 pair("workflow[0].next[0].when", "cmd.order_id"),
-                pair("workflow[2].tool.expr", "cmd.order_id"),
                 pair("workflow[2].tool.data", "cmd.data.order_id"),
                 pair("workflow[2].tool.http", "req.status"),
             ],
             "{got:#?}"
         );
+    }
+
+    /// Codex r11 #1: the context materializes every bound key, so a
+    /// surviving exact binding is what every expression form reads (a
+    /// comparison, a bracket form, a filter with arguments, a statement
+    /// operand), not only a lone token.  A guard, a result path, a replaced
+    /// workload root and a path below the binding are still reported.
+    #[test]
+    fn exact_bindings_hold_in_every_expression_form() {
+        let yaml = r#"
+- step: cmd
+  tool: { kind: shell, command: echo hi }
+  next:
+    - step: use
+      when: "{{ cmd['order_id'] == 1 }}"
+- step: input
+  tool: { kind: shell, command: echo hi }
+- step: use
+  input: { k: 1 }
+  tool:
+    kind: noop
+    cmp: "{{ cmd.order_id == 1 }}"
+    bracket: "{{ cmd['order_id'] }} {{ cmd[\"order_id\"] | string }}"
+    filter: "{{ cmd.order_id | default('none') }} {{ cmd.order_id ~ '!' }}"
+    stmt: "{% if cmd.order_id > 0 %}yes{% endif %}"
+    input: "{{ input.k + 1 }} {{ input['k'] }}"
+    below: "{{ cmd.order_id.x }}"
+    result: "{{ cmd['result'] }}"
+"#;
+        let got = findings_with(Some("{ cmd.order_id: 1 }"), yaml);
+        assert_eq!(
+            quoted(&got),
+            vec![
+                pair("workflow[0].next[0].when", "cmd['order_id']"),
+                pair("workflow[2].tool.below", "cmd.order_id.x"),
+                pair("workflow[2].tool.result", "cmd['result']"),
+            ],
+            "{got:#?}"
+        );
+        // A workload root the step replaces still shadows nothing.
+        let got = quoted(&findings_with(Some("{ cmd: x, cmd.order_id: 1 }"), yaml));
+        assert!(got.contains(&pair("workflow[2].tool.cmp", "cmd.order_id")), "{got:#?}");
     }
 
     /// Codex P2 round 3 (set ordering): a `set:` key never suppresses, a
@@ -990,18 +1137,21 @@ mod tests {
     bracket: "{{ cmd['data'].result }} {{ cmd[\"data\"].id }}"
 "#,
         );
-        // The bracket forms stay unresolved text locally: they are the alias
-        // check's "only in dotted form" finding, not a result-shape one.
+        // The bracket forms resolve as the dotted path they spell (codex r8
+        // #1), so they read the new shape too.
         assert_eq!(
             quoted(&got),
             vec![
                 pair("workflow[1].tool.old", "cmd.data.order_id"),
                 pair("workflow[1].tool.old", "cmd.data.items.id"),
+                pair("workflow[1].tool.bracket", "cmd['data'].result"),
+                pair("workflow[1].tool.bracket", "cmd[\"data\"].id"),
             ],
             "{got:#?}"
         );
         assert!(got[0].message.contains("no field `order_id`"), "{got:#?}");
         assert!(got[1].message.contains("no field `items`"), "{got:#?}");
+        assert!(got[2].message.contains("no field `result`"), "{got:#?}");
     }
 
     /// Codex P2 (self results): a step's own label read before it completes
@@ -1039,5 +1189,151 @@ mod tests {
             "{got:#?}"
         );
         assert!(got.iter().all(|f| f.step.as_deref() == Some("cmd")), "{got:#?}");
+    }
+
+    /// Codex r8 #2: `{% ... %}` statement operands are read like `{{ }}`
+    /// bodies (an `if` condition, a `for` iterable); comments and raw blocks
+    /// are not.
+    #[test]
+    fn statement_operands_are_checked() {
+        let got = findings(
+            r#"
+- step: cmd
+  tool: { kind: shell, command: echo hi }
+- step: q
+  tool: { kind: duckdb, query: "select 1" }
+- step: use
+  tool:
+    kind: noop
+    message: "{% if cmd.result %}{% for r in q %}{{ r }}{% endfor %}{% endif %}{% raw %}{{ cmd.order_id }}{% endraw %}{# {{ q.status }} #}{% set ok = cmd.stdout %}"
+"#,
+        );
+        assert_eq!(
+            quoted(&got),
+            vec![
+                pair("workflow[2].tool.message", "cmd.result"),
+                pair("workflow[2].tool.message", "q"),
+            ],
+            "{got:#?}"
+        );
+    }
+
+    /// Codex r10 #1: a name a template statement declares (a `for` target
+    /// and `loop`, a `set` / `with` name, a macro's parameters and name, a
+    /// call block's parameters, an imported name) is a local inside its
+    /// scope, never a step's result, so `--strict` does not refuse it.
+    #[test]
+    fn template_locals_shadow_step_names_in_their_scope() {
+        let got = findings(
+            r#"
+- step: cmd
+  tool: { kind: shell, command: echo hi }
+- step: use
+  tool:
+    kind: noop
+    rows: "{% for cmd in rows %}{{ cmd.order_id }}{% endfor %}"
+    filtered: "{% for cmd in rows if cmd.ok %}{{ cmd.result }}{{ loop.index }}{% endfor %}"
+    set: "{% set cmd = {'result': 1} %}{{ cmd.result }}"
+    with: "{% with cmd = rows %}{{ cmd.result }}{% endwith %}"
+    macro: "{% macro m(cmd, x=cmd.result) %}{{ cmd.stdin }}{% endmacro %}{{ m(1) }}"
+    named: "{% macro cmd(x) %}{{ x }}{% endmacro %}{{ cmd(1) }}"
+    call: "{% macro w() %}{{ caller(1) }}{% endmacro %}{% call(cmd) w() %}{{ cmd.result }}{% endcall %}"
+    from: "{% from 'lib' import cmd %}{{ cmd.result }}"
+    import: "{% import 'lib' as cmd %}{{ cmd.order_id }}"
+  next:
+    - step: end
+      when: "{% for cmd in rows %}{{ cmd.result }}{% endfor %}"
+- step: end
+  tool: { kind: noop }
+"#,
+        );
+        assert!(got.is_empty(), "{got:#?}");
+    }
+
+    /// Codex r10 #1: outside a local's scope (after its loop, in the loop's
+    /// `else`, before its `set`, after its `with` block, in its own iterable
+    /// or value, after a loop that `set` it) the name is the step again.
+    #[test]
+    fn step_references_outside_a_locals_scope_are_reported() {
+        let got = findings(
+            r#"
+- step: cmd
+  tool: { kind: shell, command: echo hi }
+- step: use
+  tool:
+    kind: noop
+    after: "{% for cmd in rows %}{{ cmd.x }}{% endfor %}{{ cmd.a }}"
+    else: "{% for cmd in rows %}{% else %}{{ cmd.b }}{% endfor %}"
+    before: "{{ cmd.c }}{% set cmd = 1 %}{{ cmd.z }}"
+    iterable: "{% for cmd in cmd.d %}{{ cmd }}{% endfor %}"
+    with: "{% with cmd = cmd.e %}{{ cmd.y }}{% endwith %}{{ cmd.f }}"
+    nested: "{% for i in rows %}{% set cmd = i %}{% endfor %}{{ cmd.g }}"
+    macro: "{% macro m(x) %}{{ cmd.h }}{% endmacro %}"
+    value: "{% set cmd = cmd.i %}"
+"#,
+        );
+        let at = |field: &str, r: &str| pair(&format!("workflow[1].tool.{field}"), r);
+        assert_eq!(
+            quoted(&got),
+            vec![
+                at("after", "cmd.a"),
+                at("else", "cmd.b"),
+                at("before", "cmd.c"),
+                at("iterable", "cmd.d"),
+                at("with", "cmd.e"),
+                at("with", "cmd.f"),
+                at("nested", "cmd.g"),
+                at("macro", "cmd.h"),
+                at("value", "cmd.i"),
+            ],
+            "{got:#?}"
+        );
+    }
+
+    /// Codex r11 #2-#4: a call block's parameters are no locals in its
+    /// callable; every name of a destructuring target is one; an `if`
+    /// branch's assignment is one after the `{% endif %}` only when every
+    /// branch assigns it.
+    #[test]
+    fn call_destructuring_and_conditional_locals() {
+        let got = findings(
+            r#"
+- step: cmd
+  tool: { kind: shell, command: echo hi }
+- step: use
+  tool:
+    kind: noop
+    callee: "{% call(cmd) w(cmd.h) %}{{ cmd.result }}{% endcall %}"
+    default: "{% call(cmd, x=cmd.result) w() %}{% endcall %}"
+    set: "{% set (cmd, ignored) = ({'order_id': 1}, 0) %}{{ cmd.order_id }}"
+    nested: "{% set a, (cmd, b) = 1, ({'result': 1}, 2) %}{{ cmd.result }}"
+    for: "{% for (cmd, n) in pairs %}{{ cmd.result }}{% endfor %}"
+    with: "{% with (cmd, n) = pair %}{{ cmd.result }}{% endwith %}"
+    attr: "{% set cmd.x = 1 %}{{ cmd.a }}"
+    early: "{{ cmd.b }}{% set (cmd, n) = (1, 2) %}"
+    if: "{% if f %}{% set cmd = {'order_id': 1} %}{{ cmd.result }}{% endif %}{{ cmd.order_id }}"
+    both: "{% if f %}{% set cmd = 1 %}{% elif g %}{% set cmd = 2 %}{% else %}{% set cmd = 3 %}{% endif %}{{ cmd.result }}"
+    before: "{% set cmd = 1 %}{% if f %}{% set cmd = 2 %}{% endif %}{{ cmd.result }}"
+    one: "{% if f %}{% set cmd = 1 %}{% else %}{% set other = 2 %}{% endif %}{{ cmd.c }}"
+    elif: "{% if f %}{% set cmd = 1 %}{% elif g %}{% set cmd = 2 %}{% endif %}{{ cmd.d }}"
+    other: "{% if f %}{% set cmd = 1 %}{% else %}{{ cmd.e }}{% endif %}"
+    macro: "{% if f %}{% macro cmd() %}{% endmacro %}{% endif %}{{ cmd.g }}"
+"#,
+        );
+        let at = |field: &str, r: &str| pair(&format!("workflow[1].tool.{field}"), r);
+        assert_eq!(
+            quoted(&got),
+            vec![
+                at("callee", "cmd.h"),
+                at("attr", "cmd.a"),
+                at("early", "cmd.b"),
+                at("if", "cmd.order_id"),
+                at("one", "cmd.c"),
+                at("elif", "cmd.d"),
+                at("other", "cmd.e"),
+                at("macro", "cmd.g"),
+            ],
+            "{got:#?}"
+        );
     }
 }

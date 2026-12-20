@@ -155,8 +155,11 @@ fn leaf_findings(ctx: &LeafContext, path: &str, text: &str, scope: GuardScope) -
     let mut out = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut fields: Vec<String> = Vec::new();
-    for expr in aliases::expressions(text) {
+    for (expr, locals) in aliases::expressions(text) {
         for reference in aliases::identifiers(expr) {
+            if aliases::is_local(&reference, &locals) {
+                continue;
+            }
             if whole_namespace_field(&reference, ctx.workload_keys) {
                 if !fields.contains(&reference) {
                     fields.push(reference);
@@ -294,10 +297,10 @@ fn constant_set_names(set: &Value) -> BTreeSet<String> {
     &constant - &excluded
 }
 
-/// Whether a YAML value holds a `{{` anywhere (a key or a string).
+/// Whether a YAML value holds a `{{` or `{%` anywhere (a key or a string).
 fn has_template(value: &Value) -> bool {
     match value {
-        Value::String(s) => s.contains("{{"),
+        Value::String(s) => s.contains("{{") || s.contains("{%"),
         Value::Mapping(m) => m.iter().any(|(k, v)| has_template(k) || has_template(v)),
         Value::Sequence(items) => items.iter().any(has_template),
         Value::Tagged(t) => has_template(&t.value),
@@ -713,6 +716,43 @@ mod tests {
 "#,
         );
         assert!(got.is_empty(), "{got:#?}");
+    }
+
+    /// Codex r10 #1: a template local in a guard (a `set` name, a `for`
+    /// target) is no server-only name in its scope; outside it, it is.
+    #[test]
+    fn template_locals_in_guards_are_not_unbound_names() {
+        let got = unbound_with(
+            "{flag: true}",
+            r#"
+- step: start
+  next:
+    - step: b
+      when: "{% set execution_id = 1 %}{{ execution_id and event.name }}"
+    - step: b
+      when: "{% for version in [1] %}{{ version }}{% endfor %}{{ catalog_id }}"
+    - step: b
+      when: "{% for path in [1] %}{{ path }}{% endfor %}{{ path }}"
+- step: b
+"#,
+            false,
+        );
+        let got: Vec<(String, String)> = got.into_iter().map(|(_, path, message)| (path, message)).collect();
+        let want = |path: &str, names: &str| {
+            let message = format!(
+                "guard references {names}, which the server binds but the local runtime does not; it evaluates as \
+                 empty (false) locally"
+            );
+            (format!("workflow[0].next[{path}].when"), message)
+        };
+        assert_eq!(
+            got,
+            vec![
+                want("0", "`event.name`"),
+                want("1", "`catalog_id`"),
+                want("2", "`path`"),
+            ]
+        );
     }
 
     fn findings(yaml: &str) -> Vec<(String, String)> {

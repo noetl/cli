@@ -1608,7 +1608,7 @@ pub fn python_script_keys(block: &str) -> Option<&'static [&'static str]> {
 /// refused with the dispatch error; a templated one is kept for dispatch.
 fn python_literal_typed(key: &str, v: &Option<String>) -> Result<Option<String>, String> {
     match v {
-        Some(s) if s.contains("{{") => Ok(Some(s.clone())),
+        Some(s) if s.contains("{{") || s.contains("{%") => Ok(Some(s.clone())),
         Some(s) => crate::playbook_runner::python_script_string(key, s)
             .map(|t| t.map(|_| s.clone()))
             .map_err(|e| e.to_string()),
@@ -1647,7 +1647,7 @@ fn python_script_literal_typed(
 /// rendering also is, `file`, `gcs`, `http`) finds what it needs.
 fn python_source_deferred(script: &noetl_executor::playbook::PythonScript) -> bool {
     let templated = script.source.as_ref().and_then(|s| s.source_type.as_deref());
-    if !templated.is_some_and(|t| t.contains("{{")) {
+    if !templated.is_some_and(|t| t.contains("{{") || t.contains("{%")) {
         return false;
     }
     ["inline", "file", "gcs", "http"].into_iter().any(|kind| {
@@ -2132,7 +2132,7 @@ fn decode_tool(label: &str, path: &str, spec: &Value, errors: &mut Vec<String>) 
                 schema: Some(schema), ..
             } = &t
             {
-                if !schema.contains("{{") {
+                if !schema.contains("{{") && !schema.contains("{%") {
                     if let Err(e) = noetl_executor::tools_bridge::postgres_check_schema(schema) {
                         errors.push(format!("step '{label}': {path}.schema: {e}"));
                         return None;
