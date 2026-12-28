@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [9.28.0](https://github.com/noetl/cli/compare/v9.27.0...v9.28.0) (2026-12-28)
+
+### Features
+
+* add local object_store tool and keychain side-table scanning ([#196](https://github.com/noetl/cli/issues/196)) ([e8884d3](https://github.com/noetl/cli/commit/e8884d3ac184d9abcbf49ab0d928ab35fe6c9987))
+
 ## [9.27.0](https://github.com/noetl/cli/compare/v9.26.3...v9.27.0) (2026-12-20)
 
 ### Features
