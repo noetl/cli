@@ -35,9 +35,10 @@ fn shared_tool_key_lists_match_the_executor_tool_model() {
             .or_else(|| props["kind"]["enum"][0].as_str())
             .unwrap_or_else(|| panic!("variant without a kind tag: {v:#}"));
         let Some(listed) = noetl::dsl::local_tool_keys(kind) else {
-            // CLI-only kinds (provider / auth / sink) have their own lists.
+            // CLI-only kinds (provider / auth / sink / object_store) have
+            // their own lists.
             assert!(
-                ["provider", "auth", "sink", "unsupported"].contains(&kind),
+                ["provider", "auth", "sink", "object_store", "unsupported"].contains(&kind),
                 "kind `{kind}` has a local model but no key list in noetl::dsl::local_tool_keys"
             );
             continue;
@@ -127,4 +128,8 @@ fn auth_key_lists_match_the_auth_models() {
             .collect();
         assert_eq!(got, want, "{kind}");
     }
+    assert_eq!(
+        noetl::dsl::local_auth_keys("object_store").unwrap(),
+        noetl_tools::tools::object_store::AUTH_KEYS
+    );
 }

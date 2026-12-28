@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use duckdb::{params, Connection};
 use serde_yaml;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 #[cfg(not(feature = "duckdb-integration"))]
 use std::path::Path;
@@ -1246,15 +1246,21 @@ impl PlaybookRunner {
         }
     }
 
-    /// Resolve every root `keychain:` alias `src` references as
-    /// `keychain.<alias>` and not yet resolved by this run, and bind it as
+    /// Resolve every root `keychain:` alias of `aliases` (those a step
+    /// references as `keychain.<alias>`) not yet resolved by this run, and
+    /// bind it as
     /// `keychain.<alias>` (plus `keychain.<alias>.<field>` for an object), as
     /// the worker injects the `keychain` namespace before a command renders.
     /// The values are registered with the scrubber
     /// ([`noetl_executor::keychain`]); an alias that does not resolve fails
     /// the step with an error naming it (never its value).
-    fn resolve_keychain_refs(&self, playbook: &LocalPlaybook, src: &str, context: &mut ExecutionContext) -> Result<()> {
-        let pending: Vec<String> = noetl_executor::keychain::referenced_aliases(src)
+    fn resolve_keychain_refs(
+        &self,
+        playbook: &LocalPlaybook,
+        aliases: BTreeSet<String>,
+        context: &mut ExecutionContext,
+    ) -> Result<()> {
+        let pending: Vec<String> = aliases
             .into_iter()
             .filter(|a| !context.keychain_resolved.contains(a))
             .collect();
@@ -1362,7 +1368,8 @@ impl PlaybookRunner {
         // Evaluate step.when enablement guard (canonical v2)
         if let Some(when_guard) = &step.when {
             // A guard naming `keychain.<alias>` resolves that alias first.
-            self.resolve_keychain_refs(playbook, when_guard, context)?;
+            let refs = noetl_executor::keychain::referenced_aliases(when_guard);
+            self.resolve_keychain_refs(playbook, refs, context)?;
             let is_enabled = self.evaluate_guard(when_guard, context)?;
 
             if !is_enabled {
@@ -1409,11 +1416,26 @@ impl PlaybookRunner {
 
         // Root `keychain:` aliases this step references (tool, loop, `set`,
         // `next`, deprecated `case:`), resolved before anything renders.
-        let mut keychain_src = serde_json::to_string(step).unwrap_or_default();
+        let mut step_src = serde_json::to_value(step).unwrap_or_default();
+        if let (Some(LocalStepTool::Pipeline(tasks)), Some(items)) = (
+            playbook.tools.get(step_name),
+            step_src.get_mut("tool").and_then(serde_json::Value::as_array_mut),
+        ) {
+            // The placeholder of a local-only task holds only its label,
+            // which is never rendered.
+            for (_, item) in tasks.iter().zip(items).filter(|(task, _)| task.local_only) {
+                *item = serde_json::Value::Null;
+            }
+        }
+        let mut keychain_src = step_src.to_string();
         if let Some(cases) = playbook.cases.get(step_name) {
             keychain_src.push_str(&format!("{cases:?}"));
         }
-        self.resolve_keychain_refs(playbook, &keychain_src, context)?;
+        let mut keychain_refs = noetl_executor::keychain::referenced_aliases(&keychain_src);
+        // A local-only tool is a `noop` placeholder in the core step, so the
+        // loader kept the aliases its YAML names.
+        keychain_refs.extend(playbook.keychain_refs.get(step_name).into_iter().flatten().cloned());
+        self.resolve_keychain_refs(playbook, keychain_refs, context)?;
 
         // Run the step body: once, or once per loop item.
         let step_result: Option<String> = match &step.r#loop {
@@ -3558,6 +3580,46 @@ impl PlaybookRunner {
                     other => other.to_string(),
                 }))
             }
+            Tool::ObjectStore { auth, content, fields } => {
+                let rendered_tool = self.render_object_store(auth.as_ref(), content.as_ref(), fields, context)?;
+                if self.chatty() {
+                    if let Tool::ObjectStore { fields, .. } = &rendered_tool {
+                        let text = |k: &str| fields.0.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+                        scrubbed_eprintln!("   Object store: {} {}", text("provider"), text("operation"));
+                    }
+                }
+                let keychain_auth = self.resolve_auth_keychain(&rendered_tool, context)?;
+                let bridge_ctx = noetl_executor::tools_bridge::BridgeContext {
+                    execution_id: 0,
+                    step: "<cli-local>",
+                    variables: &context.variables,
+                    server_url: String::new(),
+                    worker_id: None,
+                    command_id: None,
+                    keychain_auth: Some(&keychain_auth),
+                };
+                let call =
+                    noetl_executor::tools_bridge::ObjectStoreCall::resolve(&rendered_tool, &bridge_ctx, &|path| {
+                        self.absolute_local_file(path)
+                    })?;
+                if let Some(b) = &self.bundle {
+                    // After the credential is resolved (it can name the
+                    // endpoint) and before anything is sent or opened.
+                    let plan = call.plan()?;
+                    crate::bundle::caps::check(b, "object_store", Some(Some(plan.host.as_str())))?;
+                    let data_dir = self.data_dir()?;
+                    let file = plan.file.as_ref().map(|(path, _)| path);
+                    for path in file.into_iter().chain(&plan.service_account_file) {
+                        crate::bundle::caps::check_file(b, "object_store", &data_dir, path)?;
+                    }
+                }
+                let outcome = tool_io_block_in_place(|| {
+                    tokio::runtime::Handle::current()
+                        .block_on(noetl_executor::tools_bridge::dispatch_object_store(call, retry))
+                })?;
+                context.tool_result = outcome.worker_result;
+                Ok(outcome.result)
+            }
             Tool::Unsupported => {
                 // `reject_unsupported_kinds` refuses every unknown kind before
                 // the run starts, so nothing reaches here.
@@ -3921,6 +3983,83 @@ impl PlaybookRunner {
             Some(serde_json::Value::String(s)) => Some(serde_json::Value::String(self.render_verbatim(s, context)?)),
             other => other.clone(),
         })
+    }
+
+    /// A `kind: object_store` tool rendered as text
+    /// ([`noetl_executor::template::render_text_tree_typed`]): a key `"007"`
+    /// or `"true"` and a trailing newline stay as they are, and only a lone
+    /// `{{ expr }}` holding a map or list becomes one.  A local file
+    /// (`file_path`, `auth.service_account_file`) is then resolved like a
+    /// sink path, to an absolute one; a blank stays blank, which the tool
+    /// refuses.  The tool takes a number as text for `file_path` only: it
+    /// refuses a boolean there, and any non-string `service_account_file`.
+    fn render_object_store(
+        &self,
+        auth: Option<&noetl_executor::playbook::Redacted>,
+        content: Option<&noetl_executor::playbook::Redacted>,
+        fields: &noetl_executor::playbook::ObjectStoreFields,
+        context: &ExecutionContext,
+    ) -> Result<Tool> {
+        use noetl_executor::playbook::{ObjectStoreFields, Redacted};
+        // A renderer message can quote the template, and any key may hold a
+        // literal secret the scrubber does not know yet: only the key is named.
+        let render = |key: &str, value: &serde_json::Value| -> Result<serde_json::Value> {
+            noetl_executor::template::render_text_tree_typed(
+                value,
+                &context.variables,
+                &context.step_results,
+                &|key, text| context.typed_binding(key, text),
+            )
+            .map_err(|_| anyhow::anyhow!("object_store: '{key}' failed to render (the template is not echoed)"))
+        };
+        let mut auth = auth.map(|v| render("auth", v.expose())).transpose()?;
+        if let Some(file) = auth.as_mut().and_then(|a| a.get_mut("service_account_file")) {
+            self.resolve_file_value(file)?;
+        }
+        let content = content.map(|v| render("content", v.expose())).transpose()?;
+        let mut rendered = serde_json::Map::new();
+        for (key, value) in &fields.0 {
+            // The step's own keys, never read by the tool: `input` was bound
+            // before this render, `retry` is typed at load.
+            if dsl::OBJECT_STORE_UNRENDERED_KEYS.contains(&key.as_str()) {
+                continue;
+            }
+            rendered.insert(key.clone(), render(key, value)?);
+        }
+        if let Some(file) = rendered.get_mut("file_path") {
+            // `file_path: 2026`: the tool reads a number as its text, so it
+            // must be resolved (and confined) as that text here.
+            if let serde_json::Value::Number(n) = file {
+                *file = serde_json::Value::String(n.to_string());
+            }
+            self.resolve_file_value(file)?;
+        }
+        Ok(Tool::ObjectStore {
+            auth: auth.map(Redacted::new),
+            content: content.map(Redacted::new),
+            fields: ObjectStoreFields(rendered),
+        })
+    }
+
+    /// Resolve a rendered path in place ([`Self::absolute_local_file`]).  A
+    /// blank or non-string value is left for the tool to refuse.
+    fn resolve_file_value(&self, value: &mut serde_json::Value) -> Result<()> {
+        let Some(path) = value.as_str().filter(|p| !p.trim().is_empty()) else {
+            return Ok(());
+        };
+        *value = serde_json::Value::String(self.absolute_local_file(path)?);
+        Ok(())
+    }
+
+    /// A local file of an object_store step, inline or named by its
+    /// credential document: a sink path ([`Self::resolve_sink_path`]), made
+    /// absolute.
+    fn absolute_local_file(&self, path: &str) -> Result<String> {
+        std::path::absolute(self.resolve_sink_path(path)?)
+            .context("resolving a local file path")?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("object_store: a local file path is not valid UTF-8"))
     }
 
     /// A `kind: python` `script:` block, rendered like the server renders the
@@ -5853,6 +5992,42 @@ mod tests {
     fn parity_tool(yaml: &str) -> Tool {
         let step: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
         serde_yaml::from_value(step["tool"].clone()).unwrap()
+    }
+
+    /// Codex r2 P2: no key of an object_store tool echoes its template when
+    /// it does not render, in any form the error is printed.
+    #[test]
+    fn object_store_render_errors_name_the_key_only() {
+        let runner = PlaybookRunner::new(PathBuf::from("test.yaml"));
+        let ctx = ExecutionContext::new();
+        for (key, prefix, suffix) in [
+            ("endpoint", "", ""),
+            ("metadata", "{ note: ", " }"),
+            ("auth", "{ token: ", " }"),
+            ("content", "[ ", " ]"),
+        ] {
+            for template in [
+                // An unclosed tag, a syntax error, and a filter the error names.
+                "https://u:S3NTINEL@h/{{ tmpl_mark",
+                "S3NTINEL {{ tmpl_mark S3NTINEL }}",
+                "{{ 'tmpl_mark' | S3NTINEL }}",
+            ] {
+                let tool = parity_tool(&format!(
+                    "tool: {{kind: object_store, provider: s3, operation: bucket_list, {key}: \
+                     {prefix}\"{template}\"{suffix}}}"
+                ));
+                let Tool::ObjectStore { auth, content, fields } = tool else {
+                    panic!("not an object_store tool")
+                };
+                let Err(e) = runner.render_object_store(auth.as_ref(), content.as_ref(), &fields, &ctx) else {
+                    panic!("{key}: {template} must not render")
+                };
+                for shown in [format!("{e}"), format!("{e:#}"), format!("{e:?}")] {
+                    assert!(shown.contains(&format!("'{key}'")), "{shown}");
+                    assert!(!shown.contains("S3NTINEL") && !shown.contains("tmpl_mark"), "{shown}");
+                }
+            }
+        }
     }
 
     fn padded_ctx() -> ExecutionContext {

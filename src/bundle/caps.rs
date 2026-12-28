@@ -5,24 +5,33 @@
 //! Checked on the host side when a step's tool runs from a bundle. The host
 //! of a `kind: http` URL and of a `kind: mcp` endpoint is checked after
 //! templates are rendered, so a templated URL is checked by its real host;
-//! so is the host of a `kind: python` `script.source.type: http` URL.
+//! so is the host of a `kind: python` `script.source.type: http` URL, and the
+//! exact host a `kind: object_store` call contacts, taken from the tool's own
+//! plan once its credential is resolved (a credential can name the endpoint).
 //! `kind: python` is its own capability (it runs arbitrary code, like
 //! `shell`). Other network access (redirects, agents, providers, databases, duckdb
 //! httpfs, subscriptions, sinks) is limited by the tool kind only.
 //! A manifest host `*` (a URL that was templated at compile time) allows any
 //! host. Loose YAML is never checked.
 //!
+//! The local files of a `kind: object_store` step (`file_path`,
+//! `auth.service_account_file`) must be inside the playbook's data directory
+//! once symlinks are resolved ([`check_file`]).
+//!
 //! Modes (`--capabilities off|warn|enforce`, or
 //! `NOETL_BUNDLE_CAPABILITIES`): `noetl serve` and `noetl subscribe`
 //! enforce by default, `noetl run` warns. Operators widen a bundle with
 //! `--allow-tool KIND` and `--allow-host HOST` (repeatable).
 //!
-//! Not covered yet: credential aliases, filesystem paths and environment
-//! variables (the manifest does not record them).
+//! Not covered yet: credential aliases, other filesystem paths, environment
+//! variables, and the token requests object_store makes to Google (the
+//! manifest does not record them).
 
 use super::Mounted;
 use anyhow::{bail, Result};
 use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -71,6 +80,7 @@ pub const KINDS: &[&str] = &[
     "subscription",
     "wasm",
     "python",
+    "object_store",
 ];
 
 /// Normalize a host the way `url::Url::host_str` reports it: lowercase,
@@ -233,10 +243,83 @@ pub fn check(bundle: &Mounted, kind: &str, host: Option<Option<&str>>) -> Result
             "a `{kind}` step calls a URL without a host, which {name} cannot declare"
         )),
     }
+    report(bundle, s.mode, problems)
+}
+
+/// Check that a local file a tool is about to read or write is inside
+/// `data_dir`, the directory the playbook's relative data paths resolve in,
+/// after every symlink of both is resolved.  The file need not exist.
+pub fn check_file(bundle: &Mounted, kind: &str, data_dir: &Path, path: &Path) -> Result<()> {
+    let s = settings();
+    if s.mode == Mode::Off || file_inside(data_dir, path) {
+        return Ok(());
+    }
+    let problem = format!(
+        "a `{kind}` step of {}@{} uses the local file `{}`, which is not inside the playbook's data directory `{}` \
+         (symlinks resolved)",
+        bundle.bundle.manifest.name,
+        bundle.bundle.manifest.version,
+        path.display(),
+        data_dir.display()
+    );
+    report(bundle, s.mode, vec![problem])
+}
+
+/// Whether `path` is under `dir`, both resolved.  One that cannot be resolved
+/// (no permission, a symlink loop) is not.
+fn file_inside(dir: &Path, path: &Path) -> bool {
+    match (resolve_links(dir), resolve_links(path)) {
+        (Ok(dir), Ok(path)) => path.starts_with(dir),
+        _ => false,
+    }
+}
+
+/// `path` made absolute with every symlink followed the way the OS would, a
+/// dangling one included.  Unlike `canonicalize`, components that do not
+/// exist yet are kept, because a download may create them.
+fn resolve_links(path: &Path) -> std::io::Result<PathBuf> {
+    /// As many links as Linux follows in one path.
+    const MAX_LINKS: usize = 40;
+    // Joined, not `std::path::absolute`: `..` must apply after the links.
+    let absolute = std::env::current_dir()?.join(path);
+    let own = |c: Component<'_>| c.as_os_str().to_os_string();
+    // Components still to walk, the next one last.
+    let mut rest: Vec<OsString> = absolute.components().rev().map(own).collect();
+    let mut out = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = rest.pop() {
+        if part == ".." {
+            out.pop();
+            continue;
+        }
+        if part == "." {
+            continue;
+        }
+        // A root or prefix replaces `out`.
+        let next = out.join(&part);
+        match std::fs::symlink_metadata(&next) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                links += 1;
+                if links > MAX_LINKS {
+                    return Err(std::io::Error::other("too many symbolic links"));
+                }
+                let target = std::fs::read_link(&next)?;
+                rest.extend(target.components().rev().map(own));
+            }
+            Ok(_) => out = next,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => out = next,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+/// Refuse (`enforce`) or print once (`warn`) the problems found.
+fn report(bundle: &Mounted, mode: Mode, problems: Vec<String>) -> Result<()> {
     if problems.is_empty() {
         return Ok(());
     }
-    match s.mode {
+    match mode {
         Mode::Enforce => bail!("capability denied: {}", problems.join("; ")),
         Mode::Warn => {
             let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
@@ -285,6 +368,7 @@ pub fn kind_of(tool: &noetl_executor::playbook::Tool) -> &'static str {
         Tool::Subscription { .. } => "subscription",
         Tool::Wasm { .. } => "wasm",
         Tool::Python { .. } => "python",
+        Tool::ObjectStore { .. } => "object_store",
         Tool::Noop { .. } => "noop",
         Tool::Unsupported => "unsupported",
     }
@@ -329,5 +413,49 @@ mod tests {
         assert_eq!(normalize_host("x.org:80"), None);
         assert_eq!(normalize_host(":pw@x.org"), None);
         assert_eq!(normalize_host("[::1]:80"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_are_confined_after_links_are_resolved() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(data.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(data.join("in.txt"), "x").unwrap();
+        std::fs::write(outside.join("secret"), "x").unwrap();
+        symlink(&outside, data.join("out-dir")).unwrap();
+        symlink(outside.join("secret"), data.join("out-file")).unwrap();
+        symlink("../outside/new", data.join("dangling")).unwrap();
+        symlink("sub", data.join("in-link")).unwrap();
+        symlink("loop", data.join("loop")).unwrap();
+        for ok in [
+            "in.txt",
+            "new/deep/file",
+            "sub/../in.txt",
+            "in-link/new",
+            "in-link/../in.txt",
+        ] {
+            assert!(file_inside(&data, &data.join(ok)), "{ok}");
+        }
+        for bad in [
+            "../outside/secret",
+            "out-dir/new",
+            "out-dir/../data-other",
+            "out-file",
+            "dangling",
+            "sub/../../outside/secret",
+            "loop",
+        ] {
+            assert!(!file_inside(&data, &data.join(bad)), "{bad}");
+        }
+        assert!(!file_inside(&data, Path::new("/etc/hosts")));
+        // A sibling whose name starts with the directory's is outside.
+        assert!(!file_inside(&data, &root.path().join("data-other/x")));
+        // The data directory itself may be reached through a link.
+        symlink(&data, root.path().join("alias")).unwrap();
+        assert!(file_inside(&root.path().join("alias"), &data.join("in.txt")));
     }
 }

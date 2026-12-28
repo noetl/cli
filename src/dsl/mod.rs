@@ -28,7 +28,8 @@
 //!      document. It is removed again after the parse and never runs; the
 //!      entry step is still chosen by `--target` > `start` >
 //!      `executor.spec.entry_step` > `workflow[0]` (deprecated);
-//!    - local-only tool kinds (`provider`, `auth`, `sink`) are not deprecated:
+//!    - local-only tool kinds (`provider`, `auth`, `sink`, `object_store`) are
+//!      not deprecated:
 //!      they stay CLI-only. The core sees a `noop` placeholder; the full
 //!      config is kept in [`LocalPlaybook::tools`].
 //!
@@ -71,13 +72,14 @@ mod guards;
 mod result_shapes;
 pub mod validate;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use noetl_executor::playbook::{CaseCondition, Executor, RuntimeCapabilities, Tool};
 pub use noetl_executor::tools_bridge::RetryConfig;
 use noetl_orchestrate_core::parse::{parse_playbook_with, ParseError, ParseOptions, ParseWarning};
 use noetl_orchestrate_core::playbook::{LoopMode, NextSpec, Playbook as CorePlaybook, ToolKind, ToolKindGates};
+use noetl_tools::tools::object_store;
 use serde_yaml::{Mapping, Value};
 
 pub use noetl_orchestrate_core as core;
@@ -192,6 +194,9 @@ pub struct PipelineTask {
     pub set: Option<Mapping>,
     /// The task's tool-level `retry:` block (see [`LocalStepTool::Single`]).
     pub retry: Option<RetryConfig>,
+    /// A CLI-only kind ([`local_only_kinds`]): the core step holds a `noop`
+    /// placeholder with the task's label, and nothing else of it.
+    pub local_only: bool,
 }
 
 /// A step's tool as the local runtime runs it.
@@ -223,6 +228,11 @@ pub struct LocalPlaybook {
     pub step_input: HashMap<String, Mapping>,
     /// CLI-only top-level `executor:` block.
     pub executor: Option<Executor>,
+    /// Per step name, the root `keychain:` aliases its local-only tools
+    /// reference (`keychain.<alias>`): names only, never values.  The core
+    /// step holds a `noop` placeholder for such a tool, so the runner cannot
+    /// find them there.
+    pub keychain_refs: HashMap<String, BTreeSet<String>>,
     /// Every finding, in document order (shim first, then core, then runtime).
     pub warnings: Vec<Finding>,
 }
@@ -265,7 +275,7 @@ impl LocalPlaybook {
 /// kind open, because the local runtime runs `mcp` and `agent`. The legacy URL
 /// <https://noetl.io/schema/playbook.schema.json> serves the same file.
 ///
-/// CLI-only kinds (`provider`, `auth`, `sink`) are not in it: the schema
+/// CLI-only kinds (`provider`, `auth`, `sink`, `object_store`) are not in it: the schema
 /// describes the grammar the server and the CLI share.
 pub fn playbook_schema() -> serde_json::Value {
     noetl_orchestrate_core::dsl::playbook_schema(ToolKindGates::ALL_ON)
@@ -585,6 +595,7 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
     let mut errors: Vec<String> = Vec::new();
     let mut cases = HashMap::new();
     let mut step_input = HashMap::new();
+    let mut keychain_refs: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut tools: HashMap<String, LocalStepTool> = HashMap::new();
     let mut unsupported: Vec<(String, String)> = Vec::new();
     let local_only = local_only_kinds();
@@ -810,6 +821,13 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
                 if let Some(finding) = bind_step_args(&label, &path, field, args, tool_val, &mut changed) {
                     warnings.push(finding);
                 }
+            }
+
+            // `keychain.<alias>` references of local-only tools, read before
+            // the decode replaces them.
+            let refs = local_only_keychain_refs(tool_val, &local_only);
+            if !refs.is_empty() {
+                keychain_refs.insert(label.clone(), refs);
             }
 
             // tool decode (single or pipeline), local-only kinds -> noop placeholder
@@ -1110,8 +1128,92 @@ pub fn load_local(content: &str) -> Result<LocalPlaybook, Rejection> {
         cases,
         step_input,
         executor,
+        keychain_refs,
         warnings,
     })
+}
+
+/// The `keychain.<alias>` names the templates of a step's local-only tools
+/// reference: the tool itself, or each such pipeline task.  Reads the YAML as
+/// written, never a `Debug` print (redacted), so each string is one template and
+/// only the aliases its render evaluates count: a `{% raw %}` block, a comment or
+/// a string literal naming one is data.
+///
+/// The map keys of a local-only tool are data, never rendered, so they are no
+/// references: `object_store` renders its fields with `render_text_tree_typed`
+/// and `provider` with `render_yaml_value`, both values only; `auth` and `sink`
+/// render single strings.  A single `object_store` tool drops its framework
+/// keys unrendered ([`OBJECT_STORE_UNRENDERED_KEYS`]), so they reference nothing.
+///
+/// A pipeline task of any kind has keys of its own, which the runner reads:
+/// the values of its input map ([`pipeline_task_input`]) and of `set` are
+/// rendered, the keys inside them included.  An `args` that loses to `input`,
+/// `name` (a label) and `retry` (typed at load) are never rendered.
+fn local_only_keychain_refs(tool_val: &Value, local_only: &[String]) -> BTreeSet<String> {
+    fn scan(value: &Value, keys: bool, out: &mut BTreeSet<String>) {
+        match value {
+            Value::String(s) => out.extend(noetl_executor::keychain::evaluated_aliases(s)),
+            Value::Sequence(items) => items.iter().for_each(|v| scan(v, keys, out)),
+            Value::Mapping(map) => map.iter().for_each(|(k, v)| {
+                if keys {
+                    scan(k, keys, out);
+                }
+                scan(v, keys, out);
+            }),
+            Value::Tagged(t) => scan(&t.value, keys, out),
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    let mut scan_tool = |spec: &Value, pipeline_task: bool| {
+        let kind = kind_of(spec);
+        let Some(map) = spec.as_mapping().filter(|_| local_only.contains(&kind)) else {
+            return;
+        };
+        if pipeline_task {
+            let set = spec.get("set").and_then(Value::as_mapping);
+            for (key, value) in pipeline_task_input(spec).into_iter().chain(set).flatten() {
+                // The runner binds string keys only.
+                if key.as_str().is_some() {
+                    scan(value, true, &mut out);
+                }
+            }
+        }
+        let object_store = kind == OBJECT_STORE_KIND;
+        for (key, value) in map {
+            match key.as_str() {
+                Some("name" | "args" | "set" | "retry") if pipeline_task => {}
+                // `input` is also a field of the `provider` tool, which
+                // renders it whatever its shape.
+                Some("input") if pipeline_task && kind != "provider" => {}
+                Some(key) if object_store && OBJECT_STORE_UNRENDERED_KEYS.contains(&key) => {}
+                _ => scan(value, false, &mut out),
+            }
+        }
+    };
+    match tool_val {
+        Value::Sequence(items) => {
+            for item in items {
+                if pipeline_item_is_flat(item) {
+                    scan_tool(item, true);
+                } else if let Some(map) = item.as_mapping() {
+                    map.values().for_each(|spec| scan_tool(spec, true));
+                }
+            }
+        }
+        single => scan_tool(single, false),
+    }
+    out
+}
+
+/// The input map of a pipeline task, whose values the runner renders: `input`,
+/// else `args`, as the worker's `task_sequence` reads them.  A present `input`
+/// hides `args` even when it is null or no map; the task then has no input.
+fn pipeline_task_input(spec: &Value) -> Option<&Mapping> {
+    match spec.get("input").or_else(|| spec.get("args")) {
+        Some(Value::Mapping(m)) => Some(m),
+        _ => None,
+    }
 }
 
 /// `v` without its custom tags (`!tag {..}` -> `{..}`), at the top only.
@@ -1220,7 +1322,11 @@ fn decode_step_tool(
             unknown_nested_tool_keys(label, &format!("{path}.tool"), tool_val, &kind, warnings);
             duckdb_database_finding(label, &format!("{path}.tool"), tool_val, &kind, warnings);
             postgres_ignored_keys_finding(label, &format!("{path}.tool"), tool_val, &kind, warnings);
-            let tool = decode_tool(label, &format!("{path}.tool"), tool_val, &mut errors);
+            let tool = if kind == OBJECT_STORE_KIND {
+                decode_object_store(label, &format!("{path}.tool"), tool_val, &[], &mut errors)
+            } else {
+                decode_tool(label, &format!("{path}.tool"), tool_val, &mut errors)
+            };
             let retry = decode_retry(
                 label,
                 &format!("{path}.tool"),
@@ -1298,12 +1404,7 @@ fn decode_step_tool(
                         None
                     }
                 };
-                // The worker's `task_sequence` reads `input`, else `args`.
-                let input = match spec.get("input").or_else(|| spec.get("args")) {
-                    None | Some(Value::Null) => None,
-                    Some(Value::Mapping(m)) => Some(m.clone()),
-                    Some(_) => None,
-                };
+                let input = pipeline_task_input(spec).cloned();
                 let kind = kind_of(spec);
                 const TASK_KEYS: &[&str] = &["name", "set", "input", "args"];
                 if local_only.contains(&kind) {
@@ -1314,7 +1415,11 @@ fn decode_step_tool(
                 unknown_nested_tool_keys(label, &ipath, spec, &kind, warnings);
                 duckdb_database_finding(label, &ipath, spec, &kind, warnings);
                 postgres_ignored_keys_finding(label, &ipath, spec, &kind, warnings);
-                let tool = decode_tool(label, &ipath, spec, &mut errors);
+                let tool = if kind == OBJECT_STORE_KIND {
+                    decode_object_store(label, &ipath, spec, TASK_KEYS, &mut errors)
+                } else {
+                    decode_tool(label, &ipath, spec, &mut errors)
+                };
                 let retry = decode_retry(label, &ipath, spec, &kind, local_only, &mut errors, warnings);
                 if let Some(Tool::Unsupported) = &tool {
                     let task = if task_label.is_empty() {
@@ -1324,7 +1429,8 @@ fn decode_step_tool(
                     };
                     unsupported.push((format!("{label}.{task}"), kind.clone()));
                 }
-                if local_only.contains(&kind) {
+                let is_local_only = local_only.contains(&kind);
+                if is_local_only {
                     let mut placeholder = Mapping::new();
                     placeholder.insert(key("kind"), key("noop"));
                     if has_key(spec, "name") {
@@ -1340,6 +1446,7 @@ fn decode_step_tool(
                         input,
                         set,
                         retry,
+                        local_only: is_local_only,
                     });
                 }
             }
@@ -1360,7 +1467,8 @@ fn decode_step_tool(
 // lists do, with the core's rule id (`unknown_key`) and wording. Kept equal to
 // the fields of the typed models in `noetl_executor::playbook`
 // (`Executor`, `ExecutorSpec`, `ExecutorRequires`, `Tool::{Provider, Auth,
-// Sink}`, `SinkTarget`).
+// Sink}`, `SinkTarget`), and for `object_store` to the keys noetl-tools
+// exports.
 const EXECUTOR_KEYS: &[&str] = &["profile", "version", "requires", "spec"];
 const EXECUTOR_SPEC_KEYS: &[&str] = &["entry_step", "final_step", "no_next_is_error", "policy"];
 const EXECUTOR_REQUIRES_KEYS: &[&str] = &["tools", "features"];
@@ -1385,6 +1493,46 @@ const PROVIDER_TOOL_KEYS: &[&str] = &[
 ];
 const AUTH_TOOL_KEYS: &[&str] = &["kind", "provider", "scopes", "project"];
 const SINK_TOOL_KEYS: &[&str] = &["kind", "target", "format"];
+/// noetl-tools' `object_store::TOOL_KEYS` and `FRAMEWORK_KEYS` (`kind` and
+/// `retry` among them); a test keeps them equal.
+const OBJECT_STORE_TOOL_KEYS: &[&str] = &[
+    "kind",
+    "provider",
+    "operation",
+    "bucket",
+    "key",
+    "endpoint",
+    "project",
+    "region",
+    "addressing",
+    "location",
+    "auth",
+    "anonymous",
+    "content",
+    "content_format",
+    "file_path",
+    "content_type",
+    "metadata",
+    "include_metadata",
+    "prefix",
+    "delimiter",
+    "max_results",
+    "page_token",
+    "missing_ok",
+    "exist_ok",
+    "max_inline_bytes",
+    "timeout_seconds",
+    "timeout",
+    "name",
+    "args",
+    "input",
+    "retry",
+];
+const OBJECT_STORE_KIND: &str = "object_store";
+/// Keys of an `object_store` tool that are the step's, not the tool's: its
+/// render drops them.  A pipeline task's `input` / `args` are bound by the
+/// pipeline before that.
+pub(crate) const OBJECT_STORE_UNRENDERED_KEYS: &[&str] = &["name", "args", "input", "retry"];
 
 /// Top-level keys every local tool spec reads besides its kind's own fields:
 /// `retry` (`decode_retry`), `eval` and `spec` (`refuse_flow_control`).
@@ -1532,7 +1680,8 @@ pub fn local_tool_keys(kind: &str) -> Option<&'static [&'static str]> {
 /// `username`, `password`); `agent`,
 /// `mcp` and `provider` hand it to the noetl-tools `AuthConfig`. Neither
 /// refuses an unknown key, so a misspelt one (`haeder:`) is dropped and a
-/// different header or credential is used. `None` for kinds whose `auth` the
+/// different header or credential is used. `object_store` reads its own
+/// grammar and refuses an unknown key itself. `None` for kinds whose `auth` the
 /// local runtime does not read as a map. `tests/local_tool_keys.rs` keeps
 /// these lists equal to both structs.
 pub fn local_auth_keys(kind: &str) -> Option<&'static [&'static str]> {
@@ -1556,6 +1705,7 @@ pub fn local_auth_keys(kind: &str) -> Option<&'static [&'static str]> {
             "header",
             "scopes",
         ],
+        OBJECT_STORE_KIND => object_store::AUTH_KEYS,
         _ => return None,
     })
 }
@@ -1567,6 +1717,10 @@ pub fn local_auth_keys(kind: &str) -> Option<&'static [&'static str]> {
 fn unknown_nested_tool_keys(label: &str, path: &str, spec: &Value, kind: &str, out: &mut Vec<Finding>) {
     if kind == "python" {
         unknown_python_script_keys(label, path, spec, out);
+    }
+    if kind == OBJECT_STORE_KIND {
+        // An unknown key there is an error, not ignored: `check_object_store`.
+        return;
     }
     let (Some(auth), Some(fields)) = (spec.get("auth").and_then(Value::as_mapping), local_auth_keys(kind)) else {
         return;
@@ -1891,7 +2045,8 @@ fn unknown_executor_keys(ex: &Value, out: &mut Vec<Finding>) {
     }
 }
 
-/// Unknown keys in a CLI-only tool spec (`provider`, `auth`, `sink`). `also`
+/// Unknown keys in a CLI-only tool spec that would ignore them (`provider`,
+/// `auth`, `sink`). `also`
 /// holds the pipeline task keys (`name`, `set`).
 fn unknown_local_tool_keys(label: &str, path: &str, spec: &Value, kind: &str, also: &[&str], out: &mut Vec<Finding>) {
     let Some(m) = spec.as_mapping() else { return };
@@ -1900,6 +2055,7 @@ fn unknown_local_tool_keys(label: &str, path: &str, spec: &Value, kind: &str, al
         "provider" => PROVIDER_TOOL_KEYS,
         "auth" => AUTH_TOOL_KEYS,
         "sink" => SINK_TOOL_KEYS,
+        // `object_store` refuses unknown keys: `check_object_store`.
         _ => return,
     };
     unknown_keys_in(m, known, also, path, &what, Some(label), out);
@@ -2002,7 +2158,7 @@ fn bind_step_args(
                     .to_string(),
             )
         }
-        "provider" | "auth" | "sink" => {
+        "provider" | "auth" | "sink" | OBJECT_STORE_KIND => {
             return no_effect(format!(
                 "step `args` is not read by `kind: {kind}` (a CLI-only kind): its config has no `args` field, and \
                  templates do not see `args`. Reference the values in the tool directly, or write them with `set` \
@@ -2150,6 +2306,174 @@ fn decode_tool(label: &str, path: &str, spec: &Value, errors: &mut Vec<String>) 
     }
 }
 
+/// Decode a `kind: object_store` tool after its load-time checks
+/// ([`check_object_store`]).  `also` holds the pipeline task keys, which the
+/// pipeline reads: they are not the tool's.
+fn decode_object_store(label: &str, path: &str, spec: &Value, also: &[&str], errors: &mut Vec<String>) -> Option<Tool> {
+    let mut own = spec.clone();
+    if let Some(map) = own.as_mapping_mut() {
+        map.retain(|k, v| match k.as_str() {
+            // As for every kind, a null one is absent.
+            Some("eval" | "spec") => !v.is_null(),
+            Some(k) => k == "kind" || !also.contains(&k),
+            None => true,
+        });
+    }
+    let found = check_object_store(&own);
+    if found.is_empty() {
+        return decode_tool(label, path, &own, errors);
+    }
+    errors.extend(found.into_iter().map(|e| format!("step '{label}': {path}{e}")));
+    None
+}
+
+/// What the tool would refuse before any request, as far as the unrendered
+/// config shows it: `<.key>: <message>` or `: <message>` each, naming keys
+/// but never values.
+///
+/// A templated value is left to the tool, and so is a blank one where blank
+/// means unset (a template that switches providers can blank a key).  With no
+/// template at all, the tool's own parser gives the verdict.
+fn check_object_store(spec: &Value) -> Vec<String> {
+    use object_store::{Operation, Provider};
+    use serde_json::Value as Json;
+
+    let Ok(Json::Object(config)) = serde_json::to_value(spec) else {
+        return vec![": the tool must be a map with string keys".to_string()];
+    };
+    let mut out = Vec::new();
+    // One key at a time, for every unknown key and the tool's own hint.
+    for key in config.keys() {
+        let one = serde_json::Map::from_iter([(key.clone(), Json::Null)]);
+        if let Err(e) = object_store::check_keys(&one) {
+            out.push(format!(": {e}. Known keys here: {}", OBJECT_STORE_TOOL_KEYS.join(", ")));
+        }
+    }
+
+    let templated = |v: &Json| v.as_str().is_some_and(is_template);
+    let blank = |v: &Json| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty());
+    // Set to something the tool will read; `content: null` is a payload.
+    let set = |key: &str| {
+        config
+            .get(key)
+            .is_some_and(|v| !blank(v) || (key == "content" && v.is_null()))
+    };
+    let provider = match config.get("provider") {
+        Some(v) if templated(v) => None,
+        Some(v) if !blank(v) => {
+            let provider = v.as_str().and_then(Provider::parse);
+            if provider.is_none() {
+                out.push(".provider: unknown provider; expected `gcs` or `s3`".to_string());
+            }
+            provider
+        }
+        _ => None,
+    };
+    let operation = match config.get("operation") {
+        Some(v) if templated(v) => None,
+        Some(v) if !blank(v) => match Operation::parse(v.as_str().unwrap_or_default()) {
+            Ok(operation) => Some(operation),
+            Err(e) => {
+                out.push(format!(".operation: {e}"));
+                None
+            }
+        },
+        _ => None,
+    };
+    for (key, value) in &config {
+        if !object_store::TOOL_KEYS.contains(&key.as_str()) || !set(key) || templated(value) {
+            continue;
+        }
+        if let Some(p) = provider.filter(|p| !p.accepts_key(key)) {
+            out.push(format!(".{key}: not used by provider `{}`; remove it", p.as_str()));
+        } else if let Some(op) = operation.filter(|op| !op.accepts_key(key)) {
+            out.push(format!(".{key}: not used by operation `{}`; remove it", op.as_str()));
+        }
+    }
+    let required = operation.map_or(&["provider", "operation"][..], Operation::required_keys);
+    for key in required.iter().filter(|key| !set(key)) {
+        out.push(format!(": `{key}` is required"));
+    }
+    if operation == Some(Operation::ObjectPut) && config.contains_key("content") == config.contains_key("file_path") {
+        out.push(": object_put needs exactly one of `content` and `file_path`".to_string());
+    }
+    if let Some(auth) = config.get("auth") {
+        check_object_store_auth(auth, &mut out);
+        if config.get("anonymous") == Some(&Json::Bool(true)) {
+            out.push(".anonymous: `anonymous: true` cannot be used with `auth`".to_string());
+        }
+    }
+
+    // Everything is literal: the tool's parser checks the rest (values,
+    // combinations, the auth grammar).  It does no I/O and looks up no
+    // credential.
+    if out.is_empty() && !config.values().any(any_template) {
+        let own = noetl_tools::registry::ToolConfig {
+            kind: OBJECT_STORE_KIND.to_string(),
+            config: Json::Object(config),
+            timeout: None,
+            retry: None,
+            auth: None,
+        };
+        let ctx = noetl_tools::context::ExecutionContext::default();
+        if let Err(e) = object_store::credential_alias(&own, &ctx, &|_| None) {
+            out.push(format!(": {e}"));
+        }
+    }
+    out
+}
+
+/// The `auth:` part of [`check_object_store`]: an explicit but empty `auth`
+/// is an error (it never means ambient credentials), and so is an unknown
+/// key.  A Google service-account key given as the map has its own keys; with
+/// `private_key` there, a templated `type` may still render to one, so the
+/// tool checks the keys once it is rendered.
+fn check_object_store_auth(auth: &serde_json::Value, out: &mut Vec<String>) {
+    use serde_json::Value as Json;
+    let empty = match auth {
+        Json::Null => true,
+        Json::String(s) => s.trim().is_empty(),
+        Json::Object(map) => map.is_empty(),
+        _ => false,
+    };
+    if empty {
+        out.push(
+            ".auth: set but blank or null; remove it to use ambient credentials, or set `auth: {mode: none}` for \
+             anonymous access"
+                .to_string(),
+        );
+    }
+    let Json::Object(map) = auth else { return };
+    let may_be_google_key = map
+        .get("type")
+        .and_then(Json::as_str)
+        .is_some_and(|t| t == "service_account" || is_template(t));
+    if may_be_google_key && map.contains_key("private_key") {
+        return;
+    }
+    for key in map.keys().filter(|k| !object_store::AUTH_KEYS.contains(&k.as_str())) {
+        out.push(format!(
+            ".auth: unknown key {key:?}. Keys the `auth` block reads: {}",
+            object_store::AUTH_KEYS.join(", ")
+        ));
+    }
+}
+
+/// Whether noetl-tools would render `s`.
+fn is_template(s: &str) -> bool {
+    s.contains("{{") || s.contains("{%")
+}
+
+/// Whether any string value of `value` is a template.
+fn any_template(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => is_template(s),
+        serde_json::Value::Array(items) => items.iter().any(any_template),
+        serde_json::Value::Object(map) => map.values().any(any_template),
+        _ => false,
+    }
+}
+
 /// Tool-level `eval:` and `spec.policy` drive the worker's flow control
 /// (retry, jump, break, fail on an outcome). The local runtime does not
 /// implement them, and skipping them would run something else than the
@@ -2190,7 +2514,7 @@ fn decode_retry(
         None | Some(Value::Null) => return None,
         Some(v) => v,
     };
-    if local_only.iter().any(|k| k == kind) && kind != "provider" {
+    if local_only.iter().any(|k| k == kind) && !matches!(kind, "provider" | OBJECT_STORE_KIND) {
         return None;
     }
     if matches!(kind, "playbook" | "agent") {
@@ -3160,6 +3484,363 @@ mod tests {
     fn local_only_kinds_are_derived_from_the_capability_lists() {
         let mut k = local_only_kinds();
         k.sort();
-        assert_eq!(k, vec!["auth", "provider", "sink"]);
+        assert_eq!(k, vec!["auth", "object_store", "provider", "sink"]);
+    }
+
+    #[test]
+    fn object_store_keys_equal_the_tools_own() {
+        let ours: HashSet<&str> = OBJECT_STORE_TOOL_KEYS.iter().copied().collect();
+        let theirs: HashSet<&str> = object_store::TOOL_KEYS
+            .iter()
+            .chain(object_store::FRAMEWORK_KEYS)
+            .copied()
+            .collect();
+        assert_eq!(ours, theirs);
+        assert_eq!(ours.len(), OBJECT_STORE_TOOL_KEYS.len(), "duplicates");
+        assert!(ours.contains("kind") && ours.contains("retry"));
+    }
+
+    fn load_tool(tool: &str) -> Result<LocalPlaybook, Rejection> {
+        load_local(&format!(
+            "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: {{ name: t }}\nworkflow:\n  - step: start\n    \
+             tool: {tool}\n"
+        ))
+    }
+
+    #[test]
+    fn keychain_refs_of_local_only_tools_are_names_only() {
+        let refs = |tool: &str| -> Vec<String> {
+            let playbook = load_tool(tool).unwrap_or_else(|e| panic!("{tool}: {e}"));
+            playbook
+                .keychain_refs
+                .get("start")
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect()
+        };
+        let list = "kind: object_store, provider: gcs, operation: object_list, bucket: acme";
+        let auth = "auth: { token: \"{{ keychain.tenant_a.token }}\" }";
+        assert_eq!(refs(&format!("{{ {list}, {auth} }}")), ["tenant_a"]);
+        assert_eq!(
+            refs(&format!("{{ {list}, prefix: \"{{{{ keychain.b.p }}}}\", {auth} }}")),
+            ["b", "tenant_a"]
+        );
+        // Pipeline tasks, flat and named.
+        assert_eq!(refs(&format!("[ {{ name: one, {list}, {auth} }} ]")), ["tenant_a"]);
+        assert_eq!(refs(&format!("[ {{ one: {{ {list}, {auth} }} }} ]")), ["tenant_a"]);
+        // A shared kind stays in the core step, where the runner reads it.
+        assert!(refs("{ kind: shell, cmd: \"echo {{ keychain.a.b }}\" }").is_empty());
+        assert!(refs(&format!("{{ {list}, auth: tenant_a }}")).is_empty());
+    }
+
+    /// Codex r1 P2: the map keys of an object_store tool are literal data.
+    #[test]
+    fn keychain_refs_skip_the_literal_map_keys_of_object_store() {
+        let refs = |tool: &str| -> Vec<String> {
+            let playbook = load_tool(tool).unwrap_or_else(|e| panic!("{tool}: {e}"));
+            playbook
+                .keychain_refs
+                .values()
+                .flat_map(|refs| refs.iter().cloned())
+                .collect()
+        };
+        let put = "kind: object_store, provider: gcs, operation: object_put, bucket: acme, key: k";
+        let missing = "\"{{ keychain.missing.value }}\"";
+        for tool in [
+            format!("{{ {put}, content: {{ {missing}: ok }} }}"),
+            format!("{{ {put}, content: [ {{ a: {{ {missing}: ok }} }} ] }}"),
+            format!("[ {{ name: one, {put}, content: {{ {missing}: ok }} }} ]"),
+            format!("[ {{ one: {{ {put}, content: {{ {missing}: ok }} }} }} ]"),
+        ] {
+            assert!(refs(&tool).is_empty(), "{tool}");
+        }
+        // The value under a literal key is a template.
+        let value = format!("{{ {put}, content: {{ {missing}: \"{{{{ keychain.tenant_a.note }}}}\" }} }}");
+        assert_eq!(refs(&value), ["tenant_a"]);
+        // A task's own `input` renders the keys inside its values.
+        let input = format!("[ {{ name: one, {put}, content: x, input: {{ a: {{ {missing}: ok }} }} }} ]");
+        assert_eq!(refs(&input), ["missing"]);
+    }
+
+    /// Codex r5 P2: the map keys of the other local-only kinds are literal
+    /// too, except inside a pipeline task's own `input` / `args` / `set`
+    /// values, whose keys the runner renders.
+    #[test]
+    fn keychain_refs_skip_the_literal_map_keys_of_every_local_only_kind() {
+        let refs = |tool: &str| -> Vec<String> {
+            let playbook = load_tool(tool).unwrap_or_else(|e| panic!("{tool}: {e}"));
+            playbook
+                .keychain_refs
+                .values()
+                .flat_map(|refs| refs.iter().cloned())
+                .collect()
+        };
+        let shapes = |tool: &str| {
+            [
+                format!("{{ {tool} }}"),
+                format!("[ {{ name: one, {tool} }} ]"),
+                format!("[ {{ one: {{ {tool} }} }} ]"),
+            ]
+        };
+        let missing = "\"{{ keychain.missing.value }}\"";
+        let real = "\"{{ keychain.real.value }}\"";
+        let provider = "kind: provider, provider: gcp, action: plan";
+        for field in ["input", "poll", "known_desired", "guard"] {
+            for tool in shapes(&format!("{provider}, {field}: {{ {missing}: x }}")) {
+                assert!(refs(&tool).is_empty(), "{tool}");
+            }
+            // The value under a literal key is a template.
+            for tool in shapes(&format!("{provider}, {field}: {{ {missing}: {real} }}")) {
+                assert_eq!(refs(&tool), ["real"], "{tool}");
+            }
+        }
+        // Nested keys: literal in the tool's own fields ...
+        let nested = format!("{{ a: [ {{ {missing}: {real} }} ] }}");
+        for tool in shapes(&format!("{provider}, guard: {nested}")) {
+            assert_eq!(refs(&tool), ["real"], "{tool}");
+        }
+        let [single, flat, named] = shapes(&format!("{provider}, input: {nested}"));
+        assert_eq!(refs(&single), ["real"]);
+        // ... but a task's `input` is also bound, its values' keys rendered.
+        for task in [flat, named] {
+            assert_eq!(refs(&task), ["missing", "real"], "{task}");
+        }
+        // A key of the tool map itself is no template either.
+        for tool in [
+            provider,
+            "kind: auth, provider: gcp",
+            "kind: sink, target: { type: file, path: out.json }",
+        ] {
+            for tool in shapes(&format!("{tool}, {missing}: x")) {
+                assert!(refs(&tool).is_empty(), "{tool}");
+            }
+        }
+        for tool in shapes(&format!("kind: auth, provider: gcp, project: {real}")) {
+            assert_eq!(refs(&tool), ["real"], "{tool}");
+        }
+        for tool in shapes(&format!("kind: sink, target: {{ type: file, path: {real} }}")) {
+            assert_eq!(refs(&tool), ["real"], "{tool}");
+        }
+    }
+
+    /// Codex r2 P2: a single object_store tool drops its framework keys
+    /// unrendered; a pipeline renders its tasks' `input` / `args` / `set`.
+    #[test]
+    fn keychain_refs_skip_the_unrendered_keys_of_a_single_object_store() {
+        let refs = |tool: &str| -> Vec<String> {
+            let playbook = load_tool(tool).unwrap_or_else(|e| panic!("{tool}: {e}"));
+            playbook
+                .keychain_refs
+                .values()
+                .flat_map(|refs| refs.iter().cloned())
+                .collect()
+        };
+        let list = "kind: object_store, provider: gcs, operation: object_list, bucket: acme";
+        let missing = "{ x: \"{{ keychain.missing.value }}\" }";
+        for field in ["input", "args"] {
+            assert!(refs(&format!("{{ {list}, {field}: {missing} }}")).is_empty(), "{field}");
+        }
+        assert!(refs(&format!("{{ {list}, name: \"{{{{ keychain.missing.value }}}}\" }}")).is_empty());
+        // What the tool does render is still scanned next to them.
+        let prefix = format!("{{ {list}, input: {missing}, prefix: \"{{{{ keychain.b.p }}}}\" }}");
+        assert_eq!(refs(&prefix), ["b"]);
+        for field in ["input", "args", "set"] {
+            let task = format!("{list}, {field}: {missing}");
+            assert_eq!(refs(&format!("[ {{ name: one, {task} }} ]")), ["missing"], "{field}");
+            assert_eq!(refs(&format!("[ {{ one: {{ {task} }} }} ]")), ["missing"], "{field}");
+        }
+    }
+
+    /// Codex r4 P2: a pipeline task references what its loader and runner
+    /// render: `input` over `args`, never its label.
+    #[test]
+    fn keychain_refs_of_pipeline_tasks_follow_the_loader() {
+        let refs = |tool: &str| -> Vec<String> {
+            let playbook = load_tool(tool).unwrap_or_else(|e| panic!("{tool}: {e}"));
+            playbook
+                .keychain_refs
+                .values()
+                .flat_map(|refs| refs.iter().cloned())
+                .collect()
+        };
+        let missing = "\"{{ keychain.missing.value }}\"";
+        let real = "\"{{ keychain.real.value }}\"";
+        for tool in [
+            "kind: object_store, provider: gcs, operation: object_list, bucket: acme",
+            "kind: provider, provider: gcp, action: plan",
+            "kind: auth, provider: gcp",
+            "kind: sink, target: { type: file, path: out.json }",
+        ] {
+            for (fields, want) in [
+                (format!("input: {{ a: 1 }}, args: {{ x: {missing} }}"), None),
+                (
+                    format!("args: {{ x: {missing} }}, input: {{ a: {real} }}"),
+                    Some("real"),
+                ),
+                // A present `input` hides `args` whatever its shape.
+                (format!("input: null, args: {{ x: {missing} }}"), None),
+                (format!("input: {{}}, args: {{ x: {missing} }}"), None),
+                (format!("input: text, args: {{ x: {missing} }}"), None),
+                (format!("args: {{ x: {missing} }}"), Some("missing")),
+                // Not a map: the task has no input.
+                (format!("args: [ {missing} ]"), None),
+                (format!("input: {{ a: 1 }}, set: {{ x: {missing} }}"), Some("missing")),
+            ] {
+                let flat = format!("[ {{ name: one, {tool}, {fields} }} ]");
+                let nested = format!("[ {{ one: {{ {tool}, {fields} }} }} ]");
+                for task in [flat, nested] {
+                    assert_eq!(refs(&task), want.into_iter().collect::<Vec<_>>(), "{task}");
+                }
+            }
+            // The label, in both shapes, and a `name` inside a nested task.
+            for task in [
+                format!("[ {{ name: {missing}, {tool} }} ]"),
+                format!("[ {{ {missing}: {{ {tool} }} }} ]"),
+                format!("[ {{ one: {{ name: {missing}, {tool} }} }} ]"),
+            ] {
+                assert!(refs(&task).is_empty(), "{task}");
+            }
+        }
+        // An `input` that is no map is not bound, but `provider` has a field
+        // of that name and renders it.
+        for (tool, want) in [
+            (
+                "kind: object_store, provider: gcs, operation: object_list, bucket: acme",
+                None,
+            ),
+            ("kind: provider, provider: gcp, action: plan", Some("missing")),
+        ] {
+            let task = format!("[ {{ one: {{ {tool}, input: [ {missing} ] }} }} ]");
+            assert_eq!(refs(&task), want.into_iter().collect::<Vec<_>>(), "{task}");
+        }
+    }
+
+    /// Codex r3 P2: `keychain.*` in a raw block, a string literal or a
+    /// comment is content, not a reference.
+    #[test]
+    fn keychain_refs_of_local_only_tools_follow_the_template_syntax() {
+        let put = "kind: object_store, provider: gcs, operation: object_put, bucket: acme, key: k";
+        for (content, want) in [
+            ("{% raw %}{{ keychain.missing.value }}{% endraw %}", None),
+            ("{%- raw -%}{{ keychain.missing.value }}{%- endraw -%}", None),
+            ("{{ 'keychain.missing.value' }}", None),
+            ("{# keychain.missing.value #}", None),
+            ("{{ 'keychain.missing.value ' ~ keychain.real.value }}", Some("real")),
+            (
+                "{% raw %}{{ keychain.missing.value }}{% endraw %}{{ keychain.real.value }}",
+                Some("real"),
+            ),
+            ("{{ keychain['real'].value }}", Some("real")),
+            // Codex r5 P2: `-` after a dot-form alias is a minus.
+            ("{{ keychain.real-b.value }}", Some("real")),
+            ("{{ keychain.real - b.value }}", Some("real")),
+            ("{{ keychain['real-b'].value }}", Some("real-b")),
+        ] {
+            for tool in [
+                format!("{{ {put}, content: \"{content}\" }}"),
+                format!("[ {{ name: one, {put}, content: \"{content}\" }} ]"),
+                format!("[ {{ one: {{ {put}, content: {{ a: [ \"{content}\" ] }} }} }} ]"),
+            ] {
+                let playbook = load_tool(&tool).unwrap_or_else(|e| panic!("{tool}: {e}"));
+                let refs: Vec<&str> = playbook.keychain_refs.values().flatten().map(String::as_str).collect();
+                assert_eq!(refs, want.into_iter().collect::<Vec<_>>(), "{tool}");
+            }
+        }
+    }
+
+    #[test]
+    fn object_store_preflight_accepts_what_the_tool_may_accept() {
+        let list = "kind: object_store, provider: s3, operation: object_list, bucket: acme";
+        for tool in [
+            format!("{{ {list} }}"),
+            format!("{{ {list}, region: eu-west-1, auth: {{ mode: none }}, input: {{ a: 1 }} }}"),
+            format!("[ {{ name: one, {list}, set: {{ n: 1 }} }} ]"),
+            // Templates are checked where they are rendered.
+            "{ kind: object_store, provider: \"{{ workload.p }}\", operation: object_get, bucket: b, key: k, \
+             project: \"{{ workload.x }}\", region: \"{{ workload.y }}\" }"
+                .to_string(),
+            "{ kind: object_store, provider: gcs, operation: object_put, bucket: acme, key: k, content: null, \
+             content_format: json }"
+                .to_string(),
+        ] {
+            if let Err(e) = load_tool(&tool) {
+                panic!("{tool}: {e}");
+            }
+        }
+        let with_retry = format!("{{ {list}, retry: {{ max_retries: 2 }} }}");
+        let playbook = load_tool(&with_retry).unwrap_or_else(|e| panic!("{e}"));
+        let Some(LocalStepTool::Single { retry, .. }) = playbook.tools.get("start") else {
+            panic!("a single tool");
+        };
+        assert_eq!(retry.as_ref().map(|r| r.max_retries), Some(2));
+    }
+
+    /// Codex r2 P2: a templated `type` can render to `service_account`, so a
+    /// Google key's own fields are left to the tool.
+    #[test]
+    fn object_store_preflight_defers_a_templated_service_account_type() {
+        let list = "kind: object_store, provider: gcs, operation: object_list, bucket: acme";
+        let key = "project_id: p, private_key_id: i, private_key: S3NTINEL, client_email: a@b.c, client_id: c, \
+                   token_uri: \"https://oauth2.googleapis.com/token\"";
+        let tools = |auth: &str| {
+            [
+                format!("{{ {list}, auth: {{ {auth} }} }}"),
+                format!("[ {{ one: {{ {list}, auth: {{ {auth} }} }} }} ]"),
+            ]
+        };
+        for tool in tools(&format!("type: \"{{{{ workload.kind }}}}\", {key}")) {
+            if let Err(e) = load_tool(&tool) {
+                panic!("{tool}: {e}");
+            }
+        }
+        for (auth, needle) in [
+            // A literal type that is no Google key's.
+            (format!("type: bearer, {key}"), "client_email"),
+            (key.to_string(), "client_email"),
+            // Without `private_key` no type makes it a Google key.
+            ("type: \"{{ workload.kind }}\", tokne: S3NTINEL".to_string(), "tokne"),
+        ] {
+            for tool in tools(&auth) {
+                let Err(e) = load_tool(&tool) else {
+                    panic!("{tool} must be refused");
+                };
+                let e = e.to_string();
+                assert!(e.contains(needle), "{tool}: {e}");
+                assert!(!e.contains("S3NTINEL"), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn object_store_preflight_names_the_key_and_never_the_value() {
+        let gcs = "kind: object_store, provider: gcs, operation: object_get, bucket: acme";
+        for (fields, needle) in [
+            ("key: k, bukcet: S3NTINEL", "bukcet"),
+            ("key: k, region: S3NTINEL", ".region: not used by provider `gcs`"),
+            (
+                "key: k, prefix: S3NTINEL",
+                ".prefix: not used by operation `object_get`",
+            ),
+            ("max_inline_bytes: 5", "`key` is required"),
+            ("key: k, auth: null", ".auth: set but blank or null"),
+            ("key: k, auth: {}", ".auth: set but blank or null"),
+            ("key: k, auth: { tokne: S3NTINEL }", "tokne"),
+            ("key: k, auth: { token: S3NTINEL }, anonymous: true", ".anonymous"),
+            ("key: k, retry: 3", ".retry: expected a mapping"),
+        ] {
+            // The same verdict for a single tool and for a pipeline task.
+            for tool in [
+                format!("{{ {gcs}, {fields} }}"),
+                format!("[ {{ one: {{ {gcs}, {fields} }} }} ]"),
+            ] {
+                let Err(e) = load_tool(&tool) else {
+                    panic!("{tool} must be refused");
+                };
+                let e = e.to_string();
+                assert!(e.contains(needle), "{tool}: {e}");
+                assert!(!e.contains("S3NTINEL"), "{e}");
+            }
+        }
     }
 }

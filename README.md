@@ -380,7 +380,7 @@ warning[dialect]: ./flow.yaml: step 'route': `case:` is rejected by the server a
 | a step without `tool:` | deprecated | runs as `kind: noop` | `tool: {kind: noop}` |
 | `next: [{when, then: [...]}]` | deprecated | runs as the equivalent router | `next: {arcs: [{step, when}]}` |
 | step `input:` | deprecated | an alias of step `args:`; still binds `input.<key>` through 9.x | step `args:` |
-| `provider`, `auth`, `sink` tool kinds, root `executor:` | CLI-only, not deprecated | supported | — (`noetl dsl validate --runtime distributed` reports the three kinds as errors, and root `executor:` as an unknown-key warning, an error under `--strict`) |
+| `provider`, `auth`, `sink`, `object_store` tool kinds, root `executor:` | CLI-only, not deprecated | supported | — (`noetl dsl validate --runtime distributed` reports these kinds as errors, and root `executor:` as an unknown-key warning, an error under `--strict`) |
 
 **Deprecation timeline.** The deprecated constructs keep working, with the
 warning, through 9.x. They will be removed in 10.0.0 (the next major release,
@@ -1165,7 +1165,7 @@ not resolve), and the same holds locally.
 | `mcp` | becomes the call's `arguments` |
 | `rhai` | becomes the script's `args` (values as strings) |
 | `agent` | becomes `input`: the remote agent's input for `framework: remote`; a non-empty one on another framework is the agent tool's configuration error |
-| `shell`, `http`, `duckdb`, `postgres`, `provider`, `auth`, `sink` | passed to the tool, which has no `args` field, so nothing reads it (`warning[dialect]`) |
+| `shell`, `http`, `duckdb`, `postgres`, `provider`, `auth`, `sink`, `object_store` | passed to the tool, which has no `args` field, so nothing reads it (`warning[dialect]`) |
 | a tool pipeline | passed to `task_sequence`, which reads each task's own `input:`, not this field (`warning[dialect]`) |
 | `container` | never injected (`args` is argv); `warning[dialect]` (the local runtime does not run containers) |
 | any tool with its own `args` / `input` | the tool's own value wins; `warning[dialect]` |
@@ -1174,6 +1174,48 @@ Step-level `input:` (CLI-only) is a deprecated alias of step `args:` and is
 removed in 10.0.0. Until then it is handed to the tool like step `args` (when
 the step has no `args`), it still binds `input.<key>` template variables, and
 each use prints a `warning[dialect]`.
+
+### Object storage: `kind: object_store`
+
+CLI-only, not deprecated. It reads and writes Google Cloud Storage
+(`provider: gcs`) and S3 or an S3-compatible store (`provider: s3`), with the
+operations `bucket_create`, `bucket_list`, `bucket_delete`, `object_put`,
+`object_get`, `object_head`, `object_list` and `object_delete`:
+
+```yaml
+keychain:
+  - { name: tenant_a, credential: tenant_a_s3 }
+workflow:
+  - step: start
+    tool:
+      kind: object_store
+      provider: s3
+      endpoint: https://minio.example.com
+      region: us-east-1
+      operation: object_put
+      bucket: reports
+      key: "{{ workload.day }}/report.json"
+      content: "{{ workload.report }}"     # or file_path: ./report.json
+      auth: tenant_a
+```
+
+- **Credentials.** `auth:` is an alias (`tenant_a` or `{credential:
+  tenant_a}`; the local credential store first, then the root `keychain:`), or
+  a map of literal or templated values. Without `auth` the tool uses ambient
+  credentials (Google ADC, `AWS_*`). A blank or null `auth` is an error, and
+  so is an alias that does not resolve: neither falls back to ambient ones.
+- **Emulators.** With `STORAGE_EMULATOR_HOST` set, a GCS step without its own
+  `endpoint` is anonymous and its alias is not looked up. A plain `http://`
+  GCS endpoint is anonymous too, and an error with credentials.
+- **Text is not converted.** A key `"007"` or `"true"` and a trailing newline
+  are sent as written. Only `auth` or `content` given as one lone
+  `{{ expression }}` that holds a map or a list becomes that map or list.
+- **Local files.** `file_path` and `auth.service_account_file` (inline or in
+  the credential an alias names) are relative to the playbook. See [bundle capabilities](docs/bundle-capabilities.md#object-storage)
+  for the limits in a bundle.
+- **Checks at load.** An unknown key, or one the provider or operation does
+  not use, is an error before the first step runs, with or without
+  `--strict`. Templated values are checked when the step runs.
 
 ### `noetl serve` as a container service
 

@@ -55,6 +55,9 @@ pub struct Compiled {
     pub id: String,
     /// The files compiled (canonical paths).
     pub sources: Vec<PathBuf>,
+    /// What the manifest cannot declare: one line per `kind: object_store`
+    /// step whose host is only known where it runs.
+    pub warnings: Vec<String>,
 }
 
 struct Source {
@@ -100,6 +103,7 @@ pub fn compile(opts: &CompileOptions) -> Result<Compiled> {
     let mut children: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut tools = BTreeSet::new();
     let mut hosts = BTreeSet::new();
+    let mut warnings = Vec::new();
     let mut queue: VecDeque<PathBuf> = seeds.into_iter().collect();
     while let Some(path) = queue.pop_front() {
         let member = member_path(&root, &path)?;
@@ -167,6 +171,23 @@ pub fn compile(opts: &CompileOptions) -> Result<Compiled> {
                     };
                     record_url_host(url, &mut hosts);
                 }
+                // The exact storage host when the playbook fixes it. Never
+                // `*`: an operator allows any other host by name.
+                "object_store" => match object_store_host(block) {
+                    Ok(host) => {
+                        hosts.insert(host);
+                    }
+                    Err(why) => {
+                        // `label` is the task's own name in a pipeline.
+                        let step = step_of(&doc, block).unwrap_or(&label);
+                        warnings.push(format!(
+                            "{}: step `{step}`: the bundle does not declare the storage host of this step's `kind: \
+                             object_store` tool, because {why}; where capabilities are enforced, allow it with \
+                             --allow-host <host>",
+                            path.display()
+                        ));
+                    }
+                },
                 // Inline code needs nothing more; a `file` source is not
                 // carried in the bundle; an `http` source records its host.
                 // A templated `type` may render to `http` (the runner renders
@@ -342,6 +363,7 @@ pub fn compile(opts: &CompileOptions) -> Result<Compiled> {
         manifest,
         id: check.id,
         sources: real_paths,
+        warnings,
     })
 }
 
@@ -354,6 +376,9 @@ pub fn run(
     key: Option<&super::sign::PublisherKey>,
 ) -> Result<PathBuf> {
     let mut compiled = compile(opts)?;
+    for w in &compiled.warnings {
+        eprintln!("warning: {w}");
+    }
     // Signed before the one atomic write: never an unsigned file at `-o`.
     if let Some(k) = key {
         compiled.bytes = super::sign::sign_bytes(&compiled.bytes, k)?;
@@ -542,6 +567,100 @@ fn record_url_host(url: Option<&Value>, hosts: &mut BTreeSet<String>) {
         },
         None => {}
     }
+}
+
+/// The name of the workflow step whose `tool:` is, or whose pipeline holds,
+/// `block` (the same node of `doc`, not an equal one).
+fn step_of<'a>(doc: &'a Value, block: &Value) -> Option<&'a str> {
+    let is_block = |v: &Value| std::ptr::eq(v, block);
+    let holds = |tool: &Value| {
+        is_block(tool)
+            || tool.as_sequence().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| is_block(item) || item.as_mapping().is_some_and(|m| m.values().any(is_block)))
+            })
+    };
+    doc.get("workflow")?
+        .as_sequence()?
+        .iter()
+        .find(|step| step.get("tool").is_some_and(holds))?
+        .get("step")?
+        .as_str()
+}
+
+/// The host a `kind: object_store` step contacts, as the tool's own planner
+/// computes it (a virtual-hosted S3 name includes the bucket), or why the
+/// playbook alone does not fix it.
+///
+/// An endpoint that comes from a credential or from the environment
+/// (`STORAGE_EMULATOR_HOST`, `AWS_ENDPOINT_URL`) is not visible here: the
+/// provider's own host is recorded, and the dispatch check refuses the other.
+fn object_store_host(block: &Value) -> std::result::Result<String, String> {
+    use noetl_tools::tools::object_store;
+    let set = |v: Option<&Value>| match v {
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    };
+    let literal = |key: &str, value: Option<String>| match value {
+        Some(v) if is_templated(&v) => Err(format!("`{key}` is a template")),
+        v => Ok(v),
+    };
+    let own = |key: &str| set(block.get(key));
+    let in_auth = |key: &str| set(block.get("auth").and_then(|a| a.get(key)));
+
+    let provider = literal("provider", own("provider"))?;
+    let endpoint = literal("endpoint", own("endpoint").or_else(|| in_auth("endpoint")))?;
+    let mut config = serde_json::Map::new();
+    let mut bucket = None;
+    if provider.as_deref() == Some("s3") {
+        let addressing = literal("addressing", own("addressing"))?;
+        if endpoint.is_none() {
+            let region = literal("region", own("region").or_else(|| in_auth("region")))?
+                .ok_or("`region` is not set, so the environment or the credential decides it")?;
+            config.insert("region".to_string(), region.into());
+        }
+        // The bucket is part of a virtual-hosted name, which is also what the
+        // default addressing uses on the provider's own endpoint. A path-style
+        // host is the same for every bucket and operation.
+        //
+        // `operation` may be a template: the bucket alone decides the host.
+        // `bucket_list` refuses a bucket and every other operation needs one,
+        // so a step with a bucket only ever contacts the bucket's host, and a
+        // step without one only the service's.
+        let bucket_in_host = match addressing.as_deref() {
+            Some("path") => false,
+            Some("virtual") => true,
+            _ => endpoint.is_none(),
+        };
+        if bucket_in_host {
+            bucket = literal("bucket", own("bucket"))?;
+        }
+        if let Some(addressing) = addressing {
+            config.insert("addressing".to_string(), addressing.into());
+        }
+    }
+    let operation = if bucket.is_some() { "object_list" } else { "bucket_list" };
+    config.insert("operation".to_string(), operation.into());
+    for (key, value) in [("provider", provider), ("endpoint", endpoint), ("bucket", bucket)] {
+        if let Some(value) = value {
+            config.insert(key.to_string(), value.into());
+        }
+    }
+    config.insert("anonymous".to_string(), true.into());
+    let config = noetl_tools::registry::ToolConfig {
+        kind: "object_store".to_string(),
+        config: serde_json::Value::Object(config),
+        timeout: None,
+        retry: None,
+        auth: None,
+    };
+    let ctx = noetl_tools::context::ExecutionContext::default();
+    object_store::plan(&config, &ctx, &|_| None)
+        .map(|plan| plan.host)
+        .map_err(|e| e.to_string())
 }
 
 /// An optional `kind: python` `script:` string as the runtime sees it (the

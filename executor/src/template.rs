@@ -620,7 +620,7 @@ fn tag_trim(c: char) -> bool {
 
 /// The index just past the string literal opening at `start` (its quote,
 /// backslash escapes skipped), at most `end`.
-fn skip_string_literal(bytes: &[u8], start: usize, end: usize) -> usize {
+pub(crate) fn skip_string_literal(bytes: &[u8], start: usize, end: usize) -> usize {
     let quote = bytes[start];
     let mut i = start + 1;
     while i < end {
@@ -1507,23 +1507,34 @@ fn lone_bound_text<'a>(
     step_results: &'a HashMap<String, String>,
 ) -> Option<&'a str> {
     let inner = template.strip_prefix("{{")?.strip_suffix("}}")?.trim();
-    let root = ident_len(inner);
-    if root == 0 || is_keyword(&inner[..root]) {
+    if !is_plain_lookup(inner) {
         return None;
+    }
+    resolve_plain(variables, step_results, inner)
+}
+
+/// Whether minijinja parses `expr` as a plain lookup (see
+/// [`lone_bound_text`] for the exact rule).
+fn is_plain_lookup(expr: &str) -> bool {
+    let root = ident_len(expr);
+    if root == 0 || is_keyword(&expr[..root]) {
+        return false;
     }
     let mut i = root;
     let mut index = false;
-    while i < inner.len() {
-        let rest = inner[i..].strip_prefix('.')?;
+    while i < expr.len() {
+        let Some(rest) = expr[i..].strip_prefix('.') else {
+            return false;
+        };
         let len = attribute_len(rest);
         let digits = len > 0 && rest.as_bytes()[0].is_ascii_digit();
         if len == 0 || (digits && index) {
-            return None;
+            return false;
         }
         index = digits;
         i += 1 + len;
     }
-    resolve_plain(variables, step_results, inner)
+    true
 }
 
 /// The JSON value the server's core renderer
@@ -1698,6 +1709,137 @@ fn render_value_verbatim_in(value: &J, context: &HashMap<String, J>) -> Result<J
         }
         other => other.clone(),
     })
+}
+
+/// Render every string of `value` as text that is never read as another
+/// type (`kind: object_store`): `"007"`, `"true"` and `"{\"a\": 1}"` stay
+/// strings, and surrounding whitespace and a trailing line break are kept
+/// ([`render_template_verbatim`]).
+///
+/// The one exception is a string that is exactly one `{{ expr }}` whose value
+/// is a map or a list: it becomes that map or list.  The value's own type
+/// decides, never its text, so a string holding JSON text stays a string, as
+/// does `{{ expr | tojson }}`.  Map keys are not templates.
+pub fn render_text_tree_typed(
+    value: &J,
+    variables: &HashMap<String, String>,
+    step_results: &HashMap<String, String>,
+    typed: TypedLookup,
+) -> Result<J> {
+    let _profile = crate::profile::span(crate::profile::Phase::Render);
+    Ok(match value {
+        J::String(s) => match lone_container(s, variables, step_results, typed) {
+            Some(container) => container,
+            None => J::String(render_template_verbatim_typed(s, variables, step_results, typed)?),
+        },
+        J::Array(items) => J::Array(
+            items
+                .iter()
+                .map(|v| render_text_tree_typed(v, variables, step_results, typed))
+                .collect::<Result<_>>()?,
+        ),
+        J::Object(map) => J::Object(
+            map.iter()
+                .map(|(k, v)| Ok((k.clone(), render_text_tree_typed(v, variables, step_results, typed)?)))
+                .collect::<Result<_>>()?,
+        ),
+        other => other.clone(),
+    })
+}
+
+/// The map or list a template that is exactly one `{{ expr }}` evaluates to.
+/// `None` for any other value or template, and for one that does not render
+/// (the caller's text render reports the error).
+fn lone_container(
+    template: &str,
+    variables: &HashMap<String, String>,
+    step_results: &HashMap<String, String>,
+    typed: TypedLookup,
+) -> Option<J> {
+    let expr = lone_expression(template)?;
+    let context = context_for(template, variables, step_results, None, typed);
+    if is_plain_lookup(expr) {
+        // Straight from the context: the core's `tojson` writes a float as a
+        // string.
+        let mut segments = expr.split('.');
+        let mut value = context.get(segments.next()?)?;
+        for segment in segments {
+            value = match value {
+                J::Array(items) => items.get(segment.parse::<usize>().ok()?)?,
+                other => other.get(segment)?,
+            };
+        }
+        return (value.is_object() || value.is_array()).then(|| value.clone());
+    }
+    let is_container = format!(
+        "{{% set noetl_lone_value = {expr} %}}{{% if noetl_lone_value is mapping or noetl_lone_value is sequence \
+         %}}1{{% endif %}}"
+    );
+    if RENDERER.render(&is_container, &context).ok()? != "1" {
+        return None;
+    }
+    // A container prints as JSON unless it holds a null, a boolean or an odd
+    // character; only then is [`JSON_MACRO`] needed.
+    let printed = RENDERER.render(template, &context).ok()?;
+    serde_json::from_str(&printed).ok().or_else(|| {
+        let json = RENDERER
+            .render(
+                &format!("{JSON_MACRO}{{% set noetl_lone_value = {expr} %}}{{{{ noetl_json(noetl_lone_value) }}}}"),
+                &context,
+            )
+            .ok()?;
+        serde_json::from_str(&json).ok()
+    })
+}
+
+/// `noetl_json(v)`: `v` as JSON text with every type kept.  The core's
+/// `tojson` writes a float as a string (`"2.5"`), and the core renderer
+/// returns only text, never the expression's value, so the types are read
+/// inside the template.  An undefined value is null (that is how the context
+/// holds a JSON null), and so is a float JSON cannot hold.
+const JSON_MACRO: &str = "\
+{%- macro noetl_json(v) -%}
+  {%- if v is undefined or v is none -%} null
+  {%- elif v is string -%} {{ v | tojson }}
+  {%- elif v is boolean -%} {% if v %}true{% else %}false{% endif %}
+  {%- elif v is number -%} {% if v | string in ['NaN', 'inf', '-inf'] %}null{% else %}{{ v }}{% endif %}
+  {%- elif v is mapping -%}
+    {{ '{' }}
+    {%- for k in v -%}
+      {% if not loop.first %},{% endif %}{{ k | string | tojson }}:{{ noetl_json(v[k]) }}
+    {%- endfor -%}
+    {{ '}' }}
+  {%- elif v is iterable -%}
+    [{% for item in v %}{% if not loop.first %},{% endif %}{{ noetl_json(item) }}{% endfor %}]
+  {%- else -%} {{ v | string | tojson }}
+  {%- endif -%}
+{%- endmacro -%}";
+
+/// The expression of a template that is one `{{ expr }}` and nothing else,
+/// not even whitespace around it (the rule noetl-tools'
+/// `TemplateEngine::render_text_with` applies).  Brackets must balance
+/// outside string literals, so `{{ a }}{{ b }}` is not one.
+fn lone_expression(template: &str) -> Option<&str> {
+    let inner = template.strip_prefix("{{")?.strip_suffix("}}")?;
+    let inner = inner.strip_prefix(['-', '+']).unwrap_or(inner);
+    let inner = inner.strip_suffix(['-', '+']).unwrap_or(inner);
+    let bytes = inner.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                i = skip_string_literal(bytes, i, bytes.len());
+                continue;
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        i += 1;
+    }
+    let expr = inner.trim();
+    (depth == 0 && !expr.is_empty()).then_some(expr)
 }
 
 /// A structure rendered with the caller's string renderer (for example
@@ -2548,6 +2690,106 @@ mod tests {
         // The text-only walk this replaced could not keep the object.
         let old = render_value_with(&json!("{{ fetch.data }}"), &|s| render_template_verbatim(s, &v, &none)).unwrap();
         assert!(old.is_string(), "{old}");
+    }
+
+    /// `kind: object_store` strings are text: only a lone expression whose
+    /// value is a map or a list changes type.
+    #[test]
+    fn text_tree_types_only_a_lone_map_or_list() {
+        use serde_json::json;
+        let variables = vars(&[
+            ("workload.id", "007"),
+            ("workload.flag", "true"),
+            ("workload.text", "{\"a\":  1}"),
+            ("workload.doc", "{\"a\":1,\"n\":null}"),
+            ("workload.items", "[1,\"x\"]"),
+            ("workload.report", "{\"rate\":2.5,\"rows\":[{\"n\":1.5,\"gone\":null}]}"),
+            ("workload.marked", "s3cr{{ workload.id }}"),
+        ]);
+        let typed = |key: &str, text: &str| (key == "workload.text").then(|| J::String(text.to_string()));
+        let render = |v: J| render_text_tree_typed(&v, &variables, &HashMap::new(), &typed).unwrap();
+        for (template, want) in [
+            ("007", json!("007")),
+            ("true", json!("true")),
+            ("{\"x\": 1}", json!("{\"x\": 1}")),
+            ("null", json!("null")),
+            ("  padded \n", json!("  padded \n")),
+            ("{{ workload.id }}", json!("007")),
+            ("{{ workload.text }}", json!("{\"a\":  1}")),
+            ("a {{ workload.id }}\n", json!("a 007\n")),
+            ("{{ workload.id }}{{ workload.id }}", json!("007007")),
+            ("{{ workload.doc }}", json!({"a": 1, "n": null})),
+            ("{{- workload.items -}}", json!([1, "x"])),
+            (
+                "{{ workload.report }}",
+                json!({"rate": 2.5, "rows": [{"n": 1.5, "gone": null}]}),
+            ),
+            ("{{ workload.report.rows.0 }}", json!({"n": 1.5, "gone": null})),
+            ("{{ workload.report.rate }}", json!("2.5")),
+            ("{{ {'k': {'v': workload.id}} }}", json!({"k": {"v": "007"}})),
+            ("{{ workload.doc | tojson }}", json!("{\"a\":1,\"n\":null}")),
+            ("{{ workload.items | tojson }}\n", json!("[1,\"x\"]\n")),
+            ("{{ workload.missing }}", json!("")),
+            ("{{ workload.marked }}", json!("s3cr{{ workload.id }}")),
+        ] {
+            assert_eq!(render(json!(template)), want, "{template}");
+        }
+        assert_eq!(
+            render(json!({"{{ k }}": ["{{ workload.flag }}", 7, null]}))["{{ k }}"][1],
+            json!(7),
+            "keys and non-strings are left alone"
+        );
+        assert!(render_text_tree_typed(&json!("{{ unclosed"), &variables, &HashMap::new(), &typed).is_err());
+    }
+
+    /// Codex r1 P2: a computed container holding a null does not print as
+    /// JSON; its floats and booleans must still not become strings.
+    #[test]
+    fn text_tree_keeps_the_types_of_a_computed_container() {
+        let variables = vars(&[
+            (
+                "workload.report",
+                "{\"rate\":2.5,\"whole\":2.0,\"n\":7,\"ok\":true,\"off\":false,\"gone\":null,\"text\":\"2.5\"}",
+            ),
+            ("workload.odd", "{\"q\\\"{{ x }}\\n\":\"a\\\"b\\\\{{ y }}\\n\\u0001\"}"),
+        ]);
+        let render =
+            |template: &str| render_text_tree_typed(&json!(template), &variables, &HashMap::new(), &untyped).unwrap();
+        let got = render("{{ {'rate': workload.report.rate, 'gone': workload.report.gone} }}");
+        assert_eq!(got["rate"], json!(2.5));
+        assert_eq!(got["gone"], J::Null);
+        assert_eq!(got, json!({"rate": 2.5, "gone": null}));
+        for (template, want) in [
+            (
+                "{{ {'a': [workload.report, {'r': workload.report.rate}], 'e': {}, 'l': []} }}",
+                json!({
+                    "a": [
+                        {"rate": 2.5, "whole": 2.0, "n": 7, "ok": true, "off": false, "gone": null, "text": "2.5"},
+                        {"r": 2.5}
+                    ],
+                    "e": {},
+                    "l": []
+                }),
+            ),
+            (
+                "{{ [workload.report.rate * 2, workload.report.ok, none, workload.missing] }}",
+                json!([5.0, true, null, null]),
+            ),
+            (
+                "{{ {'ok': workload.report.ok, 'text': workload.report.text, 7: 'k'} }}",
+                json!({"ok": true, "text": "2.5", "7": "k"}),
+            ),
+            (
+                "{{ {'odd': workload.odd, 'gone': none} }}",
+                json!({"odd": {"q\"{{ x }}\n": "a\"b\\{{ y }}\n\u{1}"}, "gone": null}),
+            ),
+            (
+                "{{ {'nan': 'nan' | float, 'inf': 'inf' | float, 'r': range(2)} }}",
+                json!({"nan": null, "inf": null, "r": [0, 1]}),
+            ),
+        ] {
+            assert_eq!(render(template), want, "{template}");
+        }
     }
 
     #[test]

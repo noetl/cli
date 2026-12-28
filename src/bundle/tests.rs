@@ -198,6 +198,125 @@ fn http_hosts_are_summarised() {
     assert_eq!(c.manifest.capabilities.hosts, ["api.example.com"]);
 }
 
+fn store(fields: &str) -> String {
+    format!("    tool: {{ kind: object_store, {fields} }}\n")
+}
+
+/// `kind: object_store` records the exact host the tool would contact.
+#[test]
+fn object_store_literal_hosts_are_recorded() {
+    let list = "operation: object_list, bucket: acme";
+    let t = "\"{{ workload.x }}\"";
+    for (fields, host) in [
+        (format!("provider: gcs, {list}"), "storage.googleapis.com"),
+        (
+            format!("provider: gcs, {list}, auth: {{ token: \"{{{{ workload.t }}}}\" }}"),
+            "storage.googleapis.com",
+        ),
+        (
+            format!("provider: gcs, {list}, endpoint: \"http://localhost:4443\""),
+            "localhost",
+        ),
+        (
+            format!("provider: s3, {list}, region: eu-west-1"),
+            "acme.s3.eu-west-1.amazonaws.com",
+        ),
+        (
+            format!("provider: s3, {list}, region: eu-west-1, addressing: path"),
+            "s3.eu-west-1.amazonaws.com",
+        ),
+        // Codex r6 P2: a path-style host depends on neither the bucket nor
+        // the operation.
+        (
+            format!("provider: s3, operation: object_list, bucket: {t}, region: eu-west-1, addressing: path"),
+            "s3.eu-west-1.amazonaws.com",
+        ),
+        (
+            format!("provider: s3, operation: {t}, bucket: {t}, region: eu-west-1, addressing: path"),
+            "s3.eu-west-1.amazonaws.com",
+        ),
+        (
+            "provider: s3, operation: bucket_list, region: eu-west-1, addressing: path".to_string(),
+            "s3.eu-west-1.amazonaws.com",
+        ),
+        (
+            "provider: s3, operation: bucket_list, region: eu-west-1".to_string(),
+            "s3.eu-west-1.amazonaws.com",
+        ),
+        // Codex r7 P2: a templated operation does not hide the host. With a
+        // literal bucket it is the bucket's; without one (absent or blank)
+        // only `bucket_list` can run, so it is the service's.
+        (
+            format!("provider: s3, operation: {t}, bucket: acme, region: eu-west-1"),
+            "acme.s3.eu-west-1.amazonaws.com",
+        ),
+        (
+            format!("provider: s3, operation: {t}, bucket: acme, region: eu-west-1, addressing: path"),
+            "s3.eu-west-1.amazonaws.com",
+        ),
+        (
+            format!(
+                "provider: s3, operation: {t}, bucket: acme, endpoint: \"https://minio.example\", addressing: virtual"
+            ),
+            "acme.minio.example",
+        ),
+        (
+            format!("provider: s3, operation: {t}, region: eu-west-1"),
+            "s3.eu-west-1.amazonaws.com",
+        ),
+        (
+            format!("provider: s3, operation: {t}, bucket: \" \", region: eu-west-1"),
+            "s3.eu-west-1.amazonaws.com",
+        ),
+        (
+            format!("provider: s3, {list}, endpoint: \"https://minio.example/s3\""),
+            "minio.example",
+        ),
+        (
+            format!("provider: s3, {list}, endpoint: \"https://minio.example\", addressing: virtual"),
+            "acme.minio.example",
+        ),
+    ] {
+        let dir = tree(&[("main.yaml", pb("main", &store(&fields)))]);
+        let c = compile(&opts(dir.path().join("main.yaml"))).unwrap();
+        assert_eq!(c.manifest.capabilities.tools, ["object_store"], "{fields}");
+        assert_eq!(c.manifest.capabilities.hosts, [host], "{fields}");
+        assert!(c.warnings.is_empty(), "{fields}: {:?}", c.warnings);
+    }
+}
+
+/// A host the playbook does not fix is not declared: no `*`, and a warning
+/// naming the step.
+#[test]
+fn object_store_templated_hosts_record_nothing_and_warn() {
+    let list = "operation: object_list";
+    let t = "\"{{ workload.x }}\"";
+    for fields in [
+        format!("provider: {t}, {list}, bucket: acme"),
+        format!("provider: gcs, {list}, bucket: acme, endpoint: {t}"),
+        format!("provider: gcs, {list}, bucket: acme, auth: {{ mode: none, endpoint: {t} }}"),
+        format!("provider: s3, {list}, bucket: {t}, region: eu-west-1"),
+        format!("provider: s3, operation: {t}, bucket: {t}, region: eu-west-1"),
+        format!("provider: s3, {list}, bucket: acme, region: {t}"),
+        format!("provider: s3, {list}, bucket: acme"),
+        format!("provider: s3, {list}, bucket: acme, region: eu-west-1, addressing: {t}"),
+        format!("provider: s3, {list}, bucket: {t}, region: eu-west-1, addressing: auto"),
+        format!("provider: s3, {list}, bucket: {t}, region: eu-west-1, addressing: virtual"),
+        format!("provider: s3, {list}, bucket: {t}, endpoint: \"https://minio.example\", addressing: virtual"),
+        format!("provider: s3, {list}, bucket: {t}, region: {t}, addressing: path"),
+        format!("provider: s3, {list}, bucket: {t}, region: eu-west-1, endpoint: {t}, addressing: path"),
+    ] {
+        let pipeline = format!("    tool:\n      - {{ name: get, kind: object_store, {fields} }}\n");
+        for tool in [store(&fields), pipeline] {
+            let dir = tree(&[("main.yaml", pb("main", &tool))]);
+            let c = compile(&opts(dir.path().join("main.yaml"))).unwrap();
+            assert!(c.manifest.capabilities.hosts.is_empty(), "{fields}");
+            assert_eq!(c.warnings.len(), 1, "{fields}: {:?}", c.warnings);
+            assert!(c.warnings[0].contains("step `work`"), "{:?}", c.warnings);
+        }
+    }
+}
+
 // ---- reader safety -------------------------------------------------------
 
 fn good() -> (Vec<u8>, Manifest, BTreeMap<String, Vec<u8>>) {
