@@ -77,6 +77,10 @@ pub fn unsupported_reason(spec: &KeychainSpec) -> Option<String> {
 /// (`{{ … }}`, `{% … %}`) of `src`, with the worker's rule that `keychain` is a
 /// standalone token.  Plain text such as `https://keychain.example.com` is not a
 /// reference.
+///
+/// `src` may be a serialized step (JSON), where the quotes inside a template are
+/// escaped, so string literals, comments and raw blocks are not told apart: for
+/// the text of one template as written, use [`evaluated_aliases`].
 pub fn referenced_aliases(src: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut rest = src;
@@ -111,6 +115,75 @@ fn scan_expression(src: &str, out: &mut BTreeSet<String>) {
             out.insert(src[from..end].to_string());
         }
     }
+}
+
+/// The distinct aliases that rendering `template` (one template, as written)
+/// reads from the `keychain` namespace: `keychain.<alias>` and
+/// `keychain['<alias>']` in the expressions the renderer evaluates
+/// ([`crate::template::scoped_expression_texts`]).  Comments, `{% raw %}` blocks
+/// and string literals are data, and a template local named `keychain` is not the
+/// namespace.
+pub fn evaluated_aliases(template: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (text, locals) in crate::template::scoped_expression_texts(template) {
+        if !locals.contains(&"keychain") {
+            scan_evaluated(text, &mut out);
+        }
+    }
+    out
+}
+
+/// The aliases an expression reads, its string literals skipped.
+fn scan_evaluated(text: &str, out: &mut BTreeSet<String>) {
+    let bytes = text.as_bytes();
+    let is_word = |b: u8| b == b'_' || b.is_ascii_alphanumeric();
+    // The last byte before `i` that is not whitespace.
+    let mut prev = 0u8;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            i = crate::template::skip_string_literal(bytes, i, bytes.len());
+            prev = b;
+        } else if is_word(b) {
+            let start = i;
+            while i < bytes.len() && is_word(bytes[i]) {
+                i += 1;
+            }
+            if &text[start..i] == "keychain" && prev != b'.' {
+                out.extend(alias_after(&text[i..]).map(str::to_string));
+            }
+            prev = b;
+        } else {
+            if !b.is_ascii_whitespace() {
+                prev = b;
+            }
+            i += 1;
+        }
+    }
+}
+
+/// The alias `rest`, the text just past a `keychain` token, selects: `.<alias>`
+/// or `['<alias>']`.  The dot form is an identifier, so it ends at a `-`, which
+/// the renderer reads as a minus (`keychain.a-b.value` is `keychain.a - b.value`);
+/// a hyphenated alias needs the subscript.
+fn alias_after(rest: &str) -> Option<&str> {
+    let rest = rest.trim_start();
+    if let Some(name) = rest.strip_prefix('.') {
+        let name = name.trim_start();
+        let end = name
+            .find(|c: char| c != '_' && !c.is_ascii_alphanumeric())
+            .unwrap_or(name.len());
+        return (end > 0).then(|| &name[..end]);
+    }
+    let key = rest.strip_prefix('[')?.trim_start();
+    if !key.starts_with(['"', '\'']) {
+        return None;
+    }
+    let end = crate::template::skip_string_literal(key.as_bytes(), 0, key.len());
+    let alias = key.get(1..end - 1)?;
+    let lone = key[end..].trim_start().starts_with(']');
+    (lone && !alias.is_empty() && !alias.contains('\\')).then_some(alias)
 }
 
 /// The server's `structured_or_string`: a JSON object payload is the
@@ -370,6 +443,75 @@ mod tests {
             "Bearer {{ keychain.openai.api_key }} {{ mykeychain.x }} {{keychain.b}} {{ x.keychain.c }}              https://keychain.example.com/v1 echo keychain.status {% if keychain.d.e %}",
         );
         assert_eq!(a.into_iter().collect::<Vec<_>>(), vec!["b", "d", "openai"]);
+    }
+
+    /// Codex r3 P2: only what the renderer evaluates is a reference.
+    #[test]
+    fn evaluated_aliases_follow_the_template_syntax() {
+        let cases: &[(&str, &[&str])] = &[
+            // Data: raw blocks, comments, string literals, plain text.
+            ("{% raw %}{{ keychain.missing.value }}{% endraw %}", &[]),
+            ("{%- raw -%}{{ keychain.missing.value }}{%- endraw -%}", &[]),
+            ("{%+ raw +%}{% if keychain.missing.value %}{%+ endraw +%}", &[]),
+            ("{# keychain.missing.value #}", &[]),
+            ("{#- {{ keychain.missing.value }} -#}", &[]),
+            ("{{ 'keychain.missing.value' }}", &[]),
+            (r#"{{ "keychain.missing.value" }}"#, &[]),
+            (r"{{ 'it\'s keychain.missing.value' }}", &[]),
+            (r#"{{ "a \" keychain.missing.value" }}"#, &[]),
+            ("{{ '{{ keychain.missing.value }}' }}", &[]),
+            ("{% if x == 'keychain.missing.value' %}y{% endif %}", &[]),
+            ("https://keychain.example.com {{ x }} keychain.missing.value", &[]),
+            // Other names.
+            (
+                "{{ mykeychain.x }}{{ x.keychain.c }}{{ x . keychain.c }}{{ keychain_a.b }}",
+                &[],
+            ),
+            ("{% for keychain in rows %}{{ keychain.name }}{% endfor %}", &[]),
+            // References.
+            (
+                "{{ keychain.a.value }}{{keychain.b}}{{- keychain.c -}}",
+                &["a", "b", "c"],
+            ),
+            ("{{ keychain.a-}}", &["a"]),
+            // `-` is a minus in the dot form; a subscript takes any alias.
+            ("{{ keychain.my-alias.value }}", &["my"]),
+            ("{{ keychain.a-b.value }}", &["a"]),
+            ("{{ keychain.a - b.value }}", &["a"]),
+            ("{{ keychain.a-keychain.b.value }}", &["a", "b"]),
+            ("{{ keychain['a-b'].value }}", &["a-b"]),
+            (
+                r#"{{ keychain['a'].v ~ keychain["b"]['v'] ~ keychain [ 'c' ] }}"#,
+                &["a", "b", "c"],
+            ),
+            (
+                "{{ keychain[name] }}{{ keychain['a' ~ x] }}{{ keychain['' ] }}{{ keychain['",
+                &[],
+            ),
+            (
+                "{{ keychain.a.value | default('keychain.missing.value') | upper }}",
+                &["a"],
+            ),
+            (
+                "{{ 'keychain.missing.value ' ~ keychain.real.value ~ \"'\" }}",
+                &["real"],
+            ),
+            (r"{{ 'it\'s ' ~ keychain.real.value }}", &["real"]),
+            ("{{ '}}' ~ keychain.real.value }}", &["real"]),
+            ("{% if keychain.a.v %}{% elif keychain.b.v %}{% endif %}", &["a", "b"]),
+            (
+                "{% set t = keychain.a.v %}{% for r in keychain.b %}{% endfor %}",
+                &["a", "b"],
+            ),
+            (
+                "{% raw %}{{ keychain.missing.v }}{% endraw %}{# keychain.x.v #}{{ keychain.real.v }}",
+                &["real"],
+            ),
+        ];
+        for (template, want) in cases {
+            let got = evaluated_aliases(template);
+            assert_eq!(got.iter().map(String::as_str).collect::<Vec<_>>(), *want, "{template}");
+        }
     }
 
     #[test]

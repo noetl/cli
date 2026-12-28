@@ -9,6 +9,8 @@
   when `type` is a template that may render to `http` (a literal `gs://` URL
   or file path then records nothing). A templated or host-less URL records
   `*`.
+  For `kind: object_store` it is the exact storage host, when the playbook
+  fixes it (see [Object storage](#object-storage)); never `*`.
 
 `noetl bundle inspect` shows both. When a playbook runs from a bundle, each
 step is checked on the host side against that declaration:
@@ -16,7 +18,9 @@ step is checked on the host side against that declaration:
 - the step's tool kind;
 - for `kind: http`, for `kind: mcp` with an `endpoint` URL and for a
   `kind: python` script loaded from an `http` source, the URL's host after
-  templates are rendered.
+  templates are rendered;
+- for `kind: object_store`, the host the request goes to and any local file
+  the step uses, after the credential is resolved.
 
 `kind: python` is a capability of its own (`--allow-tool python`). Like
 `shell`, it runs arbitrary code. A python script loaded from a `file` source
@@ -52,10 +56,30 @@ To widen a bundle without rebuilding it, pass `--allow-tool KIND` and
   port, userinfo or path, or `*` to allow every host. It is normalized the way URLs are (lowercase, punycode, IPv6
   in brackets, no trailing dot).
 
+## Object storage
+
+`noetl compile` records the storage host of a `kind: object_store` step when
+literal keys fix it: `storage.googleapis.com` for GCS, the regional S3 host
+(with the bucket, when it is part of the host name), or the host of a literal
+`endpoint`. Otherwise it records nothing and prints a warning naming the
+step: a needed key is a template, or S3 has neither `endpoint` nor `region`.
+Allow such a host with `--allow-host`.
+
+At run time the check covers the host actually used, including an endpoint
+that comes from the credential, `STORAGE_EMULATOR_HOST` or
+`AWS_ENDPOINT_URL`. The tool never follows redirects.
+
+`file_path` and `auth.service_account_file` must be inside the playbook's
+data directory (for a bundle, the directory of the `.noetl` file) after
+symlinks are resolved. `enforce` refuses the step before any request, `warn`
+reports it. There is no flag to allow another directory. The path is checked
+just before the tool opens it, so this does not protect against another
+process that swaps a link in between.
+
 ## Limits
 
-The host list is a check on the first request of `http` steps and on `mcp`
-endpoints. It is not a network sandbox.
+The host list is a check on the first request of `http` steps, on `mcp`
+endpoints and on `object_store` steps. It is not a network sandbox.
 
 - **Redirects.** Only the rendered URL is checked. The http tool follows
   redirects, so a declared host can redirect anywhere.
@@ -79,7 +103,8 @@ endpoints. It is not a network sandbox.
 - A manifest host `*` allows any host. Review templated URLs before you
   trust such a bundle.
 - **Not recorded:** credential aliases, filesystem paths and environment
-  variables are not in the manifest, so they are not checked.
+  variables are not in the manifest, so they are not checked (except the
+  local files of `object_store` steps, above).
 
 ## Upgrading from noetl 9.20 or older
 

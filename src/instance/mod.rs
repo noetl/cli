@@ -27,7 +27,7 @@ use identity::InstanceKey;
 /// Tool kinds the local runtime executes, advertised by default. Guarded by a test that
 /// parses each one through the executor's `Tool` enum, so this list cannot claim a kind
 /// the runtime would reject.
-pub const LOCAL_TOOL_KINDS: [&str; 15] = [
+pub const LOCAL_TOOL_KINDS: [&str; 16] = [
     "shell",
     "http",
     "playbook",
@@ -43,6 +43,7 @@ pub const LOCAL_TOOL_KINDS: [&str; 15] = [
     "subscription",
     "wasm",
     "python",
+    "object_store",
 ];
 
 #[derive(Subcommand, Debug)]

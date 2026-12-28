@@ -963,7 +963,7 @@ enum Commands {
     ///
     /// Permissive like the parser: unknown keys are not rejected (the parser
     /// warns about them; see `noetl dsl validate`). CLI-only tool kinds
-    /// (provider, auth, sink) are not in it.
+    /// (provider, auth, sink, object_store) are not in it.
     ///
     /// EXAMPLES:
     ///     noetl schema
@@ -1140,8 +1140,8 @@ enum DslCommand {
     /// --runtime local        what `noetl run` (local) accepts: the server
     ///                        grammar plus the transition shim (`case:`,
     ///                        step `vars`, no `start` step, a step without a
-    ///                        tool) and the CLI-only kinds provider/auth/sink;
-    ///                        the same preflight as `noetl run`, including
+    ///                        tool) and the CLI-only kinds
+    ///                        provider/auth/sink/object_store; the same preflight as `noetl run`, including
     ///                        `case:` route checks and `executor:` requirements
     /// --runtime distributed  what the server accepts: shim constructs and
     ///                        CLI-only kinds are errors

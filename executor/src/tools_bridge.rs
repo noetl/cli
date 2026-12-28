@@ -64,8 +64,9 @@ use noetl_tools::error::ToolError;
 pub use noetl_tools::registry::RetryConfig;
 use noetl_tools::registry::{AuthConfig as ToolsAuthConfig, Tool as ToolsRegistryTool, ToolConfig, ToolRegistry};
 use noetl_tools::result::{ToolResult, ToolStatus};
+use noetl_tools::tools::object_store as object_store_tool;
 use noetl_tools::tools::{
-    AgentSession, DuckdbTool, HttpTool, McpTool, ProviderTool, RhaiTool, ShellTool, SubscriptionTool,
+    AgentSession, DuckdbTool, HttpTool, McpTool, ObjectStoreTool, ProviderTool, RhaiTool, ShellTool, SubscriptionTool,
 };
 use object_store::path::Path as StorePath;
 use object_store::ObjectStore;
@@ -784,6 +785,23 @@ pub fn to_tools_config(tool: &Tool) -> ToolConfig {
             "noop",
             serde_json::json!({"message": message, "result": result.as_ref().map(yaml_to_json)}),
         ),
+        Tool::ObjectStore { auth, content, fields } => {
+            // Only what the tool itself reads: `kind`, `name`, `args`,
+            // `input` and `retry` belong to the step.  An unknown key goes
+            // along, so the tool refuses it.
+            let mut map: serde_json::Map<String, serde_json::Value> = fields
+                .0
+                .iter()
+                .filter(|(k, _)| *k == "timeout" || !object_store_tool::FRAMEWORK_KEYS.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for (key, value) in [("auth", auth), ("content", content)] {
+                if let Some(value) = value {
+                    map.insert(key.to_string(), value.expose().clone());
+                }
+            }
+            (OBJECT_STORE_KIND, serde_json::Value::Object(map))
+        }
         Tool::Wasm {
             module,
             plugin,
@@ -1865,8 +1883,9 @@ pub fn resolve_credential_alias(alias: &str, keychain_auth: Option<&HashMap<Stri
 /// `keychain:` entry: an http `bearer` / `api_key` / `basic` `credential:` or
 /// bare `auth: <alias>`, the
 /// postgres alias [`postgres_connection_source`] picks (none with
-/// `connection_string:`), an mcp bare alias or block `credential:`, and a
-/// subscription `auth:`.  The runner resolves those that are not in the local
+/// `connection_string:`), an mcp bare alias or block `credential:`, a
+/// subscription `auth:`, and an object_store `auth:` alias or `{credential}`
+/// (none when `STORAGE_EMULATOR_HOST` applies).  The runner resolves those that are not in the local
 /// store and match an entry before it dispatches the tool.
 pub fn keychain_fallback_aliases(tool: &Tool) -> Vec<String> {
     let alias = match tool {
@@ -1882,6 +1901,8 @@ pub fn keychain_fallback_aliases(tool: &Tool) -> Vec<String> {
             block => block.get("credential").and_then(|c| c.as_str()).map(str::to_string),
         },
         Tool::Subscription { auth, .. } => auth.clone(),
+        // A malformed config names none: its dispatch reports the error.
+        Tool::ObjectStore { .. } => object_store_alias(tool, &process_env),
         _ => None,
     };
     alias
@@ -2349,10 +2370,9 @@ fn tool_option<T>(kind: &str, checked: std::result::Result<T, String>) -> Result
 
 /// Add `opts` to a noetl-tools http config object.  `json` / `form` /
 /// `timeout_seconds` only when set; `follow_redirects` and `response_type`
-/// always (noetl-tools' defaults are `true` / `json` too).  `follow_redirects`
-/// is informational for noetl-tools 6.4.0, which does not apply it: the bridge
-/// picks a client that does not follow redirects instead
-/// ([`shared_http_registry_for`]).
+/// always (noetl-tools' defaults are `true` / `json` too).  The bridge honours
+/// `follow_redirects: false` with a client that does not follow redirects
+/// ([`shared_http_registry_for`], [`NoRedirectHttpTool`]).
 ///
 /// A `json:` that is set but renders to `null` (a quoted `"null"`, a blank
 /// string, a template typing to null) is a JSON `null` body, which
@@ -4049,9 +4069,11 @@ fn escape_template_value(value: &mut serde_json::Value) {
 
 /// Rewrite `s` as a minijinja template whose output is `s`.
 ///
-/// Every character that would open or close a tag — the `{` of `{{` /
-/// `{%` / `{#`, and the `}` / `%` / `#` of `}}` / `%}` / `#}` — becomes a
-/// one-character literal (`{{ '{' }}`). One left-to-right pass, so the
+/// Every `{`, and every `}` / `%` / `#` that would close a tag (`}}` / `%}` /
+/// `#}`), becomes a one-character literal (`{{ '{' }}`). A `{` is escaped
+/// whatever follows it: before an escaped character (`{` + `}}`, or a final
+/// `{` + newline) it would join the inserted `{{` as `{{{`, which minijinja
+/// reads as a map literal. One left-to-right pass, so the
 /// inserted expressions are never rescanned. The closer has to be escaped
 /// too: leaving it in place makes a value that is exactly `{{ … }}` look
 /// like one interpolation whose source still contains `}}`. noetl-tools
@@ -4068,7 +4090,7 @@ fn escape_template_markers(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 16);
     let mut chars = body.chars().peekable();
     while let Some(c) = chars.next() {
-        let opens = c == '{' && matches!(chars.peek(), Some('{' | '%' | '#'));
+        let opens = c == '{';
         let closes = matches!(c, '}' | '%' | '#') && matches!(chars.peek(), Some('}'));
         if opens || closes {
             out.push_str("{{ '");
@@ -4147,57 +4169,133 @@ fn shared_http_registry() -> (Arc<ToolRegistry>, &'static str) {
 
 /// [`shared_http_registry`] for a step's `follow_redirects`: `false` gets a
 /// second shared tool, cached the same way, whose client does not follow
-/// redirects ([`shared_http_tool_for`]), so the 3xx response is the result.
+/// redirects ([`NoRedirectHttpTool`]), so the 3xx response is the result.
 fn shared_http_registry_for(follow_redirects: bool) -> (Arc<ToolRegistry>, &'static str) {
-    type Cache = HashMap<(tokio::runtime::Id, bool), (Arc<ToolRegistry>, &'static str)>;
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
-    let build = || {
-        let (registry, name) = single_tool_registry(shared_http_tool_for(follow_redirects));
-        (Arc::new(registry), name)
-    };
-    let Some(runtime) = tokio::runtime::Handle::try_current().ok().map(|h| h.id()) else {
-        return build();
-    };
-    let key = (runtime, follow_redirects);
-    let mut cache = CACHE
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some((registry, name)) = cache.get(&key) {
-        return (registry.clone(), name);
-    }
-    if cache.len() >= HTTP_TOOL_CACHE_MAX {
-        cache.clear();
-    }
-    let (registry, name) = build();
-    cache.insert(key, (registry.clone(), name));
-    (registry, name)
+    static CACHE: RegistryCache<bool> = RegistryCache::new();
+    CACHE.get(follow_redirects, || {
+        if follow_redirects {
+            return single_tool_registry(shared_http_tool());
+        }
+        match http_client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+        {
+            Ok(client) => single_tool_registry(NoRedirectHttpTool(HttpTool::with_client(client))),
+            // Not wrapped: `HttpTool::new` honours `follow_redirects: false`
+            // itself, so it must see the key.
+            Err(_) => single_tool_registry(HttpTool::new()),
+        }
+    })
 }
 
-/// Most runtimes [`shared_http_registry`] keeps a tool for.
+/// One-tool registries kept per tokio runtime and `variant` (see
+/// [`shared_http_registry`] for why per runtime, and for the bound).
+struct RegistryCache<V>(std::sync::OnceLock<std::sync::Mutex<RegistryMap<V>>>);
+
+type RegistryMap<V> = HashMap<(tokio::runtime::Id, V), (Arc<ToolRegistry>, &'static str)>;
+
+impl<V: Eq + std::hash::Hash> RegistryCache<V> {
+    const fn new() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+
+    fn get(
+        &self,
+        variant: V,
+        build: impl FnOnce() -> (ToolRegistry, &'static str),
+    ) -> (Arc<ToolRegistry>, &'static str) {
+        let build = || {
+            let (registry, name) = build();
+            (Arc::new(registry), name)
+        };
+        let Some(runtime) = tokio::runtime::Handle::try_current().ok().map(|h| h.id()) else {
+            return build();
+        };
+        let key = (runtime, variant);
+        let mut cache = self
+            .0
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((registry, name)) = cache.get(&key) {
+            return (registry.clone(), name);
+        }
+        if cache.len() >= HTTP_TOOL_CACHE_MAX {
+            cache.clear();
+        }
+        let (registry, name) = build();
+        cache.insert(key, (registry.clone(), name));
+        (registry, name)
+    }
+}
+
+/// The process's `kind: object_store` registry for the current tokio runtime,
+/// cached like [`shared_http_registry`].  The instance holds the HTTP client
+/// (no redirects, idle connections dropped after [`HTTP_POOL_IDLE`]) and the
+/// Google token cache, which is keyed by credential, so runs with different
+/// tenants can share it.
+fn shared_object_store_registry() -> (Arc<ToolRegistry>, &'static str) {
+    static CACHE: RegistryCache<()> = RegistryCache::new();
+    CACHE.get((), || {
+        // `ObjectStoreClient` itself turns redirects off, and keeps them off.
+        let client = object_store_tool::ObjectStoreClient::new(|b| b.pool_idle_timeout(HTTP_POOL_IDLE));
+        single_tool_registry(match client {
+            Ok(client) => ObjectStoreTool::with_client(client),
+            // Built on first use instead, where the error is reported.
+            Err(_) => ObjectStoreTool::new(),
+        })
+    })
+}
+
+/// Most entries a [`RegistryCache`] keeps.
 const HTTP_TOOL_CACHE_MAX: usize = 64;
 /// How long an idle pooled HTTP connection is kept (reqwest's default is
 /// 90 s; uvicorn and Node close idle keep-alive connections after 5 s).
 const HTTP_POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(4);
 
-/// An `HttpTool` with the same 30 s client timeout as `HttpTool::new`, and
-/// [`HTTP_POOL_IDLE`].
-fn shared_http_tool() -> HttpTool {
-    shared_http_tool_for(true)
+/// The client settings of the shared http tools: the same 30 s timeout as
+/// `HttpTool::new`, and [`HTTP_POOL_IDLE`].
+fn http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .pool_idle_timeout(HTTP_POOL_IDLE)
 }
 
-/// [`shared_http_tool`]; with `follow_redirects == false` its client never
-/// follows a redirect (`reqwest::redirect::Policy::none()`).
-fn shared_http_tool_for(follow_redirects: bool) -> HttpTool {
-    let mut builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .pool_idle_timeout(HTTP_POOL_IDLE);
-    if !follow_redirects {
-        builder = builder.redirect(reqwest::redirect::Policy::none());
-    }
-    match builder.build() {
+/// The shared `HttpTool` for steps that follow redirects.
+fn shared_http_tool() -> HttpTool {
+    match http_client_builder().build() {
         Ok(client) => HttpTool::with_client(client),
         Err(_) => HttpTool::new(),
+    }
+}
+
+/// The `kind: http` tool for `follow_redirects: false` steps.  The inner tool
+/// must be built with a `reqwest::redirect::Policy::none()` client.
+///
+/// Since noetl-tools 6.7.0 a tool built with `HttpTool::with_client` refuses
+/// `follow_redirects: false`, because it cannot inspect the injected client's
+/// redirect policy; with the key unset it applies that policy as-is, so a
+/// `Policy::none()` client returns the 3xx.  The policy is known here, so the
+/// key is dropped on the way in.  (`HttpTool::new` honours the key, but its
+/// clients do not have [`HTTP_POOL_IDLE`].)
+struct NoRedirectHttpTool(HttpTool);
+
+#[async_trait::async_trait]
+impl ToolsRegistryTool for NoRedirectHttpTool {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    async fn execute(
+        &self,
+        config: &ToolConfig,
+        ctx: &ToolsExecutionContext,
+    ) -> std::result::Result<ToolResult, ToolError> {
+        let mut config = config.clone();
+        if let Some(fields) = config.config.as_object_mut() {
+            fields.remove("follow_redirects");
+        }
+        self.0.execute(&config, ctx).await
     }
 }
 
@@ -4403,7 +4501,7 @@ pub async fn dispatch_with_retry(
             // tokio runtime, not one per step: building it costs about 1 ms,
             // and a fresh client cannot reuse a kept-alive connection.  A
             // `follow_redirects: false` step uses a second one whose client
-            // does not follow redirects (noetl-tools 6.4.0 ignores the key).
+            // does not follow redirects (`NoRedirectHttpTool`).
             let (registry, name) = shared_http_registry_for(opts.follow_redirects);
             let result = run_in_registry(&registry, name, config, retry, &ctx)
                 .await
@@ -4621,6 +4719,12 @@ pub async fn dispatch_with_retry(
             message.as_deref(),
             result.as_ref().map(yaml_to_json),
         ))),
+        Tool::ObjectStore { .. } => {
+            // No playbook directory here: a relative path in a credential
+            // document stays relative to the process.
+            let call = ObjectStoreCall::resolve(tool, bridge, &|path| Ok(path.to_string()))?;
+            dispatch_object_store(call, retry).await
+        }
         Tool::Wasm { .. } => {
             anyhow::bail!("kind: wasm runs in the noetl CLI's runner (noetl-wasm-host), not through the tools bridge");
         }
@@ -4713,6 +4817,168 @@ fn source_credential_aliases(cfg: &serde_json::Value) -> Vec<String> {
         push(r);
     }
     out
+}
+
+/// The `kind:` of the object-store tool (noetl-tools does not export it).
+const OBJECT_STORE_KIND: &str = "object_store";
+
+/// The process environment, as [`ObjectStoreTool`] reads it by default.
+fn process_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// The noetl-tools config for a (template-rendered) `Tool::ObjectStore`,
+/// escaped so the tool's own render reproduces every value
+/// ([`escape_prerendered`]).  `auth` stays inside the config, where the tool
+/// reads it; `ToolConfig.auth` is never set.
+pub fn object_store_tool_config(tool: &Tool) -> Result<ToolConfig> {
+    match tool {
+        Tool::ObjectStore { .. } => Ok(escape_prerendered(to_tools_config(tool))),
+        _ => anyhow::bail!("object_store_tool_config called with a non-object_store tool"),
+    }
+}
+
+/// The alias a rendered object_store tool needs resolved: `None` for literal
+/// or ambient credentials, when `STORAGE_EMULATOR_HOST` applies, and for a
+/// config the tool refuses.
+fn object_store_alias(tool: &Tool, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let config = object_store_tool_config(tool).ok()?;
+    object_store_tool::credential_alias(&config, &ToolsExecutionContext::default(), env)
+        .ok()
+        .flatten()
+}
+
+/// A `kind: object_store` call with its credential resolved, ready to be
+/// checked ([`Self::plan`]) and run ([`dispatch_object_store`]).  Both see
+/// the same config and credential, which is looked up once.
+pub struct ObjectStoreCall {
+    config: ToolConfig,
+    ctx: ToolsExecutionContext,
+}
+
+impl ObjectStoreCall {
+    /// Build the call for a (template-rendered) tool.  An alias is resolved
+    /// through [`resolve_credential_alias`]; literal maps and emulator mode
+    /// look nothing up.  Every secret is registered with the run's scrubber.
+    ///
+    /// `local_file` resolves the `service_account_file` a credential document
+    /// names, the way the caller resolved the tool's own local files, so
+    /// [`Self::plan`] and the dispatch see the same path.
+    pub fn resolve(
+        tool: &Tool,
+        bridge: &BridgeContext<'_>,
+        local_file: &dyn Fn(&str) -> Result<String>,
+    ) -> Result<Self> {
+        Self::resolve_with(tool, bridge, local_file, &process_env)
+    }
+
+    fn resolve_with(
+        tool: &Tool,
+        bridge: &BridgeContext<'_>,
+        local_file: &dyn Fn(&str) -> Result<String>,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
+        if let Tool::ObjectStore { auth, fields, .. } = tool {
+            register_object_store_secrets(auth.as_ref().map(|a| a.expose()), &fields.0, env);
+        }
+        let config = object_store_tool_config(tool)?;
+        let mut ctx = to_tools_context(bridge);
+        if let Some(alias) = object_store_tool::credential_alias(&config, &ctx, env)? {
+            let known = crate::local_credentials::is_set(&alias)
+                || bridge
+                    .keychain_auth
+                    .and_then(|m| m.get(&alias))
+                    .is_some_and(|v| !v.trim().is_empty());
+            if !known {
+                // Not echoed: a token pasted (or rendered) as `auth:` text
+                // reads as an alias.
+                anyhow::bail!(
+                    "object_store: 'auth' names a credential that is neither in the local credential store nor a \
+                     root `keychain:` entry (its name is not echoed). Store it with `noetl credential set <alias>`, \
+                     set NOETL_CREDENTIAL_<ALIAS>, or add a `keychain:` entry; to pass a token directly use \
+                     `auth: {{token: ...}}`"
+                );
+            }
+            let secret = resolve_credential_alias(&alias, bridge.keychain_auth)?;
+            ctx.set_secret(&alias, resolve_document_file(secret, local_file)?);
+        }
+        Ok(Self { config, ctx })
+    }
+
+    /// The host and local files the call would use, without any I/O.
+    pub fn plan(&self) -> Result<object_store_tool::Plan> {
+        Ok(object_store_tool::plan(&self.config, &self.ctx, &process_env)?)
+    }
+}
+
+/// `document` with its `service_account_file` resolved by `local_file`.  The
+/// key is read where noetl-tools reads it: in the JSON object, or in the
+/// `data` object of a `{type, data}` envelope.  Any other document, and a
+/// blank or non-string path (which the tool refuses), is returned unchanged.
+fn resolve_document_file(document: String, local_file: &dyn Fn(&str) -> Result<String>) -> Result<String> {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(document.trim()) else {
+        return Ok(document);
+    };
+    let fields = match value.get("data") {
+        Some(_) => value.get_mut("data"),
+        None => Some(&mut value),
+    };
+    let Some(serde_json::Value::String(file)) = fields.and_then(|f| f.get_mut("service_account_file")) else {
+        return Ok(document);
+    };
+    if file.trim().is_empty() {
+        return Ok(document);
+    }
+    *file = local_file(file)?;
+    Ok(value.to_string())
+}
+
+/// Register the credentials an object_store tool holds itself: the literal
+/// `auth:` map's secrets, and for S3 the ambient environment keys.
+fn register_object_store_secrets(
+    auth: Option<&serde_json::Value>,
+    fields: &serde_json::Map<String, serde_json::Value>,
+    env: &dyn Fn(&str) -> Option<String>,
+) {
+    if let Some(serde_json::Value::Object(map)) = auth {
+        for (key, value) in map {
+            match (key.as_str(), value) {
+                (
+                    "token"
+                    | "access_token"
+                    | "secret_access_key"
+                    | "aws_secret_access_key"
+                    | "session_token"
+                    | "aws_session_token"
+                    | "service_account_json"
+                    | "private_key",
+                    serde_json::Value::String(s),
+                ) => crate::local_credentials::register_credential_value(s),
+                ("service_account_json", json) => {
+                    crate::local_credentials::register_credential_value(&json.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    if fields.get("provider").and_then(|p| p.as_str()) == Some("s3") {
+        for name in ["AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"] {
+            if let Some(value) = env(name) {
+                crate::secret_scrubber::register(&value);
+            }
+        }
+    }
+}
+
+/// Run a resolved object_store call through the shared per-runtime tool, with
+/// the tool's own `retry:` block (the tool marks a write that may have
+/// reached the server as never retryable).
+pub async fn dispatch_object_store(call: ObjectStoreCall, retry: Option<&RetryConfig>) -> Result<BridgeOutcome> {
+    let (registry, name) = shared_object_store_registry();
+    let result = run_in_registry(&registry, name, call.config, retry, &call.ctx)
+        .await
+        .map_err(|e| anyhow::anyhow!("object_store dispatch failed: {}", e))?;
+    from_tools_result(result)
 }
 
 /// The noetl-tools config and context for a (template-rendered)
@@ -7068,6 +7334,11 @@ mod tests {
             "ünïcödé {{ secret }} ✓",
             "ends with brace {",
             "{{",
+            "{{ secret }} {\"o\":{}}",
+            "{{ secret }} {}}",
+            "{{ secret }} {\n",
+            "{{ secret }} {\r\n",
+            "{%{#{{{",
         ] {
             let escaped = escape_template_markers(s);
             assert_eq!(engine.render(&escaped, &ctx).unwrap(), s, "escaped: {escaped}");
@@ -7171,7 +7442,7 @@ mod tests {
         };
         let escaped = escape_prerendered(config).config;
         assert_eq!(escaped["cmds"][0], "echo plain");
-        assert_eq!(escaped["cmds"][1], "echo {{ '{' }}{ workload.secret {{ '}' }}}");
+        assert_eq!(escaped["cmds"][1], "echo {{ '{' }}{{ '{' }} workload.secret {{ '}' }}}");
         assert_eq!(escaped["nested"]["s"], "{{ '{' }}% x {{ '%' }}}");
         assert_eq!(escaped["nested"]["n"], 3);
         assert_eq!(escaped["nested"]["b"], true);
@@ -7189,6 +7460,246 @@ mod tests {
         escape_template_value(&mut escaped);
         let rendered = engine.render_value(&escaped, &secret_template_ctx()).unwrap();
         assert_eq!(rendered, original);
+    }
+}
+
+/// `kind: object_store`: config mapping, credential lookups and leaks.  The
+/// requests themselves are covered by `tests/object_store_local.rs` (in the
+/// `noetl` package).
+#[cfg(test)]
+mod object_store_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tool(yaml: &str) -> Tool {
+        serde_yaml::from_str(yaml).unwrap()
+    }
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    fn emulator(name: &str) -> Option<String> {
+        (name == "STORAGE_EMULATOR_HOST").then(|| "localhost:4443".to_string())
+    }
+
+    fn bridge<'a>(
+        vars: &'a HashMap<String, String>,
+        keychain_auth: Option<&'a HashMap<String, String>>,
+    ) -> BridgeContext<'a> {
+        BridgeContext {
+            execution_id: 1,
+            step: "s",
+            variables: vars,
+            server_url: String::new(),
+            worker_id: None,
+            command_id: None,
+            keychain_auth,
+        }
+    }
+
+    fn as_written(path: &str) -> Result<String> {
+        Ok(path.to_string())
+    }
+
+    const LIST: &str = "kind: object_store\nprovider: gcs\noperation: object_list\nbucket: acme\n";
+
+    #[test]
+    fn the_config_keeps_every_key_as_written_except_the_step_s_own() {
+        let t = tool(
+            "kind: object_store\nname: up\nretry: {max_attempts: 2}\ninput: {a: 1}\nprovider: gcs\n\
+             operation: object_put\nbucket: acme\nkey: \"007\"\ncontent: null\nauth: null\nendpoint: \"\"\n\
+             timeout: 9\nmetadata: {n: 1}\nbukcet: typo\n",
+        );
+        let config = object_store_tool_config(&t).unwrap();
+        assert_eq!(config.kind, "object_store");
+        assert!(config.auth.is_none() && config.timeout.is_none() && config.retry.is_none());
+        assert_eq!(
+            config.config,
+            json!({
+                "provider": "gcs", "operation": "object_put", "bucket": "acme", "key": "007", "content": null,
+                "auth": null, "endpoint": "", "timeout": 9, "metadata": {"n": 1}, "bukcet": "typo"
+            })
+        );
+        // Absent stays absent.
+        let config = object_store_tool_config(&tool(LIST)).unwrap().config;
+        assert!(config.get("auth").is_none() && config.get("content").is_none());
+        assert!(object_store_tool_config(&tool("kind: noop")).is_err());
+    }
+
+    #[test]
+    fn debug_never_shows_a_secret_or_a_payload() {
+        let t = tool(
+            "kind: object_store\nprovider: s3\noperation: object_put\nbucket: acme\nkey: k\n\
+             auth: {secret_access_key: S3NTINEL-a}\ncontent: S3NTINEL-b\ntokne: S3NTINEL-c\n\
+             endpoint: http://u:S3NTINEL-d@h\n",
+        );
+        let shown = format!("{t:?}");
+        assert!(!shown.contains("S3NTINEL"), "{shown}");
+        assert!(shown.contains("acme") && shown.contains("tokne"), "{shown}");
+        let absent = format!("{:?}", tool(LIST));
+        assert!(absent.contains("auth: None"), "{absent}");
+        let null = format!("{:?}", tool(&format!("{LIST}auth: null\n")));
+        assert!(null.contains("auth: Some(<redacted>)"), "{null}");
+    }
+
+    #[test]
+    fn only_an_alias_is_looked_up_and_never_in_emulator_mode() {
+        let alias = |auth: &str, env: &dyn Fn(&str) -> Option<String>| {
+            object_store_alias(&tool(&format!("{LIST}auth: {auth}\n")), env)
+        };
+        assert_eq!(alias("tenant_a", &no_env).as_deref(), Some("tenant_a"));
+        assert_eq!(
+            alias("{credential: ' tenant_a '}", &no_env).as_deref(),
+            Some("tenant_a")
+        );
+        for literal in ["{token: tenant_a}", "{mode: none}", "{mode: gcp_adc}", "null", "''"] {
+            assert_eq!(alias(literal, &no_env), None, "{literal}");
+        }
+        assert_eq!(alias("tenant_a", &emulator), None);
+        assert_eq!(alias("{credential: tenant_a}", &emulator), None);
+        // The variable is for GCS without a step endpoint only.
+        let with_endpoint = tool(&format!("{LIST}auth: tenant_a\nendpoint: https://gcs.example\n"));
+        assert_eq!(
+            object_store_alias(&with_endpoint, &emulator).as_deref(),
+            Some("tenant_a")
+        );
+        let s3 = tool("kind: object_store\nprovider: s3\noperation: bucket_list\nauth: tenant_a\n");
+        assert_eq!(object_store_alias(&s3, &emulator).as_deref(), Some("tenant_a"));
+        assert_eq!(object_store_alias(&tool(LIST), &no_env), None);
+    }
+
+    #[test]
+    fn an_alias_resolves_from_the_keychain_and_an_unknown_one_is_not_echoed() {
+        let _lock = crate::secret_scrubber::test_lock();
+        let _run = crate::secret_scrubber::begin_run();
+        let vars = HashMap::new();
+        let stored = r#"{"token":"os-kc-token-51aa"}"#;
+        let keychain: HashMap<String, String> = [("os_kc_alias".into(), stored.into())].into();
+        let t = tool(&format!("{LIST}auth: os_kc_alias\n"));
+        let call = ObjectStoreCall::resolve_with(&t, &bridge(&vars, Some(&keychain)), &as_written, &no_env).unwrap();
+        let plan = object_store_tool::plan(&call.config, &call.ctx, &no_env).unwrap();
+        assert_eq!(
+            (plan.host.as_str(), plan.auth_mode),
+            ("storage.googleapis.com", "bearer")
+        );
+        assert!(!crate::secret_scrubber::scrub_str("x os-kc-token-51aa").contains("51aa"));
+
+        let pasted = tool(&format!("{LIST}auth: pasted-token-77f0\n"));
+        let Err(e) = ObjectStoreCall::resolve_with(&pasted, &bridge(&vars, Some(&keychain)), &as_written, &no_env)
+        else {
+            panic!("an unknown alias must fail");
+        };
+        let e = format!("{e:#}");
+        assert!(!e.contains("pasted-token-77f0"), "{e}");
+        assert!(e.contains("auth: {token: ...}"), "{e}");
+        // Emulator mode needs no credential at all.
+        assert!(ObjectStoreCall::resolve_with(&pasted, &bridge(&vars, None), &as_written, &emulator).is_ok());
+    }
+
+    /// Codex r1 P2: the `service_account_file` of an aliased document goes
+    /// through the caller's path rule before the plan and the dispatch.
+    #[test]
+    fn an_aliased_service_account_file_is_resolved_like_an_inline_one() {
+        let _lock = crate::secret_scrubber::test_lock();
+        let _run = crate::secret_scrubber::begin_run();
+        let vars = HashMap::new();
+        let in_playbook = |path: &str| -> Result<String> {
+            let path = std::path::Path::new("/playbook/dir").join(path);
+            Ok(path.to_str().unwrap().to_string())
+        };
+        let t = tool(&format!("{LIST}auth: os_sa_alias\n"));
+        let call = |document: &str| {
+            let keychain: HashMap<String, String> = [("os_sa_alias".into(), document.into())].into();
+            ObjectStoreCall::resolve_with(&t, &bridge(&vars, Some(&keychain)), &in_playbook, &no_env).unwrap()
+        };
+        for (document, want) in [
+            (
+                r#"{"service_account_file":"keys/sa.json"}"#,
+                "/playbook/dir/keys/sa.json",
+            ),
+            (
+                r#" {"type":"service_account","data":{"service_account_file":"keys/sa.json","project":"p"}} "#,
+                "/playbook/dir/keys/sa.json",
+            ),
+            (r#"{"service_account_file":"/abs/sa.json"}"#, "/abs/sa.json"),
+        ] {
+            let call = call(document);
+            let plan = object_store_tool::plan(&call.config, &call.ctx, &no_env).unwrap();
+            assert_eq!(plan.service_account_file, Some(want.into()), "{document}");
+            assert_eq!(plan.auth_mode, "service_account", "{document}");
+        }
+        // Everything else reaches the tool byte for byte.
+        for document in [
+            "plain-token",
+            r#"{ "token": "t",  "project": "p" }"#,
+            r#"{ "service_account_file": " " }"#,
+            r#"{ "service_account_file": 7 }"#,
+            r#"{ "data": "x", "service_account_file": "keys/sa.json" }"#,
+            r#"["service_account_file"]"#,
+        ] {
+            assert_eq!(
+                call(document).ctx.get_secret("os_sa_alias"),
+                Some(document),
+                "{document}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_and_ambient_secrets_are_registered() {
+        let _lock = crate::secret_scrubber::test_lock();
+        let _run = crate::secret_scrubber::begin_run();
+        let vars = HashMap::new();
+        let env = |name: &str| match name {
+            "AWS_ACCESS_KEY_ID" => Some("AKIAEXAMPLE".to_string()),
+            "AWS_SECRET_ACCESS_KEY" => Some("os-env-secret-0c1d".to_string()),
+            _ => None,
+        };
+        let literal = tool(
+            "kind: object_store\nprovider: s3\noperation: bucket_list\n\
+             auth: {access_key_id: id1, secret_access_key: os-lit-secret-9e2b, session_token: os-lit-session-4d3c}\n",
+        );
+        ObjectStoreCall::resolve_with(&literal, &bridge(&vars, None), &as_written, &env).unwrap();
+        for secret in ["os-lit-secret-9e2b", "os-lit-session-4d3c", "os-env-secret-0c1d"] {
+            let text = format!("x {secret} y");
+            assert!(!crate::secret_scrubber::scrub_str(&text).contains(secret), "{secret}");
+        }
+    }
+
+    /// A rendered value holding template markers reaches the tool unchanged:
+    /// the tool's own render must not evaluate it.
+    #[test]
+    fn markers_in_rendered_values_are_not_evaluated_again() {
+        let vars: HashMap<String, String> = [("secret".into(), "S3NTINEL".into())].into();
+        let mut t = tool(
+            "kind: object_store\nprovider: gcs\noperation: object_get\nbucket: acme\nkey: k\n\
+             endpoint: http://localhost:1\n",
+        );
+        for path in ["/d/{{ secret }}", "/d/{{ secret }}/{\"o\":{}}", "/d/{% x %} {"] {
+            if let Tool::ObjectStore { fields, .. } = &mut t {
+                fields.0.insert("file_path".into(), json!(path));
+            }
+            let call = ObjectStoreCall::resolve_with(&t, &bridge(&vars, None), &as_written, &no_env).unwrap();
+            let plan = object_store_tool::plan(&call.config, &call.ctx, &no_env).unwrap();
+            assert_eq!(plan.file.unwrap().0, std::path::PathBuf::from(path));
+        }
+    }
+
+    #[test]
+    fn the_tool_is_shared_per_runtime() {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let (a, b) = (runtime(), runtime());
+        let a1 = a.block_on(async { shared_object_store_registry().0 });
+        let a2 = a.block_on(async { shared_object_store_registry().0 });
+        let b1 = b.block_on(async { shared_object_store_registry().0 });
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert!(!Arc::ptr_eq(&a1, &b1));
     }
 }
 

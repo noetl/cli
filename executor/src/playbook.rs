@@ -14,7 +14,7 @@
 //! - [`Tool`], [`CmdsList`], [`AuthConfig`], [`SinkTarget`], [`SinkFormat`],
 //!   [`PythonScript`], [`PythonScriptSource`] —
 //!   the typed tool specs the local tools take, including the CLI-only kinds
-//!   `provider`, `auth` and `sink`.
+//!   `provider`, `auth`, `sink` and `object_store`.
 //! - [`CaseCondition`], [`ThenBlock`], [`SingleThen`], [`OneOrMany`],
 //!   [`CaseStepRoute`], [`WhenCondition`], [`NextStep`] — legacy `case:`
 //!   routing, kept for the deprecation window (removed in CLI 10.0.0).  Shapes
@@ -38,7 +38,8 @@ impl RuntimeCapabilities {
     ///
     /// `tools` is the exact list of tool kinds the local runtime executes (one
     /// per [`Tool`] arm).  The CLI compares it with the server's
-    /// vocabulary to tell local-only kinds (`auth`, `sink`, `provider`) from
+    /// vocabulary to tell local-only kinds (`auth`, `sink`, `provider`,
+    /// `object_store`) from
     /// shared ones.
     pub fn local() -> Self {
         Self {
@@ -60,6 +61,7 @@ impl RuntimeCapabilities {
                 "subscription",
                 "wasm",
                 "python",
+                "object_store",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -1299,8 +1301,86 @@ pub enum Tool {
         #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
         input: Option<serde_yaml::Value>,
     },
+    /// Buckets and objects on Google Cloud Storage and S3-compatible stores:
+    /// noetl-tools' `ObjectStoreTool`.  A CLI-only kind (the server refuses
+    /// it).
+    ///
+    /// The tool owns the field rules, and an explicit blank or null means
+    /// something else than an absent key there, so nothing is typed or
+    /// dropped here: every key but the two that can hold secrets stays in
+    /// `fields` as written, an unknown one included (the tool refuses it).
+    #[serde(rename = "object_store")]
+    ObjectStore {
+        /// A credential alias or a map of literal credentials.  `None` is
+        /// absent (ambient credentials); an explicit null is kept, and is an
+        /// error in the tool.
+        #[serde(default, deserialize_with = "present_redacted")]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        auth: Option<Redacted>,
+        /// The inline payload of `object_put`; an explicit null is kept.
+        #[serde(default, deserialize_with = "present_redacted")]
+        #[cfg_attr(feature = "json-schema", schemars(with = "serde_json::Value"))]
+        content: Option<Redacted>,
+        /// Every other key, as written.
+        #[serde(flatten)]
+        #[cfg_attr(
+            feature = "json-schema",
+            schemars(with = "serde_json::Map<String, serde_json::Value>")
+        )]
+        fields: ObjectStoreFields,
+    },
     #[serde(other)]
     Unsupported,
+}
+
+/// A value that may hold a secret or a customer payload: `Debug` prints
+/// `<redacted>`, so a `{:?}` of a [`Tool`] never shows it.
+#[derive(Clone, Default, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct Redacted(serde_json::Value);
+
+impl Redacted {
+    pub fn new(value: serde_json::Value) -> Self {
+        Self(value)
+    }
+
+    /// The value.  Never log it.
+    pub fn expose(&self) -> &serde_json::Value {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// A present key as `Some`, its explicit null included (`Option` alone reads
+/// null as absent).
+fn present_redacted<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Redacted>, D::Error> {
+    Redacted::deserialize(d).map(Some)
+}
+
+/// The keys of a `kind: object_store` tool besides `auth` and `content`.
+/// `Debug` shows the values of the few keys that name the call and only the
+/// names of the others: a misspelt credential key or an endpoint with
+/// userinfo would otherwise print a secret.
+#[derive(Clone, Default, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct ObjectStoreFields(pub serde_json::Map<String, serde_json::Value>);
+
+impl std::fmt::Debug for ObjectStoreFields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut map = f.debug_map();
+        for (key, value) in &self.0 {
+            match key.as_str() {
+                "provider" | "operation" | "bucket" | "key" => map.entry(key, value),
+                _ => map.entry(key, &format_args!("<not shown>")),
+            };
+        }
+        map.finish()
+    }
 }
 
 /// A string that may hold connection material (a password, a DSN with one).
